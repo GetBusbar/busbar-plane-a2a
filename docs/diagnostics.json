@@ -1,0 +1,211 @@
+[
+  {
+    "code": "BUSBAR-busbar-plane-agents-2030",
+    "number": 2030,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-task-chain-verify-failed",
+    "title": "Legacy instance-open task-chain verification warning",
+    "summary": "The earlier restore path emitted this warning for a broken task provenance chain. The current plane verifies chains during a caller-scoped health read and reports breaks in the response.",
+    "action": "Read the health report and investigate any chain_breaks against the durable task store and trusted backups.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7003",
+    "number": 7003,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-pool-not-interchangeable",
+    "title": "A2A submission not accepted (the pool's members are not interchangeable)",
+    "summary": "The earlier plane logged this routing refusal when a submission targeted an agent pool whose members failed its interchangeability check.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7013",
+    "number": 7013,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-outbound-cred-unleased",
+    "title": "Outbound A2A credential could not be leased",
+    "summary": "The earlier plane refused an outbound hop when it could not lease the target agent's credential from the configured egress-auth source.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7018",
+    "number": 7018,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-relayed-stream-refused",
+    "title": "Relayed A2A stream ended in a refusal",
+    "summary": "The earlier plane logged this when a relayed stream ended in a refusal, including refusals before a task context existed. The caller received the refusal and the plane recorded the outcome for an existing task where applicable.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7020",
+    "number": 7020,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-relayed-outcome-unrecorded",
+    "title": "Relayed A2A task outcome could not be recorded (durable store write failed)",
+    "summary": "The earlier plane returned the result of a successful relayed hop and logged this when the durable task store refused the resulting state transition.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7021",
+    "number": 7021,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-relayed-submission-failed",
+    "title": "Relayed A2A request failed",
+    "summary": "The earlier plane logged this when a relayed submission, task read or taskless request failed before completion. The caller received the refusal and the plane recorded the outcome where applicable.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7023",
+    "number": 7023,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-failure-unrecorded",
+    "title": "Failed A2A task could not be recorded as failed (durable store write failed)",
+    "summary": "The earlier plane reported this when it could not record a task's terminal failed state in the durable store. The caller received an answer and any registered callback fired, while the stored row could still show work in flight.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7024",
+    "number": 7024,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-task-rows-unreadable",
+    "title": "Legacy instance-open warning for unreadable A2A task rows",
+    "summary": "The earlier instance-open restore warned about unreadable persisted task rows and counted them separately from restored rows. The affected tasks could not be resumed and their records could have been written by a different Busbar version. The current plane reads tasks on demand in the caller's scope.",
+    "action": "For a historical warning that recurred without a version change, inspect the durable task store for corruption. A named lookup of an unreadable record now returns TaskNotFound. ListTasks fails with an internal error on unreadable records. Callers can resubmit affected tasks.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7025",
+    "number": 7025,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-task-state-unread",
+    "title": "Legacy A2A task state restore or retention could not complete",
+    "summary": "The earlier plane reported this when a durable store operation failed during instance-open task restore or a submission-driven retention sweep. A failed restore skipped task counts and chain checks. A failed sweep left retirement incomplete while the submission proceeded.",
+    "action": "Use the caller-scoped administrative health read to check task chains.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7031",
+    "number": 7031,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-split-record-unread",
+    "title": "A2A card or approval record split across host records was not read back whole",
+    "summary": "During instance-open card loading, the earlier plane could not reassemble a card or approval stored across multiple records. A part was missing or the assembled parts failed the digest check.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7032",
+    "number": 7032,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-split-record-stray-parts",
+    "title": "A2A card or approval part records that no whole record names were found",
+    "summary": "During instance-open card loading, the earlier plane found card or approval parts left unreferenced after interrupted or superseded writes. The parts field recorded their count.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7040",
+    "number": 7040,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-backend-task-id-unheld",
+    "title": "A2A far-end task id longer than the plane holds was not recorded",
+    "summary": "The earlier plane omitted the agent's task id from its mapping when the id exceeded 1024 bytes. Later requests could reach the agent under Busbar's id, which the agent might not recognise. The task field carried Busbar's id and bytes carried the length of the agent's id.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7041",
+    "number": 7041,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-relay-endpoint-refused",
+    "title": "A2A agent endpoint refused before the hop",
+    "summary": "The earlier relay guard refused the agent URL before sending a request when it used plaintext outside loopback or the host rejected the destination. The diagnostic recorded the URL and reason while the caller received a fixed refusal.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7042",
+    "number": 7042,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-trust-sighting-unrecorded",
+    "title": "A2A agent card sighting not recorded on the kernel's trust book",
+    "summary": "The earlier plane reported this when the host failed to record an agent card sighting during connect, approve or re-verification. The previous trust verdict stayed in place and the plane refused to serve the new sighting.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7044",
+    "number": 7044,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-card-record-unread",
+    "title": "A2A stored card or approval record could not be read",
+    "summary": "During instance-open card loading, the earlier plane read a whole card or approval record that could not be decoded as the expected JSON. It discarded the record without restoring the card or its approved skill digests.",
+    "action": "Historical entry only.",
+    "since": "1.6.0",
+    "retired": true
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7045",
+    "number": 7045,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-hook-rewrite-not-applied",
+    "title": "A2A request hook rewrite yields no params this request can carry; rewrite not applied",
+    "summary": "A request-stage hook attached to an A2A agent returned a rewrite whose messages yield no JSON object to replace the request's params with (for example a content of plain text such as '[REDACTED]'), or whose params would change the task the request names, set a push callback, or change a request without a body (its params are its path and query). The plane refuses the rewrite (R_INVALID). Core applies the hook's `on_error`: `reject` refuses the request; otherwise the request is sent with the params the caller sent.",
+    "action": "Check the hook: an A2A rewrite replaces the request's `params` object, so the hook must return the rewritten params as a JSON object (an object content, or a JSON string that parses to one), naming the same task and setting no push callback. A hook meant to redact must return the redacted params, not a placeholder string, and must be configured `on_error: reject` so a rewrite that cannot be applied refuses the request instead of sending the unredacted params.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7046",
+    "number": 7046,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-hook-rewrite-unreadable",
+    "title": "A2A request hook rewrite could not be read back; rewrite not applied",
+    "summary": "A request-stage hook attached to an A2A agent committed a rewrite whose bytes the plane could not read back (they are not JSON, or not the hook stage's messages list). The plane refuses the rewrite (R_INVALID). Core applies the hook's `on_error`: `reject` refuses the request; otherwise the request is sent with the params the caller sent.",
+    "action": "Check the hook's output against the hook stage's rewrite contract (a JSON object with a `messages` list). Every rewrite the hook commits is dropped until it does. A redaction hook must be configured `on_error: reject`.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7050",
+    "number": 7050,
+    "plugin": "busbar-plane-agents",
+    "slug": "a2a-push-check-unavailable",
+    "title": "A2A push registration could not mint its callback token",
+    "summary": "The gateway could not obtain randomness from the host for the callback token. The registration returns 503 and any held registration stays active.",
+    "action": "Check the host random service and retry the registration.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-agents-7104",
+    "number": 7104,
+    "plugin": "busbar-plane-agents",
+    "slug": "plane-sse-frame-not-utf8",
+    "title": "Legacy dropped SSE frame warning",
+    "summary": "The current plane does not emit this warning. Same-binding task-ID rewriting preserves a complete non-UTF-8 SSE frame as received.",
+    "action": "Inspect the upstream event encoding if a client cannot read a relayed event.",
+    "since": "1.6.0",
+    "retired": true
+  }
+]
