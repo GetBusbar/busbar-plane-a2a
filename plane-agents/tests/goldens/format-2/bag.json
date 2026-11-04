@@ -1,0 +1,1 @@
+{"agents":{"open":{"pin":"unpinned"},"pinned":{"pin":"cert_spki"},"signed":{"hooks":["h1"],"pin":"jws_issuer_key","recovery_backoff":"5m","reverify_ttl":"1h"}},"format":2,"hooks":["audit"],"push":{"ca":{"$trust":7}}}
