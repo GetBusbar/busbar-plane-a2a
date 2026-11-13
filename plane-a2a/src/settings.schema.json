@@ -154,10 +154,6 @@
             }
           ]
         },
-        "allow_private": {
-          "type": "boolean",
-          "default": false
-        },
         "upstream_credentials": {
           "enum": [
             "own",

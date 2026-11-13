@@ -210,22 +210,44 @@ pub fn discovery_urls(endpoint: &str) -> Result<[String; 2], String> {
 }
 
 /// The refusal of a card URL a registration may not be fetched at: a scheme other than `https`,
-/// unless the registration's `allow_private` admits plaintext.
+/// except plaintext `http` to a LOOPBACK host (`localhost`, `*.localhost`, `127/8`, `::1`), the
+/// one plaintext 1.6.0 admits for a registered agent.
 #[must_use]
-pub fn scheme_refusal(url: &str, allow_private: bool) -> Option<String> {
+pub fn scheme_refusal(url: &str) -> Option<String> {
     let scheme = url
         .split(':')
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if scheme == "https" || (scheme == "http" && allow_private) {
+    if scheme == "https" || (scheme == "http" && names_loopback(url)) {
         return None;
     }
     Some(format!(
         "agent card URL `{url}` uses scheme `{scheme}`; a card fetched over plaintext can be \
-         rewritten in flight. Use https://, or set this registration's `allow_private: true` if \
-         the endpoint is a loopback or private one you meant."
+         rewritten in flight. Use https://; plaintext http:// is admitted only to a loopback host. \
+         A private host is reached over https:// once it is listed in \
+         `advanced.allow_destinations`."
     ))
+}
+
+/// Whether `url`'s host is LOOPBACK: `localhost`, a name under `.localhost`, `127.0.0.0/8` or
+/// `::1` (an IPv4-mapped loopback included).
+#[must_use]
+pub fn names_loopback(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        None => false,
+    }
 }
 
 /// How many redirects one card fetch follows.
@@ -281,13 +303,13 @@ pub fn refused_name(url: &str, verdict: u64) -> Option<String> {
         match verdict {
             svc::DEST_ALLOWED => return None,
             svc::DEST_SCHEME | svc::DEST_PLAINTEXT => {
-                return scheme_refusal(url, false)
+                return scheme_refusal(url)
                     .or_else(|| Some(format!("agent card URL `{url}` has no host")))
             }
             svc::DEST_NO_HOST => return Some(format!("agent card URL `{url}` has no host")),
             svc::DEST_METADATA => "a cloud-metadata name",
             svc::DEST_INTERNAL => {
-                "a loopback name; set this registration's `allow_private: true` if that is \
+                "a loopback name; list it in `advanced.allow_destinations` if reaching it is \
              deliberate"
             }
             svc::DEST_OBFUSCATED => {
@@ -312,8 +334,8 @@ pub fn refused_address(url: &str, addr: &str) -> String {
     let host = host_of(url).unwrap_or_default();
     format!(
         "SSRF guard refused the agent card fetch: host `{host}` resolved to the internal address \
-         {addr}; set this registration's `allow_private: true` if reaching it is deliberate. A \
-         cloud-metadata address is refused whatever that is set to."
+         {addr}; list the host (or the address) in `advanced.allow_destinations` if reaching it \
+         is deliberate. A cloud-metadata address is refused whatever is listed."
     )
 }
 

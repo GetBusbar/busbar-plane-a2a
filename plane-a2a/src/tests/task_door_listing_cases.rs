@@ -144,7 +144,6 @@ fn a_real_failed_mirror_dial_is_visible_without_changing_best_effort_completion(
         hop: crate::mirror::Originated {
             agent: "planner".into(),
             url: "https://agent.example/a2a".into(),
-            allow_private: false,
             binding: crate::binding::Binding::JsonRpc,
             version: "1.0",
             seq: 0,

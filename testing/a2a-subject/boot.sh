@@ -71,10 +71,10 @@
 #      sighting and act on it are now MOUNTED — `POST /api/v1/admin/agents/{name}/connect` and
 #      `.../approve` — so this script drives the sequence a real operator drives, in that order,
 #      echoing back the fingerprint `connect` reported. Nothing is auto-approved.
-#   2. A loopback backend is refused unless the operator says so. `agents.<name>.allow_private:` is
-#      the same knob, the same spelling and the same fail-closed default the `tools:` sibling has,
-#      and it is set here — out loud, in the config this script writes — because the backend really
-#      is on loopback and claiming otherwise would be a lie about the deployment.
+#   2. A loopback backend is refused unless the operator says so. The one setting that says so for
+#      every outbound connection is `advanced.allow_destinations`, and it lists 127.0.0.1 here —
+#      out loud, in the config this script writes — because the backend really is on loopback and
+#      claiming otherwise would be a lie about the deployment.
 #
 # WHAT THE BACKEND IS, AND WHY IT IS NO LONGER THE PINNED CONTROL.
 #
@@ -229,7 +229,7 @@ PY
 #
 # `agents.conformance` NAMES THE PINNED CONTROL AGENT, on loopback, behind the signing vendor. Every
 # line of it is the operator surface a real deployment uses, and each is written out loud rather
-# than defaulted: see the header for why `allow_private:` is honest here and why the trust root is
+# than defaulted: see the header for why `advanced.allow_destinations:` is honest here and why the trust root is
 # `jws_issuer_key` rather than one of the two TLS-rooted mechanisms.
 subject_write_config() {
   local dir="$1" public_port="$2" data_port="$3" admin_port="$4" vendor_port="$5" issuer="$6"
@@ -254,10 +254,11 @@ auth:
   chain: [keys]
   admin_auth: [admin-tokens]
   signing_key: { file: $dir/signing.key }
+advanced:
+  allow_destinations: ["127.0.0.1"]
 agents:
   $SUBJECT_AGENT_ID:
     url: "http://127.0.0.1:$vendor_port/"
-    allow_private: true
     pin: { mechanism: jws_issuer_key, key: "$issuer" }
 YAML
 }

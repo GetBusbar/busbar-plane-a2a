@@ -157,7 +157,6 @@ def _run(req, base: str, token: str, agent_url: str) -> Result:
             good_name,
             {
                 "url": agent_url,
-                "allow_private": True,
                 "pin": {"mechanism": "jws_issuer_key", "key": right_key},
             },
         )
@@ -181,7 +180,6 @@ def _run(req, base: str, token: str, agent_url: str) -> Result:
             bad_name,
             {
                 "url": agent_url,
-                "allow_private": True,
                 "pin": {"mechanism": "jws_issuer_key", "key": wrong_key},
             },
         )

@@ -2,9 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use busbar_contract::abi::host::conn::connector::{
-    EGRESS_OPEN_WEB, EGRESS_OPERATOR_INFRASTRUCTURE,
-};
+use busbar_contract::abi::host::conn::connector::EGRESS_PROVIDER;
 use busbar_contract::abi::host::service::DestJudgeIn;
 use busbar_contract::abi::mechanism::call::Span;
 use std::collections::VecDeque;
@@ -151,14 +149,11 @@ fn verify_before_pin_scenario(door: &Door, unit: u64, member: &[u8]) {
 fn actual_relay_heads_keep_the_judged_set_for_public_and_private_reach() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     const PUBLIC: &[u8] = br#"{"vendor":{"url":"https://vendor.example/agent","pin":{"mechanism":"unpinned"},"reverify_ttl":"1h"}}"#;
-    const PRIVATE: &[u8] = br#"{"vendor":{"url":"https://vendor.example/agent","pin":{"mechanism":"unpinned"},"allow_private":true,"reverify_ttl":"1h"}}"#;
+    // A registered agent's own url is judged in its need's class, `provider`, whatever it
+    // resolves to: the deployment's `advanced.allow_destinations` decides a private answer.
     for (section, expected_class, addresses) in [
-        (PUBLIC, EGRESS_OPEN_WEB, &["203.0.113.7", "2001:db8::7"][..]),
-        (
-            PRIVATE,
-            EGRESS_OPERATOR_INFRASTRUCTURE,
-            &["10.0.0.7", "fd00::7"][..],
-        ),
+        (PUBLIC, EGRESS_PROVIDER, &["203.0.113.7", "2001:db8::7"][..]),
+        (PUBLIC, EGRESS_PROVIDER, &["10.0.0.7", "fd00::7"][..]),
     ] {
         let door = open_with(section);
         let (outcome, status, body) = door.connect("vendor");
