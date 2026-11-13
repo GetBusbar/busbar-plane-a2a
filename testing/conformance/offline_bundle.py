@@ -73,7 +73,7 @@ def main():
     work, cache = map(Path, sys.argv[4:6])
     bundle.mkdir()
     for pattern, destination in (
-        ("go1.26.10-linux-*/go", "go"),
+        ("go1.26.11-linux-*/go", "go"),
         ("cpython-3.12.16-20261026-*/python", "python"),
         ("node-v22.23.3-linux-*", "node"),
     ):
