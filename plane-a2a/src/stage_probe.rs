@@ -25,10 +25,12 @@ pub(crate) enum Derive {
     /// The request body measured against the admission limit
     /// ([`crate::agent_arrival::request_body_refusal`]).
     BodySize,
+    /// The host's clock read across the seam (`clock.now`).
+    HostClock,
 }
 
 /// How many [`Derive`] variants there are.
-const DERIVES: usize = Derive::BodySize as usize + 1;
+const DERIVES: usize = Derive::HostClock as usize + 1;
 
 thread_local! {
     static COUNTS: Cell<[u32; DERIVES]> = const { Cell::new([0; DERIVES]) };

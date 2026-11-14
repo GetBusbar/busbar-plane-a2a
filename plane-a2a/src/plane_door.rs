@@ -2064,6 +2064,8 @@ impl Reach<'_> {
         let Some(host) = self.plane.host.as_ref() else {
             return Poll::Ready(Err(()));
         };
+        #[cfg(test)]
+        crate::stage_probe::tick(crate::stage_probe::Derive::HostClock);
         host.connector(self.ticket).clock_now().map(|result| {
             result
                 .map(|reading| reading.wall_ns / 1_000_000)
