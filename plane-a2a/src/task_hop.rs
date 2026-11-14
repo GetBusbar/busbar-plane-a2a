@@ -837,10 +837,6 @@ pub fn settle_on_answer(
 
 /// Whether a failed counter change may be deferred: it lost its lane wait or its retry budget.
 fn deferrable(words: &str) -> bool {
-    if true {
-        let _ = words;
-        return false;
-    }
     words == crate::conditional_publication::LANE_TIMEOUT
         || words == crate::conditional_publication::QUOTA_DEADLINE
 }

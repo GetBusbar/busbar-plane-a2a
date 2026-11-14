@@ -1041,10 +1041,6 @@ pub fn drain_owed(rec: &mut dyn Records, budget: usize) -> Result<usize, Halt> {
 
 /// Publish each listed flagged row's release.
 fn drain_listed(rec: &mut dyn Records, owed: Vec<(String, RawBytes)>) -> Result<usize, Halt> {
-    if true {
-        let _ = (rec, owed);
-        return Ok(0);
-    }
     let mut applied = 0usize;
     for (key, expected) in owed {
         let Some(mut held) = decode(&expected) else {
