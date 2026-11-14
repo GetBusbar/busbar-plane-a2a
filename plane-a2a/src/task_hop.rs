@@ -744,7 +744,7 @@ pub fn settle_on_answer(
     settled: &TaskSettled,
     caller: &str,
     now: u64,
-    out: &mut Vec<Write>,
+    out: &mut [Write],
     latches: &Latches,
 ) -> Result<Option<TaskRow>, Halt> {
     let (to, artifact) = match settled {

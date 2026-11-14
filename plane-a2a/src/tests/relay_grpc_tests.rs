@@ -453,7 +453,7 @@ fn a_status_handed_on_with_the_last_trailers_ends_the_call() {
     let details = CallStatus::with_error_info(
         Code::NotFound,
         "no such task",
-        ErrorInfo {
+        &ErrorInfo {
             reason: "TASK_NOT_FOUND".into(),
             domain: crate::ERROR_INFO_DOMAIN.into(),
             metadata: std::collections::BTreeMap::new(),
@@ -719,7 +719,7 @@ fn grpc_trailer_error_info_cannot_borrow_an_a2a_reason_from_another_domain() {
         let details = CallStatus::with_error_info(
             status,
             "private backend words",
-            ErrorInfo {
+            &ErrorInfo {
                 domain: domain.into(),
                 reason: reason.into(),
                 metadata: std::collections::BTreeMap::new(),

@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use busbar_contract::abi::host::service as svc;
 use serde_json::Value;
 
-use crate::a2a::card::{self, CardError};
+use crate::a2a::card;
 use crate::a2a::config::{AgentDefCfg, AgentPinCfg, PinMechanism};
 
 /// The well-known card path an agent pinned to an older protocol revision still serves.

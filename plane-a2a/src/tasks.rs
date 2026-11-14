@@ -26,10 +26,9 @@ use busbar_contract::vocab::{EV_ARTIFACT, EV_DELEGATED, EV_SUBMITTED};
 use serde::{Deserialize, Serialize};
 
 use crate::a2a::task::{plan_transition, readable_row, TaskState};
-use crate::record::DIGEST_VERSION_LEN_PREFIXED;
 use crate::records::{retention_of, KIND_PUSH_CONFIG, KIND_TASK, KIND_TASK_EVENT};
 use crate::relay::RawBytes;
-use crate::{TaskEventRow, TaskRow};
+use crate::TaskRow;
 
 /// How long a terminal task stays readable after its terminal transition, in seconds.
 pub const TERMINAL_TTL_SECS: u64 = 300;
@@ -329,6 +328,16 @@ pub fn task_key(caller: &str, task: &str) -> String {
     format!("{caller}/{task}")
 }
 
+/// The refusal of a change to a task the caller does not hold.
+fn no_such_task(task: &str) -> Halt {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal names the task the caller does not hold"
+    )]
+    let words = format!("no such task `{task}`");
+    Halt::Failed(words)
+}
+
 /// Whether `caller` is a reference a key may start with: non-empty lower-case hex.
 #[must_use]
 pub fn is_caller(caller: &str) -> bool {
@@ -362,26 +371,65 @@ fn decode(bytes: &[u8]) -> Option<HeldTask> {
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, Halt> {
-    serde_json::to_vec(v).map_err(|e| Halt::Failed(e.to_string()))
+    match serde_json::to_vec(v) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the words of a record that could not be encoded"
+            )]
+            let words = e.to_string();
+            Err(Halt::Failed(words))
+        }
+    }
 }
 
 /// One event's own bytes on its task's chain, in the declared length-prefixed framing: `ts` (its eight big-endian bytes), `kind`, `context_id`,
 /// `principal`, `agent_id`, `state`, each after its length as eight big-endian bytes.
+#[cfg(test)]
 #[must_use]
-pub fn suffix(ev: &TaskEventRow) -> Vec<u8> {
-    let mut out = Vec::new();
+pub fn suffix(ev: &crate::TaskEventRow) -> Vec<u8> {
+    framed_event(
+        ev.ts,
+        [
+            &ev.kind,
+            &ev.context_id,
+            &ev.principal,
+            &ev.agent_id,
+            &ev.state,
+        ],
+    )
+}
+
+/// The chain bytes (`suffix`) of event `kind` over `row`, stamped `ts`, read straight off the row: its chain
+/// fields are the host's, so the event row itself is never built.
+fn event_suffix(row: &TaskRow, kind: &str, ts: u64) -> Vec<u8> {
+    framed_event(
+        ts,
+        [
+            kind,
+            &row.context_id,
+            &row.principal,
+            &row.agent_id,
+            &row.state,
+        ],
+    )
+}
+
+/// `ts`, then each of `texts`, each after its length as eight big-endian bytes, in one buffer sized
+/// for them.
+fn framed_event(ts: u64, texts: [&str; 5]) -> Vec<u8> {
+    const LEN: usize = std::mem::size_of::<u64>();
+    let size = texts
+        .iter()
+        .fold(LEN + LEN, |size, text| size + LEN + text.len());
+    let mut out = Vec::with_capacity(size);
     let mut field = |bytes: &[u8]| {
         out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
         out.extend_from_slice(bytes);
     };
-    field(&ev.ts.to_be_bytes());
-    for text in [
-        &ev.kind,
-        &ev.context_id,
-        &ev.principal,
-        &ev.agent_id,
-        &ev.state,
-    ] {
+    field(&ts.to_be_bytes());
+    for text in texts {
         field(text.as_bytes());
     }
     out
@@ -389,14 +437,15 @@ pub fn suffix(ev: &TaskEventRow) -> Vec<u8> {
 
 /// Event `kind` over `row` at `held`'s chain position, stamped `ts`; its chain fields are the
 /// host's.
+#[cfg(test)]
 fn seal_event(
     held: &HeldTask,
     row: &TaskRow,
     kind: &str,
     request_id: &str,
     ts: u64,
-) -> TaskEventRow {
-    TaskEventRow {
+) -> crate::TaskEventRow {
+    crate::TaskEventRow {
         task_id: row.task_id.clone(),
         seq: held.next_seq,
         ts,
@@ -408,7 +457,7 @@ fn seal_event(
         request_id: request_id.to_string(),
         prev_hash: String::new(),
         hash: String::new(),
-        digest_version: DIGEST_VERSION_LEN_PREFIXED,
+        digest_version: crate::record::DIGEST_VERSION_LEN_PREFIXED,
     }
 }
 
@@ -442,7 +491,8 @@ pub fn list(rec: &mut dyn Records, caller: &str, now: u64) -> Result<Vec<TaskRow
         .map(|h| h.row)
         .filter(|r| !expired(r, now))
         .collect();
-    rows.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    // A caller's task ids are unique (each is its key), so no two rows compare equal.
+    rows.sort_unstable_by(|a, b| a.task_id.cmp(&b.task_id));
     Ok(rows)
 }
 
@@ -467,7 +517,12 @@ pub struct Restored {
 /// chains it lists, and a break it announces on that task's chain is named.
 pub fn restore(rec: &mut dyn Records) -> Result<Restored, Halt> {
     let mut out = Restored::default();
+    // busbar:expect(bp::fresh_buffer, reason = "boot: the restore lists the in-flight tasks once, at boot")
     let mut active = Vec::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: the restore takes custody of every task row once, at boot"
+    )]
     let listed: Vec<_> = rec
         .list(KIND_TASK, "")?
         .into_iter()
@@ -486,14 +541,22 @@ pub fn restore(rec: &mut dyn Records) -> Result<Restored, Halt> {
         }
     }
     for (chain_scope, next_seq) in active {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the restore takes custody of an in-flight task's chain once, at boot"
+        )]
         let listed: Vec<_> = rec
             .list(KIND_TASK_EVENT, &chain_scope)?
             .into_iter()
             .map(|(key, bytes)| (key, RawBytes::from(bytes)))
             .collect();
         if let Some((_, words)) = listed.iter().find(|(key, _)| *key == chain_scope) {
-            out.chain_breaks
-                .push((chain_scope, String::from_utf8_lossy(words).into_owned()));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: the restore names a chain break in the host's words"
+            )]
+            let words = String::from_utf8_lossy(words).into_owned();
+            out.chain_breaks.push((chain_scope, words));
             continue;
         }
 
@@ -506,6 +569,10 @@ pub fn restore(rec: &mut dyn Records) -> Result<Restored, Halt> {
             .unwrap_or(0);
         let committed = next_seq.saturating_sub(1);
         if reached < committed {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: the restore names a chain that ends short of its task row"
+            )]
             let words = format!(
                 "the chain for scope `{chain_scope}` ends at seq {reached}, but its task row committed \
                  events through seq {committed}: entries are missing from the chain's end (cut \
@@ -542,7 +609,7 @@ fn commit(
     let mut config = crate::proto::custody::Guard::new(config);
     let (expected, chain) = observed;
     let expected = expected.map(crate::relay::RawBytes::from);
-    let ev = seal_event(held, &row, kind, at.request_id, at.now);
+    let event = event_suffix(&row, kind, at.now);
     let next = HeldTask {
         next_seq: held
             .next_seq
@@ -560,7 +627,7 @@ fn commit(
         Write {
             kind: KIND_TASK_EVENT,
             key: key.clone(),
-            value: suffix(&ev),
+            value: event,
         },
     ];
     let mut predicates = vec![Predicate {
@@ -596,38 +663,34 @@ pub(crate) fn open_configured(
     if !is_caller(at.caller) {
         return Err(Halt::Failed("no caller to hold the task under".into()));
     }
-    row.principal = at.caller.to_string();
+    if row.principal != at.caller {
+        row.principal.clear();
+        row.principal.push_str(at.caller);
+    }
     for _ in 0..TRIES {
         let key = task_key(at.caller, &row.task_id);
         let chain = observe(rec, &key)?;
         if rec.get(KIND_TASK, &key)?.is_some() {
-            return Err(Halt::Failed(format!(
-                "task `{}` already exists",
-                row.task_id
-            )));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the task that already exists"
+            )]
+            let words = format!("task `{}` already exists", row.task_id);
+            return Err(Halt::Failed(words));
         }
-        let genesis = HeldTask {
-            row: row.clone(),
-            next_seq: 1,
-        };
         let stamped = Stamp {
             now: row.created_at,
             ..*at
         };
-        let submitted = seal_event(&genesis, &row, EV_SUBMITTED, at.request_id, stamped.now);
-        let held = HeldTask {
-            row: row.clone(),
-            next_seq: 2,
-        };
+        let submitted = event_suffix(&row, EV_SUBMITTED, stamped.now);
         let mut next = row.clone();
         next.agent_id = agent_id.to_string();
         next.updated_at = at.now;
-        let delegated = seal_event(&held, &next, EV_DELEGATED, at.request_id, at.now);
+        let delegated = event_suffix(&next, EV_DELEGATED, at.now);
         let next = HeldTask {
             row: next,
             next_seq: 3,
         };
-        let key = task_key(at.caller, &next.row.task_id);
         let mut writes = vec![
             Write {
                 kind: KIND_TASK,
@@ -637,12 +700,12 @@ pub(crate) fn open_configured(
             Write {
                 kind: KIND_TASK_EVENT,
                 key: key.clone(),
-                value: suffix(&submitted),
+                value: submitted,
             },
             Write {
                 kind: KIND_TASK_EVENT,
                 key: key.clone(),
-                value: suffix(&delegated),
+                value: delegated,
             },
         ];
         let mut predicates = vec![Predicate {
@@ -667,10 +730,12 @@ pub(crate) fn open_configured(
             return Ok(next.row);
         }
     }
-    Err(Halt::Failed(format!(
-        "task `{}` kept changing under this open",
-        row.task_id
-    )))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal names the task that kept changing under its open"
+    )]
+    let words = format!("task `{}` kept changing under this open", row.task_id);
+    Err(Halt::Failed(words))
 }
 
 /// What a change does to one held row: the new row and its event, `None` for nothing to do, or the
@@ -702,7 +767,7 @@ pub(crate) fn change_configured(
     let mut original_chain = None;
     for attempt in 0..TRIES {
         if !is_caller(at.caller) {
-            return Err(Halt::Failed(format!("no such task `{task}`")));
+            return Err(no_such_task(task));
         }
         let key = task_key(at.caller, task);
         let chain = observe(rec, &key)?;
@@ -715,7 +780,7 @@ pub(crate) fn change_configured(
             .and_then(decode)
             .filter(|h| !expired(&h.row, at.now))
         else {
-            return Err(Halt::Failed(format!("no such task `{task}`")));
+            return Err(no_such_task(task));
         };
         let Some((row, kind)) = plan(&held.row).map_err(Halt::Failed)? else {
             if attempt == 0 {
@@ -768,9 +833,12 @@ pub(crate) fn change_configured(
             return Ok(Some(row));
         }
     }
-    Err(Halt::Failed(format!(
-        "task `{task}` kept changing under this write"
-    )))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal names the task that kept changing under its write"
+    )]
+    let words = format!("task `{task}` kept changing under this write");
+    Err(Halt::Failed(words))
 }
 
 /// Guard a backend mapping against the exact live task and its original chain incarnation.
@@ -785,14 +853,14 @@ pub(crate) fn guard_backend(rec: &mut dyn Records, at: &Stamp<'_>, task: &str) -
         let chain = observe(rec, &key)?;
         let raw = rec
             .get(KIND_TASK, &key)?
-            .ok_or_else(|| Halt::Failed(format!("no such task `{task}`")))?;
+            .ok_or_else(|| no_such_task(task))?;
         let held = decode(&raw).filter(|held| {
             !expired(&held.row, at.now)
                 && held.row.task_id == task
                 && held.row.principal == at.caller
         });
         if held.is_none() {
-            return Err(Halt::Failed(format!("no such task `{task}`")));
+            return Err(no_such_task(task));
         }
         if rec.publish(
             &[Predicate {
@@ -810,9 +878,12 @@ pub(crate) fn guard_backend(rec: &mut dyn Records, at: &Stamp<'_>, task: &str) -
             return Ok(());
         }
     }
-    Err(Halt::Failed(format!(
-        "task `{task}` kept changing under backend publication"
-    )))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal names the task that kept changing under its publication"
+    )]
+    let words = format!("task `{task}` kept changing under backend publication");
+    Err(Halt::Failed(words))
 }
 
 /// TRANSITION task `task` to `to`, with the event the move names.
@@ -974,7 +1045,7 @@ pub(crate) fn write_config(
         .filter(|held| !expired(&held.row, at.now))
         .is_none()
     {
-        return Err(Halt::Failed(format!("no such task `{task}`")));
+        return Err(no_such_task(task));
     }
     crate::task_quota::publish(
         rec,
