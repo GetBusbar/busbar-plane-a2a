@@ -1654,7 +1654,7 @@ async fn a_relayed_agent_unit_charges_the_presenting_key() {
 
 /// The sealed audit rows of this node's actual durable book, oldest first.
 fn chain(s: &Served) -> Vec<busbar_kernel_audit::AuditRecord> {
-    s.book.lock().expect("unpoisoned").audit_records.clone()
+    s.book.lock().expect("unpoisoned").audit_records().to_vec()
 }
 
 /// The root cells `audit-chain × a2a`, and the teller steps AUDIT, METER and EXIT over the
@@ -1874,7 +1874,7 @@ async fn malformed_rest_bodies_never_dispatch_or_charge_and_empty_cancel_still_d
         s.book
             .lock()
             .expect("unpoisoned")
-            .audit_records
+            .audit_records()
             .iter()
             .filter(|record| record.subject == caller)
             .map(|record| ((record.node, record.seq), record.clone()))
@@ -2272,7 +2272,7 @@ fn caller_counts(s: &Served) -> Vec<Counted> {
     s.book
         .lock()
         .expect("unpoisoned")
-        .audit_records
+        .audit_records()
         .iter()
         .filter(|r| r.subject == caller)
         .map(|r| Counted {
