@@ -78,31 +78,74 @@ pub const CONTENT_TYPE: (&str, &str) = ("content-type", "application/json");
 /// The field a webhook credential is presented on.
 pub const AUTHORIZATION: &str = "authorization";
 
+/// A notification's `status` member: the state token and the move's stamp.
+#[derive(serde::Serialize)]
+struct BodyStatus<'a> {
+    state: &'static str,
+    timestamp: &'a str,
+}
+
+/// The v0.3 notification body: the `Task` object itself.
+#[derive(serde::Serialize)]
+struct BodyV03<'a> {
+    id: &'a str,
+    #[serde(rename = "contextId")]
+    context_id: &'a str,
+    kind: &'static str,
+    status: BodyStatus<'a>,
+}
+
+/// The task a v1.0 `StreamResponse` carries.
+#[derive(serde::Serialize)]
+struct BodyTask<'a> {
+    id: &'a str,
+    #[serde(rename = "contextId")]
+    context_id: &'a str,
+    status: BodyStatus<'a>,
+}
+
+/// The v1.0 notification body: a `StreamResponse` under `task`.
+#[derive(serde::Serialize)]
+struct BodyV10<'a> {
+    task: BodyTask<'a>,
+}
+
+/// One notification body, in its callback's version.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Body<'a> {
+    V03(BodyV03<'a>),
+    V10(BodyV10<'a>),
+}
+
 /// The A2A push notification body, in the shape of the version its callback was registered under
 /// ([`Task::push_version`]): the v0.3 `Task` object, else a v1.0 `StreamResponse` under `task`.
 #[must_use]
 pub fn notification_body(task: &Task) -> Vec<u8> {
     let timestamp = busbar_contract::civil::rfc3339_from_secs(task.updated_at);
-    let doc = if task.push_version == crate::local::Dialect::V03.version() {
-        serde_json::json!({
-            "id": task.task_id,
-            "contextId": task.context_id,
-            "kind": "task",
-            "status": { "state": task.state.as_str(), "timestamp": timestamp },
+    let body = if task.push_version == crate::local::Dialect::V03.version() {
+        Body::V03(BodyV03 {
+            id: &task.task_id,
+            context_id: &task.context_id,
+            kind: "task",
+            status: BodyStatus {
+                state: task.state.as_str(),
+                timestamp: &timestamp,
+            },
         })
     } else {
-        serde_json::json!({
-            "task": {
-                "id": task.task_id,
-                "contextId": task.context_id,
-                "status": {
-                    "state": crate::local::wire_state(task.state),
-                    "timestamp": timestamp,
+        Body::V10(BodyV10 {
+            task: BodyTask {
+                id: &task.task_id,
+                context_id: &task.context_id,
+                status: BodyStatus {
+                    state: crate::local::wire_state(task.state),
+                    timestamp: &timestamp,
                 },
-            }
+            },
         })
     };
-    serde_json::to_vec(&doc).unwrap_or_default()
+    serde_json::to_vec(&body).unwrap_or_default()
 }
 
 /// THE CREDENTIAL THE CALLER ASKED BUSBAR TO PRESENT AT ITS WEBHOOK. The caller's own secret for
@@ -327,8 +370,17 @@ impl Book {
         let queue = self.queues.entry(delivery.task_id.clone()).or_default();
         let mut dropped = false;
         if queue.len() >= QUEUE_CAPACITY {
-            let oldest = usize::from(queue.front().is_some_and(|waiting| waiting.open));
-            dropped = queue.remove(oldest).is_some();
+            // The oldest waiting one goes: the head, unless an attempt is open on it, then the one
+            // behind it (the open head set aside and put back, both ends O(1)).
+            let open = queue
+                .front()
+                .is_some_and(|waiting| waiting.open)
+                .then(|| queue.pop_front())
+                .flatten();
+            dropped = queue.pop_front().is_some();
+            if let Some(head) = open {
+                queue.push_front(head);
+            }
             self.dropped += u64::from(dropped);
         }
         queue.push_back(Waiting {
@@ -545,6 +597,7 @@ impl Deliveries {
     /// wake, not at the next scheduled `tick` (R-PUSH: a wake runs `drive`, then re-polls `tick`).
     pub fn arm(&self, wake: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) {
         self.wake.with_all(|armed| {
+            // busbar:expect(bp::into_alloc, reason = "boot: the driver ticket's wake is armed once per instance, by its first tick")
             armed.entry(()).or_insert_with(|| Arc::from(wake()));
         });
     }
@@ -637,7 +690,7 @@ impl Deliveries {
                 let owed = &receipt.outcome;
                 if owed.caller == caller
                     && except != Some(owed.task_id.as_str())
-                    && seen.insert(owed.task_id.clone())
+                    && seen.insert(owed.task_id.as_str())
                 {
                     let held = receipt.owner.get_or_insert(owner);
                     if *held == owner {
@@ -780,7 +833,7 @@ pub fn request(delivery: &Delivery) -> (Request, Vec<SealedField>) {
                 None => u.path().to_string(),
             };
             // Url owns a normalized copy, including the callback's query credential.
-            drop(crate::proto::custody::Guard::new(String::from(u)));
+            drop(crate::proto::custody::Guard::<String>::new(u.into()));
             target
         },
     );
@@ -864,7 +917,7 @@ impl Tokens {
         if task_id.is_empty() || signature.is_empty() {
             return None;
         }
-        let caller = self.callers.get(&task_id.to_string())?;
+        let caller = self.callers.with_all(|m| m.get(task_id).cloned())?;
         Some((task_id.to_string(), caller, signature))
     }
 
@@ -884,7 +937,7 @@ impl Tokens {
 
     /// Drop `task_id`'s token (its task reached a terminal state).
     pub fn forget(&self, task_id: &str) {
-        self.callers.remove(&task_id.to_string());
+        self.callers.with_all(|m| m.remove(task_id));
     }
 }
 

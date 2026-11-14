@@ -60,10 +60,10 @@ pub const TASK_NAMED_TWICE: &str = "a request must name only one task";
 
 /// Different aliases cannot choose different task owners before admission.
 pub fn conflicting_tasks(envelope: &Value) -> bool {
-    let named = task_identity::translatable(envelope);
+    let mut named = task_identity::translatable(envelope);
     named
-        .first()
-        .is_some_and(|first| named.iter().any(|id| id != first))
+        .next()
+        .is_some_and(|first| named.any(|id| id != first))
 }
 
 /// The host's reach opening a task needs beyond the records and the destination judge: the kernel's
@@ -106,6 +106,30 @@ pub struct Callback {
     pub url: String,
     /// The credential, if the config named one.
     pub auth: Option<DeliveryAuth>,
+}
+
+/// The inline callback as an opening reads it: the URL borrowed from the caller's envelope, and
+/// the credential, until both are staged into the task's push config.
+struct Inline<'a> {
+    url: &'a str,
+    auth: Option<DeliveryAuth>,
+}
+
+/// A push config as it is staged, borrowed from the request it rides in: the record's value has
+/// [`local::PushConfig`]'s members, in its order.
+#[derive(serde::Serialize)]
+struct StagedConfig<'a> {
+    id: &'a str,
+    url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authentication: Option<&'a DeliveryAuth>,
+    #[serde(skip_serializing_if = "unversioned")]
+    version: &'a str,
+}
+
+/// A config staged with no version (`PushConfig::version` empty) carries no `version` member.
+fn unversioned(version: &&str) -> bool {
+    version.is_empty()
 }
 
 /// What opening answers.
@@ -234,7 +258,7 @@ pub fn open(
             ))
         }
     };
-    let url = callback.as_ref().map(|c| c.url.as_str());
+    let url = callback.as_ref().map(|c| c.url);
 
     let version = local::Dialect::of_method(
         req.envelope
@@ -267,7 +291,6 @@ pub fn open(
         ),
         _ => None,
     };
-    let held_id = addressed.as_ref().map(|row| row.task_id.clone());
     let (task, unrecorded) = match (addressed, resumed) {
         (Some(row), _)
             if is_cancel(req.envelope)
@@ -280,7 +303,7 @@ pub fn open(
                 TASK_NOT_CANCELABLE,
             ));
         }
-        (Some(row), _) => {
+        (Some(mut row), _) => {
             match put_config(reach, req, callback.as_ref(), version, &row.task_id) {
                 Err(Halt::Pending) => return Err(Halt::Pending),
                 Err(Halt::Failed(_)) => {
@@ -295,18 +318,18 @@ pub fn open(
                 Ok(()) => {}
             }
             let task = TaskHop {
-                task_id: row.task_id.clone(),
-                context_id: row.context_id.clone(),
+                task_id: std::mem::take(&mut row.task_id),
+                context_id: std::mem::take(&mut row.context_id),
                 addressed: true,
                 skill: None,
                 references: Vec::new(),
             };
             (task, None)
         }
-        (None, Some(row)) => {
+        (None, Some(mut row)) => {
             let at = Stamp {
                 caller: req.caller,
-                request_id: &row.task_id.clone(),
+                request_id: &row.task_id,
                 now: req.now,
             };
             let mut plan = |held: &TaskRow| -> Planned {
@@ -320,13 +343,7 @@ pub fn open(
             };
             let config =
                 config_value(req, callback.as_ref(), version)?.map(crate::relay::RawBytes::from);
-            match tasks::change_configured(
-                reach,
-                &at,
-                &row.task_id.clone(),
-                &mut plan,
-                config.as_deref(),
-            ) {
+            match tasks::change_configured(reach, &at, &row.task_id, &mut plan, config.as_deref()) {
                 Err(Halt::Pending) => return Err(Halt::Pending),
                 Err(Halt::Failed(_)) => {
                     unrecorded_warning("task_resume", req.member, &row.task_id);
@@ -340,8 +357,8 @@ pub fn open(
                 Ok(_) => {}
             }
             let task = TaskHop {
-                task_id: row.task_id.clone(),
-                context_id: row.context_id.clone(),
+                task_id: std::mem::take(&mut row.task_id),
+                context_id: std::mem::take(&mut row.context_id),
                 addressed: false,
                 skill: None,
                 references: Vec::new(),
@@ -365,15 +382,24 @@ pub fn open(
             };
             let config =
                 config_value(req, callback.as_ref(), version)?.map(crate::relay::RawBytes::from);
-            let opened = Task::submitted(
+            let submitted = match Task::submitted(
                 task_id.as_str(),
                 context_id.as_str(),
                 req.caller,
                 Direction::Inbound,
                 req.now,
-            )
-            .map_err(|e| Halt::Failed(e.to_string()))
-            .and_then(|mut t| {
+            ) {
+                Ok(task) => Ok(task),
+                Err(e) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the words of a task that could not be opened"
+                    )]
+                    let words = e.to_string();
+                    Err(Halt::Failed(words))
+                }
+            };
+            let opened = submitted.and_then(|mut t| {
                 t.push_callback = None;
                 tasks::open_configured(
                     reach,
@@ -429,7 +455,9 @@ pub fn open(
             (task, Some(unrecorded))
         }
     };
-    let (instead, references) = translated(reach, req, backends, held_id.as_deref())?;
+    // Only an addressed task was read as held: its id is the one the hop carries.
+    let held = task.addressed.then_some(task.task_id.as_str());
+    let (instead, references) = translated(reach, req, backends, held)?;
     Ok(Opened::Hop {
         task: Box::new(TaskHop { references, ..task }),
         instead,
@@ -455,7 +483,7 @@ fn unrecorded_warning(stage: &str, agent: &str, task: &str) {
 fn put_config(
     reach: &mut dyn Records,
     req: &Request<'_>,
-    callback: Option<&Callback>,
+    callback: Option<&Inline<'_>>,
     version: &str,
     task_id: &str,
 ) -> Result<(), Halt> {
@@ -481,21 +509,20 @@ fn put_config(
 
 fn config_value(
     req: &Request<'_>,
-    callback: Option<&Callback>,
+    callback: Option<&Inline<'_>>,
     version: &str,
 ) -> Result<Option<Vec<u8>>, Halt> {
     let Some(callback) = callback else {
         return Ok(None);
     };
-    let stored = local::PushConfig {
+    let stored = StagedConfig {
         id: inline_config(req.envelope)
             .and_then(|c| c.get("id"))
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        url: callback.url.clone(),
-        authentication: callback.auth.clone(),
-        version: version.to_string(),
+            .unwrap_or_default(),
+        url: callback.url,
+        authentication: callback.auth.as_ref(),
+        version,
     };
     let value = crate::push::record_value(&stored)
         .map_err(|_| Halt::Failed("push config could not be encoded".into()))?;
@@ -541,10 +568,10 @@ fn inline_config(envelope: &Value) -> Option<&Value> {
 
 /// THE PUSH CALLBACK `envelope` carries inline, judged: `Ok(None)` for none, the callback as it
 /// passed, or the refusal's words (a credential busbar cannot present, or a URL the floor refuses).
-fn inline_callback(
+fn inline_callback<'e>(
     reach: &mut dyn Reach,
-    envelope: &Value,
-) -> Result<Result<Option<Callback>, String>, Halt> {
+    envelope: &'e Value,
+) -> Result<Result<Option<Inline<'e>>, String>, Halt> {
     let Some(cfg) = inline_config(envelope) else {
         return Ok(Ok(None));
     };
@@ -552,18 +579,19 @@ fn inline_callback(
         .get("token")
         .is_some_and(|token| !token.is_null() && token.as_str() != Some(""))
     {
-        return Ok(Err(local::TOKEN_UNCARRIED.to_string()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal of an inline config that carries a token"
+        )]
+        let refusal = local::TOKEN_UNCARRIED.to_string();
+        return Ok(Err(refusal));
     }
     let auth = match local::delivery_auth(cfg) {
         Ok(auth) => auth,
         Err(message) => return Ok(Err(message)),
     };
-    let url = cfg
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    Ok(local::judge_callback(reach, &url)?.map(|()| Some(Callback { url, auth })))
+    let url = cfg.get("url").and_then(Value::as_str).unwrap_or_default();
+    Ok(local::judge_callback(reach, url)?.map(|()| Some(Inline { url, auth })))
 }
 
 /// The request with every task id the caller holds, and whose far-end id busbar learnt, sent on as
@@ -577,8 +605,7 @@ fn translated(
 ) -> Result<Translated, Halt> {
     let mut owned = BTreeMap::new();
     let relayed = req.relayed.unwrap_or(req.envelope);
-    let mut ids = task_identity::translatable(relayed);
-    ids.extend(task_identity::referenced_tasks(relayed));
+    let ids = task_identity::translatable(relayed).chain(task_identity::referenced_tasks(relayed));
     for id in ids {
         if owned.contains_key(id) {
             continue;
@@ -597,9 +624,18 @@ fn translated(
     let bytes = match req.relayed_bytes {
         Some(bytes) => bytes,
         None => {
-            printed = crate::relay::RawBytes::from(
-                crate::relay::json_bytes(relayed).map_err(|e| Halt::Failed(e.to_string()))?,
-            );
+            let rendered = match crate::relay::json_bytes(relayed) {
+                Ok(rendered) => rendered,
+                Err(e) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the words of a relayed request that could not be rendered"
+                    )]
+                    let words = e.to_string();
+                    return Err(Halt::Failed(words));
+                }
+            };
+            printed = crate::relay::RawBytes::from(rendered);
             printed.as_slice()
         }
     };
@@ -729,7 +765,7 @@ pub fn settle_on_answer(
     };
     let mut moved = None;
     if let Some(to) = to {
-        let mut step = Vec::new();
+        // A change publishes its own writes (`tasks::change` stages nothing into its `out`).
         let transitioned = {
             let mut staged = tasks::Staged::new(&mut *rec, out);
             let mut plan = |row: &TaskRow| -> Planned {
@@ -738,7 +774,7 @@ pub fn settle_on_answer(
                 }
                 plan_transition(to, now)(row).map(Some)
             };
-            tasks::change(&mut staged, &at, &task.task_id, &mut plan, &mut step)
+            tasks::change(&mut staged, &at, &task.task_id, &mut plan, &mut Vec::new())
         };
         match transitioned {
             Err(Halt::Pending) => return Err(Halt::Pending),
@@ -750,22 +786,18 @@ pub fn settle_on_answer(
                 };
                 refused.report(latches, &task.task_id, &words);
             }
-            Ok(row) => {
-                out.extend(step);
-                moved = row;
-            }
+            Ok(row) => moved = row,
         }
     }
     if artifact {
-        let mut step = Vec::new();
         let bumped = {
             let mut staged = tasks::Staged::new(&mut *rec, out);
-            tasks::bump_cursor(&mut staged, &at, &task.task_id, &mut step)
+            tasks::bump_cursor(&mut staged, &at, &task.task_id, &mut Vec::new())
         };
         match bumped {
             Err(Halt::Pending) => return Err(Halt::Pending),
             Err(Halt::Failed(words)) => WriteRefused::Cursor.report(latches, &task.task_id, &words),
-            Ok(_) => out.extend(step),
+            Ok(_) => {}
         }
     }
     Ok(moved)
