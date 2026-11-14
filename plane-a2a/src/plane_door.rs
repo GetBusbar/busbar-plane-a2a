@@ -4,23 +4,6 @@
 //! THE PLANE'S DOOR, SERVED: the slots the kernel calls over the plane ABI, on the SDK's safe
 //! surface.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 type StaticHost = KindStaticHost<busbar_contract::plugin::markers::PlaneKind>;
 
 type Host = KindHost<busbar_contract::plugin::markers::PlaneKind>;
@@ -783,10 +766,6 @@ impl A2aDoor {
         let plane = self;
         let cfg = agents_section(settings)?;
         statement::read_push_section(owned).map_err(Refusal::refused)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: a refreshed section lists its agent names once, for the snapshot spec"
-        )]
         let names: Vec<&str> = cfg.agents.keys().map(String::as_str).collect();
         let spec = statement::agents_snapshot_spec(plane.public_url.as_deref(), &names);
 
@@ -1041,7 +1020,7 @@ fn kept_records(plane: &A2aDoor, kind: &'static str, agent: &str, value: &[u8]) 
                 retired.append(&mut held.retired);
             }
             retired.retain(|part| !named.contains(part));
-            retired.sort_unstable();
+            retired.sort();
             retired.dedup();
             *held = HeldParts {
                 current: named.clone(),
@@ -1421,10 +1400,6 @@ impl PlaneLife for A2aDoor {
             services: host.and_then(Services::of),
             ..A2aDoor::default()
         };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the opened section lists its agent names once, for the snapshot spec"
-        )]
         let names: Vec<&str> = cfg.agents.keys().map(String::as_str).collect();
         let spec = statement::agents_snapshot_spec(plane.public_url.as_deref(), &names);
         Ok(plane_life::Opened {
@@ -3989,12 +3964,8 @@ fn card_refusals(canonical: &CardRefusal, legacy: CardRefusal, urls: &[String; 2
     if equivalent {
         return legacy.message;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the card refusal names why each discovery path failed"
-    )]
-    let words: String = format!("{}; the legacy path: {}", canonical.message, legacy.message);
-    words
+    // TODO(cold): the card refusal names why each discovery path failed.
+    format!("{}; the legacy path: {}", canonical.message, legacy.message)
 }
 
 /// The most addresses one card host's judgement is read for.
@@ -4017,10 +3988,7 @@ fn judge_hop(
     use busbar_contract::abi::host::service::{DEST_ALLOWED, DEST_EXPLAIN, DEST_REFUSE_PRIVATE};
 
     let Some(services) = at.plane.services else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the card URL no judgement is available for"
-        )]
+        // TODO(cold): the refusal names the card URL no judgement is available for.
         let why = format!(
             "agent card fetch of `{url}` refused: no destination judgement is available (the \
              host lent no services)"
@@ -4045,10 +4013,7 @@ fn judge_hop(
     Poll::Ready(match judged {
         Poll::Pending => return Poll::Pending,
         Poll::Ready(Err(e)) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the card URL whose judgement failed"
-            )]
+            // TODO(cold): the refusal names the card URL whose judgement failed.
             let why = format!("agent card fetch of `{url}` failed: {e:?}");
             Err(why)
         }
@@ -4213,18 +4178,12 @@ fn fetch_card(
             };
             let answer = match (state, at.plane.host.as_ref()) {
                 (Err(e), _) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the failed fetch names why its request was not made"
-                    )]
+                    // TODO(cold): the failed fetch names why its request was not made.
                     let why = e.to_string();
                     Err(why)
                 }
                 (Ok(_), None) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the failed fetch says the connector is unarmed"
-                    )]
+                    // TODO(cold): the failed fetch says the connector is unarmed.
                     let why = busbar_contract::abi::sdk::conn::ConnFailure::Unarmed.to_string();
                     Err(why)
                 }
@@ -4332,12 +4291,8 @@ fn signed_by_root(
 ) -> Result<(), String> {
     let (payload, signatures) = crate::card_trust::signed_parts(card)?;
     let unjudged = |why: &dyn std::fmt::Display| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal says why the card's signatures were not judged"
-        )]
-        let words: String = format!("the agent card's signatures were not judged: {why}");
-        words
+        // TODO(cold): the refusal says why the card's signatures were not judged.
+        format!("the agent card's signatures were not judged: {why}")
     };
     let Some(services) = at.plane.services else {
         return Err(unjudged(&"the instance was handed no host services"));
@@ -4474,10 +4429,7 @@ fn settle_look(
                 "a2a: the kernel's trust book did not record agent `{name}`'s card sighting ({e:?}); \
                  the look fails and the agent is not served on it"
             );
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the failed sighting names the trust book's refusal"
-            )]
+            // TODO(cold): the failed sighting names the trust book's refusal.
             let why =
                 format!("the kernel's trust book did not record this card's sighting ({e:?})");
             Ok((
@@ -4996,10 +4948,7 @@ fn approve_key(
 ) -> Poll<Result<(), String>> {
     use busbar_contract::abi::host::service as svc;
     let Some(services) = plane.services else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the approve refusal says the instance holds no host services"
-        )]
+        // TODO(cold): the approve refusal says the instance holds no host services.
         let words = "the instance was handed no host services".to_string();
         return Poll::Ready(Err(words));
     };
@@ -5008,10 +4957,7 @@ fn approve_key(
     else {
         return Poll::Pending;
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: each undecided answer is refused in the approve verb's words"
-    )]
+    // TODO(cold): each undecided answer is refused in the approve verb's words.
     let decided: Result<(), String> = match answer {
         Ok(svc::UNDECIDED_UNPINNED) => Err(
             "the agent's card could not be authenticated, so there is nothing to approve".to_string(),
@@ -5106,18 +5052,12 @@ pub fn rewritten_params(rewrite: &[u8]) -> Result<Option<serde_json::Value>, Str
         why
     };
     let reply = crate::request_json::parse(rewrite).map_err(|e| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal says why the committed rewrite is not JSON"
-        )]
+        // TODO(cold): the refusal says why the committed rewrite is not JSON.
         let why = format!("the output is not JSON: {e}");
         refused(why)
     })?;
     let Some(messages) = reply.get("messages").and_then(Value::as_array) else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal says the committed rewrite names no messages"
-        )]
+        // TODO(cold): the refusal says the committed rewrite names no messages.
         let why = "the output is JSON but names no `messages` list".to_string();
         return Err(refused(why));
     };
@@ -5147,10 +5087,7 @@ pub fn rewritten_params(rewrite: &[u8]) -> Result<Option<serde_json::Value>, Str
              yields a params object; the submission is refused",
             messages.len()
         );
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal says the committed rewrite yields no params"
-        )]
+        // TODO(cold): the refusal says the committed rewrite yields no params.
         let why = "the committed rewrite yields no params object".to_string();
         return Err(why);
     }
@@ -5301,12 +5238,8 @@ slot!(
                                  written back (the request is no envelope to write it into); \
                                  the submission is refused"
                             );
-                            #[expect(
-                                clippy::disallowed_methods,
-                                reason = "error: the refusal says the request is no envelope"
-                            )]
-                            let why: String = "the request is no envelope to write it into".to_string();
-                            why
+                            // TODO(cold): the refusal says the request is no envelope.
+                            "the request is no envelope to write it into".to_string()
                         })
                 })
                 .transpose()

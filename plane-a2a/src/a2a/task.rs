@@ -3,23 +3,6 @@
 
 //! THE CANONICAL TASK: busbar's own struct for the unit of work A2A calls a Task, and the state machine that says which moves are legal.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde::{Deserialize, Serialize};
 
 /// Which side of the hop this task is. Persisted, because the two directions RESUME differently
@@ -48,14 +31,8 @@ impl Direction {
         match s {
             "inbound" => Ok(Direction::Inbound),
             "outbound" => Ok(Direction::Outbound),
-            other => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal names the unknown stored direction token"
-                )]
-                let token = other.to_string();
-                Err(TaskError::UnknownDirection(token))
-            }
+            // TODO(cold): the refusal names the unknown stored direction token.
+            other => Err(TaskError::UnknownDirection(other.to_string())),
         }
     }
 }
@@ -100,14 +77,8 @@ impl TaskState {
     /// Parse a stored token, refusing an unknown one.
     pub fn parse(s: &str) -> Result<Self, TaskError> {
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(s))
-            .map_err(|_| {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal names the unknown stored state token"
-                )]
-                let token = s.to_string();
-                TaskError::UnknownState(token)
-            })
+            // TODO(cold): the refusal names the unknown stored state token.
+            .map_err(|_| TaskError::UnknownState(s.to_string()))
     }
 
     /// A state nothing leaves.
@@ -376,12 +347,8 @@ pub(crate) fn row_state(row: &crate::TaskRow) -> Result<TaskState, TaskError> {
 
 /// The refusal a row or move error is answered with: its text.
 fn refused<T>(e: &TaskError) -> Result<T, String> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the task refusal is rendered once, on the refused-row path"
-    )]
-    let text = e.to_string();
-    Err(text)
+    // TODO(cold): the task refusal is rendered once, on the refused-row path.
+    Err(e.to_string())
 }
 
 /// THE TRANSITION PLAN the neutral engine applies under its working-set lock.

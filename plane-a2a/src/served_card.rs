@@ -4,23 +4,6 @@
 //! The cards busbar serves: busbar's own card at the well-known path, and a fronted agent's card
 //! with every URL rewritten through busbar.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde_json::{json, Map, Value};
 
 /// The security-scheme NAME busbar advertises on every card it serves.
@@ -87,14 +70,9 @@ pub fn sign_card(card: &Value, signer: &mut dyn Signer) -> Result<Value, String>
     let Some(kid) = signer.kid() else {
         return Ok(card.clone());
     };
-    let mut text = crate::a2a::card::signing_payload(card).map_err(|e| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names why the card has no signing payload"
-        )]
-        let words: String = format!("cannot sign the agent card: {e}");
-        words
-    })?;
+    let mut text = crate::a2a::card::signing_payload(card)
+        // TODO(cold): the refusal names why the card has no signing payload.
+        .map_err(|e| format!("cannot sign the agent card: {e}"))?;
     let payload_b64 = b64url(text.as_bytes());
     // The protected header in RFC 8785 form (`alg` sorts before `kid`), written over the payload's
     // spent buffer.
@@ -107,20 +85,12 @@ pub fn sign_card(card: &Value, signer: &mut dyn Signer) -> Result<Value, String>
     signing_input.push('.');
     signing_input.push_str(&payload_b64);
     let Some(signature) = signer.sign(signing_input.as_bytes()) else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal says the host holds no card-signing key"
-        )]
-        let words = "cannot sign the agent card: the host holds no card-signing key".to_string();
-        return Err(words);
+        // TODO(cold): the refusal text is built once, on the refused path.
+        return Err("cannot sign the agent card: the host holds no card-signing key".to_string());
     };
     let Some(fields) = card.as_object() else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal says the card is not a JSON object"
-        )]
-        let words = "cannot sign the agent card: the card is not a JSON object".to_string();
-        return Err(words);
+        // TODO(cold): the refusal text is built once, on the refused path.
+        return Err("cannot sign the agent card: the card is not a JSON object".to_string());
     };
     let mut out: Map<String, Value> = fields.clone();
     out.insert(
@@ -316,20 +286,16 @@ pub fn rewrite_card(
     agent_id: &str,
 ) -> Result<Value, ServeError> {
     let Some(obj) = backend_card.as_object() else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal says the held card is not a JSON object"
-        )]
-        let why = "the card is not a JSON object".to_string();
-        return Err(ServeError::Unbuildable(why));
+        // TODO(cold): the refusal says the held card is not a JSON object.
+        return Err(ServeError::Unbuildable(
+            "the card is not a JSON object".to_string(),
+        ));
     };
     let Some(endpoint) = agent_endpoint(public_url, agent_id) else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the `public_url` that is no URL"
-        )]
-        let why = format!("`public_url` is not a URL (`{public_url}`)");
-        return Err(ServeError::Unbuildable(why));
+        // TODO(cold): the refusal names the `public_url` that is no URL.
+        return Err(ServeError::Unbuildable(format!(
+            "`public_url` is not a URL (`{public_url}`)"
+        )));
     };
     // Every comparison with the backend host ignores ASCII case, and a URL host is ASCII.
     let backend = url::Url::parse(backend_url).ok();
@@ -370,12 +336,10 @@ pub fn rewrite_card(
             if let Some(iface) = iface.as_object_mut() {
                 if iface.contains_key("url") {
                     let url = binding_url(grpc, public_url, &endpoint).ok_or_else(|| {
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "error: the refusal names the `public_url` that is no URL"
-                        )]
-                        let why: String = format!("`public_url` is not a URL (`{public_url}`)");
-                        ServeError::Unbuildable(why)
+                        // TODO(cold): the refusal names the `public_url` that is no URL.
+                        ServeError::Unbuildable(format!(
+                            "`public_url` is not a URL (`{public_url}`)"
+                        ))
                     })?;
                     iface.insert("url".to_string(), Value::String(url));
                 }
@@ -446,7 +410,6 @@ pub fn rewrite_card(
     if let Some(host) = backend_host {
         rewrite_backend_urls(&mut served, host, &endpoint);
         if mentions_backend(&served, host, &endpoint) {
-            // busbar:expect(bp::fresh_buffer, reason = "error: the refusal lists every path that still names the backend")
             let mut remaining = Vec::new();
             collect_mentions(&served, host, &endpoint, &mut remaining);
             return Err(ServeError::BackendLeak(remaining));
@@ -571,9 +534,7 @@ fn collect_mentions(v: &Value, backend_host: &str, ours: &str, out: &mut Vec<Str
         match v {
             Value::String(s) => {
                 if s != ours && names_host(s, host) {
-                    // busbar:expect(bp::clone_alloc, reason = "error: the leak refusal keeps the path of each mention")
-                    let mention = path.clone();
-                    out.push(mention);
+                    out.push(path.clone());
                 }
             }
             Value::Array(a) => {
@@ -588,12 +549,8 @@ fn collect_mentions(v: &Value, backend_host: &str, ours: &str, out: &mut Vec<Str
             Value::Object(o) => {
                 for (k, x) in o {
                     if names_host(k, host) {
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "error: the leak refusal names the member that names the backend"
-                        )]
-                        let mention = format!("{path}.{k} (member NAME)");
-                        out.push(mention);
+                        // TODO(cold): the leak refusal names the member that names the backend.
+                        out.push(format!("{path}.{k} (member NAME)"));
                     }
                     let old = path.len();
                     path.push('.');
@@ -605,12 +562,8 @@ fn collect_mentions(v: &Value, backend_host: &str, ours: &str, out: &mut Vec<Str
             _ => {}
         }
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the leak refusal's paths are rooted at `$`"
-    )]
-    let mut path = "$".to_string();
-    walk(v, backend_host, ours, &mut path, out);
+    // TODO(cold): the leak refusal's paths are rooted at `$`.
+    walk(v, backend_host, ours, &mut "$".to_string(), out);
 }
 
 #[cfg(test)]

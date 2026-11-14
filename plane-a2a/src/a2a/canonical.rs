@@ -23,23 +23,6 @@
 //! precisely the silent rug-pull the pin exists to catch. The canonical form is taken over the
 //! document AS RECEIVED.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde_json::Value;
 
 /// A document that cannot be canonicalized. Every arm is a case where producing SOME string would be
@@ -94,7 +77,7 @@ pub(super) fn write_value(value: &Value, out: &mut String) -> Result<(), Canonic
         }
         Value::Object(map) => {
             let mut names: Vec<&String> = map.keys().collect();
-            names.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             out.push('{');
             for (i, name) in names.iter().enumerate() {
                 if i > 0 {

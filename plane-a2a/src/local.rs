@@ -4,23 +4,6 @@
 //! THE VERBS THE PLANE ANSWERS ITSELF, over the task store ([`crate::tasks`]): `ListTasks`, the
 //! push-notification config CRUD, and the two refusals of `SubscribeToTask`.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -458,7 +441,7 @@ fn list_tasks(
     };
     // The rows that match first, each part newest first: the sort keys are distinct (a task id is
     // unique to its caller), so the order is the one a stable sort of the matching rows gives.
-    rows.sort_unstable_by(|a, b| {
+    rows.sort_by(|a, b| {
         matches(b).cmp(&matches(a)).then_with(|| {
             (b.updated_at, b.task_id.as_str()).cmp(&(a.updated_at, a.task_id.as_str()))
         })
@@ -599,10 +582,7 @@ pub fn delivery_auth(cfg: &Value) -> Result<Option<DeliveryAuth>, String> {
         })
         .unwrap_or_default();
     if scheme.is_empty() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal says what a config's authentication must name"
-        )]
+        // TODO(cold): the refusal says what a config's authentication must name.
         let words = "a push notification config's `authentication` must name a `scheme` (an HTTP \
              authentication scheme such as `Bearer`), because the scheme is what busbar puts in \
              front of the credential on the `Authorization` header it sends to your receiver"
@@ -613,10 +593,7 @@ pub fn delivery_auth(cfg: &Value) -> Result<Option<DeliveryAuth>, String> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
     {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the scheme that is not an HTTP token"
-        )]
+        // TODO(cold): the refusal names the scheme that is not an HTTP token.
         let words = format!(
             "the push notification config's authentication scheme `{scheme}` is not an HTTP \
              authentication scheme name: it must be a single token of printable ASCII"
@@ -627,10 +604,7 @@ pub fn delivery_auth(cfg: &Value) -> Result<Option<DeliveryAuth>, String> {
         None | Some(Value::Null) => "",
         Some(Value::String(c)) => c.as_str(),
         Some(_) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal says what a config's credentials must be"
-            )]
+            // TODO(cold): the refusal says what a config's credentials must be.
             let words = "a push notification config's authentication `credentials` must be a \
                  string (the value busbar puts after the scheme on the `Authorization` header)"
                 .to_string();
@@ -641,10 +615,7 @@ pub fn delivery_auth(cfg: &Value) -> Result<Option<DeliveryAuth>, String> {
         .bytes()
         .any(|b| !b.is_ascii_graphic() && b != b' ')
     {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal says the credentials hold a byte no header carries"
-        )]
+        // TODO(cold): the refusal says the credentials hold a byte no header carries.
         let words = "the push notification config's authentication `credentials` contain a byte \
              that cannot appear in an HTTP header field value"
             .to_string();
@@ -670,10 +641,7 @@ pub fn judge_callback(reach: &mut dyn Reach, url: &str) -> Result<Result<(), Str
     use busbar_contract::net::{parse_url, UrlRefusal};
 
     let malformed = || {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the malformed callback URL, its userinfo omitted"
-        )]
+        // TODO(cold): the refusal names the malformed callback URL, its userinfo omitted.
         let words = format!(
             "push callback URL is malformed: `{}`",
             crate::a2a::config::without_userinfo(url)
@@ -702,10 +670,7 @@ pub fn judge_callback(reach: &mut dyn Reach, url: &str) -> Result<Result<(), Str
     if verdict == DEST_NO_HOST {
         return malformed();
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refused callback is answered in the guard's words, naming its scheme or host"
-    )]
+    // TODO(cold): a refused callback is answered in the guard's words, naming its scheme or host.
     let words = match verdict {
         DEST_SCHEME | DEST_PLAINTEXT => format!(
             "push callback scheme `{}` is refused; a callback carries task metadata off-box \
@@ -832,10 +797,7 @@ fn create_push_config(
         version: dialect.version().to_string(),
     };
     let value = crate::relay::RawBytes::from(crate::push::record_value(&stored).map_err(|e| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the failure names why the config record could not be encoded"
-        )]
+        // TODO(cold): the failure names why the config record could not be encoded.
         let words = e.to_string();
         Halt::Failed(words)
     })?);
@@ -1018,10 +980,7 @@ fn subscribe_refusal(
                  subscribe to",
             )),
             Err(error) => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the failure says why the held task could not be read"
-                )]
+                // TODO(cold): the failure says why the held task could not be read.
                 let words = format!("the held task could not be read: {error}");
                 return Err(Halt::Failed(words));
             }

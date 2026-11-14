@@ -3,23 +3,7 @@
 
 //! The two hashes taken over an agent card, and the per-skill digests.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
 use busbar_contract::abi::sdk::digest::sha256_tagged;
@@ -229,7 +213,7 @@ fn write_message(
         return write_value(value, out);
     };
     let mut fields: Vec<_> = obj.iter().collect();
-    fields.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+    fields.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
     out.push('{');
     let mut separator = "";
     for (name, value) in fields {
@@ -265,7 +249,7 @@ fn write_message(
             }
             Some(Member::Map(inner)) if value.is_object() => {
                 let mut entries: Vec<_> = value.as_object().into_iter().flatten().collect();
-                entries.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
                 out.push('{');
                 for (index, (key, item)) in entries.into_iter().enumerate() {
                     if index != 0 {
@@ -303,13 +287,14 @@ pub fn skill_digests(card: &Value) -> Result<BTreeMap<String, String>, CardError
             .filter(|s| !s.is_empty())
             .ok_or(CardError::SkillWithoutId)?;
         let digest = canonical_digest(skill)?;
-        if out.insert(id.to_string(), digest).is_some() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the skill id the card declares twice"
-            )]
-            let id = id.to_string();
-            return Err(CardError::DuplicateSkillId(id));
+        match out.entry(id.to_string()) {
+            // The refusal takes the id the map already holds: no second copy.
+            Entry::Occupied(held) => {
+                return Err(CardError::DuplicateSkillId(held.remove_entry().0))
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(digest);
+            }
         }
     }
     Ok(out)

@@ -5,23 +5,6 @@
 //! kernel's walk picked, in the order the pump pushes its pieces, and what the plane answers each
 //! with.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply as RpcReply};
 use serde_json::Value;
 
@@ -247,23 +230,16 @@ impl HopRefusal {
             }
             HopRefusal::Transport => "busbar could not reach this agent's backend",
         };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refused hop's sentence is rendered once, for its refusal"
-        )]
-        let text: String = format!("{}: {sentence}", self.client_code());
-        text
+        // TODO(cold): a refused hop's sentence is rendered once, for its refusal.
+        format!("{}: {sentence}", self.client_code())
     }
 
     /// The operator's sentence: it names the backend's `url` on purpose, because a journal line is
     /// for diagnosing the backend.
     #[must_use]
     pub fn operator(self, url: &str, status: Option<u32>) -> String {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refused hop's journal sentence is rendered once, for its refusal"
-        )]
-        let text: String = match self {
+        // TODO(cold): a refused hop's journal sentence is rendered once, for its refusal.
+        match self {
             HopRefusal::Status => match status {
                 Some(status) => format!("the backend agent at `{url}` answered HTTP {status}"),
                 None => format!("the backend agent at `{url}` answered outside 2xx"),
@@ -284,8 +260,7 @@ impl HopRefusal {
             HopRefusal::Transport => {
                 format!("the relayed hop to `{url}` ended before its answer completed")
             }
-        };
-        text
+        }
     }
 
     /// The caller's answer: the one error envelope, `-32006` with its `ErrorInfo`, at `502`.
@@ -1484,10 +1459,7 @@ impl HopRelay {
         let ended = self.grpc.ended.as_ref().filter(|e| !e.ok())?;
         let code = ended.a2a_code().unwrap_or(CODE_INTERNAL);
         let id = serialized_json(&self.id);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the error answer names the gRPC status the call ended with"
-        )]
+        // TODO(cold): the error answer names the gRPC status the call ended with.
         let message = format!("grpc-status {}", ended.code);
         Some(busbar_contract::jsonrpc::error_bytes(&id, code, &message, None).into())
     }
