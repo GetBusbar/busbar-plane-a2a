@@ -232,7 +232,8 @@ pub fn scheme_refusal(url: &str) -> Option<String> {
          rewritten in flight. Use https://; plaintext http:// is admitted only to a loopback host. \
          A private host is reached over https:// once it is listed in \
          `advanced.allow_destinations`."
-    ))
+    );
+    Some(refusal)
 }
 
 /// Whether `url`'s host is LOOPBACK: `localhost`, a name under `.localhost`, `127.0.0.0/8` or
