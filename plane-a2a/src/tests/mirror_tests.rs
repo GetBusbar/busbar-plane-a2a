@@ -162,7 +162,6 @@ fn hop() -> Originated {
     Originated {
         agent: "planner".into(),
         url: "https://agent.example".into(),
-        allow_private: false,
         binding: Binding::JsonRpc,
         version: "1.0",
         seq: 0,

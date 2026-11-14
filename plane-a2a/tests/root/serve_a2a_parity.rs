@@ -210,7 +210,7 @@ fn peer_entry(endpoint: &str, issuer: &ed25519_dalek::SigningKey) -> serde_json:
     ];
     spki.extend_from_slice(issuer.verifying_key().as_bytes());
     serde_json::json!({
-        "url": endpoint, "allow_private": true, "reverify_ttl": "1h",
+        "url": endpoint, "reverify_ttl": "1h",
         "pin": {"mechanism": "jws_issuer_key", "key": base64::engine::general_purpose::STANDARD.encode(spki)}
     })
 }

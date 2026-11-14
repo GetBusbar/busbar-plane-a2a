@@ -536,7 +536,7 @@ pub(crate) fn drive_originated(
             ticket,
             base: hop.seq,
         };
-        let within = match judge_hop(&at, &hop.url, hop.allow_private, hop.seq) {
+        let within = match judge_hop(&at, &hop.url, true, hop.seq) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(_)) => return Poll::Ready(Ok(None)),
             Poll::Ready(Ok((next, within))) => {
@@ -4062,16 +4062,19 @@ const JUDGED_BYTES: usize = 4096;
 
 /// THE GUARD, AS THE ENGINE APPLIED IT TO EVERY HOP (`fetch::guard_hop`, the card fetch's and the
 /// relay's alike): the host's ONE destination judgement of `url` (the name, then every address it
-/// resolves to), on handle `base`.
+/// resolves to), on handle `base`. A REGISTERED agent's own origin (`registered`: its url, its
+/// card's well-known paths, a redirect that stays on its host) is judged in the class of its need,
+/// `provider`, so the deployment's `advanced.allow_destinations` governs a private agent; any other
+/// host (a redirect elsewhere: content the far end named) is judged `open-web` with private reach
+/// refused. Never `operator-infrastructure`: that class is a property of a config-declared target,
+/// never the plane's choice.
 fn judge_hop(
     at: &LookAt<'_>,
     url: &str,
-    allow_private: bool,
+    registered: bool,
     base: u32,
 ) -> Poll<Result<(u32, String), String>> {
-    use busbar_contract::abi::host::conn::connector::{
-        EGRESS_OPEN_WEB, EGRESS_OPERATOR_INFRASTRUCTURE,
-    };
+    use busbar_contract::abi::host::conn::connector::{EGRESS_OPEN_WEB, EGRESS_PROVIDER};
     use busbar_contract::abi::host::service::{DEST_ALLOWED, DEST_EXPLAIN, DEST_REFUSE_PRIVATE};
 
     let Some(services) = at.plane.services else {
@@ -4081,8 +4084,8 @@ fn judge_hop(
         )));
     };
 
-    let (class, flags) = if allow_private {
-        (EGRESS_OPERATOR_INFRASTRUCTURE, DEST_EXPLAIN)
+    let (class, flags) = if registered {
+        (EGRESS_PROVIDER, DEST_EXPLAIN)
     } else {
         (EGRESS_OPEN_WEB, DEST_EXPLAIN | DEST_REFUSE_PRIVATE)
     };
@@ -4109,15 +4112,27 @@ fn judge_hop(
     })
 }
 
+/// Whether `url` names the same host as the registered `registered` url (case-insensitive, a
+/// trailing dot ignored): a card hop that stays on the agent's own host.
+fn same_host(url: &str, registered: &str) -> bool {
+    let host = |u: &str| {
+        url::Url::parse(u).ok().and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        })
+    };
+    host(url).is_some_and(|h| Some(h) == host(registered))
+}
+
 /// THE RELAY'S GUARD (the engine's `relay::prepare`, which guarded the registered endpoint through
-/// the card fetch's own hop door before every relayed submission): the agent's `url` judged on the
-/// registration's `allow_private`, once per attempt.
+/// the card fetch's own hop door before every relayed submission): the agent's registered `url`
+/// judged in its need's class, once per attempt.
 fn guard_relay(
     reach: &Reach<'_>,
     hop: &mut Hop,
     pass: &mut crate::task_door::Pass,
     url: &str,
-    def: &crate::a2a::config::AgentDefCfg,
+    _def: &crate::a2a::config::AgentDefCfg,
     attempt: u32,
 ) -> Poll<Option<PieceAnswer>> {
     if hop.endpoint_judged.as_ref().is_some_and(|judged| {
@@ -4127,7 +4142,7 @@ fn guard_relay(
     }
     hop.endpoint_judged = None;
 
-    let refused = match crate::card_trust::scheme_refusal(url, def.allow_private) {
+    let refused = match crate::card_trust::scheme_refusal(url) {
         Some(why) => Some(why),
         None => {
             let at = LookAt {
@@ -4136,7 +4151,7 @@ fn guard_relay(
                 ticket: reach.ticket,
                 base: pass.issued,
             };
-            match judge_hop(&at, url, def.allow_private, pass.issued) {
+            match judge_hop(&at, url, true, pass.issued) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok((issued, within))) => {
                     pass.issued = issued;
@@ -4212,12 +4227,11 @@ fn fetch_card(
             let (start, state) = match parked.take() {
                 Some((start, state)) => (start, Ok(*state)),
                 None => {
-                    if let Some(refusal) =
-                        crate::card_trust::scheme_refusal(&url, def.allow_private)
-                    {
+                    if let Some(refusal) = crate::card_trust::scheme_refusal(&url) {
                         break 'hop Err(refusal);
                     }
-                    let (start, within) = match judge_hop(at, &url, def.allow_private, hop.issued) {
+                    let registered = same_host(&url, &def.url);
+                    let (start, within) = match judge_hop(at, &url, registered, hop.issued) {
                         Poll::Pending => {
                             return Err(Box::new(LookParked::Fetching {
                                 registration: def.clone(),

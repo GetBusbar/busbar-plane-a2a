@@ -340,7 +340,6 @@ fn originated() -> crate::mirror::Originated {
     crate::mirror::Originated {
         agent: "planner".into(),
         url: "https://agent.example/a2a".into(),
-        allow_private: false,
         binding: crate::binding::Binding::JsonRpc,
         version: "1.0",
         seq: 0,

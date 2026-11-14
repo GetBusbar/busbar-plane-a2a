@@ -266,7 +266,7 @@ reason rather than for this number — which is why fixing them moved this numbe
 the expected outcome and is recorded so nobody reads the unchanged red as the fix not landing.
 
 **WHAT IS NOT DONE ABOUT IT, DELIBERATELY.** Nothing here is made green by relaxing a control.
-The connector's destination judge carries no `allow_private` for webhooks, no loopback exemption,
+The connector's destination judge carries no private reach for webhooks, no loopback exemption,
 no conformance-only flag, and the unconditional cloud-metadata refusal untouched. The alternative
 — patching the pinned TCK so its receiver advertises `https` — would change the instrument to
 suit the subject, which is the failure mode this whole directory exists to refuse.

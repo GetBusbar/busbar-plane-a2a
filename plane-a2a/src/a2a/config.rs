@@ -136,26 +136,6 @@ pub struct AgentDefCfg {
     /// within its gift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_backoff: Option<String>,
-    /// MAY THIS AGENT LIVE ON A PRIVATE OR LOOPBACK ADDRESS, AND BE REACHED OVER PLAINTEXT.
-    ///
-    /// The SAME spelling, the same semantics and the same fail-closed default as the MCP plane's
-    /// `allow_private`, deliberately, because the two are one
-    /// operator concept and an operator who has learned it on `tools:` must not have to learn it
-    /// again here. What it permits, exactly as on the sibling plane:
-    ///
-    /// - a plaintext `http://` card endpoint, and
-    /// - a host that resolves to a loopback, link-local, RFC1918 or CGNAT address.
-    ///
-    /// WHAT IT NEVER PERMITS, and this is the half that makes the knob safe to have: a
-    /// CLOUD-METADATA endpoint. `169.254.169.254` and its family are refused whether this is set or
-    /// not, by the host's destination guard: an `allow_private` that reached IMDS would be a configuration flag that hands out cloud
-    /// credentials.
-    ///
-    /// Default FALSE. A hermetic rig, a laptop and a sidecar are real deployments, and every one of
-    /// them is also what an SSRF looks like from inside the process — so it is the operator saying
-    /// it out loud, per registration, or it does not happen.
-    #[serde(default)]
-    pub allow_private: bool,
     /// Outbound credential mode at delegation time. Same vocabulary as the pool plane's — and
     /// `passthrough` is REFUSED here, loudly, by [`validate_agent`]. The word is reserved on every
     /// plane so the vocabulary is learned once; a plane that cannot honor a VALUE says so rather

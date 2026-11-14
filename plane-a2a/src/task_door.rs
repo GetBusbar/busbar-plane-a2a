@@ -1347,7 +1347,6 @@ fn refresh_listed<'h>(
                 Box::new(crate::mirror::Originated {
                     agent: member.to_string(),
                     url: selected.endpoint.to_string(),
-                    allow_private: def.allow_private,
                     binding,
                     version,
                     seq: via.issued(),
@@ -1555,7 +1554,6 @@ fn mirror_flight_inner(
         hop: crate::mirror::Originated {
             agent: member.to_string(),
             url: selected.endpoint.to_string(),
-            allow_private: def.allow_private,
             binding,
             version,
             seq: signer.seq,

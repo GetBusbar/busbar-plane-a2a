@@ -27,7 +27,6 @@ fn def(url: &str, pin: PinMechanism) -> AgentDefCfg {
         client_identity: None,
         reverify_ttl: None,
         recovery_backoff: None,
-        allow_private: false,
         upstream_credentials: None,
         upstream_credential: None,
         egress_scopes: Vec::new(),
@@ -109,11 +108,13 @@ fn registrations_require_explicit_pin_mechanisms_and_private_reach_is_opt_in() {
     let registration = json!({"url":"https://a2a.vendor/planner", "pin":{"mechanism":"unpinned"}});
     let cfg =
         parse(&json!({"planner":registration.clone()})).expect("explicit unpinned is supported");
-    assert!(!cfg.agents["planner"].allow_private);
+    assert_eq!(cfg.agents["planner"].url, "https://a2a.vendor/planner");
     let mut opted_in = registration;
     opted_in["allow_private"] = json!(true);
-    let cfg = parse(&json!({"planner":opted_in})).expect("explicit private reach is supported");
-    assert!(cfg.agents["planner"].allow_private);
+    assert!(
+        parse(&json!({"planner":opted_in})).is_err(),
+        "the retired per-agent private reach is no key of the grammar"
+    );
 }
 
 /// A typo'd key fails the parse rather than silently un-pinning an agent.
@@ -276,7 +277,6 @@ fn an_entry_reads_public_fields_and_opaque_secret_references() {
         },
         reverify_ttl: Some("15m".to_string()),
         recovery_backoff: Some("1h".to_string()),
-        allow_private: true,
         upstream_credentials: Some(UpstreamCreds::Own),
         upstream_credential: Some(crate::a2a::creds::OutboundCredential {
             secret: reference("fixture-env-source", "name", "VENDOR_TOKEN"),
@@ -300,7 +300,6 @@ fn an_entry_reads_public_fields_and_opaque_secret_references() {
         },
         "reverify_ttl": "15m",
         "recovery_backoff": "1h",
-        "allow_private": true,
         "upstream_credentials": "own",
         "upstream_credential": {
             "secret": {"module": "fixture-env-source", "settings": {"name": "VENDOR_TOKEN"}},

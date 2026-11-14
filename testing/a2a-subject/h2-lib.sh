@@ -117,13 +117,14 @@ auth:
   chain: [keys]
   admin_auth: [admin-tokens]
   signing_key: { file: ${H2_SIGNING_KEY} }
+advanced:
+  allow_destinations: ["127.0.0.1"]
 ${groups_yaml}
 agents:
   fees: { per_request: 1 }
 ${H2_RATE_CARD_YAML:-$H2_RATE_CARD_DEFAULT}
   probe:
     url: "http://127.0.0.1:${H2_AGENT_PORT}/"
-    allow_private: true
     pin: { mechanism: jws_issuer_key, key: "${H2_ISSUER_KEY}" }
 YAML
 

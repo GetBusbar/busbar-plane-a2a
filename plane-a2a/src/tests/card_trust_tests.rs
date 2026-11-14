@@ -58,13 +58,17 @@ fn the_discovery_urls_are_the_origin_s_two_well_known_paths_canonical_first() {
 }
 
 #[test]
-fn plaintext_is_admitted_only_where_the_registration_allows_private() {
+fn plaintext_is_admitted_only_to_loopback() {
     let url = "http://127.0.0.1:9/.well-known/agent-card.json";
-    assert_eq!(scheme_refusal(url, true), None);
-    assert_eq!(scheme_refusal("https://a.example/x", false), None);
-    assert!(scheme_refusal(url, false).unwrap().starts_with(
-        "agent card URL `http://127.0.0.1:9/.well-known/agent-card.json` uses scheme `http`"
-    ));
+    assert_eq!(scheme_refusal(url), None);
+    assert_eq!(scheme_refusal("https://a.example/x"), None);
+    assert!(
+        scheme_refusal("http://10.0.0.9:9/.well-known/agent-card.json")
+            .unwrap()
+            .starts_with(
+                "agent card URL `http://10.0.0.9:9/.well-known/agent-card.json` uses scheme `http`"
+            )
+    );
 }
 
 #[test]
@@ -572,8 +576,8 @@ fn the_guard_s_verdicts_are_worded_as_the_engine_worded_them() {
     assert_eq!(refused_name(url, svc::DEST_ALLOWED), None);
     assert_eq!(
         refused_name(url, svc::DEST_INTERNAL).unwrap(),
-        "SSRF guard refused the agent card fetch: host `agent.internal` is a loopback name; set \
-         this registration's `allow_private: true` if that is deliberate"
+        "SSRF guard refused the agent card fetch: host `agent.internal` is a loopback name; list \
+         it in `advanced.allow_destinations` if reaching it is deliberate"
     );
     assert_eq!(
         refused_name(url, svc::DEST_METADATA).unwrap(),
@@ -590,8 +594,8 @@ fn the_guard_s_verdicts_are_worded_as_the_engine_worded_them() {
     assert_eq!(
         refused_address(url, "10.0.0.7"),
         "SSRF guard refused the agent card fetch: host `agent.internal` resolved to the internal \
-         address 10.0.0.7; set this registration's `allow_private: true` if reaching it is \
-         deliberate. A cloud-metadata address is refused whatever that is set to."
+         address 10.0.0.7; list the host (or the address) in `advanced.allow_destinations` if \
+         reaching it is deliberate. A cloud-metadata address is refused whatever is listed."
     );
 }
 
@@ -602,8 +606,8 @@ fn a_judged_refusal_names_the_address_or_the_resolvers_reason() {
     let internal = |host: &str, addr: &str| {
         format!(
             "SSRF guard refused the agent card fetch: host `{host}` resolved to the internal \
-             address {addr}; set this registration's `allow_private: true` if reaching it is \
-             deliberate. A cloud-metadata address is refused whatever that is set to."
+             address {addr}; list the host (or the address) in `advanced.allow_destinations` if \
+             reaching it is deliberate. A cloud-metadata address is refused whatever is listed."
         )
     };
     assert_eq!(
@@ -624,8 +628,8 @@ fn a_judged_refusal_names_the_address_or_the_resolvers_reason() {
     );
     assert_eq!(
         refused_judgement("https://localhost/x", svc::DEST_INTERNAL, None),
-        "SSRF guard refused the agent card fetch: host `localhost` is a loopback name; set this \
-         registration's `allow_private: true` if that is deliberate"
+        "SSRF guard refused the agent card fetch: host `localhost` is a loopback name; list it \
+         in `advanced.allow_destinations` if reaching it is deliberate"
     );
     assert_eq!(
         refused_judgement(named, svc::DEST_METADATA, None),
@@ -775,28 +779,53 @@ fn a_refused_hop_of_a_transport_pinned_registration_reads_as_the_pin_s_refusal()
     );
 }
 
-/// `file:` and `data:` are the two that turn a fetch into a local read. Neither is reachable by
-/// opting into plaintext, because `allow_private` is about TRANSPORT confidentiality and these are
-/// not transports at all: any scheme other than `https` (and `http` under the opt-in) is refused.
+/// `file:` and `data:` are the two that turn a fetch into a local read; they are not transports at
+/// all, so any scheme other than `https` (and `http` to a loopback host) is refused.
 #[test]
-fn a_non_http_scheme_is_refused_however_the_plaintext_knob_is_set() {
-    for allow_private in [false, true] {
-        for url in [
-            "file:///etc/passwd",
-            "data:application/json,{}",
-            "gopher://x/",
-            "ftp://a2a.vendor/card",
-            "FILE:///etc/passwd",
-        ] {
-            let refusal = scheme_refusal(url, allow_private).unwrap_or_else(|| {
-                panic!("`{url}` must be refused (allow_private {allow_private})")
-            });
-            assert!(refusal.contains("uses scheme"), "{url}: {refusal}");
-        }
+fn a_non_http_scheme_is_refused() {
+    for url in [
+        "file:///etc/passwd",
+        "data:application/json,{}",
+        "gopher://x/",
+        "ftp://a2a.vendor/card",
+        "FILE:///etc/passwd",
+        "file://127.0.0.1/etc/passwd",
+    ] {
+        let refusal = scheme_refusal(url).unwrap_or_else(|| panic!("`{url}` must be refused"));
+        assert!(refusal.contains("uses scheme"), "{url}: {refusal}");
     }
+}
 
-    assert_eq!(scheme_refusal("http://a2a.vendor/card", true), None);
-    assert!(scheme_refusal("http://a2a.vendor/card", false).is_some());
+/// D-4 (R2.2.2 interim): a registered agent's card is fetched over plaintext `http://` only from a
+/// LOOPBACK host; a public or private host needs https, and the refusal names the one setting that
+/// admits a private host.
+#[test]
+fn plaintext_is_admitted_only_to_a_loopback_host() {
+    for loopback in [
+        "http://127.0.0.1:9/a2a",
+        "http://127.8.0.1/a2a",
+        "http://localhost/a2a",
+        "http://LocalHost./a2a",
+        "http://agent.localhost:8080/a2a",
+        "http://[::1]:9/a2a",
+        "https://a2a.vendor/card",
+    ] {
+        assert_eq!(scheme_refusal(loopback), None, "{loopback}");
+    }
+    for refused in [
+        "http://a2a.vendor/card",
+        "http://10.0.0.7/a2a",
+        "http://192.168.1.4:8080/a2a",
+        "http://localhost.evil.test/a2a",
+        "http://[fd00::7]/a2a",
+    ] {
+        let refusal = scheme_refusal(refused).unwrap_or_else(|| panic!("`{refused}` is refused"));
+        assert!(
+            refusal.contains("admitted only to a loopback host")
+                && refusal.contains("advanced.allow_destinations"),
+            "{refused}: {refusal}"
+        );
+    }
 }
 
 /// The redirect target is an ordinary-looking public NAME; only judging what it RESOLVED to catches
@@ -815,8 +844,8 @@ fn a_redirect_to_a_name_that_resolves_internally_is_refused_on_the_answer() {
     assert_eq!(
         refused_judgement(&next, svc::DEST_INTERNAL, Some("10.0.0.7")),
         "SSRF guard refused the agent card fetch: host `cdn.partner` resolved to the internal \
-         address 10.0.0.7; set this registration's `allow_private: true` if reaching it is \
-         deliberate. A cloud-metadata address is refused whatever that is set to."
+         address 10.0.0.7; list the host (or the address) in `advanced.allow_destinations` if \
+         reaching it is deliberate. A cloud-metadata address is refused whatever is listed."
     );
 }
 /// THE RATCHET (predev `verify_tests::the_cadence_grammar_has_no_knob_that_slows_detection_or_delays_demotion`):

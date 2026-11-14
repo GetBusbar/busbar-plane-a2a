@@ -13,8 +13,7 @@ use busbar_contract::abi::plane::{
     AdminRoute, BillableClass, OpClass, PinMechanism, PlaneTail, RecordChain, RecordRetention,
     TrustKey, ANSWER_LAYOUT, CHAIN_DIGESTS_SCOPE, CHAIN_LENGTH_PREFIXED, INGRESS_REQUEST_RESPONSE,
     INGRESS_RESPONSE_STREAM, MECHANISM_PEER_KEY, MECHANISM_ROOT, PIN_FINGERPRINT, SHAPE_PIECEWISE,
-    TAIL_HOOKS_GATED, TAIL_REFUSED_PIECE, TRUST_PIN, TRUST_PRIVATE_REACH, TRUST_RECOVERY_BACKOFF,
-    TRUST_REVERIFY_TTL,
+    TAIL_HOOKS_GATED, TAIL_REFUSED_PIECE, TRUST_PIN, TRUST_RECOVERY_BACKOFF, TRUST_REVERIFY_TTL,
 };
 use busbar_contract::abi::sdk::door::abi_str;
 use busbar_contract::abi::sdk::publish::{
@@ -269,9 +268,9 @@ const PIN_MECHANISMS: &[PinMechanism] = &[
 ];
 
 /// The kernel-owned trust keys of one entry (the `pin:` object over this plane's four mechanisms,
-/// and the two cadence durations with their defaults), then the registration's private reach, which
-/// the door path hands the host (the grammar keeps reading `allow_private` itself); declaration
-/// order is judgement order.
+/// and the two cadence durations with their defaults); declaration order is judgement order. No
+/// private reach: one core setting, `advanced.allow_destinations`, governs every private
+/// destination.
 const TRUST_KEYS: &[TrustKey] = &[
     trust_key("pin", TRUST_PIN, PIN_FINGERPRINT, NONE).with_mechanisms(PIN_MECHANISMS),
     trust_key(
@@ -286,7 +285,6 @@ const TRUST_KEYS: &[TrustKey] = &[
         0,
         abi_str(DEFAULT_RECOVERY_BACKOFF),
     ),
-    trust_key(PRIVATE_REACH_KEY, TRUST_PRIVATE_REACH, 0, NONE),
 ];
 
 /// One trust key's plain fields; its mechanisms (a pin's) are set by the caller.
@@ -298,9 +296,6 @@ const fn trust_key(key: &'static str, role: u32, flags: u32, default: AbiStr) ->
     t.default = default;
     t
 }
-
-/// The per-registration key holding an agent's private reach (`allow_private`).
-pub const PRIVATE_REACH_KEY: &str = "allow_private";
 
 /// The [`NEEDS`] index of the plane's own outbound hops to a caller's push callback, each to the
 /// target the plane names at the dial.

@@ -316,8 +316,6 @@ pub struct Originated {
     pub agent: String,
     /// The agent's url.
     pub url: String,
-    /// Its registration's `allow_private`.
-    pub allow_private: bool,
     /// The binding its held card speaks.
     pub binding: Binding,
     /// The version the request declares.

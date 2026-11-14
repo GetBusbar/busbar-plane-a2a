@@ -502,6 +502,13 @@ fn served(
     served_trusting(instance, section, block_loopback, allowed_pools, None)
 }
 
+/// THE DEPLOYMENT'S ONE ALLOWLIST the rigs serve their loopback agents under: a registered agent is
+/// judged in its need's class, `provider`, so `advanced.allow_destinations` decides whether its
+/// private (here loopback) address is reached; there is no per-registration reach.
+fn loopback_agents() -> Vec<String> {
+    vec!["127.0.0.1".to_string()]
+}
+
 /// [`served`], its connector also trusting `root` (a test root's DER) beside the platform
 /// roots, so a loopback TLS agent whose certificate it issued completes the chain check.
 fn served_trusting(
@@ -516,6 +523,7 @@ fn served_trusting(
         section,
         busbar_kernel::config::Destinations {
             block_private_addresses: true,
+            allow: loopback_agents(),
             blocked: if block_loopback {
                 vec!["127.0.0.1".to_string()]
             } else {
@@ -556,6 +564,7 @@ fn served_limited(instance: &'static str, section: &str, requests: u64) -> Serve
         section,
         busbar_kernel::config::Destinations {
             block_private_addresses: true,
+            allow: loopback_agents(),
             ..Default::default()
         },
         None,
@@ -573,6 +582,7 @@ fn served_facing(instance: &'static str, section: &str, facing: Facing) -> Serve
         section,
         busbar_kernel::config::Destinations {
             block_private_addresses: true,
+            allow: loopback_agents(),
             ..Default::default()
         },
         None,
@@ -993,8 +1003,6 @@ fn served_core_on(
         },
         "security": {
             "blocked_metadata_hosts": destinations.blocked,
-            "allow_metadata_hosts": destinations.legacy_allow,
-            "allow_all_metadata": destinations.allow_all_metadata,
         },
         "store": {"module": module, "settings": settings},
         "hooks": hook_defs,
@@ -3181,7 +3189,7 @@ impl Agent {
             format!(", {more}")
         };
         format!(
-            "{name}: {{url: 'http://127.0.0.1:{}/{name}', allow_private: true, reverify_ttl: \
+            "{name}: {{url: 'http://127.0.0.1:{}/{name}', reverify_ttl: \
              '{reverify_ttl}', pin: {{mechanism: jws_issuer_key, key: '{}'}}{more}}}",
             self.port,
             key_info(&self.issuer)
@@ -3200,7 +3208,7 @@ impl Agent {
     /// the transport by `mechanism` to the far end's key `key`, re-verified within an hour.
     fn entry_pinned(&self, name: &str, mechanism: &str, key: &str) -> String {
         format!(
-            "{name}: {{url: 'https://127.0.0.1:{}/{name}', allow_private: true, reverify_ttl: \
+            "{name}: {{url: 'https://127.0.0.1:{}/{name}', reverify_ttl: \
              '1h', pin: {{mechanism: {mechanism}, key: '{key}'}}}}",
             self.port
         )
@@ -3395,7 +3403,7 @@ async fn the_kernel_trust_book_pins_an_agent_card_and_the_relay_serves_only_the_
     let instance = "serve-agent-door-trust";
     let mut agent = Agent::start(200, ANSWER).await;
     let fingerprint = agent.fingerprint();
-    let scout = "allow_private: true, pin: {mechanism: unpinned}";
+    let scout = "pin: {mechanism: unpinned}";
     let section = format!(
         "{}\nscout: {{url: 'http://127.0.0.1:{}/scout', {scout}}}",
         agent.entry("planner", "0s"),
@@ -3619,7 +3627,7 @@ async fn a_card_fetch_follows_redirects_and_is_guarded_in_its_1_5_5_words() {
     let instance = "serve-agent-door-card-fetch";
     let agent = Agent::start(200, ANSWER).await;
     let section = format!(
-        "{}\nscout: {{url: 'https://127.0.0.1:{}/scout', pin: {{mechanism: jws_issuer_key, \
+        "{}\nscout: {{url: 'https://127.0.0.2:{}/scout', pin: {{mechanism: jws_issuer_key, \
          key: '{}'}}}}",
         agent.entry("planner", "1h"),
         agent.port,
@@ -3650,9 +3658,10 @@ async fn a_card_fetch_follows_redirects_and_is_guarded_in_its_1_5_5_words() {
     assert_eq!(status, StatusCode::OK, "{guarded}");
     assert_eq!(
         guarded["failure"],
-        "SSRF guard refused the agent card fetch: host `127.0.0.1` resolved to the internal \
-         address 127.0.0.1; set this registration's `allow_private: true` if reaching it is \
-         deliberate. A cloud-metadata address is refused whatever that is set to.",
+        "SSRF guard refused the agent card fetch: host `127.0.0.2` resolved to the internal \
+         address 127.0.0.2; list the host (or the address) in \
+         `advanced.allow_destinations` if reaching it is deliberate. A cloud-metadata address is \
+         refused whatever is listed.",
         "{guarded}"
     );
     assert_eq!(
@@ -3676,9 +3685,9 @@ async fn a_card_fetch_redirected_at_cloud_metadata_is_refused_at_the_hop_that_na
             3,
             "169.254.169.254",
             "SSRF guard refused the agent card fetch: host `169.254.169.254` resolved to the \
-             internal address 169.254.169.254; set this registration's `allow_private: true` \
-             if reaching it is deliberate. A cloud-metadata address is refused whatever that \
-             is set to.",
+             internal address 169.254.169.254; list the host (or the address) in \
+             `advanced.allow_destinations` if reaching it is deliberate. A cloud-metadata address \
+             is refused whatever is listed.",
         ),
         (
             4,
@@ -3930,7 +3939,7 @@ async fn a_config_apply_keeps_the_operators_approval() {
 
     let rotated = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
     let invalid = format!(
-        "planner: {{url: 'http://127.0.0.1:{}/planner', allow_private: true, reverify_ttl: '1h', \
+        "planner: {{url: 'http://127.0.0.1:{}/planner', reverify_ttl: '1h', \
          pin: {{mechanism: jws_issuer_key, key: '{}'}}}}\nwork: {{max_live: 0}}",
         replacement.port,
         key_info(&rotated),
@@ -3948,7 +3957,7 @@ async fn a_config_apply_keeps_the_operators_approval() {
     );
     replacement.resign_with(rotated.clone());
     let section = format!(
-        "planner: {{url: 'http://127.0.0.1:{}/planner', allow_private: true, reverify_ttl: '1h', \
+        "planner: {{url: 'http://127.0.0.1:{}/planner', reverify_ttl: '1h', \
          pin: {{mechanism: jws_issuer_key, key: '{}'}}}}",
         replacement.port,
         key_info(&rotated),
@@ -3975,9 +3984,11 @@ async fn a_config_apply_keeps_the_operators_approval() {
     assert!(replacement.relayed());
 }
 
-/// Card-fetch refusals preserve the 1.5.5 error text regardless of the deployment's private-address stance.
+/// A registered agent's card is judged in its need's class (`provider`): with private addresses
+/// refused and nothing allowlisted, a loopback literal and a loopback name are refused, in words that
+/// name the one setting that admits them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_card_fetch_is_refused_in_1_5_5_words_whatever_the_deployment_private_stance() {
+async fn a_card_fetch_to_an_unlisted_private_agent_is_refused_naming_the_allowlist() {
     let _one = PUBLISHING.lock().await;
     let instance = "serve-agent-door-guard-words";
     let agent = Agent::start(200, ANSWER).await;
@@ -3995,7 +4006,7 @@ async fn a_card_fetch_is_refused_in_1_5_5_words_whatever_the_deployment_private_
         instance,
         &section,
         busbar_kernel::config::Destinations {
-            block_private_addresses: false,
+            block_private_addresses: true,
             ..Default::default()
         },
         None,
@@ -4013,13 +4024,14 @@ async fn a_card_fetch_is_refused_in_1_5_5_words_whatever_the_deployment_private_
     assert_eq!(
         failure("literal").await,
         "SSRF guard refused the agent card fetch: host `127.0.0.1` resolved to the internal \
-         address 127.0.0.1; set this registration's `allow_private: true` if reaching it is \
-         deliberate. A cloud-metadata address is refused whatever that is set to."
+         address 127.0.0.1; list the host (or the address) in \
+         `advanced.allow_destinations` if reaching it is deliberate. A cloud-metadata address is \
+         refused whatever is listed."
     );
     assert_eq!(
         failure("named").await,
-        "SSRF guard refused the agent card fetch: host `localhost` is a loopback name; set \
-         this registration's `allow_private: true` if that is deliberate"
+        "SSRF guard refused the agent card fetch: host `localhost` is a loopback name; list \
+         it in `advanced.allow_destinations` if reaching it is deliberate"
     );
     assert_eq!(
         agent.accepted(),
@@ -4063,7 +4075,7 @@ async fn a_card_fetch_whose_far_end_closes_unanswered_fails_in_predev_words() {
         }
     });
     let section = format!(
-        "silent: {{url: 'http://127.0.0.1:{port}/silent', allow_private: true, pin: \
+        "silent: {{url: 'http://127.0.0.1:{port}/silent', pin: \
          {{mechanism: jws_issuer_key, key: '{}'}}}}",
         key_info(&agent.issuer)
     );
@@ -4096,7 +4108,7 @@ async fn a_card_fetch_to_a_closed_port_fails_in_predev_words() {
         .expect_err("nothing listens on the closed port")
         .to_string();
     let section = format!(
-        "closed: {{url: 'https://127.0.0.1:{closed}/closed', allow_private: true, pin: \
+        "closed: {{url: 'https://127.0.0.1:{closed}/closed', pin: \
          {{mechanism: jws_issuer_key, key: '{}'}}}}",
         key_info(&agent.issuer)
     );
@@ -4127,7 +4139,7 @@ async fn the_agent_doors_trust_verbs_refuse_in_their_declared_taxonomy() {
         .port();
     let issuer = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
     let section = format!(
-        "closed: {{url: 'http://127.0.0.1:{closed}/closed', allow_private: true, pin: \
+        "closed: {{url: 'http://127.0.0.1:{closed}/closed', pin: \
          {{mechanism: jws_issuer_key, key: '{}'}}}}",
         key_info(&issuer)
     );
@@ -4224,7 +4236,7 @@ async fn a_card_signed_by_the_wrong_key_is_refused_and_recorded_as_a_failed_cont
     let mut agent = Agent::start(200, ANSWER).await;
     let operator = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
     let section = format!(
-        "planner: {{url: 'http://127.0.0.1:{}/planner', allow_private: true, reverify_ttl: \
+        "planner: {{url: 'http://127.0.0.1:{}/planner', reverify_ttl: \
          '0s', pin: {{mechanism: jws_issuer_key, key: '{}'}}}}",
         agent.port,
         key_info(&operator)
@@ -4305,7 +4317,7 @@ async fn the_legacy_well_known_path_is_tried_only_when_the_canonical_one_served_
     let good = card(port, "plans the work");
     *served_card.lock().expect("the card") = good.clone();
     let section = format!(
-        "planner: {{url: 'http://127.0.0.1:{port}/planner', allow_private: true, \
+        "planner: {{url: 'http://127.0.0.1:{port}/planner', \
          reverify_ttl: '1h', pin: {{mechanism: jws_issuer_key, key: '{}'}}}}",
         key_info(&issuer)
     );
@@ -5804,7 +5816,7 @@ async fn a_card_signed_by_another_key_than_the_pinned_one_is_refused_and_never_s
     let mut agent = Agent::start(200, ANSWER).await;
     let other = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
     let section = format!(
-        "{}\nimpostor: {{url: 'http://127.0.0.1:{}/impostor', allow_private: true, \
+        "{}\nimpostor: {{url: 'http://127.0.0.1:{}/impostor', \
          reverify_ttl: '1h', pin: {{mechanism: jws_issuer_key, key: '{}'}}}}",
         agent.entry("planner", "1h"),
         agent.port,
@@ -5919,7 +5931,7 @@ mod upstream_credential {
                 .map(|c| format!(", upstream_credential: {c}"))
                 .unwrap_or_default();
             format!(
-                "planner: {{url: 'http://127.0.0.1:{}/planner', allow_private: true, \
+                "planner: {{url: 'http://127.0.0.1:{}/planner', \
                  reverify_ttl: '{reverify_ttl}', pin: {{mechanism: jws_issuer_key, key: \
                  '{}'}}{credential}}}",
                 self.port,
@@ -6163,7 +6175,7 @@ mod upstream_credential {
                 .map(|c| format!(", upstream_credential: {c}"))
                 .unwrap_or_default();
             format!(
-                "{name}: {{url: 'http://127.0.0.1:{}/{name}', allow_private: true, \
+                "{name}: {{url: 'http://127.0.0.1:{}/{name}', \
                  reverify_ttl: '1h', pin: {{mechanism: jws_issuer_key, key: \
                  '{}'}}{credential}}}",
                 agent.port,
@@ -6673,7 +6685,7 @@ impl GrpcAgent {
     /// signing key.
     fn entry(&self, name: &str) -> String {
         format!(
-            "{name}: {{url: 'http://127.0.0.1:{}/{name}', allow_private: true, reverify_ttl: \
+            "{name}: {{url: 'http://127.0.0.1:{}/{name}', reverify_ttl: \
              '1h', pin: {{mechanism: jws_issuer_key, key: '{}'}}}}",
             self.port,
             key_info(&self.issuer)
@@ -8347,7 +8359,7 @@ fn client_identity_files(
 /// `mtls` to the far end's key `pin`, presenting the certificate and key in the two PEM files.
 fn mutual_entry(agent: &Agent, name: &str, pin: &str, cert: &str, key: &str) -> String {
     format!(
-        "{name}: {{url: 'https://127.0.0.1:{}/{name}', allow_private: true, reverify_ttl: \
+        "{name}: {{url: 'https://127.0.0.1:{}/{name}', reverify_ttl: \
          '1h', pin: {{mechanism: mtls, key: '{pin}'}}, client_identity: {{cert: {{file: \
          '{cert}'}}, key: {{file: '{key}'}}}}}}",
         agent.port

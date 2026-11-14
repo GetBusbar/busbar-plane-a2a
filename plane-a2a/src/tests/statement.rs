@@ -58,7 +58,6 @@ fn known_bytes(a: AbiStr) -> &'static [u8] {
         "pin",
         "reverify_ttl",
         "recovery_backoff",
-        PRIVATE_REACH_KEY,
         DEFAULT_REVERIFY_TTL,
         DEFAULT_RECOVERY_BACKOFF,
         "jws_issuer_key",

@@ -33,8 +33,11 @@ Off by default: a document with no `agents:` section states no route.
   - `agents.<name>.recovery_backoff`: how long after a drift a clean answer is disbelieved.
   - `agents.<name>.protocol_version` is unsupported and refused. Remove this field; supported
     protocol versions are negotiated on the wire.
-  - `agents.<name>.allow_private`: may the agent live on a private or loopback address (default
-    `false`).
+  - Private agents: one core setting, `advanced.allow_destinations`, governs every outbound
+    connection. A registered agent (its card and its relayed calls) is judged in its need's class,
+    `provider`, so a private agent is reached once its host is listed there. The per-agent
+    `allow_private` is retired (core refuses it, BUSBAR-3135; `busbar --migrate-config` moves it).
+    An agent url is `https://`, or `http://` to a loopback host only.
   - `agents.<name>.upstream_credentials`: the outbound credential mode (`passthrough` is refused).
   - `agents.<name>.upstream_credential`: the leased credential busbar presents on the hop (a
     secret-store handle and its lease policy).
