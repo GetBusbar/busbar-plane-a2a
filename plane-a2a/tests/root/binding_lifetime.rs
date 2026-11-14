@@ -24,7 +24,8 @@ fn current_egress(s: &Served) -> (u64, Arc<Egress>) {
 
 async fn apply_agent(s: &Served, agent: &Agent, previous: u64) -> Arc<Egress> {
     let next = s.applied(
-        serde_yaml::from_str(&agent.entry("planner", "1h")).expect("the real agent section"),
+        busbar_contract::yaml::from_str(&agent.entry("planner", "1h"))
+            .expect("the real agent section"),
         false,
     );
     s.handle.swap(next).await;

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use busbar_contract::abi::mechanism::door::DoorFn;
+use busbar_contract::yaml::{MappingExt as _, ValueExt as _};
 use busbar_kernel::governance::signing::{TokenSigner, DEFAULT_KID};
 use busbar_kernel::governance::{GovState, NewKeySpec};
 use busbar_kernel::{
@@ -268,7 +269,7 @@ impl Served {
     /// governance. Pool ownership can be installed independently of a raw door section.
     fn applied(
         &self,
-        section: serde_yaml::Value,
+        section: busbar_contract::yaml::Value,
         keep_pools: bool,
     ) -> Arc<busbar_kernel::state::App> {
         let mut deployment = self.deployment.clone();
@@ -886,11 +887,11 @@ fn served_core_on(
     std::fs::write(&operator_file, ADMIN_TOKEN).expect("the normal operator credential");
     let signing_file = directory.join("signing.key");
     std::fs::write(&signing_file, hex::encode([9u8; 32])).expect("the normal signing credential");
-    let mut sections: BTreeMap<&'static str, serde_yaml::Value> = BTreeMap::new();
+    let mut sections: BTreeMap<&'static str, busbar_contract::yaml::Value> = BTreeMap::new();
     if facing != Facing::Unconfigured {
         sections.insert(
             surface("section"),
-            serde_yaml::from_str(section).expect("a section"),
+            busbar_contract::yaml::from_str(section).expect("a section"),
         );
     }
     if let Some(priced) = priced {
@@ -898,10 +899,11 @@ fn served_core_on(
             .get_mut(surface("section"))
             .expect("a priced agent section");
         // Keep a numeric YAML scalar; JSON arbitrary-precision numbers serialize as a map.
-        section["fees"] = serde_yaml::to_value(BTreeMap::from([("per_request", priced.fee)]))
-            .expect("the agent section's configured fee");
+        *section.at_mut("fees") =
+            busbar_contract::yaml::to_value(BTreeMap::from([("per_request", priced.fee)]))
+                .expect("the agent section's configured fee");
         if let Some(rate) = priced.bytes_rate {
-            section["rate_card"] = serde_yaml::from_str(&format!(
+            *section.at_mut("rate_card") = busbar_contract::yaml::from_str(&format!(
                 "{}:planner: {{ units: {{ {}: {rate} }} }}",
                 surface("resource_kind"),
                 surface("bytes_class"),
@@ -912,7 +914,7 @@ fn served_core_on(
     if let Some(ca) = push_ca {
         sections.insert(
             root_facts::PUSH_SECTION,
-            serde_yaml::to_value(serde_json::json!({(root_facts::PUSH_CA_KEY): ca}))
+            busbar_contract::yaml::to_value(serde_json::json!({(root_facts::PUSH_CA_KEY): ca}))
                 .expect("the owned push trust section"),
         );
     }
@@ -965,10 +967,12 @@ fn served_core_on(
             def["settings"] = serde_json::json!({"url": endpoint});
             hook_defs.insert(name, def);
         }
-        sections
+        *sections
             .get_mut(surface("section"))
-            .expect("a hooked agent section")[hooks.agent]["hooks"] =
-            serde_yaml::to_value(names).expect("the agent's hook names");
+            .expect("a hooked agent section")
+            .at_mut(hooks.agent)
+            .at_mut("hooks") =
+            busbar_contract::yaml::to_value(names).expect("the agent's hook names");
     }
     let mut deployment = serde_json::json!({
         "providers": {}, "models": {}, "public_url": "https://gw.example",
@@ -3851,7 +3855,7 @@ async fn a_config_apply_keeps_the_operators_approval() {
 
     let apply = async |section: &str| {
         let next = s.applied(
-            serde_yaml::from_str(section).expect("the applied section"),
+            busbar_contract::yaml::from_str(section).expect("the applied section"),
             false,
         );
         assert!(
@@ -8446,7 +8450,8 @@ const TASK_ANSWER: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"kind":"task","id
 /// to it as the root hands a named-definition section its unified pools.
 #[allow(clippy::needless_update)]
 fn pooled(entries: &str, members: &[&str]) -> String {
-    let mut section: serde_yaml::Value = serde_yaml::from_str(entries).expect("a section");
+    let mut section: busbar_contract::yaml::Value =
+        busbar_contract::yaml::from_str(entries).expect("a section");
     let pools: BTreeMap<String, busbar_kernel::config::pools::CandidatePoolCfg> = [(
         "planner".to_string(),
         busbar_kernel::config::pools::CandidatePoolCfg {
@@ -8458,9 +8463,9 @@ fn pooled(entries: &str, members: &[&str]) -> String {
     .into();
     // This is operator configuration, not the runtime door projection. Normal resolution
     // retains these pools; the production builder adds member-grant metadata at the door.
-    section[busbar_contract::section::RESERVED_POOLS_KEY] =
-        serde_yaml::to_value(pools).expect("the configured candidate pools write");
-    serde_yaml::to_string(&section).expect("the section writes")
+    *section.at_mut(busbar_contract::section::RESERVED_POOLS_KEY) =
+        busbar_contract::yaml::to_value(pools).expect("the configured candidate pools write");
+    busbar_contract::yaml::to_string(&section).expect("the section writes")
 }
 
 /// ONE AGENT REGISTERED TWICE, `planner-a` then `planner-b` at its paths `/planner-a` and
@@ -9393,9 +9398,10 @@ async fn a_config_apply_keeps_the_pool_walking() {
     approve(&s, "planner-a").await;
     approve(&s, "planner-b").await;
 
-    let mut written: serde_yaml::Value = serde_yaml::from_str(&section).expect("a section");
+    let mut written: busbar_contract::yaml::Value =
+        busbar_contract::yaml::from_str(&section).expect("a section");
     if let Some(map) = written.as_mapping_mut() {
-        map.remove(busbar_contract::section::RESERVED_POOLS_KEY);
+        map.remove_key(busbar_contract::section::RESERVED_POOLS_KEY);
     }
 
     let next = s.applied(written, true);
