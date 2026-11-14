@@ -450,3 +450,19 @@ fn advertised_empty_interfaces_do_not_silently_select_jsonrpc() {
 fn escaped_path_bytes_keep_uppercase_hex_without_per_byte_formatting() {
     assert_eq!(percent("a/é%"), "a%2F%C3%A9%25");
 }
+
+/// THE PATH-SEGMENT ENCODER'S TABLE, pinned byte for byte: the unreserved set passes, every other
+/// byte (each byte of a multi-byte character too) is `%XX` in upper case.
+#[test]
+fn a_path_segment_is_percent_encoded_byte_for_byte() {
+    for (raw, want) in [
+        ("", ""),
+        ("Az09-._~", "Az09-._~"),
+        ("a/b?c#d%e", "a%2Fb%3Fc%23d%25e"),
+        ("a b+c", "a%20b%2Bc"),
+        ("✓", "%E2%9C%93"),
+        ("\u{0}\u{7f}", "%00%7F"),
+    ] {
+        assert_eq!(percent(raw), want, "{raw:?}");
+    }
+}

@@ -482,3 +482,39 @@ fn a_rest_refusal_is_classified_by_the_stated_route_before_decoding_its_body_or_
         assert!(!on_target(target), "{target}");
     }
 }
+
+/// THE PERCENT CODEC'S TABLE, pinned byte for byte: `%XX` in either case is the byte, a malformed
+/// or truncated escape stays verbatim, `+` is a space only in a query component, and a decoding
+/// that is not UTF-8 is refused.
+#[test]
+fn percent_decoding_matches_its_fixture_table() {
+    let path: &[(&str, Option<&str>)] = &[
+        ("", Some("")),
+        ("plain", Some("plain")),
+        ("%41%62%2f%2F", Some("Ab//")),
+        ("%", Some("%")),
+        ("%4", Some("%4")),
+        ("a%", Some("a%")),
+        ("%G1", Some("%G1")),
+        ("%%41", Some("%A")),
+        ("+%2B+", Some("+++")),
+        ("%E2%9C%93", Some("✓")),
+        ("%C3%28", None),
+        ("%80", None),
+    ];
+    for (raw, want) in path {
+        assert_eq!(path_decode(raw).as_deref(), *want, "path {raw:?}");
+    }
+    let form: &[(&str, Option<&str>)] = &[
+        ("", Some("")),
+        ("a+b", Some("a b")),
+        ("a%2Bb", Some("a+b")),
+        ("%2b+%20", Some("+  ")),
+        ("%zz+%4", Some("%zz %4")),
+        ("%E2%9C%93+", Some("✓ ")),
+        ("%FF+", None),
+    ];
+    for (raw, want) in form {
+        assert_eq!(form_decode(raw).as_deref(), *want, "form {raw:?}");
+    }
+}

@@ -132,3 +132,34 @@ fn cache_caps_entries_and_does_not_reuse_other_agents_documents() {
             <= MAX_BYTES
     );
 }
+
+/// LAST-MODIFIED IS AN IMF-FIXDATE OR NOTHING: the last second an HTTP-date can name (year 9999)
+/// is formatted, and a host clock past it sends no `Last-Modified` rather than a five-digit year.
+#[test]
+fn last_modified_stops_at_the_last_http_date() {
+    let cache = CardCache::default();
+    let body = cache
+        .serve(1, true, None, None, &mut Unsigned, || {
+            Ok(serde_json::json!({}))
+        })
+        .unwrap();
+    assert_eq!(
+        cache
+            .validators(1, &body, Some(253_402_300_799))
+            .1
+            .as_deref(),
+        Some("Fri, 31 Dec 9999 23:59:59 GMT")
+    );
+    let body = cache
+        .serve(2, true, None, None, &mut Unsigned, || {
+            Ok(serde_json::json!({}))
+        })
+        .unwrap();
+    assert_eq!(cache.validators(2, &body, Some(253_402_300_800)).1, None);
+    let body = cache
+        .serve(3, true, None, None, &mut Unsigned, || {
+            Ok(serde_json::json!({}))
+        })
+        .unwrap();
+    assert_eq!(cache.validators(3, &body, Some(u64::MAX)).1, None);
+}
