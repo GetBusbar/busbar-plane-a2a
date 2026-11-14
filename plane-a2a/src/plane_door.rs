@@ -139,8 +139,10 @@ pub struct AgentUnit {
     /// `refusal` may still read it (the kernel judges the plane's last answer after it returns), and
     /// that refusal forgets it; until then it makes room when the instance is full ([`room_for`]).
     pub over: bool,
-    /// Request metadata retained for catalogue refusals after payload release.
-    ended_shape: Option<crate::skill::TaskShape>,
+    /// The shape its hop's request asks for, read once at arrival (SINGLE-PATH SP-P5): what the
+    /// arrival's and the attempt's card fits judge, and what a catalogue refusal still reads after
+    /// the request is released. The default for a unit with no hop.
+    shape: crate::skill::TaskShape,
 }
 
 impl AgentUnit {
@@ -165,7 +167,7 @@ impl AgentUnit {
             pool: None,
             ticket: Ticket::NONE,
             over: false,
-            ended_shape: None,
+            shape: crate::skill::TaskShape::default(),
         }
     }
 
@@ -179,12 +181,6 @@ impl AgentUnit {
             envelope.zeroize();
         }
         if let Some(hop) = self.hop.as_mut() {
-            self.ended_shape.get_or_insert_with(|| {
-                hop.request
-                    .as_deref()
-                    .map(crate::skill::TaskShape::of)
-                    .unwrap_or_default()
-            });
             hop.request = None;
             hop.verifying = None;
             hop.outbox = Outbox::default();
@@ -1686,8 +1682,10 @@ slot!(
                 return refused(&mut out, &refusal);
             }
         }
-        let (dialect, envelope, framed) = match line {
-            Line::Document => (statement::DIALECT_DOCUMENT, None, None),
+        // The request line is judged once (SINGLE-PATH SP-P6): on the HTTP+JSON line before its
+        // body is composed, on every other line below; `judged` carries the version it speaks.
+        let (dialect, envelope, framed, judged) = match line {
+            Line::Document => (statement::DIALECT_DOCUMENT, None, None, None),
             Line::Target => {
                 // Judge the head before decoding a REST body, just as the document line does.
                 let fields = input.fields();
@@ -1703,11 +1701,12 @@ slot!(
                     };
                 }
                 let field = |name: &str| names.iter().position(|key| *key == name).and_then(|at| values[at]);
-                if let Err(refusal) = agent_arrival::origin_refusal(field).and_then(|()| agent_arrival::head_refusal(field)) {
-                    return refused(&mut out, &refusal);
-                }
+                let version = match agent_arrival::line_refusal(field) {
+                    Ok(version) => version,
+                    Err(refusal) => return refused(&mut out, &refusal),
+                };
                 match crate::rest::compose(route, target, body) {
-                    Ok(Some(envelope)) => (statement::DIALECT_TARGET, Some(envelope), None),
+                    Ok(Some(envelope)) => (statement::DIALECT_TARGET, Some(envelope), None, Some(version)),
                     Ok(None) => return unserved(&mut out),
                     Err(refusal) => return refused(&mut out, &refusal),
                 }
@@ -1722,7 +1721,7 @@ slot!(
                     return refused(&mut out, &framed_refusal(&crate::framed::unimplemented()));
                 };
                 match crate::framed::compose(rpc, body) {
-                    Ok(envelope) => (statement::DIALECT_FRAMED, Some(envelope), Some(rpc)),
+                    Ok(envelope) => (statement::DIALECT_FRAMED, Some(envelope), Some(rpc), None),
                     Err(status) => return refused(&mut out, &framed_refusal(&status)),
                 }
             }
@@ -1759,12 +1758,27 @@ slot!(
                 })
                 .and_then(|f| f.value().as_str().ok())
         };
-        // The arrival is decided over the body it read once, and that read is the unit's request.
-        let read = envelope.as_deref().map(Vec::as_slice).unwrap_or(body);
-        let (disposition, request) = match framed {
-            Some(_) => agent_arrival::decide_and_read(read, |name| framed_field(field, name)),
-            None => agent_arrival::decide_and_read(read, field),
+        let judged = match judged {
+            Some(version) => Ok(version),
+            None => match framed {
+                Some(_) => agent_arrival::line_refusal(|name| framed_field(field, name)),
+                None => agent_arrival::line_refusal(field),
+            },
         };
+        let version = match judged {
+            Ok(version) => version,
+            Err(refusal) => return refused(&mut out, &refusal),
+        };
+        // The arrival is decided over the body it read once, and that read is the unit's request.
+        // The caller's own body was measured before anything read it; an envelope composed from it
+        // is a different body, measured here.
+        let read = envelope.as_deref().map(Vec::as_slice).unwrap_or(body);
+        if envelope.is_some() {
+            if let Some(refusal) = agent_arrival::request_body_refusal(read) {
+                return refused(&mut out, &refusal);
+            }
+        }
+        let (disposition, request) = agent_arrival::decide_read(read, version);
         let mut request = crate::request_json::OptionalRequest::new(request);
         if let AgentDisposition::Refused(refusal) = &disposition {
             return refused(&mut out, refusal);
@@ -1866,7 +1880,7 @@ slot!(
                     }
                 }
                 if let Err(refusal) =
-                    admit_addressed(plane, (agent, def), generation, request, &mut out)
+                    admit_addressed(plane, (agent, def), generation, &shape, &mut out)
                 {
                     return refused(&mut out, &refusal);
                 }
@@ -1925,19 +1939,13 @@ slot!(
         if hop.as_ref().is_some_and(Hop::streams) {
             out.stream();
         }
-        // A HOP THAT WOULD OPEN A FRESH TASK answers a store refusal before its opening (the
-        // kernel ends the unit `durability_unavailable` ahead of the first ATTEMPT) as the task it
-        // could not record; the opening replaces this with its own answer
-        // ([`task_hop::unopened`]).
-        let unopened = hop.as_ref().and_then(|h| {
-            let envelope = h.request.as_deref().filter(|_| h.opening)?;
-            task_hop::unopened(envelope, h.relay.id())
-        });
-        let mut unit = AgentUnit {
+        let shape = if hop.is_some() { shape } else { crate::skill::TaskShape::default() };
+        let unit = AgentUnit {
             hop,
             envelope,
             framed,
             pool,
+            shape,
             ..AgentUnit::new(disposition, agent, section, generation)
         };
         unit.pass.unrecorded = unopened;
@@ -2004,7 +2012,8 @@ fn arrive_card(
             {
                 return refused(out, &agent_arrival::pooled_card(serde_json::Value::Null));
             }
-            if let Err(refusal) = admit_addressed(plane, (agent, def), generation, None, out) {
+            let shape = crate::skill::TaskShape::default();
+            if let Err(refusal) = admit_addressed(plane, (agent, def), generation, &shape, out) {
                 return refused(out, &refusal);
             }
         }
@@ -2506,13 +2515,10 @@ fn admit_addressed(
     plane: &A2aDoor,
     (member, _def): (&str, &crate::a2a::config::AgentDefCfg),
     generation: u64,
-    envelope: Option<&serde_json::Value>,
+    shape: &crate::skill::TaskShape,
     out: &mut Out<'_, ArriveOut>,
 ) -> Result<(), agent_arrival::AgentRefusal> {
-    let shape = envelope
-        .map(crate::skill::TaskShape::of)
-        .unwrap_or_default();
-    if let Err(unfit) = card_fit(plane, member, Some(member), generation, &shape) {
+    if let Err(unfit) = card_fit(plane, member, Some(member), generation, shape) {
         if verdict(plane, member) == busbar_contract::abi::host::service::DISTRUST_NONE {
             return Err(unfit);
         }
@@ -3034,17 +3040,17 @@ fn hop_piece(
         // card look runs, verify-on-call reads that verdict rather than asking again.
         let mut judged = false;
         let admission = match (&def, attempt && !hop.admitted) {
-            (Some(def), true) => {
+            (Some(_), true) => {
                 let stands =
                     caller_stands(reach, pass, member, addressed.as_deref(), pooled.is_some());
                 let admitted = match stands {
                     Some(refusal) => Err(refusal),
-                    None => admit_unit(
+                    None => admit_shape(
                         reach.plane,
-                        (member, def),
-                        addressed,
+                        member,
+                        addressed.as_deref(),
                         unit.generation,
-                        hop.request.as_deref(),
+                        &unit.shape,
                     ),
                 };
                 match admitted {
@@ -3643,19 +3649,7 @@ slot!(
 fn serving_of(plane: &A2aDoor, unit: u64, reachable: &str) -> String {
     use busbar_contract::abi::plane::ROUTE_SCOPE_SEPARATOR;
     let Some((generation, section, envelope)) = plane.units.with(&unit, |u| {
-        u.map(|u| {
-            (
-                u.generation,
-                u.section.clone(),
-                u.ended_shape.clone().unwrap_or_else(|| {
-                    u.hop
-                        .as_ref()
-                        .and_then(|h| h.request.as_deref())
-                        .map(crate::skill::TaskShape::of)
-                        .unwrap_or_default()
-                }),
-            )
-        })
+        u.map(|u| (u.generation, u.section.clone(), u.shape.clone()))
     }) else {
         return String::new();
     };
@@ -3676,19 +3670,7 @@ fn serving_of(plane: &A2aDoor, unit: u64, reachable: &str) -> String {
 /// does; `None` when none or several do.
 fn sole_serving(plane: &A2aDoor, unit: u64) -> Option<String> {
     let (generation, section, envelope) = plane.units.with(&unit, |u| {
-        u.map(|u| {
-            (
-                u.generation,
-                u.section.clone(),
-                u.ended_shape.clone().unwrap_or_else(|| {
-                    u.hop
-                        .as_ref()
-                        .and_then(|h| h.request.as_deref())
-                        .map(crate::skill::TaskShape::of)
-                        .unwrap_or_default()
-                }),
-            )
-        })
+        u.map(|u| (u.generation, u.section.clone(), u.shape.clone()))
     })?;
     let section = section?;
     let mut serving = section

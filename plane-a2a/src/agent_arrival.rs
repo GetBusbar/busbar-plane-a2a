@@ -43,6 +43,8 @@ pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// All bindings use invalid-parameters semantics; no task or backend attempt has begun.
 #[must_use]
 pub fn request_body_refusal(body: &[u8]) -> Option<AgentRefusal> {
+    #[cfg(test)]
+    crate::stage_probe::tick(crate::stage_probe::Derive::BodySize);
     (body.len() > MAX_REQUEST_BYTES).then(|| {
         AgentRefusal::unnamed(
             STATUS_BAD_REQUEST,
@@ -377,6 +379,8 @@ pub(crate) fn supports_version(version: &str) -> bool {
 pub fn head_refusal<'a>(
     field: impl Fn(&str) -> Option<&'a str>,
 ) -> Result<&'static str, AgentRefusal> {
+    #[cfg(test)]
+    crate::stage_probe::tick(crate::stage_probe::Derive::HeadCheck);
     if let Some(ct) = field(H_CONTENT_TYPE) {
         let media = ct.split(';').next().unwrap_or_default().trim();
         if !is_json_media_type(media) {
@@ -450,22 +454,38 @@ pub(crate) fn read_head_field<'a>(
 
 /// DECIDE ONE ARRIVAL on the JSON-RPC line, and hand back the body as the JSON it was read as
 /// (`None` when the head was refused before it, or it is not JSON): the door keeps that value as
-/// the unit's request, so the body is parsed once.
+/// the unit's request, so the body is parsed once. The door judges the head and the size once per
+/// arrival itself and calls [`decide_read`]; this whole decision is what its tests drive.
+#[cfg(test)]
 pub fn decide_and_read<'a>(
     body: &[u8],
     field: impl Fn(&str) -> Option<&'a str> + Copy,
 ) -> (AgentDisposition, Option<Value>) {
-    if let Err(refusal) = origin_refusal(field) {
-        return (AgentDisposition::Refused(refusal), None);
-    }
-    let version = match head_refusal(field) {
+    let version = match line_refusal(field) {
         Ok(v) => v,
         Err(refusal) => return (AgentDisposition::Refused(refusal), None),
     };
     if let Some(refusal) = request_body_refusal(body) {
         return (AgentDisposition::Refused(refusal), None);
     }
-    let Ok(value) = crate::request_json::from_slice_request(body) else {
+    decide_read(body, version)
+}
+
+/// THE REQUEST LINE'S REFUSAL, judged once per arrival: the `Origin`, then the media type and the
+/// version ([`head_refusal`]); `Ok` is the version the request speaks.
+pub(crate) fn line_refusal<'a>(
+    field: impl Fn(&str) -> Option<&'a str> + Copy,
+) -> Result<&'static str, AgentRefusal> {
+    origin_refusal(field)?;
+    head_refusal(field)
+}
+
+/// The whole-arrival decision (`decide_and_read`) past the head and the size, which the arrival
+/// judged once already: the body decided as a request speaking `version`, and handed back as the
+/// JSON it was read as.
+pub(crate) fn decide_read(body: &[u8], version: &'static str) -> (AgentDisposition, Option<Value>) {
+    let Ok(value) = crate::request_json::from_slice::<crate::request_json::RequestJson>(body)
+    else {
         let refusal = AgentRefusal::unnamed(STATUS_BAD_REQUEST, CODE_PARSE, NOT_JSON);
         return (AgentDisposition::Refused(refusal), None);
     };

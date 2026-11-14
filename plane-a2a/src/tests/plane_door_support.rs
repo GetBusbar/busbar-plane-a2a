@@ -69,10 +69,11 @@ fn ended_units_release_payloads_and_retain_refusal_shape() {
     hop.relay.send_instead(b"secret".to_vec());
     hop.outbox = Outbox::of(PieceAnswer::ToFarEnd(b"secret".to_vec().into())).unwrap();
     unit.hop = Some(hop);
+    unit.shape = shape.clone();
     unit.envelope = Some(zeroize::Zeroizing::new(b"secret".to_vec()));
     unit.end();
     assert!(unit.over);
-    assert_eq!(unit.ended_shape, Some(shape));
+    assert_eq!(unit.shape, shape);
     assert!(unit.envelope.as_ref().unwrap().is_empty());
     let hop = unit.hop.as_ref().unwrap();
     assert!(hop.request.is_none());
