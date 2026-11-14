@@ -39,7 +39,7 @@ fn combined(canonical: &CardRefusal, legacy: &CardRefusal) -> String {
 #[test]
 fn identical_nontransport_refusals_are_said_once() {
     let why = "the card redirect limit was exceeded at the same final target";
-    assert_eq!(card_refusals(plain(why), plain(why), &urls()), why);
+    assert_eq!(card_refusals(&plain(why), plain(why), &urls()), why);
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn distinct_nontransport_refusals_keep_both_reasons() {
     let first = plain("the canonical card destination was refused as loopback");
     let second = plain("the legacy card destination could not be resolved");
     let want = combined(&first, &second);
-    assert_eq!(card_refusals(first, second, &urls()), want);
+    assert_eq!(card_refusals(&first, second, &urls()), want);
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn the_same_direct_transport_failure_keeps_the_legacy_failure_words() {
         ConnFailure::Failed("connection refused".into()),
     );
     let want = second.message.clone();
-    assert_eq!(card_refusals(first, second, &paths), want);
+    assert_eq!(card_refusals(&first, second, &paths), want);
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn equal_display_does_not_hide_distinct_failure_variants_or_numeric_causes() {
         let first = transport(&paths[0], 0, first_cause, first_failure);
         let second = transport(&paths[1], 0, second_cause, second_failure);
         let want = combined(&first, &second);
-        assert_eq!(card_refusals(first, second, &paths), want);
+        assert_eq!(card_refusals(&first, second, &paths), want);
     }
 }
 
@@ -122,7 +122,7 @@ fn equal_messages_after_both_paths_redirect_to_one_target_keep_both_failures() {
     );
     assert_eq!(first.message, second.message);
     let want = combined(&first, &second);
-    assert_eq!(card_refusals(first, second, &paths), want);
+    assert_eq!(card_refusals(&first, second, &paths), want);
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn a_redirect_back_to_the_original_target_is_not_a_direct_failure() {
             ConnFailure::Failed("closed".into()),
         );
         let want = combined(&first, &second);
-        assert_eq!(card_refusals(first, second, &paths), want);
+        assert_eq!(card_refusals(&first, second, &paths), want);
     }
 }
 
@@ -166,7 +166,7 @@ fn transport_failures_at_other_hosts_or_paths_keep_both_reasons() {
             ConnFailure::Failed("closed".into()),
         );
         let want = combined(&first, &second);
-        assert_eq!(card_refusals(first, second, &paths), want);
+        assert_eq!(card_refusals(&first, second, &paths), want);
     }
 }
 
@@ -189,7 +189,7 @@ fn even_an_expected_pair_cannot_coalesce_across_origins() {
         ConnFailure::Failed("closed".into()),
     );
     let want = combined(&first, &second);
-    assert_eq!(card_refusals(first, second, &paths), want);
+    assert_eq!(card_refusals(&first, second, &paths), want);
 }
 
 #[test]
@@ -203,5 +203,5 @@ fn a_transport_and_nontransport_refusal_never_coalesce_even_when_the_words_match
     );
     let second = plain(&first.message);
     let want = combined(&first, &second);
-    assert_eq!(card_refusals(first, second, &paths), want);
+    assert_eq!(card_refusals(&first, second, &paths), want);
 }

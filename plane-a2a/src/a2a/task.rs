@@ -31,6 +31,7 @@ impl Direction {
         match s {
             "inbound" => Ok(Direction::Inbound),
             "outbound" => Ok(Direction::Outbound),
+            // TODO(cold): the refusal names the unknown stored direction token.
             other => Err(TaskError::UnknownDirection(other.to_string())),
         }
     }
@@ -76,6 +77,7 @@ impl TaskState {
     /// Parse a stored token, refusing an unknown one.
     pub fn parse(s: &str) -> Result<Self, TaskError> {
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(s))
+            // TODO(cold): the refusal names the unknown stored state token.
             .map_err(|_| TaskError::UnknownState(s.to_string()))
     }
 
@@ -258,6 +260,7 @@ impl Task {
     }
 
     /// Move to `to`, or refuse.
+    #[cfg(test)]
     pub fn transition_to(&mut self, to: TaskState, now: u64) -> Result<(), TaskError> {
         if !self.state.can_transition_to(to) {
             return Err(TaskError::IllegalTransition {
@@ -325,23 +328,57 @@ pub fn event_kind_for_transition(from: TaskState, to: TaskState) -> &'static str
     }
 }
 
+/// The state a stored row is in, after the checks [`Task::from_row`] makes, in the same order
+/// (direction, state, identity), without copying the row.
+pub(crate) fn row_state(row: &crate::TaskRow) -> Result<TaskState, TaskError> {
+    Direction::parse(&row.direction)?;
+    let state = TaskState::parse(&row.state)?;
+    if row.task_id.is_empty() {
+        return Err(TaskError::MissingIdentity("task_id"));
+    }
+    if row.context_id.is_empty() {
+        return Err(TaskError::MissingIdentity("context_id"));
+    }
+    if row.principal.is_empty() {
+        return Err(TaskError::MissingIdentity("principal"));
+    }
+    Ok(state)
+}
+
+/// The refusal a row or move error is answered with: its text.
+fn refused<T>(e: &TaskError) -> Result<T, String> {
+    // TODO(cold): the task refusal is rendered once, on the refused-row path.
+    Err(e.to_string())
+}
+
 /// THE TRANSITION PLAN the neutral engine applies under its working-set lock.
 pub fn plan_transition(
     to: TaskState,
     now: u64,
 ) -> impl FnOnce(&crate::TaskRow) -> Result<(crate::TaskRow, &'static str), String> {
     move |row| {
-        let mut task = Task::from_row(row).map_err(|e| e.to_string())?;
-
-        let kind = event_kind_for_transition(task.state, to);
-        task.transition_to(to, now).map_err(|e| e.to_string())?;
-        Ok((task.to_row(), kind))
+        let from = match row_state(row) {
+            Ok(from) => from,
+            Err(e) => return refused(&e),
+        };
+        if !from.can_transition_to(to) {
+            return refused(&TaskError::IllegalTransition {
+                from: from.as_str(),
+                to: to.as_str(),
+            });
+        }
+        let kind = event_kind_for_transition(from, to);
+        let mut next = row.clone();
+        next.state.clear();
+        next.state.push_str(to.as_str());
+        next.updated_at = now;
+        Ok((next, kind))
     }
 }
 
 /// Validate that a stored row can restore a canonical task.
 pub fn readable_row(row: &crate::TaskRow) -> Result<(), String> {
-    Task::from_row(row).map(|_| ()).map_err(|e| e.to_string())
+    row_state(row).map_or_else(|e| refused(&e), |_| Ok(()))
 }
 
 #[cfg(test)]

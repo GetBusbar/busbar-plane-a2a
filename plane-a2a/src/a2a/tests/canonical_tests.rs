@@ -7,7 +7,9 @@ use super::*;
 use serde_json::json;
 
 fn c(v: &Value) -> String {
-    canonicalize(v).expect("canonicalizable")
+    let mut out = String::new();
+    canonicalize(v, &mut out).expect("canonicalizable");
+    out
 }
 
 /// RFC 8785 section 3.2.3: members are sorted on the UTF-16 code units of their NAMES, and the sorting is recursive.
@@ -192,10 +194,9 @@ fn a_non_finite_number_cannot_be_built_into_a_value_at_all() {
         "x".to_string(),
         Value::Number(serde_json::Number::from_f64(1.0).expect("finite")),
     );
-    assert_eq!(
-        canonicalize(&Value::Object(map)),
-        Ok(r#"{"x":1}"#.to_string())
-    );
+    let mut out = String::new();
+    assert_eq!(canonicalize(&Value::Object(map), &mut out), Ok(()));
+    assert_eq!(out, r#"{"x":1}"#);
 }
 
 /// Empty containers still canonicalize, and an absent member is not an empty one.
@@ -212,9 +213,10 @@ fn empty_containers_are_distinct_from_absent_ones() {
 
 /// The full-precision halfway reading the screen in [`shortest_digits`] stands in front of.
 fn shortest_digits_at_full_precision(abs: f64) -> (String, i32) {
-    let (digits, exp) = split_scientific(&format!("{abs:e}"));
-    let (exact, exact_exp) = split_scientific(&format!("{abs:.800e}"));
-    let exact = exact.trim_end_matches('0');
+    let (digits, exp) = split_scientific::<32>(&format!("{abs:e}"));
+    let digits = digits.as_str().to_string();
+    let (exact, exact_exp) = split_scientific::<832>(&format!("{abs:.800e}"));
+    let exact = exact.as_str().trim_end_matches('0');
     let k = digits.len();
     if !(exact_exp == exp && exact.len() == k + 1 && exact.ends_with('5')) {
         return (digits, exp);
@@ -263,10 +265,8 @@ fn the_halfway_screen_agrees_with_the_full_precision_reading() {
         checked.push(near);
     }
     for f in checked {
-        assert_eq!(
-            shortest_digits(f),
-            shortest_digits_at_full_precision(f),
-            "{f:e}"
-        );
+        let (digits, exp) = shortest_digits(f);
+        let (full, full_exp) = shortest_digits_at_full_precision(f);
+        assert_eq!((digits.as_str(), exp), (full.as_str(), full_exp), "{f:e}");
     }
 }

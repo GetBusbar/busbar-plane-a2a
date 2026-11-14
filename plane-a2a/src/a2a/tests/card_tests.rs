@@ -413,8 +413,7 @@ fn signing_projection_preserves_nested_signatures_and_unknown_defaults() {
         }}]},
         "securitySchemes": {"scheme": {"httpAuthSecurityScheme": {"scheme": "bearer"}}}
     });
-    assert_eq!(
-        signing_payload(&card).unwrap(),
-        canonicalize(&expected).unwrap()
-    );
+    let mut canonical = String::new();
+    canonicalize(&expected, &mut canonical).unwrap();
+    assert_eq!(signing_payload(&card).unwrap(), canonical);
 }

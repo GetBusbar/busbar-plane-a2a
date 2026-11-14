@@ -3,6 +3,7 @@
 
 //! The two hashes taken over an agent card, and the per-skill digests.
 
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
 use busbar_contract::abi::sdk::digest::sha256_tagged;
@@ -55,12 +56,26 @@ impl From<CanonicalError> for CardError {
     }
 }
 
+thread_local! {
+    /// The canonical form a card or skill is hashed from, reused across hashes on this thread.
+    static CANONICAL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The tagged SHA-256 of `value`'s canonical form, written into this thread's reused buffer.
+fn canonical_digest(value: &Value) -> Result<String, CanonicalError> {
+    CANONICAL.with_borrow_mut(|canonical| {
+        canonical.clear();
+        canonicalize(value, canonical)?;
+        Ok(sha256_tagged(canonical.as_bytes()))
+    })
+}
+
 /// THE PINNED FINGERPRINT: a hash of the canonical WHOLE card, signatures included.
 pub fn fingerprint(card: &Value) -> Result<String, CardError> {
     if !card.is_object() {
         return Err(CardError::NotAnObject);
     }
-    Ok(sha256_tagged(canonicalize(card)?.as_bytes()))
+    canonical_digest(card).map_err(CardError::from)
 }
 
 /// THE JWS PAYLOAD: the canonical card with `signatures` removed, because a signature cannot cover itself.
@@ -271,9 +286,15 @@ pub fn skill_digests(card: &Value) -> Result<BTreeMap<String, String>, CardError
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or(CardError::SkillWithoutId)?;
-        let digest = sha256_tagged(canonicalize(skill)?.as_bytes());
-        if out.insert(id.to_string(), digest).is_some() {
-            return Err(CardError::DuplicateSkillId(id.to_string()));
+        let digest = canonical_digest(skill)?;
+        match out.entry(id.to_string()) {
+            // The refusal takes the id the map already holds: no second copy.
+            Entry::Occupied(held) => {
+                return Err(CardError::DuplicateSkillId(held.remove_entry().0))
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(digest);
+            }
         }
     }
     Ok(out)

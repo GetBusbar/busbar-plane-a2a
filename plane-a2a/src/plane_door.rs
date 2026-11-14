@@ -1218,14 +1218,23 @@ fn agent_claims(plane: &A2aDoor) -> usize {
     })
 }
 
-/// The agent a JSON-RPC target names below the catalogue, if it names one.
+/// The agent a JSON-RPC target names below the catalogue, if it names one, as the unit holds it.
 fn agent_of(target: &str) -> Option<String> {
+    agent_named(target).map(str::to_string)
+}
+
+/// The agent a JSON-RPC target names below the catalogue, if it names one: its non-empty path
+/// segments are `a2a/agents/<id>`, or that and `.well-known/agent-card.json`.
+fn agent_named(target: &str) -> Option<&str> {
     let path = target.split(['?', '#']).next().unwrap_or(target);
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    match segments.as_slice() {
-        ["a2a", "agents", id] | ["a2a", "agents", id, ".well-known", "agent-card.json"] => {
-            Some((*id).to_string())
-        }
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    let (Some("a2a"), Some("agents"), Some(id)) =
+        (segments.next(), segments.next(), segments.next())
+    else {
+        return None;
+    };
+    match (segments.next(), segments.next(), segments.next()) {
+        (None, _, _) | (Some(".well-known"), Some("agent-card.json"), None) => Some(id),
         _ => None,
     }
 }
@@ -1258,7 +1267,7 @@ fn framed_refusal(status: &crate::framed::CallStatus) -> agent_arrival::AgentRef
         agent_arrival::STATUS_BAD_REQUEST,
         None,
         code,
-        status.message().to_string(),
+        status.message(),
     )
 }
 
@@ -2137,7 +2146,7 @@ fn open_task(
     hop: &mut Hop,
     pass: &mut crate::task_door::Pass,
     request: (&str, &str, Option<&str>),
-    skill: Option<String>,
+    with_skill: bool,
     writes: &mut Vec<Write>,
 ) -> Result<Option<relay::RelayReply>, Outcome> {
     let (caller, member, addressed) = request;
@@ -2175,15 +2184,7 @@ fn open_task(
     };
 
     if hop.subscribe {
-        let mut none = Vec::new();
-        let refused = match crate::local::answer_local(
-            &mut via,
-            crate::local::LocalVerb::Subscribe,
-            envelope,
-            caller,
-            now,
-            &mut none,
-        ) {
+        let refused = match crate::local::answer_subscribe(&mut via, envelope, caller, now) {
             Err(Halt::Pending) => return Err(Outcome::Pending),
             Err(Halt::Failed(_)) => Some(crate::local::unreadable(hop.relay.id())),
             Ok(answer) => answer,
@@ -2252,7 +2253,12 @@ fn open_task(
             pass.unrecorded = None;
 
             drop(callback);
-            task.skill = skill;
+            // The hop's skill, copied only when a task opens with it.
+            if with_skill {
+                task.skill.clone_from(&hop.skill);
+            } else {
+                task.skill = None;
+            }
             hop.relay.for_task(*task);
             if let Some(body) = instead {
                 hop.relay.send_instead(body);
@@ -2278,7 +2284,10 @@ fn settle_task(
     let Some(task) = hop.relay.task().cloned() else {
         return Ok(());
     };
+    // The settles write straight into the outbox; a re-call or a failure takes back what they added.
+    let seeded = hop.outbox.writes.len();
     let pend = |hop: &mut Hop, settles: Vec<TaskSettled>| {
+        hop.outbox.writes.truncate(seeded);
         hop.settle = settles;
         Err(Outcome::Pending)
     };
@@ -2296,9 +2305,7 @@ fn settle_task(
     };
     let mut via = via.publishing(&pass.publication);
 
-    let mut writes = hop.outbox.writes.clone();
-    let seeded = writes.len();
-    let mut moved = Vec::new();
+    let mut moved = 0usize;
     let mut halted = false;
     for settled in &settles {
         let backend = match settled {
@@ -2316,6 +2323,7 @@ fn settle_task(
             match tasks::guard_backend(&mut via, &at, &task.task_id) {
                 Err(Halt::Pending) => return pend(hop, settles),
                 Err(Halt::Failed(_)) => {
+                    hop.outbox.writes.truncate(seeded);
                     hop.settle = settles;
                     return Err(Outcome::Failed);
                 }
@@ -2332,7 +2340,7 @@ fn settle_task(
             settled,
             caller,
             now,
-            &mut writes,
+            &mut hop.outbox.writes,
             &reach.plane.latches,
         ) {
             Err(Halt::Pending) => {
@@ -2340,10 +2348,11 @@ fn settle_task(
                 break;
             }
             Err(Halt::Failed(_)) => {
+                hop.outbox.writes.truncate(seeded);
                 hop.settle = settles;
                 return Err(Outcome::Failed);
             }
-            Ok(row) => moved.extend(row),
+            Ok(row) => moved += usize::from(row.is_some()),
         }
     }
     if halted {
@@ -2352,10 +2361,10 @@ fn settle_task(
 
     // Each move's notification rides the journal's draft: published once per move, a re-entry
     // never publishing one twice.
-    for _ in hop.queued..moved.len() {
+    for _ in hop.queued..moved {
         crate::push_door::apply_publication(reach.plane, &pass.publication);
     }
-    hop.queued = hop.queued.max(moved.len());
+    hop.queued = hop.queued.max(moved);
 
     let owed = hop
         .owed
@@ -2376,6 +2385,7 @@ fn settle_task(
     ) {
         Err(Halt::Pending) => return pend(hop, settles),
         Err(Halt::Failed(_)) => {
+            hop.outbox.writes.truncate(seeded);
             hop.settle = settles;
             return Err(Outcome::Failed);
         }
@@ -2385,7 +2395,6 @@ fn settle_task(
     hop.owed = None;
     pass.issued = via.issued();
     crate::push_door::apply_publication(reach.plane, &pass.publication);
-    hop.outbox.writes.extend(writes.split_off(seeded));
     hop.now = None;
     Ok(())
 }
@@ -2397,13 +2406,18 @@ fn settle_task(
 /// 502 naming the task, or the card fetch's) by [`hop_refused`].
 fn credential_refused(hop: &mut Hop, agent: &str, target_line: bool) -> bool {
     if hop.refused.is_none() {
-        busbar_contract::diag_warn!(
-            crate::diagnostics::A2A_OUTBOUND_CRED_UNLEASED,
-            agent = %agent,
-            "a2a: the outbound credential could not be leased"
-        );
+        credential_unleased(agent);
     }
     hop_refused(hop, HopRelay::refuse_credential, target_line)
+}
+
+/// The one log line of a credential the hop could not lease, naming `agent`.
+fn credential_unleased(agent: &str) {
+    busbar_contract::diag_warn!(
+        crate::diagnostics::A2A_OUTBOUND_CRED_UNLEASED,
+        agent = %agent,
+        "a2a: the outbound credential could not be leased"
+    );
 }
 
 /// THE ANSWER A REFUSED HOP MAKES, once: `refuse`'s answer in the engine's words, re-framed on the
@@ -2428,15 +2442,16 @@ fn hop_refused(
 /// Render and retain a credential refusal in the unit's wire dialect.
 fn credential_refusal(unit: &mut AgentUnit) -> Option<relay::RelayReply> {
     let target_line = unit.envelope.is_some() && unit.framed.is_none();
-    let addressed = unit.agent.clone();
+    let addressed = unit.agent.as_deref();
     let hop = unit.hop.as_mut()?;
     if hop.refused.is_none() {
         let agent = if hop.member.is_empty() {
             addressed.unwrap_or_default()
         } else {
-            hop.member.clone()
+            hop.member.as_str()
         };
-        credential_refused(hop, &agent, target_line);
+        credential_unleased(agent);
+        hop_refused(hop, HopRelay::refuse_credential, target_line);
     }
     hop.refused.clone()
 }
@@ -2730,7 +2745,7 @@ fn holder_unavailable(hop: &Hop) -> relay::RelayReply {
                 400,
                 Some(hop.relay.id().clone()),
                 -32602,
-                task_hop::TASK_NAMED_TWICE.to_string(),
+                task_hop::TASK_NAMED_TWICE,
             ),
             None,
         );
@@ -2740,7 +2755,7 @@ fn holder_unavailable(hop: &Hop) -> relay::RelayReply {
             503,
             Some(hop.relay.id().clone()),
             -32603,
-            "the task store is unavailable; retry this request".to_string(),
+            "the task store is unavailable; retry this request",
         ),
         None,
     )
@@ -2862,8 +2877,10 @@ fn hop_piece(
     let caller = input.caller_ref().as_str().unwrap_or_default();
 
     if let Some(hop) = unit.hop.as_mut() {
-        if given.from() == FROM_KERNEL && !given_member.is_empty() {
-            hop.member = given_member.to_string();
+        if given.from() == FROM_KERNEL && !given_member.is_empty() && hop.member != given_member {
+            // The member's own buffer, reused piece to piece.
+            hop.member.clear();
+            hop.member.push_str(given_member);
         }
     }
     let section = unit.section.clone();
@@ -3004,22 +3021,25 @@ fn hop_piece(
         let opened = if let Some(reply) = pool_refusal.or(admission) {
             Some(reply)
         } else if attempt {
-            let skill = hop.skill.clone();
-            let request = (caller, member, addressed);
-            match open_task(reach, hop, pass, request, skill, &mut writes) {
+            let request = (caller, member, addressed.as_deref());
+            match open_task(reach, hop, pass, request, true, &mut writes) {
                 Err(outcome) => return (outcome, false),
                 Ok(refused) => refused,
             }
         } else if refused && breaker_refused && !hop.left {
             let agent = match member {
                 "" => addressed
-                    .map(str::to_string)
-                    .or_else(|| pooled.as_ref().and_then(|(_, m)| m.first().cloned()))
+                    .as_deref()
+                    .or_else(|| {
+                        pooled
+                            .as_ref()
+                            .and_then(|(_, m)| m.first().map(String::as_str))
+                    })
                     .unwrap_or_default(),
-                member => member.to_string(),
+                member => member,
             };
-            let request = (caller, agent.as_str(), addressed);
-            match open_task(reach, hop, pass, request, None, &mut writes) {
+            let request = (caller, agent, addressed.as_deref());
+            match open_task(reach, hop, pass, request, false, &mut writes) {
                 Err(outcome) => return (outcome, false),
                 Ok(_) => None,
             }
@@ -3089,11 +3109,11 @@ fn hop_piece(
                 use busbar_contract::abi::plane::RefusalCode as Code;
                 let ends = if given.reason() == Code::CredentialUnavailable.code() {
                     let agent = if member.is_empty() {
-                        addressed.map(str::to_string).unwrap_or_default()
+                        addressed.as_deref().unwrap_or_default()
                     } else {
-                        member.to_string()
+                        member
                     };
-                    credential_refused(hop, &agent, target_line)
+                    credential_refused(hop, agent, target_line)
                 } else if given.reason() == Code::BreakerOpen.code() && hop.left {
                     hop_refused(hop, HopRelay::refuse_transport, target_line)
                 } else if breaker_refused && hop.rejected.is_none() {
@@ -4031,7 +4051,7 @@ impl std::fmt::Debug for CardTransportRefusal {
     }
 }
 
-fn card_refusals(canonical: CardRefusal, legacy: CardRefusal, urls: &[String; 2]) -> String {
+fn card_refusals(canonical: &CardRefusal, legacy: CardRefusal, urls: &[String; 2]) -> String {
     let equivalent = match (&canonical.transport, &legacy.transport) {
         (None, None) => canonical.message == legacy.message,
         (Some(first), Some(second)) => {
@@ -4049,10 +4069,10 @@ fn card_refusals(canonical: CardRefusal, legacy: CardRefusal, urls: &[String; 2]
         _ => false,
     };
     if equivalent {
-        legacy.message
-    } else {
-        format!("{}; the legacy path: {}", canonical.message, legacy.message)
+        return legacy.message;
     }
+    // TODO(cold): the card refusal names why each discovery path failed.
+    format!("{}; the legacy path: {}", canonical.message, legacy.message)
 }
 
 /// The most addresses one card host's judgement is read for.
@@ -4078,10 +4098,12 @@ fn judge_hop(
     use busbar_contract::abi::host::service::{DEST_ALLOWED, DEST_EXPLAIN, DEST_REFUSE_PRIVATE};
 
     let Some(services) = at.plane.services else {
-        return Poll::Ready(Err(format!(
+        // TODO(cold): the refusal names the card URL no judgement is available for.
+        let why = format!(
             "agent card fetch of `{url}` refused: no destination judgement is available (the \
              host lent no services)"
-        )));
+        );
+        return Poll::Ready(Err(why));
     };
 
     let (class, flags) = if registered {
@@ -4100,7 +4122,11 @@ fn judge_hop(
     );
     Poll::Ready(match judged {
         Poll::Pending => return Poll::Pending,
-        Poll::Ready(Err(e)) => Err(format!("agent card fetch of `{url}` failed: {e:?}")),
+        Poll::Ready(Err(e)) => {
+            // TODO(cold): the refusal names the card URL whose judgement failed.
+            let why = format!("agent card fetch of `{url}` failed: {e:?}");
+            Err(why)
+        }
         Poll::Ready(Ok(judged)) if judged.verdict == DEST_ALLOWED => {
             Ok((base + 1, judged.within()))
         }
@@ -4272,9 +4298,15 @@ fn fetch_card(
                 }
             };
             let answer = match (state, at.plane.host.as_ref()) {
-                (Err(e), _) => Err(e.to_string()),
+                (Err(e), _) => {
+                    // TODO(cold): the failed fetch names why its request was not made.
+                    let why = e.to_string();
+                    Err(why)
+                }
                 (Ok(_), None) => {
-                    Err(busbar_contract::abi::sdk::conn::ConnFailure::Unarmed.to_string())
+                    // TODO(cold): the failed fetch says the connector is unarmed.
+                    let why = busbar_contract::abi::sdk::conn::ConnFailure::Unarmed.to_string();
+                    Err(why)
                 }
                 (Ok(mut state), Some(host)) => {
                     let mut conn = host.connector_from(at.ticket, start);
@@ -4350,7 +4382,7 @@ fn fetch_card(
             Err(refusal) => {
                 let refusal = match hop.canonical.take() {
                     Some(canonical) => card_refusals(
-                        canonical,
+                        &canonical,
                         CardRefusal {
                             message: refusal,
                             transport: transport_refusal,
@@ -4379,11 +4411,12 @@ fn signed_by_root(
     card: &serde_json::Value,
 ) -> Result<(), String> {
     let (payload, signatures) = crate::card_trust::signed_parts(card)?;
-    let unjudged = |why: String| format!("the agent card's signatures were not judged: {why}");
+    let unjudged = |why: &dyn std::fmt::Display| {
+        // TODO(cold): the refusal says why the card's signatures were not judged.
+        format!("the agent card's signatures were not judged: {why}")
+    };
     let Some(services) = at.plane.services else {
-        return Err(unjudged(
-            "the instance was handed no host services".to_string(),
-        ));
+        return Err(unjudged(&"the instance was handed no host services"));
     };
     let handle = at.handle(seq);
     let (mut buf, mut grown) = (vec![0u8; VERIFY_FIRST_BYTES], Vec::new());
@@ -4404,7 +4437,7 @@ fn signed_by_root(
         Ok(signed) => {
             crate::card_trust::jws_refusal(signed.verdict, signed.named, card).map_or(Ok(()), Err)
         }
-        Err(e) => Err(unjudged(format!("{e:?}"))),
+        Err(e) => Err(unjudged(&format_args!("{e:?}"))),
     }
 }
 
@@ -4517,11 +4550,12 @@ fn settle_look(
                 "a2a: the kernel's trust book did not record agent `{name}`'s card sighting ({e:?}); \
                  the look fails and the agent is not served on it"
             );
+            // TODO(cold): the failed sighting names the trust book's refusal.
+            let why =
+                format!("the kernel's trust book did not record this card's sighting ({e:?})");
             Ok((
                 CardLook {
-                    sighting: crate::card_trust::Sighting::Failed(format!(
-                        "the kernel's trust book did not record this card's sighting ({e:?})"
-                    )),
+                    sighting: crate::card_trust::Sighting::Failed(why),
                     card: None,
                 },
                 issued,
@@ -4907,7 +4941,7 @@ slot!(
             }
             match approve_key(plane, &at, &name, claimed.trim()) {
                 Poll::Pending => {
-                    instance.park(LookParked::Deciding {registration:def.clone(),generation,looked,issued});
+                    instance.park(LookParked::Deciding {registration:def,generation,looked,issued});
                     return Outcome::Pending;
                 }
                 Poll::Ready(Err(refusal))=>return verb_refused(&input, &mut out, 400, &refusal, None, AUDIT_REJECTED),
@@ -5035,14 +5069,17 @@ fn approve_key(
 ) -> Poll<Result<(), String>> {
     use busbar_contract::abi::host::service as svc;
     let Some(services) = plane.services else {
-        return Poll::Ready(Err("the instance was handed no host services".to_string()));
+        // TODO(cold): the approve refusal says the instance holds no host services.
+        let words = "the instance was handed no host services".to_string();
+        return Poll::Ready(Err(words));
     };
     let Poll::Ready(answer) =
         services.trust_decide(at.handle(TRUST_DECIDE_SEQ), agent, None, Some(seen), true)
     else {
         return Poll::Pending;
     };
-    Poll::Ready(match answer {
+    // TODO(cold): each undecided answer is refused in the approve verb's words.
+    let decided: Result<(), String> = match answer {
         Ok(svc::UNDECIDED_UNPINNED) => Err(
             "the agent's card could not be authenticated, so there is nothing to approve".to_string(),
         ),
@@ -5058,7 +5095,8 @@ fn approve_key(
         Ok(svc::UNDECIDED_UNKNOWN) => Err(format!("the trust book declares no agent `{agent}`")),
         Ok(_) => Ok(()),
         Err(e) => Err(format!("the trust book did not decide: {e:?}")),
-    })
+    };
+    Poll::Ready(decided)
 }
 
 /// The completion handle the approve's decision rides: past every handle its look issued.
@@ -5134,12 +5172,16 @@ pub fn rewritten_params(rewrite: &[u8]) -> Result<Option<serde_json::Value>, Str
         );
         why
     };
-    let reply = crate::request_json::parse(rewrite)
-        .map_err(|e| refused(format!("the output is not JSON: {e}")))?;
-    let messages = reply
-        .get("messages")
-        .and_then(Value::as_array)
-        .ok_or_else(|| refused("the output is JSON but names no `messages` list".to_string()))?;
+    let reply = crate::request_json::parse(rewrite).map_err(|e| {
+        // TODO(cold): the refusal says why the committed rewrite is not JSON.
+        let why = format!("the output is not JSON: {e}");
+        refused(why)
+    })?;
+    let Some(messages) = reply.get("messages").and_then(Value::as_array) else {
+        // TODO(cold): the refusal says the committed rewrite names no messages.
+        let why = "the output is JSON but names no `messages` list".to_string();
+        return Err(refused(why));
+    };
     let mut params: Option<crate::request_json::RequestJson> = None;
     for message in messages {
         let candidate = match message.get("content") {
@@ -5166,7 +5208,9 @@ pub fn rewritten_params(rewrite: &[u8]) -> Result<Option<serde_json::Value>, Str
              yields a params object; the submission is refused",
             messages.len()
         );
-        return Err("the committed rewrite yields no params object".to_string());
+        // TODO(cold): the refusal says the committed rewrite yields no params.
+        let why = "the committed rewrite yields no params object".to_string();
+        return Err(why);
     }
     Ok(params.map(crate::request_json::RequestJson::into_value))
 }
@@ -5188,7 +5232,7 @@ pub fn unreadable_rewrite(id: Option<serde_json::Value>) -> agent_arrival::Agent
         UNREADABLE_REWRITE_STATUS,
         id,
         crate::agent_arrival::CODE_INTERNAL,
-        UNREADABLE_REWRITE.to_string(),
+        UNREADABLE_REWRITE,
     )
 }
 
@@ -5315,6 +5359,7 @@ slot!(
                                  written back (the request is no envelope to write it into); \
                                  the submission is refused"
                             );
+                            // TODO(cold): the refusal says the request is no envelope.
                             "the request is no envelope to write it into".to_string()
                         })
                 })
@@ -5360,7 +5405,7 @@ slot!(
             .iter()
             .map(|item| (item.author(), zeroize::Zeroizing::new(item.screenable_text().into_owned())))
             .collect();
-        let pool = agent_of(target).unwrap_or_default();
+        let pool = agent_named(target).unwrap_or_default();
         let (signals, mut arena, mut messages) =
             (input.signals_buf(), input.arena_buf(), input.messages_buf());
         let pool = arena.span(pool.as_bytes());

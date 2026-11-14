@@ -267,13 +267,42 @@ pub fn wire_state(state: TaskState) -> &'static str {
     }
 }
 
-/// One task row as an A2A `Task`: id, context and state, and nothing busbar does not hold.
+/// One task row as an A2A `Task`: id, context and state, and nothing busbar does not hold. The row
+/// is one [`list_tasks`] read back whole, so its state token is one this binary knows.
 #[must_use]
-pub fn task_json(task: &Task) -> Value {
+pub fn task_json(task: &crate::TaskRow) -> Value {
     json!({
         "id": task.task_id,
         "contextId": task.context_id,
-        "status": { "state": wire_state(task.state) },
+        "status": { "state": TaskState::parse(&task.state).map_or("", wire_state) },
+    })
+}
+
+/// Every task state, for reading a state by its protocol spelling.
+const STATES: [TaskState; 8] = [
+    TaskState::Submitted,
+    TaskState::Working,
+    TaskState::InputRequired,
+    TaskState::AuthRequired,
+    TaskState::Completed,
+    TaskState::Failed,
+    TaskState::Canceled,
+    TaskState::Rejected,
+];
+
+/// The state a `TASK_STATE_*` suffix names, read as its token lower-cased with `_` read as `-`.
+fn state_of_suffix(suffix: &str) -> Option<TaskState> {
+    let folded = |b: u8| match b.to_ascii_lowercase() {
+        b'_' => b'-',
+        b => b,
+    };
+    STATES.into_iter().find(|state| {
+        let token = state.as_str();
+        token.len() == suffix.len()
+            && token
+                .bytes()
+                .zip(suffix.bytes())
+                .all(|(t, s)| t == folded(s))
     })
 }
 
@@ -299,7 +328,7 @@ fn member<'a>(params: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> 
 
 /// THE PAGE CURSOR: the sort key of the last row returned, `"<updated_at>:<task_id>"`.
 #[must_use]
-pub fn cursor_of(task: &Task) -> String {
+pub fn cursor_of(task: &crate::TaskRow) -> String {
     format!("{}:{}", task.updated_at, task.task_id)
 }
 
@@ -320,16 +349,10 @@ fn list_tasks(
         Some(Value::Number(value)) if value.as_i64() == Some(0) => None,
         Some(value) => {
             let state = match value {
-                Value::String(value) => TaskState::parse(
-                    value
-                        .strip_prefix("TASK_STATE_")
-                        .map_or_else(
-                            || value.clone(),
-                            |v| v.to_ascii_lowercase().replace('_', "-"),
-                        )
-                        .as_str(),
-                )
-                .ok(),
+                Value::String(value) => match value.strip_prefix("TASK_STATE_") {
+                    Some(suffix) => state_of_suffix(suffix),
+                    None => TaskState::parse(value).ok(),
+                },
                 Value::Number(value) => match value.as_i64() {
                     Some(1) => Some(TaskState::Submitted),
                     Some(2) => Some(TaskState::Working),
@@ -407,18 +430,23 @@ fn list_tasks(
         },
     };
 
-    let mut rows: Vec<Task> = tasks::list(rec, caller, now)?
-        .iter()
-        .map(|r| Task::from_row(r).map_err(|_| Halt::Failed("task record is malformed".into())))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|t| context_id.is_empty() || t.context_id == context_id)
-        .filter(|t| wanted.is_none_or(|w| t.state == w))
-        .filter(|t| since.is_none_or(|s| i128::from(t.updated_at) * 1_000_000_000 >= s))
-        .collect();
+    let mut rows = tasks::list(rec, caller, now)?;
+    if rows.iter().any(|r| crate::a2a::task::row_state(r).is_err()) {
+        return Err(Halt::Failed("task record is malformed".into()));
+    }
+    let matches = |t: &crate::TaskRow| {
+        (context_id.is_empty() || t.context_id == context_id)
+            && wanted.is_none_or(|w| t.state == w.as_str())
+            && since.is_none_or(|s| i128::from(t.updated_at) * 1_000_000_000 >= s)
+    };
+    // The rows that match first, each part newest first: the sort keys are distinct (a task id is
+    // unique to its caller), so the order is the one a stable sort of the matching rows gives.
     rows.sort_by(|a, b| {
-        (b.updated_at, b.task_id.as_str()).cmp(&(a.updated_at, a.task_id.as_str()))
+        matches(b).cmp(&matches(a)).then_with(|| {
+            (b.updated_at, b.task_id.as_str()).cmp(&(a.updated_at, a.task_id.as_str()))
+        })
     });
+    let rows = &rows[..rows.partition_point(|t| matches(t))];
     let cursor = token
         .split_once(':')
         .and_then(|(ts, id)| ts.parse::<u64>().ok().map(|ts| (ts, id)));
@@ -552,48 +580,49 @@ pub fn delivery_auth(cfg: &Value) -> Result<Option<DeliveryAuth>, String> {
                 .and_then(|a| a.first())
                 .and_then(Value::as_str)
         })
-        .unwrap_or_default()
-        .to_string();
+        .unwrap_or_default();
     if scheme.is_empty() {
-        return Err(
-            "a push notification config's `authentication` must name a `scheme` (an HTTP \
+        // TODO(cold): the refusal says what a config's authentication must name.
+        let words = "a push notification config's `authentication` must name a `scheme` (an HTTP \
              authentication scheme such as `Bearer`), because the scheme is what busbar puts in \
              front of the credential on the `Authorization` header it sends to your receiver"
-                .to_string(),
-        );
+            .to_string();
+        return Err(words);
     }
     if !scheme
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
     {
-        return Err(format!(
+        // TODO(cold): the refusal names the scheme that is not an HTTP token.
+        let words = format!(
             "the push notification config's authentication scheme `{scheme}` is not an HTTP \
              authentication scheme name: it must be a single token of printable ASCII"
-        ));
+        );
+        return Err(words);
     }
     let credentials = match auth.get("credentials") {
         None | Some(Value::Null) => "",
         Some(Value::String(c)) => c.as_str(),
         Some(_) => {
-            return Err(
-                "a push notification config's authentication `credentials` must be a string \
-                 (the value busbar puts after the scheme on the `Authorization` header)"
-                    .to_string(),
-            )
+            // TODO(cold): the refusal says what a config's credentials must be.
+            let words = "a push notification config's authentication `credentials` must be a \
+                 string (the value busbar puts after the scheme on the `Authorization` header)"
+                .to_string();
+            return Err(words);
         }
     };
     if credentials
         .bytes()
         .any(|b| !b.is_ascii_graphic() && b != b' ')
     {
-        return Err(
-            "the push notification config's authentication `credentials` contain a byte that \
-             cannot appear in an HTTP header field value"
-                .to_string(),
-        );
+        // TODO(cold): the refusal says the credentials hold a byte no header carries.
+        let words = "the push notification config's authentication `credentials` contain a byte \
+             that cannot appear in an HTTP header field value"
+            .to_string();
+        return Err(words);
     }
     Ok(Some(DeliveryAuth {
-        scheme,
+        scheme: scheme.to_string(),
 
         credentials: Cred::captured(Zeroizing::new(credentials.as_bytes().to_vec())),
     }))
@@ -612,10 +641,12 @@ pub fn judge_callback(reach: &mut dyn Reach, url: &str) -> Result<Result<(), Str
     use busbar_contract::net::{parse_url, UrlRefusal};
 
     let malformed = || {
-        Ok(Err(format!(
+        // TODO(cold): the refusal names the malformed callback URL, its userinfo omitted.
+        let words = format!(
             "push callback URL is malformed: `{}`",
             crate::a2a::config::without_userinfo(url)
-        )))
+        );
+        Ok(Err(words))
     };
     let Some((scheme, _)) = url.split_once("://") else {
         return malformed();
@@ -632,31 +663,39 @@ pub fn judge_callback(reach: &mut dyn Reach, url: &str) -> Result<Result<(), Str
         Err(UrlRefusal::NoHost) => return Ok(Err("push callback URL has no host".into())),
         _ => return malformed(),
     };
-    let host = parts.host.to_ascii_lowercase();
-    Ok(match reach.judge(url)? {
-        DEST_ALLOWED => Ok(()),
-        DEST_SCHEME | DEST_PLAINTEXT => Err(format!(
+    let verdict = reach.judge(url)?;
+    if verdict == DEST_ALLOWED {
+        return Ok(Ok(()));
+    }
+    if verdict == DEST_NO_HOST {
+        return malformed();
+    }
+    // TODO(cold): a refused callback is answered in the guard's words, naming its scheme or host.
+    let words = match verdict {
+        DEST_SCHEME | DEST_PLAINTEXT => format!(
             "push callback scheme `{}` is refused; a callback carries task metadata off-box \
              and must be https",
             parts.scheme
-        )),
-        DEST_NO_HOST => return malformed(),
-        DEST_OBFUSCATED => Err(format!(
-            "push callback host `{host}` is an alternate IPv4 encoding, which resolves to an \
-             address a canonical literal check would not see"
-        )),
-        DEST_UNRESOLVABLE | DEST_NO_ADDRESSES => Err(format!(
-            "push callback host `{host}` resolved to no addresses; nothing was checked, so \
-             nothing is allowed"
-        )),
-        DEST_INTERNAL | DEST_METADATA => Err(format!(
-            "push callback resolves to the INTERNAL address {host}; delivering there would lend \
-             busbar's network position to the caller"
-        )),
-        _ => Err(
-            "the destination judge refused the push callback with an unrecognized verdict".into(),
         ),
-    })
+        DEST_OBFUSCATED => format!(
+            "push callback host `{host}` is an alternate IPv4 encoding, which resolves to an \
+             address a canonical literal check would not see",
+            host = parts.host.to_ascii_lowercase()
+        ),
+        DEST_UNRESOLVABLE | DEST_NO_ADDRESSES => format!(
+            "push callback host `{host}` resolved to no addresses; nothing was checked, so \
+             nothing is allowed",
+            host = parts.host.to_ascii_lowercase()
+        ),
+        DEST_INTERNAL | DEST_METADATA => format!(
+            "push callback resolves to the INTERNAL address {host}; delivering there would lend \
+             busbar's network position to the caller",
+            host = parts.host.to_ascii_lowercase()
+        ),
+        _ => "the destination judge refused the push callback with an unrecognized verdict"
+            .to_string(),
+    };
+    Ok(Err(words))
 }
 
 /// THE TASK a push-config request names, through the same scoped read every verb uses: its
@@ -757,10 +796,16 @@ fn create_push_config(
         authentication,
         version: dialect.version().to_string(),
     };
-    let value = crate::relay::RawBytes::from(
-        crate::push::record_value(&stored).map_err(|e| Halt::Failed(e.to_string()))?,
-    );
-    let at = tasks::Stamp { caller, now };
+    let value = crate::relay::RawBytes::from(crate::push::record_value(&stored).map_err(|e| {
+        // TODO(cold): the failure names why the config record could not be encoded.
+        let words = e.to_string();
+        Halt::Failed(words)
+    })?);
+    let at = tasks::Stamp {
+        caller,
+        request_id: &task.task_id,
+        now,
+    };
     if let Err(message) = judge_callback(reach, url)? {
         return Ok(err(rpc_id, INVALID_PARAMS, message));
     }
@@ -923,21 +968,37 @@ fn subscribe_refusal(
     };
     Ok(match tasks::get(rec, caller, named, now)? {
         None => Some(err(rpc_id, TASK_NOT_FOUND, NO_SUCH_TASK)),
-        Some(held) => match Task::from_row(&held.row) {
-            Ok(task) if task.state.is_terminal() => Some(err(
+        Some(held) => match crate::a2a::task::row_state(&held.row) {
+            Ok(state) if state.is_terminal() => Some(err(
                 rpc_id,
                 UNSUPPORTED_OPERATION,
                 "this task has reached a terminal state, so there are no further events to \
                  subscribe to",
             )),
             Err(error) => {
-                return Err(Halt::Failed(format!(
-                    "the held task could not be read: {error}"
-                )))
+                // TODO(cold): the failure says why the held task could not be read.
+                let words = format!("the held task could not be read: {error}");
+                return Err(Halt::Failed(words));
             }
             Ok(_) => None,
         },
     })
+}
+
+/// ANSWER a subscribe of `envelope` for `caller` at `now` from busbar's own record: its refusal,
+/// or `None` when the backend answers. A subscribe writes nothing.
+///
+/// # Errors
+/// [`Halt::Pending`] when a records call pends.
+pub fn answer_subscribe(
+    rec: &mut dyn Records,
+    envelope: &Value,
+    caller: &str,
+    now: u64,
+) -> Result<Option<LocalAnswer>, Halt> {
+    let rpc_id = envelope.get("id").unwrap_or(&Value::Null);
+    let params = envelope.get("params").unwrap_or(&Value::Null);
+    subscribe_refusal(rec, params, rpc_id, caller, now)
 }
 
 #[cfg(test)]
