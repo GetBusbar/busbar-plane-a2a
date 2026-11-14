@@ -63,8 +63,7 @@ pub fn named_tasks(envelope: &Value) -> Vec<&str> {
 /// The `contextId` the caller's message names; empty when none.
 #[must_use]
 pub fn context_of(envelope: &Value) -> &str {
-    envelope
-        .pointer("/params/message/contextId")
+    crate::request_json::pointer(envelope, "/params/message/contextId")
         .and_then(Value::as_str)
         .unwrap_or_default()
 }
@@ -73,9 +72,8 @@ pub fn context_of(envelope: &Value) -> &str {
 /// continues a task (`Message.task_id`, a2a.proto:265-266).
 #[must_use]
 pub fn message_tasks(envelope: &Value) -> Vec<&str> {
-    let Some(message) = envelope
-        .pointer("/params/message")
-        .and_then(Value::as_object)
+    let Some(message) =
+        crate::request_json::pointer(envelope, "/params/message").and_then(Value::as_object)
     else {
         return Vec::new();
     };
@@ -99,9 +97,8 @@ pub fn translatable(envelope: &Value) -> Vec<&str> {
 /// the task ids, never read as the task the request addresses.
 #[must_use]
 pub fn referenced_tasks(envelope: &Value) -> Vec<&str> {
-    let Some(message) = envelope
-        .pointer("/params/message")
-        .and_then(Value::as_object)
+    let Some(message) =
+        crate::request_json::pointer(envelope, "/params/message").and_then(Value::as_object)
     else {
         return Vec::new();
     };
@@ -207,11 +204,17 @@ pub fn wire_state(token: &str) -> Option<TaskState> {
 /// task no one moved.
 #[must_use]
 pub fn reported_task_state(result: &Value) -> Option<TaskState> {
-    payload_of(result)
-        .pointer("/status/state")
+    crate::request_json::pointer(payload_of(result), "/status/state")
         .and_then(Value::as_str)
         .and_then(wire_state)
 }
+
+/// HOW DEEP [`names_no_task`], [`reported_task_state`] and [`backend_task_id`] READ A `result`: its
+/// members (nesting 1), its wrapper payload's (2), and that payload's `status.state` (3), and only
+/// as strings or (the wrapper) as an object. An array or object nested 3 deep is never looked
+/// into, so a `result` read with those pruned ([`crate::request_json::parse_to`]) answers all three
+/// exactly as the whole document does. A reader added here that looks deeper raises this.
+pub(crate) const RESULT_FACTS_DEPTH: usize = 3;
 
 /// Whether a `result` is a MESSAGE THAT NAMES NO TASK (A2A v1.0 `SendMessageResponse.message`, or
 /// v0.3's `kind: "message"`, with no `taskId`): a server message names a task only if one was

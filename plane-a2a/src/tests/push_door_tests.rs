@@ -23,7 +23,6 @@ fn moved(book: &mut Book, callback: &str) -> TaskRow {
     let mut out = Vec::new();
     let at = Stamp {
         caller: ALICE,
-        request_id: "r",
         now: 200,
     };
     let row = tasks::transition(book, &at, "t1", TaskState::Working, &mut out)
@@ -1037,11 +1036,7 @@ pub fn file_owed(
     out: &mut Vec<Write>,
 ) -> Result<(), Halt> {
     for o in owed.iter().filter(|o| o.caller == caller) {
-        let at = Stamp {
-            caller,
-            request_id: "",
-            now: now_s,
-        };
+        let at = Stamp { caller, now: now_s };
         if let Err(Halt::Pending) = tasks::record_push_delivery(rec, &at, &o.task_id, o.kind, out) {
             return Err(Halt::Pending);
         }

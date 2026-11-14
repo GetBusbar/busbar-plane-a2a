@@ -1300,11 +1300,7 @@ fn refresh_listed<'h>(
         answered.as_ref().map(|(s, b)| (*s, b.as_slice())),
         &ours,
     );
-    let at = tasks::Stamp {
-        caller,
-        request_id: "",
-        now,
-    };
+    let at = tasks::Stamp { caller, now };
     let mut moved = Vec::new();
     for (busbar_id, state) in states {
         via.effects(crate::conditional_publication::Draft {

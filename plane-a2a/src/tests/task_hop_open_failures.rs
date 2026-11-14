@@ -92,7 +92,6 @@ fn a_resume_the_store_refuses_is_warned_without_the_stores_words() {
     let mut out = Vec::new();
     let at = Stamp {
         caller: ALICE,
-        request_id: "r",
         now: 150,
     };
     tasks::tests::dispatch(&mut desk.book, &at, "t1", MEMBER, &mut out).unwrap();

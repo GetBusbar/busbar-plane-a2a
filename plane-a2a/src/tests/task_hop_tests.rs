@@ -226,7 +226,6 @@ fn an_interrupted_task_on_the_agent_under_the_callers_context_resumes_as_working
     let mut out = Vec::new();
     let at = Stamp {
         caller: ALICE,
-        request_id: "r",
         now: 150,
     };
     tasks::tests::dispatch(&mut desk.book, &at, "t1", MEMBER, &mut out).unwrap();
@@ -725,7 +724,6 @@ fn a_refused_hops_task_end_keeps_a_concurrent_writers_change() {
     let mut theirs = Vec::new();
     let other = Stamp {
         caller: ALICE,
-        request_id: "another-unit",
         now: 300,
     };
     crate::tasks::transition(&mut d.book, &other, "t1", TaskState::Working, &mut theirs)
@@ -758,11 +756,7 @@ fn a_refused_hops_task_end_keeps_a_concurrent_writers_change() {
 
 /// Put `caller`'s `task` on [`MEMBER`] and walk it through `states` at 150.
 fn walk(desk: &mut Desk, caller: &str, task: &str, states: &[TaskState]) {
-    let at = Stamp {
-        caller,
-        request_id: "r",
-        now: 150,
-    };
+    let at = Stamp { caller, now: 150 };
     let mut out = Vec::new();
     tasks::tests::dispatch(&mut desk.book, &at, task, MEMBER, &mut out).unwrap();
     desk.book.apply(&out);
@@ -952,7 +946,6 @@ fn a_hop_that_heard_nothing_back_ends_its_task_keeping_a_concurrent_writers_chan
     let mut theirs = Vec::new();
     let other = Stamp {
         caller: ALICE,
-        request_id: "another-unit",
         now: 300,
     };
     crate::tasks::transition(&mut d.book, &other, &id, TaskState::Working, &mut theirs)
@@ -1139,7 +1132,6 @@ fn an_opening_states_the_engines_answer_should_the_store_refuse_its_writes() {
     let mut out = Vec::new();
     let at = Stamp {
         caller: ALICE,
-        request_id: "r",
         now: 150,
     };
     tasks::tests::dispatch(&mut desk.book, &at, "t1", MEMBER, &mut out).unwrap();
@@ -1249,7 +1241,6 @@ fn a_second_turn_naming_a_held_task_in_its_message_addresses_that_task() {
     let mut out = Vec::new();
     let at = Stamp {
         caller: ALICE,
-        request_id: "r",
         now: 150,
     };
     tasks::tests::dispatch(&mut d.book, &at, "t1", "planner-b", &mut out).unwrap();
@@ -1311,7 +1302,6 @@ fn two_inline_callbacks_on_an_addressed_task_leave_the_later_and_never_regress_t
     let mut theirs = Vec::new();
     let other = Stamp {
         caller: ALICE,
-        request_id: "another-unit",
         now: 300,
     };
     tasks::transition(&mut d.book, &other, "t1", TaskState::Working, &mut theirs)
@@ -1348,7 +1338,6 @@ fn a_cancel_of_a_task_held_as_terminal_is_refused_not_cancelable() {
         let mut out = Vec::new();
         let at = Stamp {
             caller: ALICE,
-            request_id: "r",
             now: 150,
         };
         tasks::transition(&mut d.book, &at, "t1", TaskState::Completed, &mut out).unwrap();
@@ -1419,11 +1408,7 @@ fn opened_at(d: &mut Desk, envelope: &Value, now: u64) -> Opened {
 /// Move Alice's `task` to `completed` at `now`.
 fn complete(d: &mut Desk, task: &str, now: u64) {
     let mut out = Vec::new();
-    let at = Stamp {
-        caller: ALICE,
-        request_id: "r",
-        now,
-    };
+    let at = Stamp { caller: ALICE, now };
     tasks::transition(&mut d.book, &at, task, TaskState::Completed, &mut out)
         .unwrap()
         .expect("it moved");

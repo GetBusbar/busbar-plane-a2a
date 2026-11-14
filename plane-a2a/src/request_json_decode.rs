@@ -12,12 +12,28 @@ pub(super) fn parse(
     bytes: &[u8],
     allow_duplicates: bool,
 ) -> Result<RequestJson, serde_json::Error> {
+    read(bytes, allow_duplicates, usize::MAX)
+}
+
+/// [`parse`] with duplicate members allowed (the last one kept), every array and object nested
+/// `prune_at` deep or deeper judged as [`parse`] judges it but kept empty: the same accept and
+/// refuse, a tree holding only what is shallower.
+pub(super) fn parse_to(bytes: &[u8], prune_at: usize) -> Result<RequestJson, serde_json::Error> {
+    read(bytes, true, prune_at)
+}
+
+fn read(
+    bytes: &[u8],
+    allow_duplicates: bool,
+    prune_at: usize,
+) -> Result<RequestJson, serde_json::Error> {
     serde_json::from_slice::<serde::de::IgnoredAny>(bytes)?;
     let mut cursor = Cursor {
         bytes,
         at: 0,
         allow_duplicates,
         retain: true,
+        prune_at,
     };
     let value = cursor
         .value(0)
@@ -40,6 +56,7 @@ pub(super) fn validate(bytes: &[u8]) -> bool {
         at: 0,
         allow_duplicates: true,
         retain: false,
+        prune_at: usize::MAX,
     };
     cursor.value(0).is_some()
 }
@@ -49,9 +66,11 @@ struct Cursor<'a> {
     at: usize,
     allow_duplicates: bool,
     retain: bool,
+    /// The nesting at which a retained array or object is read as validation alone, and kept empty.
+    prune_at: usize,
 }
 
-impl Cursor<'_> {
+impl<'a> Cursor<'a> {
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.at).copied()
     }
@@ -76,14 +95,19 @@ impl Cursor<'_> {
         }
         self.whitespace();
         match self.peek()? {
-            b'"' => {
-                let mut string = self.string()?;
-                Some(RequestJson::new(if self.retain {
-                    Value::String(string.take())
-                } else {
-                    Value::Null
-                }))
+            b'[' | b'{' if self.retain && depth >= self.prune_at => {
+                // Validation alone answers an empty array or object (below), never its members.
+                self.retain = false;
+                let pruned = self.value(depth);
+                self.retain = true;
+                pruned
             }
+            b'"' => Some(RequestJson::new(if self.retain {
+                Value::String(self.string()?.take())
+            } else {
+                self.skip_string()?;
+                Value::Null
+            })),
             b'[' => {
                 self.at += 1;
                 let mut values = Guard::new(Vec::<Value>::new());
@@ -112,15 +136,20 @@ impl Cursor<'_> {
                 if !self.eat(b'}') {
                     loop {
                         self.whitespace();
-                        let mut key = self.string()?;
+                        let mut key = if self.retain {
+                            Some(self.string()?)
+                        } else {
+                            self.skip_string()?;
+                            None
+                        };
                         self.whitespace();
                         if !self.eat(b':') {
                             return None;
                         }
                         let value = self.value(depth + 1)?;
-                        if self.retain {
+                        if let Some(key) = key.as_mut() {
                             let map = document.as_object_mut()?;
-                            if let Some(previous) = map.get_mut(&*key) {
+                            if let Some(previous) = map.get_mut(&**key) {
                                 if !self.allow_duplicates {
                                     return None;
                                 }
@@ -161,37 +190,73 @@ impl Cursor<'_> {
         }
     }
 
+    /// The string at the cursor, unescaped into a guarded owner.
     fn string(&mut self) -> Option<Guard<String>> {
+        let raw = self.string_raw()?;
+        let mut out = Guard::new(String::with_capacity(raw.len()));
+        unescape(raw, &mut *out)?;
+        Some(out)
+    }
+
+    /// The string at the cursor, judged exactly as [`Self::string`] judges it, without building it.
+    fn skip_string(&mut self) -> Option<()> {
+        let raw = self.string_raw()?;
+        unescape(raw, &mut Discard)
+    }
+
+    /// The raw bytes between the string's quotes, the cursor moved past the closing one: the next
+    /// quote not taken by an escape (a backslash takes the byte after it, whatever it is).
+    fn string_raw(&mut self) -> Option<&'a [u8]> {
         if !self.eat(b'"') {
             return None;
         }
+        let bytes: &'a [u8] = self.bytes;
         let start = self.at;
         loop {
-            match self.peek()? {
-                b'"' => {
-                    let raw = self.bytes.get(start..self.at)?;
-                    self.at += 1;
-                    return unescape(raw);
-                }
-                b'\\' => self.at += 2,
-                _ => self.at += 1,
+            self.at += memchr::memchr2(b'"', b'\\', bytes.get(self.at..)?)?;
+            if bytes[self.at] == b'"' {
+                let raw = bytes.get(start..self.at)?;
+                self.at += 1;
+                return Some(raw);
             }
+            self.at += 2;
         }
     }
 }
 
-/// Escapes never expand beyond their encoded width; this allocation never reallocates.
-fn unescape(raw: &[u8]) -> Option<Guard<String>> {
-    let mut out = Guard::new(String::with_capacity(raw.len()));
+/// Where [`unescape`] puts what it reads.
+trait Sink {
+    fn push_str(&mut self, text: &str);
+    fn push(&mut self, character: char);
+}
+
+impl Sink for String {
+    fn push_str(&mut self, text: &str) {
+        String::push_str(self, text);
+    }
+    fn push(&mut self, character: char) {
+        String::push(self, character);
+    }
+}
+
+/// A sink that keeps nothing: the string is judged, never built.
+struct Discard;
+
+impl Sink for Discard {
+    fn push_str(&mut self, _: &str) {}
+    fn push(&mut self, _: char) {}
+}
+
+/// Unescape `raw` into `out`; `None` for an escape or UTF-8 sequence the reader refuses. Escapes
+/// never expand beyond their encoded width, so an `out` sized to `raw` never reallocates.
+fn unescape(raw: &[u8], out: &mut impl Sink) -> Option<()> {
     let mut at = 0;
     loop {
         let start = at;
-        while raw.get(at).is_some_and(|byte| *byte != b'\\') {
-            at += 1;
-        }
+        at = memchr::memchr(b'\\', &raw[start..]).map_or(raw.len(), |k| start + k);
         out.push_str(std::str::from_utf8(raw.get(start..at)?).ok()?);
         if at == raw.len() {
-            return Some(out);
+            return Some(());
         }
         let escaped = *raw.get(at + 1)?;
         at += 2;

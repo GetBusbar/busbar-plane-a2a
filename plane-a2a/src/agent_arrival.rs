@@ -452,8 +452,7 @@ pub fn decide_and_read<'a>(
     if let Some(refusal) = request_body_refusal(body) {
         return (AgentDisposition::Refused(refusal), None);
     }
-    let Ok(value) = crate::request_json::from_slice::<crate::request_json::RequestJson>(body)
-    else {
+    let Ok(value) = crate::request_json::from_slice_request(body) else {
         let refusal = AgentRefusal::unnamed(STATUS_BAD_REQUEST, CODE_PARSE, NOT_JSON);
         return (AgentDisposition::Refused(refusal), None);
     };

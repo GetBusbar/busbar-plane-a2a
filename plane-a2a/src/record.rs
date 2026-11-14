@@ -6,14 +6,17 @@
 
 /// DIGEST FRAMING VERSION 1 — the LEGACY ambiguous pipe-join (`{prev_hash}|{task_id}|…|{state}`),
 /// retained only so a chain persisted before the fix still verifies.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const DIGEST_VERSION_LEGACY_PIPE: u8 = 1;
 
 /// DIGEST FRAMING VERSION 2 — the INJECTIVE length-prefixed framing every new event is sealed
 /// under, so no field's content can be read as another field's.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const DIGEST_VERSION_LEN_PREFIXED: u8 = 2;
 
 /// The framing a row that predates the versioned digest is read under: the legacy pipe-join, which
 /// serde defaults to when a row carries no `digest_version`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn default_digest_version() -> u8 {
     DIGEST_VERSION_LEGACY_PIPE
 }
@@ -132,6 +135,11 @@ impl std::fmt::Debug for TaskRow {
 /// `prev_hash` is the preceding event's `hash` (empty for `seq` 1). Per-TASK rather than one global
 /// chain: tasks are concurrent and long-lived, and a per-task chain is independently verifiable and
 /// independently exportable to the caller whose task it is.
+///
+/// The plane itself writes only an event's framed bytes (`tasks::suffix` reads them off
+/// this row; the plane frames them straight off the task row, never building one), so outside
+/// tests this row is the seam's documented shape only.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TaskEventRow {
     /// The task this event belongs to — the chain's scope.

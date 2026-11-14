@@ -344,7 +344,6 @@ pub(crate) fn serve(
     let mut writes = Vec::new();
     let at = Stamp {
         caller: &caller,
-        request_id: "",
         now,
     };
     let mut plan = |row: &crate::TaskRow| -> tasks::Planned {
