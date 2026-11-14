@@ -149,7 +149,8 @@ fn signature(
             items,
         }) => {
             let size = |n| usize::try_from(n).unwrap_or(usize::MAX);
-            bytes.resize(size(needed), 0);
+            // A fresh zeroed buffer of the asked size; the old one is wiped as it drops (LR-117).
+            bytes = zeroize::Zeroizing::new(vec![0u8; size(needed)]);
             spans.resize(size(items), crate::task_door::ABSENT_SPAN);
         }
         Err(error) => return Err(error),
