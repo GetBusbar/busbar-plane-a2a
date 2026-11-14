@@ -143,13 +143,13 @@ fn a_card_fetch_without_host_services_is_refused() {
 #[test]
 fn a_refused_relay_endpoint_is_named_in_a_diagnostic() {
     let plane = A2aDoor::default();
-    let reach = Reach {
-        plane: &plane,
-        ticket: Ticket {
+    let reach = Reach::new(
+        &plane,
+        Ticket {
             slot: 4,
             generation: 1,
         },
-    };
+    );
     let mut hop = Hop::new(serde_json::json!(1), "1.0");
     let mut pass = crate::task_door::Pass::default();
     let url = "http://agent.example/a2a";

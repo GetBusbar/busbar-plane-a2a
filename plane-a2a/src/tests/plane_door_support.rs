@@ -137,10 +137,7 @@ fn a_clock_failure_retains_pending_task_settlements() {
         references: Vec::new(),
     });
     hop.settle.push(TaskSettled::Failed);
-    let reach = Reach {
-        plane: &plane,
-        ticket: Ticket::NONE,
-    };
+    let reach = Reach::new(&plane, Ticket::NONE);
     let result = settle_task(&reach, &mut hop, &mut Default::default(), "caller");
     assert_eq!(result, Err(Outcome::Failed));
     assert_eq!(hop.settle.len(), 1);
@@ -149,10 +146,7 @@ fn a_clock_failure_retains_pending_task_settlements() {
 #[test]
 fn an_unavailable_entitlement_service_is_retryable_not_a_denial() {
     let plane = A2aDoor::default();
-    let reach = Reach {
-        plane: &plane,
-        ticket: Ticket::NONE,
-    };
+    let reach = Reach::new(&plane, Ticket::NONE);
     let refused = caller_stands(
         &reach,
         &mut Default::default(),
@@ -185,10 +179,7 @@ fn a_missing_clock_fails_verification_without_a_false_demotion() {
     )
     .unwrap();
     let mut hop = Hop::new(serde_json::json!(1), "1.0");
-    let reach = Reach {
-        plane: &plane,
-        ticket: Ticket::NONE,
-    };
+    let reach = Reach::new(&plane, Ticket::NONE);
     assert_eq!(
         verify_agent_on_call(
             &reach,

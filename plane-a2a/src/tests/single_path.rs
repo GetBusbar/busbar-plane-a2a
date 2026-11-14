@@ -55,6 +55,8 @@ thread_local! {
     static LIVE: Cell<bool> = const { Cell::new(true) };
     /// The kernel trust book's verdict on the agent.
     static DISTRUST: Cell<u64> = const { Cell::new(svc::DISTRUST_NONE) };
+    /// How many times the host's clock was read.
+    static CLOCKS: Cell<u32> = const { Cell::new(0) };
 }
 
 #[allow(unsafe_code)]
@@ -75,6 +77,7 @@ fn answer(out: *mut ServiceOut, outcome: Outcome, value: u64) -> RawOutcome {
 /// `clock.now`: the fixed wall clock.
 #[allow(unsafe_code)]
 extern "C" fn clock_now(_: HostCtx, input: *const c_void, out: *mut ServiceOut) -> RawOutcome {
+    CLOCKS.with(|c| c.set(c.get() + 1));
     // SAFETY: the SDK hands a `ClockNowIn` whose reading slot it owns, live for the call.
     unsafe {
         let i = input.cast::<ClockNowIn>().read();
@@ -168,21 +171,19 @@ struct Piece {
     body: String,
 }
 
-/// One opened instance over the counting host, its agent's card held and freshly looked at, and
-/// its trust verdict served.
-struct Fixture {
-    instance: *mut c_void,
+/// The counting host's tables, boxed so the door's snapshots and every crossing read live ones.
+struct Held {
     _slots: Box<HostSlots>,
     _conns: Box<ConnectorSlots>,
-    _tables: Box<HostTables>,
+    tables: Box<HostTables>,
 }
 
-impl Fixture {
-    #[allow(unsafe_code)]
-    fn open() -> Self {
+impl Held {
+    fn new() -> Self {
         ASKED.with(|asked| asked.borrow_mut().clear());
         LIVE.with(|live| live.set(true));
         DISTRUST.with(|d| d.set(svc::DISTRUST_NONE));
+        CLOCKS.with(|c| c.set(0));
         let slots = Box::new(HostSlots {
             size: size_of::<HostSlots>() as u32,
             slots: svc::SERVICES,
@@ -206,14 +207,39 @@ impl Fixture {
             services: &*slots,
             io: std::ptr::null(),
         });
-        let plane = A2aDoor {
-            // SAFETY: complete tables of static callbacks, boxed and kept by the fixture; the
+        Self {
+            _slots: slots,
+            _conns: conns,
+            tables,
+        }
+    }
+
+    /// A door over these tables, with nothing published yet.
+    #[allow(unsafe_code)]
+    fn door(&self) -> A2aDoor {
+        A2aDoor {
+            // SAFETY: complete tables of static callbacks, boxed and kept by `self`; the
             // snapshots copy their slots and retain no loan.
-            host: Some(unsafe { Host::test_from_raw(&tables) }),
+            host: Some(unsafe { Host::test_from_raw(&self.tables) }),
             // SAFETY: as above.
-            services: unsafe { Services::test_from_raw(&tables) },
+            services: unsafe { Services::test_from_raw(&self.tables) },
             ..Default::default()
-        };
+        }
+    }
+}
+
+/// One opened instance over the counting host, its agent's card held and freshly looked at, and
+/// its trust verdict served.
+struct Fixture {
+    instance: *mut c_void,
+    _host: Held,
+}
+
+impl Fixture {
+    #[allow(unsafe_code)]
+    fn open() -> Self {
+        let host = Held::new();
+        let plane = host.door();
         let cfg = agents_section(SECTION).expect("the section reads");
         let spec = statement::agents_snapshot_spec(None, &["vendor"]);
         let _ = plane.generations.publish_with(1, &spec, cfg);
@@ -237,9 +263,7 @@ impl Fixture {
         assert_eq!(outcome, Outcome::Ready, "the door opens");
         Self {
             instance: opened.instance,
-            _slots: slots,
-            _conns: conns,
-            _tables: tables,
+            _host: host,
         }
     }
 
@@ -565,5 +589,39 @@ fn an_oversized_body_and_an_unspoken_version_are_still_refused() {
         refused,
         agent_arrival::STATUS_BAD_REQUEST,
         "the version refusal"
+    );
+}
+
+/// SP-P10 (interim, until the piece input states the host's clock): one piece crosses to the
+/// host's clock once, however many of its steps ask the time, and every step reads that one
+/// reading.
+#[test]
+fn a2a_host_clock_read_once_per_piece() {
+    let host = Held::new();
+    let plane = host.door();
+    stage_probe::reset();
+    let reach = Reach::new(&plane, ticket(20));
+    let seconds = reach.now();
+    let ms = reach.now_ms();
+    let verified = reach.clock_ms();
+    assert_eq!(
+        stage_probe::count(Derive::HostClock),
+        1,
+        "one crossing per piece"
+    );
+    assert_eq!(CLOCKS.with(Cell::get), 1, "the host was asked once");
+    assert_eq!(seconds, Some(WALL_MS / 1_000));
+    assert_eq!(ms, Some(WALL_MS));
+    assert_eq!(
+        verified,
+        Poll::Ready(Ok(WALL_MS)),
+        "one reading, every step"
+    );
+    let next = Reach::new(&plane, ticket(20));
+    assert_eq!(next.now_ms(), Some(WALL_MS));
+    assert_eq!(
+        CLOCKS.with(Cell::get),
+        2,
+        "the next piece reads the clock afresh"
     );
 }
