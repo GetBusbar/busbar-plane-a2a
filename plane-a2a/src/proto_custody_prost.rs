@@ -61,15 +61,22 @@ pub(crate) mod encoding {
             buf: &mut impl ::prost::bytes::Buf,
             _ctx: DecodeContext,
         ) -> Result<(), ::prost::DecodeError> {
-            let mut incoming = Guard::new(Vec::new());
             check_wire_type(WireType::LengthDelimited, wire)?;
             let len = decode_varint(buf)?;
             if len > buf.remaining() as u64 {
                 return Err(MergeFailure::Underflow.into_error());
             }
-
-            incoming.resize(len as usize, 0);
-            buf.copy_to_slice(&mut incoming);
+            let len = len as usize;
+            // One guarded allocation of exactly the field, each byte written once, straight from the
+            // source chunks: nothing is zero-filled first, and no byte is ever held outside the guard
+            // (a `copy_to_bytes` would build an unguarded heap copy for a non-contiguous `Buf`).
+            let mut incoming = Guard::new(Vec::with_capacity(len));
+            while incoming.len() < len {
+                let chunk = buf.chunk();
+                let n = chunk.len().min(len - incoming.len());
+                incoming.extend_from_slice(&chunk[..n]);
+                buf.advance(n);
+            }
             value.wipe();
             *value = incoming.take();
             Ok(())

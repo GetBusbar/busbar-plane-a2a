@@ -157,8 +157,14 @@ pub struct Via<'h> {
     conn: Connector<'h>,
     grown: &'h Grown,
     /// The bytes every records call of the piece is answered into, grown to the largest asked for
-    /// and never cleared.
+    /// and never cleared within the piece. Taken from the instance's [`ScratchPool`] when the piece
+    /// is [`pooled`](Via::pooled), and returned to it, wiped over every byte it lent, at the piece's end.
     scratch: crate::relay::RawBytes,
+    /// How many leading scratch bytes this piece lent the host: every byte the host may have
+    /// written, whatever length it reported.
+    lent: usize,
+    /// The instance's pool the scratch goes back to; `None` = the scratch is the piece's own.
+    pool: Option<&'h ScratchPool>,
     /// The item spans every records call of the piece is answered into, grown as [`Via::scratch`].
     spans: Vec<ItemSpan>,
     publication: Option<crate::conditional_publication::Journal>,
@@ -169,6 +175,40 @@ pub struct Via<'h> {
         std::sync::Arc<crate::task_quota::QuotaLane>,
         &'h crate::tasks::OwedHint,
     )>,
+}
+
+impl Drop for Via<'_> {
+    /// THE PIECE'S END, on every exit (an answer, `Pending`, a short re-issue, a failure, an unwind):
+    /// a pooled scratch is wiped over every byte the piece lent and goes back. Nothing past `lent`
+    /// was lent, so nothing past it was written: a scratch in the pool is all zero.
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool {
+            self.scratch.wipe_prefix(self.lent);
+            pool.give(std::mem::take(&mut self.scratch));
+        }
+    }
+}
+
+/// THE INSTANCE'S RECORDS SCRATCHES: one per concurrent piece, grown to the largest a piece asked
+/// for and reused, so a warm instance allocates no scratch per piece. Every scratch held here is
+/// all zero; each is wiped over its whole capacity when the instance drops.
+#[derive(Default)]
+pub(crate) struct ScratchPool(std::sync::Mutex<Vec<crate::relay::RawBytes>>);
+
+impl ScratchPool {
+    fn take(&self) -> Option<crate::relay::RawBytes> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+    }
+
+    fn give(&self, scratch: crate::relay::RawBytes) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(scratch);
+    }
 }
 
 impl<'h> Via<'h> {
@@ -193,11 +233,23 @@ impl<'h> Via<'h> {
             conn: host.connector_from(ticket, issued),
             grown,
             scratch: crate::relay::RawBytes::default(),
+            lent: 0,
+            pool: None,
             spans: Vec::new(),
             publication: None,
             effects: crate::conditional_publication::Draft::default(),
             lane: None,
         }
+    }
+
+    /// Answer this piece's records calls into a scratch from the instance's `pool`, returned at the
+    /// piece's end: a warm instance allocates no scratch per piece.
+    pub(crate) fn pooled(mut self, pool: &'h ScratchPool) -> Self {
+        if let Some(held) = pool.take() {
+            self.scratch = held;
+        }
+        self.pool = Some(pool);
+        self
     }
 
     /// Use this callback's replay owner for conditional observations and publication.
@@ -426,6 +478,9 @@ impl Via<'_> {
         if self.scratch.len() < bytes {
             self.scratch.grow_zeroed(bytes);
         }
+        // Every lend of the piece passes here (a first issue, a short answer's larger re-issue, an
+        // issue answered Pending or failed): the host may write anywhere in `[..bytes]`.
+        self.lent = self.lent.max(bytes);
         if self.spans.len() < items {
             self.spans.resize(items, ABSENT_SPAN);
         }
@@ -1046,8 +1101,8 @@ fn local_piece(
         Some((u.pass.issued, entry))
     })?;
     let mut via = Via::new(host, plane.services, instance.ticket(), base, &plane.grown)
-        .publishing(journal)
-        .laned(&plane.lane, &plane.owed);
+        .pooled(&plane.scratch)
+        .publishing(journal);
 
     let raw = composed
         .as_deref()
@@ -1335,8 +1390,7 @@ fn refresh_listed<'h>(
         }
     };
     let publication = via.publication.clone();
-    let lane = via.lane.clone();
-    *via = Via::new(host, plane.services, ticket, after, &plane.grown);
+    *via = Via::new(host, plane.services, ticket, after, &plane.grown).pooled(&plane.scratch);
     via.publication = publication;
     via.lane = lane;
     let states = crate::mirror::listed_states(

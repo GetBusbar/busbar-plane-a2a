@@ -227,6 +227,7 @@ struct Calls<'h> {
     services: StaticServices,
     ticket: Ticket,
     grown: &'h crate::task_door::Grown,
+    scratch: &'h crate::task_door::ScratchPool,
     base: u32,
 }
 
@@ -268,7 +269,8 @@ trait Line {
 impl Line for Calls<'_> {
     fn config(&mut self, row: &TaskRow) -> Result<Option<PushConfig>, Halt> {
         let mut via =
-            crate::task_door::Via::new(self.host, Some(self.services), self.ticket, 0, self.grown);
+            crate::task_door::Via::new(self.host, Some(self.services), self.ticket, 0, self.grown)
+                .pooled(self.scratch);
         let config = local::held_config(&mut via, &row.principal, &row.task_id);
         self.base = via.issued();
         config
@@ -444,6 +446,7 @@ fn calls_of<'p>(
             services,
             ticket,
             grown: &plane.grown,
+            scratch: &plane.scratch,
             base: 0,
         },
     ))
