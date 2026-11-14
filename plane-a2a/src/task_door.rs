@@ -82,8 +82,9 @@ pub struct Pass {
     /// could not make durable, which the door's `refusal` renders in place of the kernel's
     /// words. Set by the piece that carries a verb's own write (a push config registered or
     /// removed, [`local::unrecorded`]; a task opened or resumed,
-    /// [`crate::task_hop::Opened::Hop`]); `None` for a piece whose writes never fail
-    /// a verb.
+    /// [`crate::task_hop::Opened::Hop`]); from arrival, for a hop that would open a fresh task, the
+    /// task it could not record ([`crate::task_hop::unopened`]), until its opening decides; `None`
+    /// for a piece whose writes never fail a verb.
     pub(crate) unrecorded: Option<crate::agent_arrival::AgentRefusal>,
 }
 
