@@ -161,7 +161,7 @@ pub fn query_map(query: Option<&str>) -> Option<HashMap<String, String>> {
 /// Decode ONE `application/x-www-form-urlencoded` component: `+` is a space, `%XX` the byte,
 /// anything else verbatim; invalid UTF-8 is refused.
 #[must_use]
-pub fn form_decode(s: &str) -> Option<String> {
+pub(crate) fn form_decode(s: &str) -> Option<String> {
     percent_decode(s, true)
 }
 

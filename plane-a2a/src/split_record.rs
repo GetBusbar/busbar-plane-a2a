@@ -13,7 +13,7 @@ use crate::tasks::Write;
 pub const HEAD_TAG: &str = "split/1 ";
 
 /// How many hex digits of the whole value's digest a part key carries.
-pub const PART_DIGEST_HEX: usize = 16;
+pub(crate) const PART_DIGEST_HEX: usize = 16;
 
 /// Whether `key` names a part of a split value rather than a value or a head.
 #[must_use]

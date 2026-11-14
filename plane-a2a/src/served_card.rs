@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 pub const INBOUND_SCHEME_NAME: &str = "busbarA2aInbound";
 
 /// The HTTP header an inbound A2A caller presents its busbar credential on.
-pub const INBOUND_HEADER: &str = "authorization";
+pub(crate) const INBOUND_HEADER: &str = "authorization";
 
 /// The RFC 7235 authentication scheme a caller presents on [`INBOUND_HEADER`].
 pub const INBOUND_AUTH_SCHEME: &str = "Bearer";
@@ -85,7 +85,7 @@ pub fn sign_card(card: &Value, signer: &mut dyn Signer) -> Result<Value, String>
 
 /// THE ADDRESS A gRPC CLIENT IS GIVEN: the AUTHORITY of `public_url` (`host:port`), not a URL.
 #[must_use]
-pub fn grpc_endpoint(public_url: &str) -> Option<String> {
+pub(crate) fn grpc_endpoint(public_url: &str) -> Option<String> {
     let u = url::Url::parse(public_url).ok()?;
     let host = u.host_str()?;
     Some(match u.port_or_known_default() {

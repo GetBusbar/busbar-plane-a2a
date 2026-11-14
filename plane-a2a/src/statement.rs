@@ -41,7 +41,7 @@ pub const CARD_SIGNING_DOMAIN: &str = "a2a/agent-card-signing/v1";
 /// The `kid` prefix of busbar's card signatures.
 pub const CARD_KID_PREFIX: &str = "busbar-a2a-card-";
 /// The one billable class a hop's moved bytes are counted in, and its family.
-pub const BYTES_FAMILY: &str = "byte";
+pub(crate) const BYTES_FAMILY: &str = "byte";
 /// The fee unit this plane declares: one per request.
 pub const FEE_PER_REQUEST: &str = busbar_contract::plane::PER_REQUEST;
 /// The recovery backoff an entry that spells none gets: fifteen minutes.
@@ -203,7 +203,7 @@ const BILLABLE_CLASSES: &[BillableClass] = &[
 ];
 
 /// The family of the fee unit's class: a count of 0 or 1.
-pub const FEE_FAMILY: &str = "count";
+pub(crate) const FEE_FAMILY: &str = "count";
 
 /// The tail index of the bytes class in the billable classes.
 pub const CLASS_BYTES_INDEX: u32 = 0;

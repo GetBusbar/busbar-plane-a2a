@@ -148,7 +148,7 @@ pub fn bounded_word(word: &str) -> String {
 }
 
 /// The stable token of a hop the plane cannot frame.
-pub const UNFRAMABLE_CODE: &str = "a2a.hop.unframable";
+pub(crate) const UNFRAMABLE_CODE: &str = "a2a.hop.unframable";
 
 /// The caller's sentence for `method` that cannot be carried over `binding`.
 #[must_use]

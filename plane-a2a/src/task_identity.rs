@@ -10,7 +10,7 @@ use crate::a2a::task::TaskState;
 use crate::agent_arrival::AgentRefusal;
 
 /// What every task id busbar mints starts with.
-pub const TASK_ID_PREFIX: &str = "a2a";
+pub(crate) const TASK_ID_PREFIX: &str = "a2a";
 
 /// How many random bytes a minted id carries.
 pub const MINT_BYTES: usize = 8;
@@ -348,10 +348,10 @@ fn rewrite_message_identity(
 
 /// The ProtoJSON type URL of `google.rpc.ResourceInfo`, which is how the task a refusal is about
 /// travels.
-pub const RESOURCE_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ResourceInfo";
+pub(crate) const RESOURCE_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ResourceInfo";
 
 /// The resource type a task's `ResourceInfo` names.
-pub const TASK_RESOURCE_TYPE: &str = "a2a.busbar/task";
+pub(crate) const TASK_RESOURCE_TYPE: &str = "a2a.busbar/task";
 
 /// The refusal's envelope, naming the task: its error carries a `ResourceInfo` for `task_id` after
 /// its `ErrorInfo`.

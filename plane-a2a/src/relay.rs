@@ -20,7 +20,7 @@ use zeroize::Zeroize;
 pub const VERB: &str = "POST";
 
 /// The `accept` a unary hop declares: the one document it reads.
-pub const ACCEPT_UNARY: &str = JSON_MEDIA_TYPE;
+pub(crate) const ACCEPT_UNARY: &str = JSON_MEDIA_TYPE;
 
 /// The head field specifying response caching policy.
 pub const H_CACHE_CONTROL: &str = "cache-control";
@@ -38,7 +38,7 @@ pub const MAX_REPLY_BYTES: usize = 512 * 1024;
 pub const STATUS_BAD_GATEWAY: u32 = 502;
 
 /// The status a hop to an agent that is not currently serving is refused with.
-pub const STATUS_NOT_SERVING: u32 = 503;
+pub(crate) const STATUS_NOT_SERVING: u32 = 503;
 
 /// The sentence a hop to an agent that is not currently serving is refused with.
 pub const NOT_SERVING: &str = "this agent is not currently serving";
@@ -50,10 +50,10 @@ pub const STATUS_OK: u32 = 200;
 pub const CODE_INVALID_AGENT_RESPONSE: i64 = -32006;
 
 /// The words a task hop that did not complete is refused with.
-pub const TASK_UNCOMPLETED: &str = "the backend agent did not complete this task";
+pub(crate) const TASK_UNCOMPLETED: &str = "the backend agent did not complete this task";
 
 /// The words an extended-card read through the relay that could not be made is refused with.
-pub const CARD_UNFETCHED: &str = "the extended agent card could not be fetched";
+pub(crate) const CARD_UNFETCHED: &str = "the extended agent card could not be fetched";
 
 /// Who pushed a piece.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,7 +523,7 @@ mod raw_buffer_custody;
 
 /// The status table: the reading of an answer at a status outside `2xx`, its body unread.
 #[must_use]
-pub fn status_reading(status: u32) -> Reading {
+pub(crate) fn status_reading(status: u32) -> Reading {
     match status {
         401 | 403 => Reading::Hard,
         408 | 429 | 500..=599 => Reading::Transient,

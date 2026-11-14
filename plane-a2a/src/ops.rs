@@ -24,22 +24,22 @@ pub const OP_TASK_CANCEL: OpClassId = OpClassId::new("task_cancel");
 pub const OP_TASK_SUBSCRIBE: OpClassId = OpClassId::new("task_subscribe");
 
 /// Create a push-notification configuration for a task.
-pub const OP_PUSH_CONFIG_CREATE: OpClassId = OpClassId::new("push_config_create");
+pub(crate) const OP_PUSH_CONFIG_CREATE: OpClassId = OpClassId::new("push_config_create");
 
 /// Read a push-notification configuration back.
-pub const OP_PUSH_CONFIG_GET: OpClassId = OpClassId::new("push_config_get");
+pub(crate) const OP_PUSH_CONFIG_GET: OpClassId = OpClassId::new("push_config_get");
 
 /// List a task's push-notification configurations.
-pub const OP_PUSH_CONFIG_LIST: OpClassId = OpClassId::new("push_config_list");
+pub(crate) const OP_PUSH_CONFIG_LIST: OpClassId = OpClassId::new("push_config_list");
 
 /// Delete a push-notification configuration.
-pub const OP_PUSH_CONFIG_DELETE: OpClassId = OpClassId::new("push_config_delete");
+pub(crate) const OP_PUSH_CONFIG_DELETE: OpClassId = OpClassId::new("push_config_delete");
 
 /// Read the extended agent card, which only an authenticated caller may see.
 pub const OP_AGENT_CARD: OpClassId = OpClassId::new("agent_card");
 
 /// One push event arriving from an agent this node dialled.
-pub const OP_PUSH_EVENT: OpClassId = OpClassId::new("push_event");
+pub(crate) const OP_PUSH_EVENT: OpClassId = OpClassId::new("push_event");
 
 /// Every operation class this plane's units can be, in declaration order.
 pub const OP_CLASSES: &[OpClassId] = &[

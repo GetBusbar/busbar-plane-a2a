@@ -102,7 +102,7 @@ pub const CODE_INTERNAL: i64 = -32603;
 pub const STATUS_BAD_REQUEST: u32 = 400;
 
 /// The status of a media type this endpoint does not read.
-pub const STATUS_UNSUPPORTED_MEDIA_TYPE: u32 = 415;
+pub(crate) const STATUS_UNSUPPORTED_MEDIA_TYPE: u32 = 415;
 
 /// The status of an `Origin` this plane does not admit.
 pub const STATUS_FORBIDDEN: u32 = 403;
@@ -594,7 +594,7 @@ pub fn not_granted_sentence(resource: &str) -> String {
 }
 
 /// The status a unit addressed to an agent this deployment does not front answers with.
-pub const STATUS_NO_SUCH_AGENT: u32 = 404;
+pub(crate) const STATUS_NO_SUCH_AGENT: u32 = 404;
 
 /// The unknown agent's refusal: `404`, `-32004`, no id, "no fronted agent `<agent>`".
 #[must_use]
@@ -603,7 +603,7 @@ pub fn no_such_agent(agent: &str) -> AgentRefusal {
 }
 
 /// The status a unit whose caller's key is no longer live answers with.
-pub const STATUS_NOT_LIVE: u32 = 401;
+pub(crate) const STATUS_NOT_LIVE: u32 = 401;
 
 /// The caller whose key is no longer live: `401`, `-32004`, no id. It says `this key` rather than
 /// the key's id: a plane never sees the raw principal, as [`not_granted_sentence`] words it.
@@ -614,7 +614,7 @@ pub fn not_live() -> AgentRefusal {
 
 /// The status an arrival is refused with while the instance holds as many live units as it keeps
 /// ([`crate::plane_door::MAX_UNITS`]): the caller may try again once one ends.
-pub const STATUS_TOO_MANY_REQUESTS: u32 = 429;
+pub(crate) const STATUS_TOO_MANY_REQUESTS: u32 = 429;
 
 /// The full instance's refusal: every unit the instance keeps is live work, and none is ever pushed
 /// out for a new one (admission bounds live work, nothing evicts it), so the arrival is refused
