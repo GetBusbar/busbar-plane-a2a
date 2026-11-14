@@ -2132,3 +2132,7 @@ mod refusal_output_tests;
 #[cfg(test)]
 #[path = "tests/record_scratch_custody.rs"]
 mod scratch_custody_tests;
+
+#[cfg(test)]
+#[path = "tests/scratch_pool_cases.rs"]
+mod scratch_pool_cases;
