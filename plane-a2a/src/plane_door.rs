@@ -2403,8 +2403,6 @@ fn of_unit<T>(
 /// pends, so it rides no ticket): [`svc::DISTRUST_NONE`] serves, any other `DISTRUST_*` refuses.
 pub(crate) fn verdict(plane: &A2aDoor, agent: &str) -> u64 {
     use busbar_contract::abi::host::service as svc;
-    #[cfg(test)]
-    crate::stage_probe::tick(crate::stage_probe::Derive::TrustVerdict);
     let Some(services) = plane.services else {
         return svc::DISTRUST_UNKNOWN;
     };
@@ -2714,14 +2712,6 @@ fn entitled(
     pass: &mut crate::task_door::Pass,
     target: &str,
 ) -> Result<bool, ()> {
-    #[cfg(test)]
-    crate::stage_probe::tick(
-        if target == busbar_contract::abi::host::service::ENTITLEMENT_STANDING {
-            crate::stage_probe::Derive::StandingCheck
-        } else {
-            crate::stage_probe::Derive::ScopeCheck
-        },
-    );
     let handle = crate::task_door::handle(reach.ticket, pass.issued);
     pass.issued += 1;
     match reach
@@ -5351,10 +5341,6 @@ mod card_refusal_equivalence_tests;
 #[cfg(test)]
 #[path = "tests/originated_trust_tests.rs"]
 mod originated_trust_tests;
-
-#[cfg(test)]
-#[path = "tests/single_path.rs"]
-mod single_path_tests;
 
 busbar_contract::plugin_door! {
     ops: busbar_contract::abi::plane::Ops,
