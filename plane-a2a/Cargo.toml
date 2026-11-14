@@ -51,6 +51,9 @@ prost = { workspace = true, features = ["derive"] }
 pbjson = { workspace = true }
 # The gRPC line's status details, written as gRPC writes a binary field (unpadded base64).
 base64 = { workspace = true }
+# The request reader's string scan: the next quote or backslash, and the next escape, found a
+# word at a time.
+memchr = { workspace = true }
 
 [build-dependencies]
 # The message and ProtoJSON code generators `build.rs` runs, and the protoc they drive.

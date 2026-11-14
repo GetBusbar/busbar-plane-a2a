@@ -92,3 +92,46 @@ fn wire_decoder_only_delegates_string_free_inputs_to_serde_scratch() {
     assert_eq!(source.matches("serde_json::from_slice").count(), 3);
     assert!(source.contains("String::with_capacity(raw.len())"));
 }
+
+#[test]
+fn validation_judges_every_string_as_the_reader_does() {
+    let mut strings: Vec<Vec<u8>> = Vec::new();
+    let atoms: [&[u8]; 14] = [
+        b"a",
+        b"\\\"",
+        b"\\\\",
+        b"\\/",
+        b"\\b",
+        b"\\u0041",
+        b"\\ud83d\\ude00",
+        b"\\ud800",
+        b"\\udc00",
+        b"\\ud800\\u0041",
+        b"\\x",
+        b"\xc3\xa9",
+        b"\xff",
+        b"\\u12",
+    ];
+    for a in atoms {
+        for b in atoms {
+            for c in [&b""[..], b"z", b"\\"] {
+                strings.push([&b"\""[..], a, b, c, b"\""].concat());
+            }
+        }
+    }
+    for string in &strings {
+        let member = [&b"{"[..], string, b":", string, b"}"].concat();
+        for document in [string.as_slice(), member.as_slice()] {
+            assert_eq!(
+                super::valid(document),
+                super::parse(document).is_ok(),
+                "{}",
+                String::from_utf8_lossy(document)
+            );
+            if let Ok(read) = super::parse(document) {
+                let reference: serde_json::Value = serde_json::from_slice(document).unwrap();
+                assert_eq!(*read, reference, "{}", String::from_utf8_lossy(document));
+            }
+        }
+    }
+}
