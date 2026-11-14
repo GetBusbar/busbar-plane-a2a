@@ -132,3 +132,30 @@ fn cache_caps_entries_and_does_not_reuse_other_agents_documents() {
             <= MAX_BYTES
     );
 }
+
+/// WASTE-PLANES W5: the own card's ETag is the digest of the immutable cached body, computed once
+/// when the body is cached, not again on every GET; the validators stay byte-identical.
+#[test]
+fn own_card_etag_hashed_once() {
+    let cache = CardCache::default();
+    let hashes = ETAG_HASHES.with(Cell::get);
+    let mut first = None;
+    for _ in 0..100 {
+        let body = cache
+            .serve(1, true, None, None, &mut Unsigned, || {
+                Ok(serde_json::json!({}))
+            })
+            .unwrap();
+        let validators = cache.validators(1, &body, Some(0));
+        assert_eq!(first.get_or_insert_with(|| validators.clone()), &validators);
+    }
+    assert_eq!(
+        first.unwrap().0,
+        "\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\""
+    );
+    assert_eq!(
+        ETAG_HASHES.with(Cell::get) - hashes,
+        1,
+        "one digest per cached body"
+    );
+}
