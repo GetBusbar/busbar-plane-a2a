@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE RELAYED HOP'S COST, DRIVEN THROUGH THE DOOR'S OWN TABLE over the scripted host of
-//! `tests/support/push_lifecycle_cases.rs` (records, random bytes, signing and the conditional
-//! publication a task opening crosses). A child of that module, run by the `relay` bench target
-//! (`benches/relay.rs` owns the counting allocator and the clock); unused in the test binary.
+//! THE RELAYED HOP'S COST, DRIVEN THROUGH THE DOOR'S OWN TABLE over the bench's scripted host
+//! ([`crate::host`]: records, random bytes, signing and the conditional publication a task opening
+//! crosses). `benches/relay.rs` owns the counting allocator and the clock.
 //!
 //! One iteration is one whole relayed unit: `arrive`, the kernel's ATTEMPT piece, the caller's
 //! body, and the far end's answer (each followed by `more` re-calls until written), over
@@ -12,43 +11,41 @@
 //! thread CPU are counted only inside the door's crossings (the host's service callbacks run
 //! inside them and are counted too; they are the same before and after any door change).
 
-use super::*;
+use busbar_contract::abi::mechanism::call::{Field, OutHead, Outcome, Span, FLAG_RESUME};
+use busbar_contract::abi::mechanism::lifecycle::{slot as life, ReleaseIn};
+use busbar_contract::abi::mechanism::ticket::Ticket;
+use busbar_contract::abi::plane::{
+    slot, ArriveIn, ArriveOut, OnPieceIn, OnPieceOut, OutField, RecordWrite, UnitCount,
+    FROM_CALLER, FROM_FAR_END, FROM_KERNEL, PIECE_HAS_STATUS, PIECE_LAST,
+};
+use busbar_contract::abi::sdk::door::abi_str;
 
-/// The bench target's allocation counters and thread clock, handed in (this module also compiles,
-/// unused, into the test binary, which has neither).
-pub struct Counters {
-    /// Zero the totals and start counting this thread's allocations.
-    pub start: fn(),
-    /// Stop counting: allocations, bytes allocated, and bytes still held.
-    pub stop: fn() -> (u64, u64, i64),
-    /// Pause (`false`) or resume (`true`) counting without touching the totals.
-    pub counting: fn(bool),
-    /// Print (or stop printing) each allocation's call site.
-    pub sites: fn(bool),
-    /// This thread's CPU time, in nanoseconds.
-    pub clock: fn() -> u64,
-}
+use crate::counting;
+use crate::host::{
+    apply, connect, head, lifecycle, octets, open, ops, out_head, script, store, str_of, ticket, z,
+    Door, AGENT_CLAIM, ALICE, CARD,
+};
 
 /// What the harness measures, around the door's crossings only.
-struct Meter<'c> {
-    counters: &'c Counters,
+struct Meter {
     /// Count allocations inside crossings.
     counting: bool,
     /// Thread CPU spent inside crossings.
     cpu_ns: u64,
 }
 
-impl Meter<'_> {
+impl Meter {
+    /// Run one crossing `f`, timing it and (when on) counting its allocations.
     fn cross<T>(&mut self, f: impl FnOnce() -> T) -> T {
-        let t = (self.counters.clock)();
+        let t = crate::thread_ns();
         if self.counting {
-            (self.counters.counting)(true);
+            counting::counting(true);
         }
         let r = f();
         if self.counting {
-            (self.counters.counting)(false);
+            counting::counting(false);
         }
-        self.cpu_ns += (self.counters.clock)() - t;
+        self.cpu_ns += crate::thread_ns() - t;
         r
     }
 }
@@ -67,6 +64,7 @@ struct Lent {
 }
 
 impl Lent {
+    /// Fresh buffers, the reply `cap` bytes.
     fn new(cap: usize) -> Self {
         Self {
             reply: vec![0; cap],
@@ -80,6 +78,7 @@ impl Lent {
         }
     }
 
+    /// Fold `bytes` into the checksum, when `check` is on.
     fn fold(&mut self, bytes: &[u8]) {
         if self.check {
             for b in bytes {
@@ -89,16 +88,105 @@ impl Lent {
     }
 }
 
-fn arrive_on(door: &Door, unit: u64, c: &Case, meter: &mut Meter<'_>) -> Outcome {
+/// One piece as the kernel pushes it.
+#[derive(Clone, Copy)]
+struct Given<'a> {
+    from: u32,
+    flags: u32,
+    attempt: u32,
+    member: &'a [u8],
+    status: u32,
+    bytes: &'a [u8],
+}
+
+impl Given<'_> {
+    /// The caller's whole body.
+    fn caller(bytes: &[u8]) -> Given<'_> {
+        Given {
+            from: FROM_CALLER,
+            flags: PIECE_LAST,
+            attempt: 0,
+            member: b"",
+            status: 0,
+            bytes,
+        }
+    }
+
+    /// A re-call after `more = 1` from `from`: no bytes, no flags, no attempt.
+    fn more(from: u32) -> Given<'static> {
+        Given {
+            from,
+            flags: 0,
+            attempt: 0,
+            member: b"",
+            status: 0,
+            bytes: b"",
+        }
+    }
+
+    /// The kernel's ATTEMPT naming `member`.
+    fn attempt(member: &[u8]) -> Given<'_> {
+        Given {
+            from: FROM_KERNEL,
+            flags: 0,
+            attempt: 1,
+            member,
+            status: 0,
+            bytes: b"",
+        }
+    }
+
+    /// The far end's whole answer, `bytes` at HTTP `status`, in one last piece.
+    fn far_end(status: u32, bytes: &[u8]) -> Given<'_> {
+        Given {
+            from: FROM_FAR_END,
+            flags: PIECE_HAS_STATUS | PIECE_LAST,
+            attempt: 0,
+            member: b"",
+            status,
+            bytes,
+        }
+    }
+}
+
+/// The extensions an answer carried, copied, its lease (if any) released.
+fn copied_extensions(door: &Door, answer_head: &OutHead) -> Vec<u8> {
+    let ext = answer_head.extensions;
+    if ext.len == 0 {
+        return Vec::new();
+    }
+    // SAFETY: copied while the answer's lease is live, before RELEASE.
+    let bytes = unsafe { std::slice::from_raw_parts(ext.ptr, ext.len) }.to_vec();
+    if answer_head.lease != 0 {
+        let input = ReleaseIn {
+            head: head::<ReleaseIn>(life::RELEASE, Ticket::NONE),
+            lease: answer_head.lease,
+        };
+        let mut output = out_head::<OutHead>();
+        let f = lifecycle().release.expect("release");
+        // SAFETY: the door's own RELEASE over the exact live lease this instance returned.
+        let result = unsafe {
+            f(
+                door.instance,
+                std::ptr::from_ref(&input).cast(),
+                std::ptr::from_mut(&mut output).cast(),
+            )
+        };
+        assert_eq!(result.outcome(), Outcome::Ready, "the lease is released");
+    }
+    bytes
+}
+
+/// `arrive` of case `c`'s call as `unit`.
+fn arrive_on(door: &Door, unit: u64, c: &Case, meter: &mut Meter) -> Outcome {
     let mut i: ArriveIn = z();
     i.head = head::<ArriveIn>(slot::ARRIVE, Ticket::NONE);
     i.unit = unit;
-    i.claim = claim(c.route.0, c.route.1);
+    i.claim = AGENT_CLAIM;
     i.target = str_of(c.target.as_bytes());
-    i.method = str_of(c.route.0.as_bytes());
+    i.method = str_of(b"POST");
     i.body = octets(c.call);
-    let fields = c.head;
-    (i.fields, i.fields_len) = (fields.as_ptr(), fields.len());
+    (i.fields, i.fields_len) = (JSON.as_ptr(), JSON.len());
     let mut units = [z::<UnitCount>(); 8];
     (i.units_buf, i.units_cap) = (units.as_mut_ptr(), units.len());
     let mut o: ArriveOut = z();
@@ -119,30 +207,15 @@ fn arrive_on(door: &Door, unit: u64, c: &Case, meter: &mut Meter<'_>) -> Outcome
 
 /// One piece through the host's conditional publication, then `more` re-calls until the door
 /// has written all it has.
-fn piece(
-    door: &Door,
-    unit: u64,
-    given: Given<'_>,
-    lent: &mut Lent,
-    meter: &mut Meter<'_>,
-) -> Outcome {
+fn piece(door: &Door, unit: u64, given: Given<'_>, lent: &mut Lent, meter: &mut Meter) -> Outcome {
     let f = ops().on_piece.expect("on_piece");
-    let mut first = true;
+    let mut g = given;
     for _ in 0..4096 {
-        let g = if first {
-            given
-        } else {
-            Given {
-                from: given.from,
-                ..Given::more()
-            }
-        };
-        first = false;
         let mut i: OnPieceIn = z();
         i.head = head::<OnPieceIn>(slot::ON_PIECE, ticket(unit));
         i.unit = unit;
         (i.from, i.flags, i.attempt_no) = (g.from, g.flags, g.attempt);
-        (i.reason, i.status_code) = (g.reason, g.status);
+        i.status_code = g.status;
         i.member = str_of(g.member);
         i.bytes = octets(g.bytes);
         i.caller_ref = str_of(ALICE);
@@ -151,7 +224,7 @@ fn piece(
         (i.arena_buf, i.arena_cap) = (lent.arena.as_mut_ptr(), lent.arena.len());
         (i.records_buf, i.records_cap) = (lent.records.as_mut_ptr(), lent.records.len());
         (i.units_buf, i.units_cap) = (lent.units.as_mut_ptr(), lent.units.len());
-        lent.extensions = begin_conditional(ticket(unit), false);
+        lent.extensions = script(|s| s.conditional.begin(ticket(unit)));
         i.head.extensions = octets(&lent.extensions);
         let mut o: OnPieceOut;
         let outcome = loop {
@@ -173,11 +246,11 @@ fn piece(
                     || o.arena_needed as usize > lent.arena.len()
                     || o.records_needed as usize > lent.records.len()
                     || o.units_needed as usize > lent.units.len());
-            match next_conditional(ticket(unit), outcome, short, &ext) {
+            match script(|s| s.conditional.returned(ticket(unit), outcome, short, &ext)) {
                 Some(next) => {
                     lent.extensions = next;
                     i.head.extensions = octets(&lent.extensions);
-                    i.head.flags |= busbar_contract::abi::mechanism::call::FLAG_RESUME;
+                    i.head.flags |= FLAG_RESUME;
                 }
                 None => break outcome,
             }
@@ -198,6 +271,7 @@ fn piece(
         if o.more == 0 {
             return outcome;
         }
+        g = Given::more(given.from);
     }
     Outcome::Fault
 }
@@ -209,8 +283,7 @@ fn fold_answer(lent: &mut Lent, o: &OnPieceOut) {
     let reply = std::mem::take(&mut lent.reply);
     lent.fold(&reply[..emitted]);
     lent.reply = reply;
-    let spans: Vec<busbar_contract::abi::mechanism::call::Span> = lent.fields
-        [..(o.fields_written as usize).min(16)]
+    let spans: Vec<Span> = lent.fields[..(o.fields_written as usize).min(16)]
         .iter()
         .flat_map(|f| [f.name, f.value])
         .chain(
@@ -246,20 +319,18 @@ fn fold_answer(lent: &mut Lent, o: &OnPieceOut) {
     lent.fold(&o.flags.to_le_bytes());
 }
 
-/// One case: the route an arrival claims, its target, the caller's body and head, the far end's
-/// answer, and the reply buffer's size.
+/// One case: its name, the target its arrival claims, the caller's body, the far end's answer,
+/// and the reply buffer's size.
 struct Case {
     name: &'static str,
-    route: (&'static str, &'static str),
     target: &'static str,
     call: &'static [u8],
-    head: &'static [Field],
     answer: &'static [u8],
     cap: usize,
 }
 
 /// One whole relayed unit.
-fn relay(door: &Door, unit: u64, c: &Case, lent: &mut Lent, meter: &mut Meter<'_>) {
+fn relay(door: &Door, unit: u64, c: &Case, lent: &mut Lent, meter: &mut Meter) {
     assert_eq!(
         arrive_on(door, unit, c, meter),
         Outcome::Ready,
@@ -280,24 +351,31 @@ fn relay(door: &Door, unit: u64, c: &Case, lent: &mut Lent, meter: &mut Meter<'_
     }
 }
 
-const AGENT: (&str, &str) = ("POST", "/a2a/agents/{agent_id}");
+/// The caller's head: a JSON body.
 const JSON: &[Field] = &[Field {
-    name: busbar_contract::abi::sdk::door::abi_str("content-type"),
-    value: busbar_contract::abi::sdk::door::abi_str("application/json"),
+    name: abi_str("content-type"),
+    value: abi_str("application/json"),
 }];
 
+/// A `message/send` of one short text part.
 const SEND: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","messageId":"m-1","contextId":"ctx-7","parts":[{"kind":"text","text":"What is the weather in Lisbon tomorrow?"}]}}}"#;
+/// The agent answers a completed task, with one artifact and the history.
 const TASK_ANSWER: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"kind":"task","id":"task-1","contextId":"ctx-7","status":{"state":"completed","timestamp":"2026-11-13T10:00:00Z"},"artifacts":[{"artifactId":"a-1","name":"forecast","parts":[{"kind":"text","text":"Sunny, 21C, light wind from the north-west."}]}],"history":[{"role":"user","messageId":"m-1","contextId":"ctx-7","parts":[{"kind":"text","text":"What is the weather in Lisbon tomorrow?"}]}]}}"#;
+/// The agent answers a message.
 const MESSAGE_ANSWER: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"kind":"message","role":"agent","messageId":"r-1","contextId":"ctx-7","parts":[{"kind":"text","text":"Sunny, 21C, light wind from the north-west."}]}}"#;
+/// The agent answers a JSON-RPC error.
 const ERROR_ANSWER: &[u8] =
     br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params"}}"#;
+/// The extended-card read addressed to the agent: a task-less relayed hop.
 const CARD_READ: &[u8] =
     br#"{"jsonrpc":"2.0","id":1,"method":"agent/getAuthenticatedExtendedCard"}"#;
 
+/// `s`, for the rest of the run.
 fn leak(s: String) -> &'static [u8] {
     s.into_bytes().leak()
 }
 
+/// At least `n` bytes of JSON-escaped prose.
 fn prose(n: usize) -> String {
     let line = "The quick brown fox jumps over the lazy dog; \\\"quoted\\\" text.\\n";
     let mut s = String::with_capacity(n + line.len());
@@ -307,6 +385,7 @@ fn prose(n: usize) -> String {
     s
 }
 
+/// A `message/send` whose text is `n` bytes of prose.
 fn big_send(n: usize) -> &'static [u8] {
     leak(format!(
         r#"{{"jsonrpc":"2.0","id":1,"method":"message/send","params":{{"message":{{"role":"user","messageId":"m-1","contextId":"ctx-7","parts":[{{"kind":"text","text":"{}"}}]}}}}}}"#,
@@ -314,6 +393,7 @@ fn big_send(n: usize) -> &'static [u8] {
     ))
 }
 
+/// A completed task whose artifact is `n` bytes of prose.
 fn big_answer(n: usize) -> &'static [u8] {
     leak(format!(
         r#"{{"jsonrpc":"2.0","id":1,"result":{{"kind":"task","id":"task-1","contextId":"ctx-7","status":{{"state":"completed"}},"artifacts":[{{"artifactId":"a-1","parts":[{{"kind":"text","text":"{}"}}]}}]}}}}"#,
@@ -321,20 +401,18 @@ fn big_answer(n: usize) -> &'static [u8] {
     ))
 }
 
+/// Every case, in the order they run.
 fn cases() -> Vec<Case> {
-    let t = "/a2a/agents/vendor";
     let case = |name, call, answer, cap| Case {
         name,
-        route: AGENT,
-        target: t,
+        target: "/a2a/agents/vendor",
         call,
-        head: JSON,
         answer,
         cap,
     };
-    let card = String::from_utf8(super::super::reported_fixture_cases::card_answer()).unwrap();
+    let card = leak(format!(r#"{{"jsonrpc":"2.0","id":1,"result":{CARD}}}"#));
     vec![
-        case("card_read", CARD_READ, leak(card), 1 << 16),
+        case("card_read", CARD_READ, card, 1 << 16),
         case("send_task", SEND, TASK_ANSWER, 1 << 16),
         case("send_message", SEND, MESSAGE_ANSWER, 1 << 16),
         case("send_error", SEND, ERROR_ANSWER, 1 << 16),
@@ -348,15 +426,15 @@ fn cases() -> Vec<Case> {
 /// Runs every case (or those whose name contains the first non-flag argument) and prints, per
 /// relayed unit: allocations, bytes allocated, bytes still held afterwards, thread CPU inside
 /// the door (least of 7 batches) and the answer checksum.
-pub fn run(counters: &Counters) {
+pub(crate) fn run() {
     let filter: Option<String> = std::env::args().skip(1).find(|a| !a.starts_with('-'));
     let iters: u64 = std::env::var("BUSBAR_BENCH_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2000);
-    let (_reset, door) = open_scripted();
+    let door = open();
     assert_eq!(
-        door.connect("vendor").1,
+        connect(&door, "vendor"),
         200,
         "connect holds the agent's card"
     );
@@ -373,7 +451,6 @@ pub fn run(counters: &Counters) {
         2_000 + unit
     };
     let mut meter = Meter {
-        counters,
         counting: false,
         cpu_ns: 0,
     };
@@ -389,9 +466,10 @@ pub fn run(counters: &Counters) {
         }
         return;
     }
+    let titles = ["case", "allocs", "bytes", "held", "cpu ns", "answer sum"];
     println!(
         "{:<20} {:>9} {:>11} {:>10} {:>11} {:>18}",
-        "case", "allocs", "bytes", "held", "cpu ns", "answer sum"
+        titles[0], titles[1], titles[2], titles[3], titles[4], titles[5]
     );
     for c in &cases {
         if filter.as_deref().is_some_and(|f| !c.name.contains(f)) {
@@ -404,23 +482,23 @@ pub fn run(counters: &Counters) {
         }
         if std::env::var_os("BUSBAR_BENCH_SITES").is_some() {
             eprintln!("== {}", c.name);
-            (counters.sites)(true);
+            counting::sites(true);
             meter.counting = true;
             relay(&door, next(), c, &mut lent, &mut meter);
             meter.counting = false;
-            (counters.sites)(false);
+            counting::sites(false);
             reset();
         }
         let n = 200_u64;
-        (counters.start)();
-        (counters.counting)(false);
+        counting::start();
+        counting::counting(false);
         meter.counting = true;
         for _ in 0..n {
             relay(&door, next(), c, &mut lent, &mut meter);
             reset();
         }
         meter.counting = false;
-        let (allocs, bytes, held) = (counters.stop)();
+        let (allocs, bytes, still) = counting::stop();
         let mut best = u64::MAX;
         for _ in 0..7 {
             meter.cpu_ns = 0;
@@ -435,13 +513,12 @@ pub fn run(counters: &Counters) {
         relay(&door, next(), c, &mut one, &mut meter);
         reset();
         println!(
-            "{:<20} {:>9.1} {:>11.0} {:>10.0} {:>11} {:>18}",
+            "{:<20} {:>9.1} {:>11.0} {:>10.0} {best:>11}   {:016x}",
             c.name,
             allocs as f64 / n as f64,
             bytes as f64 / n as f64,
-            held as f64 / n as f64,
-            best,
-            format!("{:016x}", one.sum)
+            still as f64 / n as f64,
+            one.sum
         );
     }
 }

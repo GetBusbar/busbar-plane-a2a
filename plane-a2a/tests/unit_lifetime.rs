@@ -2171,7 +2171,3 @@ mod card_admission_audit_cases;
 
 #[path = "support/request_admission_cases.rs"]
 mod request_admission_cases;
-
-/// The relayed-hop cost harness (`benches/relay.rs`), over the scripted host of
-/// [`push_lifecycle_cases`]; unused in this test binary.
-pub use push_lifecycle_cases::bench;

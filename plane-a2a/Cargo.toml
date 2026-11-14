@@ -81,7 +81,8 @@ jsonschema = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
 
 # The relayed hop's cost through the door's own table: allocations, bytes and thread CPU per
-# unit (`cargo bench -p busbar-plane-a2a --bench relay`). No harness: it prints its own table.
+# unit (the `relay` bench target), over the bench's own scripted host in `benches/support/`. No
+# harness: it prints its own table.
 [[bench]]
 name = "relay"
 harness = false
