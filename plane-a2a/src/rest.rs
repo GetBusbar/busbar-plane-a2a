@@ -303,6 +303,16 @@ fn query_of(target: &str) -> Option<&str> {
 
 /// Compose the envelope a request on the HTTP+JSON line spells: `route` is the line's route the arrival matched, `target` the request target as sent (its path captures and query read here), `body` the request body.
 pub fn compose(route: &Route, target: &str, body: &[u8]) -> Result<Option<Vec<u8>>, AgentRefusal> {
+    composed(route, target, body).map(|composed| composed.map(|composed| composed.bytes))
+}
+
+/// [`compose`], the envelope's value kept with its bytes ([`crate::request_json::Composed`]): what
+/// the arrival decides without reading the bytes back.
+pub(crate) fn composed(
+    route: &Route,
+    target: &str,
+    body: &[u8],
+) -> Result<Option<crate::request_json::Composed>, AgentRefusal> {
     let Some(vars) = captures(route, target)? else {
         return Ok(None);
     };
@@ -312,16 +322,27 @@ pub fn compose(route: &Route, target: &str, body: &[u8]) -> Result<Option<Vec<u8
             .map(|(_, v)| v.clone())
             .unwrap_or_default()
     };
-    compose_from(route, var, query_of(target), body)
+    composed_from(route, var, query_of(target), body)
 }
 
 /// [`compose`] over captures a router already decoded: `var` answers a path capture by name (the empty string for one the route does not have), `query` is the raw query string.
+#[cfg(test)]
 pub fn compose_from(
     route: &Route,
     var: impl Fn(&str) -> String,
     query: Option<&str>,
     body: &[u8],
 ) -> Result<Option<Vec<u8>>, AgentRefusal> {
+    composed_from(route, var, query, body).map(|composed| composed.map(|composed| composed.bytes))
+}
+
+/// [`composed`] over captures a router already decoded, as `compose_from` reads them.
+fn composed_from(
+    route: &Route,
+    var: impl Fn(&str) -> String,
+    query: Option<&str>,
+    body: &[u8],
+) -> Result<Option<crate::request_json::Composed>, AgentRefusal> {
     let invalid = |message: &str| {
         AgentRefusal::new(
             crate::agent_arrival::STATUS_BAD_REQUEST,
@@ -422,10 +443,16 @@ pub fn compose_from(
     };
     let params = RequestJson::new(params);
     let bytes = zeroize::Zeroizing::new(crate::relay::json_bytes(&params).unwrap_or_default());
-    Ok(Some(busbar_contract::jsonrpc::request_bytes(
+    let envelope = busbar_contract::jsonrpc::request_bytes(
         &crate::relay::json_bytes(&REST_RPC_ID).unwrap_or_default(),
         name,
         Some(bytes.as_slice()),
+    );
+    Ok(Some(crate::request_json::Composed::request(
+        envelope,
+        Value::from(REST_RPC_ID),
+        name,
+        params,
     )))
 }
 

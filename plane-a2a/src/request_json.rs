@@ -151,6 +151,34 @@ impl RequestJson {
     }
 }
 
+/// A JSON-RPC request another line's call composed (the HTTP+JSON line's, the gRPC line's): the
+/// envelope's bytes, what the hop relays in place of the caller's body, and the value those bytes
+/// spell, what the arrival decides. Built together, so the arrival never reads its own composition
+/// back (SINGLE-PATH SP-P7).
+pub(crate) struct Composed {
+    /// The envelope, as `busbar_contract::jsonrpc::request_bytes` wrote it.
+    pub(crate) bytes: Vec<u8>,
+    /// The value `bytes` spell.
+    pub(crate) value: RequestJson,
+}
+
+impl Composed {
+    /// `bytes`, the envelope `busbar_contract::jsonrpc::request_bytes` wrote for `id`, `method`
+    /// and `params`, with the value they spell: its members in the order they are written
+    /// (`id`, `jsonrpc`, `method`, `params`).
+    pub(crate) fn request(bytes: Vec<u8>, id: Value, method: &str, params: RequestJson) -> Self {
+        let mut envelope = serde_json::Map::new();
+        envelope.insert("id".to_string(), id);
+        envelope.insert("jsonrpc".to_string(), Value::from("2.0"));
+        envelope.insert("method".to_string(), Value::from(method));
+        envelope.insert("params".to_string(), params.into_value());
+        Self {
+            bytes,
+            value: RequestJson::new(Value::Object(envelope)),
+        }
+    }
+}
+
 /// An arrival's optional request, including the local/refused path that keeps no hop.
 pub(crate) struct OptionalRequest(Option<Value>);
 
