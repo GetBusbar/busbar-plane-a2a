@@ -270,7 +270,7 @@ pub fn wire_state(state: TaskState) -> &'static str {
 /// One task row as an A2A `Task`: id, context and state, and nothing busbar does not hold. The row
 /// is one [`list_tasks`] read back whole, so its state token is one this binary knows.
 #[must_use]
-pub(crate) fn task_json(task: &Task) -> Value {
+pub fn task_json(task: &crate::TaskRow) -> Value {
     json!({
         "id": task.task_id,
         "contextId": task.context_id,
@@ -328,7 +328,7 @@ fn member<'a>(params: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> 
 
 /// THE PAGE CURSOR: the sort key of the last row returned, `"<updated_at>:<task_id>"`.
 #[must_use]
-pub(crate) fn cursor_of(task: &Task) -> String {
+pub fn cursor_of(task: &crate::TaskRow) -> String {
     format!("{}:{}", task.updated_at, task.task_id)
 }
 
@@ -796,16 +796,10 @@ fn create_push_config(
         authentication,
         version: dialect.version().to_string(),
     };
-    let value = crate::relay::RawBytes::from(crate::push::record_value(&stored).map_err(|e| {
-        // TODO(cold): the failure names why the config record could not be encoded.
-        let words = e.to_string();
-        Halt::Failed(words)
-    })?);
-    let at = tasks::Stamp {
-        caller,
-        request_id: &task.task_id,
-        now,
-    };
+    let value = crate::relay::RawBytes::from(
+        crate::push::record_value(&stored).map_err(|e| Halt::Failed(e.to_string()))?,
+    );
+    let at = tasks::Stamp { caller, now };
     if let Err(message) = judge_callback(reach, url)? {
         return Ok(err(rpc_id, INVALID_PARAMS, message));
     }

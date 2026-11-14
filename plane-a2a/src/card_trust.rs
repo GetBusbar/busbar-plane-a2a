@@ -217,21 +217,22 @@ pub fn discovery_urls(endpoint: &str) -> Result<[String; 2], String> {
 /// except plaintext `http` to a LOOPBACK host (`localhost`, `*.localhost`, `127/8`, `::1`), the
 /// one plaintext 1.6.0 admits for a registered agent.
 #[must_use]
-pub fn scheme_refusal(url: &str, allow_private: bool) -> Option<String> {
-    let scheme = url.split(':').next().unwrap_or_default();
-    if scheme.eq_ignore_ascii_case("https")
-        || (scheme.eq_ignore_ascii_case("http") && allow_private)
-    {
+pub fn scheme_refusal(url: &str) -> Option<String> {
+    let scheme = url
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if scheme == "https" || (scheme == "http" && names_loopback(url)) {
         return None;
     }
     // TODO(cold): the refusal quotes the card URL and its scheme, lower-cased
     let refusal = format!(
         "agent card URL `{url}` uses scheme `{scheme}`; a card fetched over plaintext can be \
-         rewritten in flight. Use https://, or set this registration's `allow_private: true` if \
-         the endpoint is a loopback or private one you meant.",
-        scheme = scheme.to_ascii_lowercase()
-    );
-    Some(refusal)
+         rewritten in flight. Use https://; plaintext http:// is admitted only to a loopback host. \
+         A private host is reached over https:// once it is listed in \
+         `advanced.allow_destinations`."
+    ))
 }
 
 /// Whether `url`'s host is LOOPBACK: `localhost`, a name under `.localhost`, `127.0.0.0/8` or
@@ -308,15 +309,17 @@ pub fn host_of(url: &str) -> Option<String> {
 #[must_use]
 pub fn refused_name(url: &str, verdict: u64) -> Option<String> {
     let host = host_of(url).unwrap_or_default();
-    let why = match verdict {
-        svc::DEST_ALLOWED => return None,
-        svc::DEST_SCHEME | svc::DEST_PLAINTEXT => {
-            return scheme_refusal(url, false).or_else(|| Some(no_host(url)))
-        }
-        svc::DEST_NO_HOST => return Some(no_host(url)),
-        svc::DEST_METADATA => "a cloud-metadata name",
-        svc::DEST_INTERNAL => {
-            "a loopback name; set this registration's `allow_private: true` if that is \
+    let why =
+        match verdict {
+            svc::DEST_ALLOWED => return None,
+            svc::DEST_SCHEME | svc::DEST_PLAINTEXT => {
+                return scheme_refusal(url)
+                    .or_else(|| Some(format!("agent card URL `{url}` has no host")))
+            }
+            svc::DEST_NO_HOST => return Some(format!("agent card URL `{url}` has no host")),
+            svc::DEST_METADATA => "a cloud-metadata name",
+            svc::DEST_INTERNAL => {
+                "a loopback name; list it in `advanced.allow_destinations` if reaching it is \
              deliberate"
         }
         svc::DEST_OBFUSCATED => {
@@ -370,7 +373,8 @@ pub fn literal_url(host: &str) -> Option<String> {
 
 /// A card host that resolved to nothing.
 #[must_use]
-pub(crate) fn no_addresses(host: &str) -> String {
+pub fn no_addresses(host: &str) -> String {
+    // TODO(cold): the refusal names the card host that resolved to nothing
     format!(
         "agent card host `{host}` resolved to no addresses at all; there is nothing to connect to \
          and nothing to have judged"

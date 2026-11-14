@@ -439,7 +439,7 @@ fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, Halt> {
 #[cfg(test)]
 #[must_use]
 pub fn suffix(ev: &TaskEventRow) -> Vec<u8> {
-    framed_event(
+    framed_suffix(
         ev.ts,
         [
             &ev.kind,
@@ -451,14 +451,26 @@ pub fn suffix(ev: &TaskEventRow) -> Vec<u8> {
     )
 }
 
-/// `ts`, then each of `texts`, each after its length as eight big-endian bytes, in one buffer sized
-/// for them.
-fn framed_event(ts: u64, texts: [&str; 5]) -> Vec<u8> {
-    const LEN: usize = std::mem::size_of::<u64>();
-    let size = texts
-        .iter()
-        .fold(LEN + LEN, |size, text| size + LEN + text.len());
-    let mut out = Vec::with_capacity(size);
+/// `suffix` of the event `seal_event` seals over `row` as `kind` at `ts`: the same bytes, read
+/// off the row itself rather than off an event holding copies of its strings.
+fn event_suffix(row: &TaskRow, kind: &str, ts: u64) -> Vec<u8> {
+    framed_suffix(
+        ts,
+        [
+            kind,
+            &row.context_id,
+            &row.principal,
+            &row.agent_id,
+            &row.state,
+        ],
+    )
+}
+
+/// `ts` then each of `texts`, every field after its length as eight big-endian bytes.
+fn framed_suffix(ts: u64, texts: [&str; 5]) -> Vec<u8> {
+    // Sized once: the `ts` field and every text field, each after its eight-byte length.
+    let len = 16 + texts.iter().map(|text| 8 + text.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(len);
     let mut field = |bytes: &[u8]| {
         out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
         out.extend_from_slice(bytes);
@@ -690,19 +702,9 @@ pub(crate) fn open_configured(
             let words = format!("task `{}` already exists", row.task_id);
             return Err(Halt::Failed(words));
         }
-        let stamped = Stamp {
-            now: row.created_at,
-            ..*at
-        };
-        let genesis = HeldTask {
-            row: row.clone(),
-            next_seq: 1,
-        };
-        let submitted = seal_event(&genesis, &row, EV_SUBMITTED, at.request_id, stamped.now);
-        let held = HeldTask {
-            row: row.clone(),
-            next_seq: 2,
-        };
+        // The submitted event (chain position 1, stamped at the row's creation) and the delegated
+        // one (position 2): only their framed bytes are written.
+        let submitted = event_suffix(&row, EV_SUBMITTED, row.created_at);
         let mut next = row.clone();
         next.agent_id = agent_id.to_string();
         next.updated_at = at.now;

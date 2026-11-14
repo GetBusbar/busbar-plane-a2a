@@ -12,23 +12,37 @@ use crate::proto::custody::{Decode, Guard, Seed, Wipe};
 #[path = "request_json_decode.rs"]
 mod decode;
 
-#[cfg(test)]
-thread_local! {
-    /// What a parse reports to under test: [`crate::stage_probe`]'s count once its `reset`
-    /// installs it. Unset it does nothing, so this file still compiles where it is borrowed
-    /// without the probe (`tests/typed_custody.rs`).
-    pub(crate) static ON_PARSE: std::cell::Cell<fn()> =
-        const { std::cell::Cell::new(unwatched as fn()) };
+/// [`Value::pointer`] without its per-token allocations: serde_json unescapes every reference
+/// token with two `str::replace` calls (two `String`s per token) even when the token holds no
+/// `~`. A pointer with no `~` walks the same objects and array indices borrowed; one with a `~`
+/// is serde_json's own walk.
+pub(crate) fn pointer<'v>(value: &'v Value, pointer: &str) -> Option<&'v Value> {
+    if pointer.is_empty() {
+        return Some(value);
+    }
+    if !pointer.starts_with('/') {
+        return None;
+    }
+    if pointer.contains('~') {
+        return value.pointer(pointer);
+    }
+    pointer
+        .split('/')
+        .skip(1)
+        .try_fold(value, |target, token| match target {
+            Value::Object(map) => map.get(token),
+            Value::Array(list) => array_index(token).and_then(|at| list.get(at)),
+            _ => None,
+        })
 }
 
-/// The parse hook before anything watches it.
-#[cfg(test)]
-fn unwatched() {}
-
-/// Report one parse to [`ON_PARSE`].
-#[cfg(test)]
-fn parsed() {
-    ON_PARSE.with(|hook| hook.get()());
+/// An array reference token's index, read as serde_json's pointer reads it: no sign and no
+/// leading zero.
+fn array_index(token: &str) -> Option<usize> {
+    if token.starts_with('+') || (token.starts_with('0') && token.len() != 1) {
+        return None;
+    }
+    token.parse().ok()
 }
 
 pub(crate) fn valid(bytes: &[u8]) -> bool {

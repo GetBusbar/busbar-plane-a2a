@@ -90,16 +90,17 @@ pub fn context_of(envelope: &Value) -> &str {
 /// The task ids the caller's MESSAGE names (`params.message.taskId`, or `task_id`): how A2A v1.0
 /// continues a task (`Message.task_id`, a2a.proto:265-266).
 #[must_use]
-pub fn message_tasks(envelope: &Value) -> TaskIds<impl Iterator<Item = &str> + Clone + '_> {
-    let message = envelope
-        .pointer("/params/message")
-        .and_then(Value::as_object);
-    TaskIds(
-        TASK_ID_MEMBERS
-            .iter()
-            .filter(|m| **m != "id")
-            .filter_map(move |m| message?.get(*m).and_then(Value::as_str)),
-    )
+pub fn message_tasks(envelope: &Value) -> Vec<&str> {
+    let Some(message) =
+        crate::request_json::pointer(envelope, "/params/message").and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    TASK_ID_MEMBERS
+        .iter()
+        .filter(|m| **m != "id")
+        .filter_map(|m| message.get(*m).and_then(Value::as_str))
+        .collect()
 }
 
 /// Every task id a request ADDRESSES, and so every one [`translate_request`] may translate: the
@@ -112,17 +113,18 @@ pub fn translatable(envelope: &Value) -> TaskIds<impl Iterator<Item = &str> + Cl
 /// Every task a request's message REFERS to (`referenceTaskIds`, either spelling): translated with
 /// the task ids, never read as the task the request addresses.
 #[must_use]
-pub fn referenced_tasks(envelope: &Value) -> TaskIds<impl Iterator<Item = &str> + Clone + '_> {
-    let message = envelope
-        .pointer("/params/message")
-        .and_then(Value::as_object);
-    TaskIds(
-        crate::answer_bytes::REFERENCE_MEMBERS
-            .iter()
-            .filter_map(move |m| message?.get(*m).and_then(Value::as_array))
-            .flatten()
-            .filter_map(Value::as_str),
-    )
+pub fn referenced_tasks(envelope: &Value) -> Vec<&str> {
+    let Some(message) =
+        crate::request_json::pointer(envelope, "/params/message").and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    crate::answer_bytes::REFERENCE_MEMBERS
+        .iter()
+        .filter_map(|m| message.get(*m).and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
 }
 
 /// TRANSLATE every busbar task id in a request's `params` (and its message's, the tasks its message

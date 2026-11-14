@@ -1940,8 +1940,15 @@ slot!(
         if hop.as_ref().is_some_and(Hop::streams) {
             out.stream();
         }
-        let shape = if hop.is_some() { shape } else { crate::skill::TaskShape::default() };
-        let unit = AgentUnit {
+        // A HOP THAT WOULD OPEN A FRESH TASK answers a store refusal before its opening (the
+        // kernel ends the unit `durability_unavailable` ahead of the first ATTEMPT) as the task it
+        // could not record; the opening replaces this with its own answer
+        // ([`task_hop::unopened`]).
+        let unopened = hop.as_ref().and_then(|h| {
+            let envelope = h.request.as_deref().filter(|_| h.opening)?;
+            task_hop::unopened(envelope, h.relay.id())
+        });
+        let mut unit = AgentUnit {
             hop,
             envelope,
             framed,
@@ -2098,7 +2105,7 @@ impl<'p> Reach<'p> {
                 issued,
                 &self.plane.grown,
             )
-            .pooled(&self.plane.scratch),
+            .laned(&self.plane.lane, &self.plane.owed),
         )
     }
 
@@ -3047,15 +3054,13 @@ fn hop_piece(
         // card look runs, verify-on-call reads that verdict rather than asking again.
         let mut judged = false;
         let admission = match (&def, attempt && !hop.admitted) {
-            (Some(_), true) => {
-                let stands =
-                    caller_stands(reach, pass, member, addressed.as_deref(), pooled.is_some());
-                let admitted = match stands {
+            (Some(def), true) => {
+                let admitted = match caller_stands(reach, pass, member, addressed) {
                     Some(refusal) => Err(refusal),
                     None => admit_shape(
                         reach.plane,
-                        member,
-                        addressed.as_deref(),
+                        (member, def),
+                        addressed,
                         unit.generation,
                         &unit.shape,
                     ),
@@ -3079,25 +3084,22 @@ fn hop_piece(
         let opened = if let Some(reply) = pool_refusal.or(admission) {
             Some(reply)
         } else if attempt {
-            let request = (caller, member, addressed.as_deref());
-            match open_task(reach, hop, pass, request, true, &mut writes) {
+            let skill = hop.skill.clone();
+            let request = (caller, member, addressed);
+            match open_task(reach, hop, pass, request, skill, &mut writes) {
                 Err(outcome) => return (outcome, false),
                 Ok(refused) => refused,
             }
         } else if refused && breaker_refused && !hop.left {
             let agent = match member {
                 "" => addressed
-                    .as_deref()
-                    .or_else(|| {
-                        pooled
-                            .as_ref()
-                            .and_then(|(_, m)| m.first().map(String::as_str))
-                    })
+                    .map(str::to_string)
+                    .or_else(|| pooled.as_ref().and_then(|(_, m)| m.first().cloned()))
                     .unwrap_or_default(),
                 member => member,
             };
-            let request = (caller, agent, addressed.as_deref());
-            match open_task(reach, hop, pass, request, false, &mut writes) {
+            let request = (caller, agent.as_str(), addressed);
+            match open_task(reach, hop, pass, request, None, &mut writes) {
                 Err(outcome) => return (outcome, false),
                 Ok(_) => None,
             }
@@ -3167,7 +3169,7 @@ fn hop_piece(
                 use busbar_contract::abi::plane::RefusalCode as Code;
                 let ends = if given.reason() == Code::CredentialUnavailable.code() {
                     let agent = if member.is_empty() {
-                        addressed.as_deref().unwrap_or_default()
+                        addressed.map(str::to_string).unwrap_or_default()
                     } else {
                         member
                     };

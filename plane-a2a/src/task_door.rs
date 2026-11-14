@@ -1127,8 +1127,8 @@ fn local_piece(
         Some((u.pass.issued, entry))
     })?;
     let mut via = Via::new(host, plane.services, instance.ticket(), base, &plane.grown)
-        .pooled(&plane.scratch)
-        .publishing(journal);
+        .publishing(journal)
+        .laned(&plane.lane, &plane.owed);
 
     let raw = composed
         .as_deref()
@@ -1413,7 +1413,8 @@ fn refresh_listed<'h>(
         }
     };
     let publication = via.publication.clone();
-    *via = Via::new(host, plane.services, ticket, after, &plane.grown).pooled(&plane.scratch);
+    let lane = via.lane.clone();
+    *via = Via::new(host, plane.services, ticket, after, &plane.grown);
     via.publication = publication;
     via.lane = lane;
     let states = crate::mirror::listed_states(

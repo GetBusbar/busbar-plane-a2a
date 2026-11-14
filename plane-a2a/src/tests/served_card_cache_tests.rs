@@ -151,33 +151,47 @@ fn cache_caps_entries_and_does_not_reuse_other_agents_documents() {
     );
 }
 
-/// LAST-MODIFIED IS AN IMF-FIXDATE OR NOTHING: the last second an HTTP-date can name (year 9999)
-/// is formatted, and a host clock past it sends no `Last-Modified` rather than a five-digit year.
+/// WASTE-PLANES W5: the own card's ETag is the digest of the immutable cached body, computed once
+/// when the body is cached, not again on every GET; the validators stay byte-identical.
 #[test]
-fn last_modified_stops_at_the_last_http_date() {
+fn own_card_etag_hashed_once() {
     let cache = CardCache::default();
-    let body = cache
-        .serve(1, true, None, None, &mut Unsigned, || {
-            Ok(serde_json::json!({}))
-        })
-        .unwrap();
-    assert_eq!(
-        cache
-            .validators(1, &body, Some(253_402_300_799))
-            .1
-            .as_deref(),
-        Some("Fri, 31 Dec 9999 23:59:59 GMT")
+    let hashes = ETAG_HASHES.with(Cell::get);
+    let clock = Cell::new(0);
+    let mut first = None;
+    let mut bodies = Vec::new();
+    for _ in 0..100 {
+        let served = cache
+            .serve(1, true, None, None, &mut Unsigned, || {
+                Ok(serde_json::json!({}))
+            })
+            .unwrap();
+        let validators = (
+            served.etag.to_string(),
+            cache.last_modified(1, &served.body, || {
+                clock.set(clock.get() + 1);
+                Some(0)
+            }),
+        );
+        assert_eq!(first.get_or_insert_with(|| validators.clone()), &validators);
+        bodies.push(served.body);
+    }
+    assert_eq!(clock.get(), 1, "the clock is read once, for the first GET");
+    assert!(
+        bodies.iter().all(|body| Arc::ptr_eq(body, &bodies[0])),
+        "every GET serves the cached bytes, never a copy"
     );
-    let body = cache
-        .serve(2, true, None, None, &mut Unsigned, || {
-            Ok(serde_json::json!({}))
-        })
-        .unwrap();
-    assert_eq!(cache.validators(2, &body, Some(253_402_300_800)).1, None);
-    let body = cache
-        .serve(3, true, None, None, &mut Unsigned, || {
-            Ok(serde_json::json!({}))
-        })
-        .unwrap();
-    assert_eq!(cache.validators(3, &body, Some(u64::MAX)).1, None);
+    assert_eq!(
+        first.as_ref().unwrap().1.as_deref(),
+        Some("Thu, 01 Jan 1970 00:00:00 GMT")
+    );
+    assert_eq!(
+        first.unwrap().0,
+        "\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\""
+    );
+    assert_eq!(
+        ETAG_HASHES.with(Cell::get) - hashes,
+        1,
+        "one digest per cached body"
+    );
 }

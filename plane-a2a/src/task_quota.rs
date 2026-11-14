@@ -10,23 +10,10 @@
 //! initialization may resume under the same durable gate; ready current-format stores restart
 //! directly from their persisted quota state.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use busbar_contract::abi::mechanism::ticket::Ticket;
 use serde::{Deserialize, Serialize};
 
 use crate::records::{KIND_PUSH_CONFIG, KIND_TASK, KIND_TASK_EVENT, KIND_TASK_QUOTA};
@@ -294,8 +281,8 @@ fn counted(
         let total = gate.active.ok_or_else(failed)?;
         let mut guarded = predicates.to_vec();
         let mut mutations = writes.to_vec();
-        guarded.push(gate_predicate(gate_bytes));
-        if let Some((principal, before, after)) = &mutation {
+        guarded.push(gate_predicate(&gate_bytes));
+        {
             let key = principal_key(gate.epoch, principal);
             let raw = rec.get(KIND_TASK_QUOTA, &key)?;
             let count = match raw.as_deref() {

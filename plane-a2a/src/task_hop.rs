@@ -348,7 +348,6 @@ pub fn open_latched(
         (None, Some(mut row)) => {
             let at = Stamp {
                 caller: req.caller,
-                request_id: &row.task_id,
                 now: req.now,
             };
             let mut plan = |held: &TaskRow| -> Planned {
@@ -400,21 +399,15 @@ pub fn open_latched(
             };
             let config =
                 config_value(req, callback.as_ref(), version)?.map(crate::relay::RawBytes::from);
-            let submitted = match Task::submitted(
+            let submitted = Task::submitted(
                 task_id.as_str(),
                 context_id.as_str(),
                 req.caller,
                 Direction::Inbound,
                 req.now,
-            ) {
-                Ok(task) => Ok(task),
-                Err(e) => {
-                    // TODO(cold): the words of a task that could not be opened
-                    let words = e.to_string();
-                    Err(Halt::Failed(words))
-                }
-            };
-            let opened = submitted.and_then(|mut t| {
+            )
+            .map_err(|e| Halt::Failed(e.to_string()))
+            .map(|mut t| {
                 t.push_callback = None;
                 t.to_row()
             });
