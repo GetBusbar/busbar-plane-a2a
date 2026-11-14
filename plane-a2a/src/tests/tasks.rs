@@ -1515,6 +1515,7 @@ fn event_suffix_frames_the_sealed_events_bytes() {
             let held = HeldTask {
                 row: subject.clone(),
                 next_seq: seq,
+                release_owed: false,
             };
             assert_eq!(
                 event_suffix(&subject, kind, ts),
