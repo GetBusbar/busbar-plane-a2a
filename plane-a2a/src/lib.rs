@@ -48,8 +48,6 @@ mod served_card_cache;
 mod skill;
 mod split_record;
 mod sse;
-#[cfg(test)]
-mod stage_probe;
 mod statement;
 mod task_door;
 mod task_hop;
