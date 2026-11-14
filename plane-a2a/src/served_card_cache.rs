@@ -38,6 +38,8 @@ impl CardCache {
         now: Option<u64>,
     ) -> (String, Option<String>) {
         use busbar_contract::abi::sdk::digest::{lower_hex, sha256};
+        #[cfg(test)]
+        ETAG_HASHES.with(|n| n.set(n.get() + 1));
         let etag = format!("\"{}\"", lower_hex(&sha256(body)));
         let modified = self.entries.with(&(generation, None), |cached| {
             let cached = cached.filter(|cached| cached.body.as_slice() == body)?;
@@ -148,6 +150,12 @@ impl Signer for KnownKey<'_> {
     fn sign(&mut self, input: &[u8]) -> Option<Vec<u8>> {
         self.signer.sign(input)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: own-card ETag digests computed on this thread.
+    pub(crate) static ETAG_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
