@@ -178,10 +178,7 @@ fn run(state: crate::a2a::task::TaskState, event: bool, behavior: Behavior) {
         slot: 21,
         generation: 1,
     };
-    let reach = Reach {
-        plane: &plane,
-        ticket,
-    };
+    let reach = Reach::new(&plane, ticket);
     let mut hop = Hop::task(json!(7), "1.0", json!({"method":"SendMessage"}));
     hop.now = Some(100);
     hop.relay.for_task(relay::TaskHop {
@@ -404,10 +401,7 @@ fn staged_read_guard_uses_empty_effects_despite_notifying_via() {
         slot: 31,
         generation: 1,
     };
-    let reach = Reach {
-        plane: &plane,
-        ticket,
-    };
+    let reach = Reach::new(&plane, ticket);
     let journal = crate::conditional_publication::Journal::default();
     let capability = wire::encode_capability(wire::Capability { ticket, epoch: 1 });
     journal.enter(ticket, &capability).unwrap();

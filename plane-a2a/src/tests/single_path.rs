@@ -600,10 +600,7 @@ fn a2a_host_clock_read_once_per_piece() {
     let host = Held::new();
     let plane = host.door();
     stage_probe::reset();
-    let reach = Reach {
-        plane: &plane,
-        ticket: ticket(20),
-    };
+    let reach = Reach::new(&plane, ticket(20));
     let seconds = reach.now();
     let ms = reach.now_ms();
     let verified = reach.clock_ms();
@@ -620,10 +617,7 @@ fn a2a_host_clock_read_once_per_piece() {
         Poll::Ready(Ok(WALL_MS)),
         "one reading, every step"
     );
-    let next = Reach {
-        plane: &plane,
-        ticket: ticket(20),
-    };
+    let next = Reach::new(&plane, ticket(20));
     assert_eq!(next.now_ms(), Some(WALL_MS));
     assert_eq!(
         CLOCKS.with(Cell::get),

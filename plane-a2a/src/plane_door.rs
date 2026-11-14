@@ -2027,13 +2027,25 @@ fn hop_of(
 }
 
 /// The URL the operator wrote for agent `member` in the section the unit arrived under.
-/// The host reach one piece's task work makes: the instance, and the piece's ticket.
+/// The host reach one piece's task work makes: the instance, the piece's ticket, and the one host
+/// clock reading the piece took (SINGLE-PATH SP-P10, until the piece input states the host's clock:
+/// every step of one piece that asks the time reads the same reading, crossing once).
 struct Reach<'p> {
     plane: &'p A2aDoor,
     ticket: Ticket,
+    clock: std::cell::Cell<Option<u64>>,
 }
 
-impl Reach<'_> {
+impl<'p> Reach<'p> {
+    /// One piece's reach over `plane` on `ticket`, its clock not read yet.
+    fn new(plane: &'p A2aDoor, ticket: Ticket) -> Self {
+        Self {
+            plane,
+            ticket,
+            clock: std::cell::Cell::new(None),
+        }
+    }
+
     /// The piece's records and random bytes, counting on from the `issued` its unit's finished
     /// pieces made; `None` when the instance was opened without host tables.
     fn via(&self, issued: u32) -> Option<Via<'_>> {
@@ -2060,17 +2072,26 @@ impl Reach<'_> {
         }
     }
 
+    /// The host's wall clock, milliseconds: read once per piece, then the same reading. A clock
+    /// that pends or fails is asked again by the next step that needs it.
     fn clock_ms(&self) -> Poll<Result<u64, ()>> {
+        if let Some(read) = self.clock.get() {
+            return Poll::Ready(Ok(read));
+        }
         let Some(host) = self.plane.host.as_ref() else {
             return Poll::Ready(Err(()));
         };
         #[cfg(test)]
         crate::stage_probe::tick(crate::stage_probe::Derive::HostClock);
-        host.connector(self.ticket).clock_now().map(|result| {
+        let read = host.connector(self.ticket).clock_now().map(|result| {
             result
                 .map(|reading| reading.wall_ns / 1_000_000)
                 .map_err(|_| ())
-        })
+        });
+        if let Poll::Ready(Ok(ms)) = read {
+            self.clock.set(Some(ms));
+        }
+        read
     }
 }
 
@@ -3491,10 +3512,7 @@ slot!(
             return crate::task_door::on_piece(plane, &instance, input, out)
                 .unwrap_or(Outcome::Refused);
         }
-        let reach = Reach {
-            plane,
-            ticket: instance.ticket(),
-        };
+        let reach = Reach::new(plane, instance.ticket());
         let (outcome, done) = plane.units.with(&unit, |u| match u {
             Some(u) => hop_piece(&reach, u, input, &mut out),
             None => (Outcome::Refused, false),
