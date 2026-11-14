@@ -334,10 +334,12 @@ version = "1.6.0"
 dependencies = [
  "base64",
  "busbar-contract",
+ "httpdate",
  "indexmap",
  "jsonschema",
  "pbjson",
  "pbjson-build",
+ "percent-encoding",
  "proc-macro2",
  "prost",
  "prost-build",

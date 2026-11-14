@@ -380,18 +380,12 @@ fn scalar(value: &Value) -> String {
 /// Percent-encode one path segment against an allowlist, so no `/`, `?`, `#` or `%` in an id can
 /// re-point the request line ([`compose`] refuses the dot segments, which the allowlist passes).
 fn percent(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 15)]));
-        }
-    }
-    out
+    const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    percent_encoding::utf8_percent_encode(raw, SEGMENT).to_string()
 }
 
 #[cfg(test)]

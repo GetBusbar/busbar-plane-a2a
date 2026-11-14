@@ -46,7 +46,7 @@ impl CardCache {
             }
             cached.modified
         });
-        (etag, modified.map(http_date))
+        (etag, modified.and_then(http_date))
     }
 
     pub(crate) fn retire(&self, generation: u64) {
@@ -120,20 +120,13 @@ impl CardCache {
     }
 }
 
-fn http_date(seconds: u64) -> String {
-    let days = seconds / 86_400;
-    let time = seconds % 86_400;
-    let (year, month, day) = busbar_contract::civil::civil_from_days(days as i64);
-    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
-    let month = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ][(month - 1) as usize];
-    format!(
-        "{weekday}, {day:02} {month} {year:04} {:02}:{:02}:{:02} GMT",
-        time / 3600,
-        time / 60 % 60,
-        time % 60
-    )
+/// The IMF-fixdate (RFC 9110 section 5.6.7) for `seconds` after the epoch; `None` past
+/// 9999-12-31T23:59:59Z, the last instant an HTTP-date can name (httpdate refuses it by panicking).
+fn http_date(seconds: u64) -> Option<String> {
+    const LAST_HTTP_DATE: u64 = 253_402_300_799;
+    (seconds <= LAST_HTTP_DATE).then(|| {
+        httpdate::fmt_http_date(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+    })
 }
 
 struct KnownKey<'a> {
