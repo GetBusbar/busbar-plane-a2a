@@ -625,3 +625,62 @@ fn a2a_host_clock_read_once_per_piece() {
         "the next piece reads the clock afresh"
     );
 }
+
+/// SP-P7: an HTTP+JSON arrival parses the caller's body once; the envelope it composes is decided
+/// as the value it was built as, never serialized and read back.
+#[test]
+fn a2a_rest_body_parsed_once_per_arrival() {
+    let door = Fixture::open();
+    stage_probe::reset();
+    let body = br#"{"message":{"messageId":"m-1","role":"ROLE_USER","parts":[{"text":"hi"}]}}"#;
+    let route = ("POST", "/a2a/message:send");
+    let (arrived, refused) = door.arrive_at(18, route, "/a2a/message:send", &[], body);
+    assert_eq!(
+        (arrived, refused),
+        (Outcome::Ready, 0),
+        "the send is admitted"
+    );
+    assert_eq!(
+        stage_probe::count(Derive::RequestParse),
+        1,
+        "the body, once"
+    );
+}
+
+/// SP-P7: a gRPC arrival decodes its request message once and parses no JSON: the envelope it
+/// composes is decided as the value it was built as.
+#[test]
+fn a2a_framed_message_decoded_once_and_never_parsed_as_json() {
+    use prost::Message as _;
+    let door = Fixture::open();
+    use crate::proto::pb;
+    let message =
+        crate::proto::custody::initialized::<pb::SendMessageRequest>(|__custody_message| {
+            __custody_message.message = Some(crate::proto::custody::initialized::<pb::Message>(
+                |__custody_message| {
+                    __custody_message.message_id = "m-2".into();
+                    __custody_message.role = pb::Role::User as i32;
+                },
+            ));
+        })
+        .encode_to_vec();
+    stage_probe::reset();
+    let route = ("POST", "/lf.a2a.v1.A2AService/{method}");
+    let target = "/lf.a2a.v1.A2AService/SendMessage";
+    let (arrived, refused) = door.arrive_at(19, route, target, &[], &message);
+    assert_eq!(
+        (arrived, refused),
+        (Outcome::Ready, 0),
+        "the send is admitted"
+    );
+    assert_eq!(
+        stage_probe::count(Derive::ProtoDecode),
+        1,
+        "the message, once"
+    );
+    assert_eq!(
+        stage_probe::count(Derive::RequestParse),
+        0,
+        "no JSON read back"
+    );
+}

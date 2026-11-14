@@ -344,8 +344,11 @@ pub fn compose(rpc: Rpc, message: &[u8]) -> Result<Vec<u8>, CallStatus> {
 /// door creates a unit, so this marker cannot authorize synthesising a missing required message.
 #[must_use]
 pub fn mints_message_id(rpc: Rpc, message: &[u8]) -> bool {
-    matches!(rpc, Rpc::SendMessage | Rpc::SendStreamingMessage)
-        && pb::SendMessageRequest::decode(message).is_ok_and(|m| m.message.is_none())
+    matches!(rpc, Rpc::SendMessage | Rpc::SendStreamingMessage) && {
+        #[cfg(test)]
+        crate::stage_probe::tick(crate::stage_probe::Derive::ProtoDecode);
+        pb::SendMessageRequest::decode(message).is_ok_and(|m| m.message.is_none())
+    }
 }
 
 /// A version-7 UUID (RFC 9562) over `unix_ms` and ten random bytes, as the SDK's model minted a
@@ -392,6 +395,8 @@ fn to_params<M>(message: &[u8]) -> Result<Value, CallStatus>
 where
     M: prost::Message + Default + Normal + serde::Serialize,
 {
+    #[cfg(test)]
+    crate::stage_probe::tick(crate::stage_probe::Derive::ProtoDecode);
     let mut m = M::decode(message).map_err(|e| CallStatus::internal(e.to_string()))?;
     m.normal()
         .map_err(|e| CallStatus::invalid_argument(format!("the request could not be read: {e}")))?;

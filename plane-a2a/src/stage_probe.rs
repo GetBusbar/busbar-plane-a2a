@@ -27,10 +27,14 @@ pub(crate) enum Derive {
     BodySize,
     /// The host's clock read across the seam (`clock.now`).
     HostClock,
+    /// Request JSON parsed from bytes ([`crate::request_json`]).
+    RequestParse,
+    /// A gRPC request message decoded from its protobuf bytes.
+    ProtoDecode,
 }
 
 /// How many [`Derive`] variants there are.
-const DERIVES: usize = Derive::HostClock as usize + 1;
+const DERIVES: usize = Derive::ProtoDecode as usize + 1;
 
 thread_local! {
     static COUNTS: Cell<[u32; DERIVES]> = const { Cell::new([0; DERIVES]) };
