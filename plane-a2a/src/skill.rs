@@ -46,8 +46,6 @@ impl TaskShape {
     /// The shape an inbound envelope asks for.
     #[must_use]
     pub fn of(envelope: &Value) -> Self {
-        #[cfg(test)]
-        crate::stage_probe::tick(crate::stage_probe::Derive::TaskShape);
         let params = envelope.get("params");
         TaskShape {
             skill: params
