@@ -4,6 +4,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use busbar_contract::abi::mechanism::ticket::Ticket;
+
 use super::*;
 
 #[path = "task_quota_tests.rs"]
@@ -23,6 +25,62 @@ enum Answer {
     Life(Option<Vec<u8>>),
     Publish(Candidate, Option<bool>),
     QuotaRetry,
+    Lane,
+}
+
+/// The lane's host reach in a test: a settable monotonic clock, and the tickets woken.
+#[derive(Default)]
+struct LaneClock {
+    now: std::sync::atomic::AtomicU64,
+    woken: std::sync::Mutex<Vec<Ticket>>,
+}
+
+impl LaneClock {
+    fn now(&self) -> u64 {
+        self.now.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set(&self, now: u64) {
+        self.now.store(now, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn woken(&self) -> Vec<Ticket> {
+        self.woken.lock().unwrap().clone()
+    }
+}
+
+impl crate::task_quota::LaneHost for LaneClock {
+    fn now_ns(&self, _ticket: Ticket) -> Option<u64> {
+        Some(self.now())
+    }
+
+    fn wake(&self, ticket: Ticket) {
+        self.woken.lock().unwrap().push(ticket);
+    }
+}
+
+/// One instance's quota lane and its clock.
+#[derive(Clone)]
+struct Lanes {
+    lane: std::sync::Arc<crate::task_quota::QuotaLane>,
+    clock: std::sync::Arc<LaneClock>,
+}
+
+impl Lanes {
+    fn new() -> Self {
+        let lane = std::sync::Arc::new(crate::task_quota::QuotaLane::default());
+        let clock = std::sync::Arc::new(LaneClock::default());
+        lane.attach(clock.clone());
+        Self { lane, clock }
+    }
+}
+
+/// The ticket of test callback `n`.
+const fn ticket(n: u32) -> Ticket {
+    Ticket {
+        slot: n,
+        generation: 1,
+    }
 }
 
 /// A callback's replayed host handles and its explicitly driven conditional exchange. Keeping the
@@ -39,6 +97,10 @@ struct Call {
     before_get: Option<ReadInterleaving>,
     quota_retry: crate::conditional_publication::Journal,
     quota_now_ns: Option<u64>,
+    /// The instance's lane this callback's counter changes take, as ticket `.1`.
+    lane: Option<(Lanes, Ticket)>,
+    /// The instance's refused-open drain hint.
+    owed: Option<std::sync::Arc<OwedHint>>,
 }
 
 impl Call {
@@ -53,7 +115,16 @@ impl Call {
             before_get: None,
             quota_retry: crate::conditional_publication::Journal::default(),
             quota_now_ns: None,
+            lane: None,
+            owed: None,
         }
+    }
+
+    /// A callback whose counter changes take `lanes` as ticket `n`.
+    fn laned(host: &Rc<RefCell<Book>>, lanes: &Lanes, n: u32) -> Self {
+        let mut call = Self::new(host);
+        call.lane = Some((lanes.clone(), ticket(n)));
+        call
     }
 
     fn replay(&mut self) {
@@ -100,6 +171,37 @@ impl Call {
 }
 
 impl Records for Call {
+    fn quota_lane(&mut self) -> Result<crate::task_quota::LaneHeld, Halt> {
+        let Some((lanes, ticket)) = self.lane.clone() else {
+            return Ok(crate::task_quota::LaneHeld::none());
+        };
+        let index = self.index();
+        if index == self.answers.len() {
+            self.answers.push(Answer::Lane);
+        }
+        assert!(
+            matches!(self.answers[index], Answer::Lane),
+            "the callback changed its host handle sequence"
+        );
+        self.quota_retry.lane(
+            u32::try_from(index).unwrap(),
+            lanes.clock.now(),
+            &lanes.lane,
+            ticket,
+        )?;
+        Ok(crate::task_quota::LaneHeld::held(lanes.lane, ticket))
+    }
+
+    fn owed_due(&mut self, now: u64) -> bool {
+        self.owed.as_ref().is_some_and(|owed| owed.due(now))
+    }
+
+    fn owed_deferred(&mut self) {
+        if let Some(owed) = &self.owed {
+            owed.deferred();
+        }
+    }
+
     fn retry_quota(&mut self) -> Result<bool, Halt> {
         let index = self.index();
         if index == self.answers.len() {
@@ -852,5 +954,18 @@ fn conflicted_noop_read_guard_rejects_new_incarnation_and_foreign_identity() {
             loser.pending.is_none(),
             "{wrong}: no ownership acknowledgement offered"
         );
+    }
+}
+
+impl crate::local::Reach for Call {
+    fn judge(&mut self, _dest: &str) -> Result<u64, Halt> {
+        Ok(busbar_contract::abi::host::service::DEST_ALLOWED)
+    }
+}
+
+impl crate::task_hop::Mint for Call {
+    fn random(&mut self, buf: &mut [u8]) -> Result<(), Halt> {
+        buf.fill(7);
+        Ok(())
     }
 }

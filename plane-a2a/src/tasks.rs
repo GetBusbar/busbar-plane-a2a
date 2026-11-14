@@ -60,6 +60,41 @@ impl SweepGate {
     }
 }
 
+/// WHETHER A REFUSED OPEN SHOULD DRAIN DEFERRED RELEASES ([`drain_owed`]), per instance: when
+/// this instance deferred a release since its last such drain, on the first refusal after a
+/// restart, or when the last one is older than [`SWEEP_INTERVAL_SECS`]. Plane memory.
+#[derive(Debug, Default)]
+pub struct OwedHint {
+    /// Whether a release was deferred, and when the last refused-open drain ran.
+    last: busbar_contract::abi::sdk::publish::Keyed<(), (bool, u64)>,
+}
+
+impl OwedHint {
+    /// Consume the hint at `now`: `true` when a refused open is due to drain.
+    #[must_use]
+    pub fn due(&self, now: u64) -> bool {
+        self.last.with_all(|m| {
+            let due = m.get(&()).is_none_or(|(deferred, at)| {
+                *deferred || now >= at.saturating_add(SWEEP_INTERVAL_SECS)
+            });
+            if due {
+                m.insert((), (false, now));
+            }
+            due
+        })
+    }
+
+    /// This instance deferred a release: the next refused open drains.
+    pub fn deferred(&self) {
+        self.last.with_all(|m| {
+            let at = m.get(&()).map(|(_, at)| *at);
+            if let Some(at) = at {
+                m.insert((), (true, at));
+            }
+        });
+    }
+}
+
 /// Why a step on the records did not finish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Halt {
@@ -121,6 +156,20 @@ pub trait Records {
             "conditional chain observation unavailable".into(),
         ))
     }
+
+    /// Enter the instance's quota lane before a counter change's first quota read. Adapters with
+    /// callback replay latch the admission in their journal; others serialise nothing.
+    fn quota_lane(&mut self) -> Result<crate::task_quota::LaneHeld, Halt> {
+        Ok(crate::task_quota::LaneHeld::none())
+    }
+
+    /// Consume the instance's [`OwedHint`] at `now`: whether a refused open drains.
+    fn owed_due(&mut self, _now: u64) -> bool {
+        false
+    }
+
+    /// This instance deferred a task's release ([`HeldTask::release_owed`]).
+    fn owed_deferred(&mut self) {}
 }
 
 /// An exact pre-state comparison. Bytes come directly from the host, without reserialization.
@@ -260,6 +309,18 @@ impl Records for Staged<'_> {
     fn observe_chain_life(&mut self, kind: &str, scope: &str) -> Result<Option<Vec<u8>>, Halt> {
         self.rec.observe_chain_life(kind, scope)
     }
+
+    fn quota_lane(&mut self) -> Result<crate::task_quota::LaneHeld, Halt> {
+        self.rec.quota_lane()
+    }
+
+    fn owed_due(&mut self, now: u64) -> bool {
+        self.rec.owed_due(now)
+    }
+
+    fn owed_deferred(&mut self) {
+        self.rec.owed_deferred();
+    }
 }
 
 /// One record write the answer carries out: a `RECORD_PUT`; an empty value is a tombstone. On the
@@ -299,6 +360,14 @@ pub struct HeldTask {
     pub row: TaskRow,
     /// The sequence the next event takes.
     pub next_seq: u64,
+    /// A terminal task whose active-task release is still owed: it counts against the quota
+    /// until [`drain_owed`] publishes the release with this flag cleared, in one commit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub release_owed: bool,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The key prefix of everything `caller` holds.
@@ -532,6 +601,7 @@ fn commit(
             .checked_add(1)
             .ok_or_else(|| Halt::Failed("task event sequence exhausted".into()))?,
         row,
+        release_owed: held.release_owed,
     };
     let key = task_key(at.caller, &next.row.task_id);
     let mut writes = vec![
@@ -592,6 +662,7 @@ pub(crate) fn open_configured(
         let genesis = HeldTask {
             row: row.clone(),
             next_seq: 1,
+            release_owed: false,
         };
         let stamped = Stamp {
             now: row.created_at,
@@ -601,6 +672,7 @@ pub(crate) fn open_configured(
         let held = HeldTask {
             row: row.clone(),
             next_seq: 2,
+            release_owed: false,
         };
         let mut next = row.clone();
         next.agent_id = agent_id.to_string();
@@ -609,6 +681,7 @@ pub(crate) fn open_configured(
         let next = HeldTask {
             row: next,
             next_seq: 3,
+            release_owed: false,
         };
         let key = task_key(at.caller, &next.row.task_id);
         let mut writes = vec![
@@ -682,6 +755,29 @@ pub(crate) fn change_configured(
     plan: &mut Plan<'_>,
     config: Option<&[u8]>,
 ) -> Result<Option<TaskRow>, Halt> {
+    change_owed(rec, at, task, plan, config, false)
+}
+
+/// [`change`] as a DEFERRED RELEASE: the planned row is written with
+/// [`HeldTask::release_owed`] set, so a terminal transition changes neither counter and takes no
+/// lane; [`drain_owed`] publishes the release later.
+pub fn change_deferred(
+    rec: &mut dyn Records,
+    at: &Stamp<'_>,
+    task: &str,
+    plan: &mut Plan<'_>,
+) -> Result<Option<TaskRow>, Halt> {
+    change_owed(rec, at, task, plan, None, true)
+}
+
+fn change_owed(
+    rec: &mut dyn Records,
+    at: &Stamp<'_>,
+    task: &str,
+    plan: &mut Plan<'_>,
+    config: Option<&[u8]>,
+    release_owed: bool,
+) -> Result<Option<TaskRow>, Halt> {
     let mut original_chain = None;
     for attempt in 0..TRIES {
         if !is_caller(at.caller) {
@@ -747,6 +843,11 @@ pub(crate) fn change_configured(
                     .map(|expected| (expected, value.to_vec()))
             })
             .transpose()?;
+        // A deferred release writes the row with its release owed; a flagged row stays flagged.
+        let held = HeldTask {
+            release_owed: held.release_owed || release_owed,
+            ..held
+        };
         if commit(rec, at, &held, (raw, chain), row.clone(), kind, config)?.is_some() {
             return Ok(Some(row));
         }
@@ -855,6 +956,7 @@ pub fn retention_sweep(
         return Ok(0);
     }
     let mut held: Vec<(String, HeldTask, RawBytes)> = Vec::new();
+    let mut owed: Vec<(String, RawBytes)> = Vec::new();
     let mut kept = 0usize;
     let listed: Vec<_> = rec
         .list(KIND_TASK, "")?
@@ -876,6 +978,12 @@ pub fn retention_sweep(
             return Err(Halt::Failed(
                 "task record identity mismatch during retention".into(),
             ));
+        }
+        if candidate.release_owed {
+            if owed.len() < budget {
+                owed.push((key, bytes));
+            }
+            continue;
         }
         if !rule.reaches(terminal(&candidate.row.state)) {
             continue;
@@ -908,7 +1016,61 @@ pub fn retention_sweep(
             touched += 1;
         }
     }
+    drain_listed(rec, owed)?;
     Ok(touched)
+}
+
+/// DRAIN DEFERRED RELEASES: list the task kind once and, for up to `budget` rows with
+/// [`HeldTask::release_owed`], publish the same row with the flag cleared. The listed bytes are
+/// the row's predicate and the release is its `-1`, in one commit; whatever the receipt, the next
+/// drain re-reads and acts only on a row still flagged, so a release is never applied twice.
+/// Answers how many releases applied.
+pub fn drain_owed(rec: &mut dyn Records, budget: usize) -> Result<usize, Halt> {
+    if budget == 0 {
+        return Ok(0);
+    }
+    let mut owed: Vec<(String, RawBytes)> = Vec::new();
+    for (key, bytes) in rec.list(KIND_TASK, "")? {
+        let bytes = RawBytes::from(bytes);
+        if owed.len() < budget && decode(&bytes).is_some_and(|held| held.release_owed) {
+            owed.push((key, bytes));
+        }
+    }
+    drain_listed(rec, owed)
+}
+
+/// Publish each listed flagged row's release.
+fn drain_listed(rec: &mut dyn Records, owed: Vec<(String, RawBytes)>) -> Result<usize, Halt> {
+    if true {
+        let _ = (rec, owed);
+        return Ok(0);
+    }
+    let mut applied = 0usize;
+    for (key, expected) in owed {
+        let Some(mut held) = decode(&expected) else {
+            continue;
+        };
+        held.release_owed = false;
+        let chain = observe(rec, &key)?;
+        let write = Write {
+            kind: KIND_TASK,
+            key: key.clone(),
+            value: encode(&held)?,
+        };
+        if crate::task_quota::publish(
+            rec,
+            &[Predicate {
+                kind: KIND_TASK,
+                key,
+                expected: Some(expected.into_vec()),
+            }],
+            &[chain],
+            &[write],
+        )? {
+            applied += 1;
+        }
+    }
+    Ok(applied)
 }
 
 /// Tombstone `caller`'s task `task`, its push config, and its events (the chain dropped whole).

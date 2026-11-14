@@ -40,6 +40,7 @@ fn without_quota(count: u64) -> Book {
             &HeldTask {
                 row: held,
                 next_seq: 1,
+                release_owed: false,
             },
         );
     }
@@ -540,6 +541,7 @@ fn quota_corrupt_metadata_or_task_identity_never_resets_capacity() {
         &HeldTask {
             row: mismatch,
             next_seq: 1,
+            release_owed: false,
         },
     );
     assert!(open_configured(&mut book, &step(BOB, 200), row("new", 200), "planner", None).is_err());
@@ -731,5 +733,388 @@ fn quota_retry_deadline_or_cancel_stops_without_partial_task_or_charge() {
         assert!(book
             .value(KIND_TASK_EVENT, &event_key(ALICE, "waiting", 1))
             .is_none());
+    }
+}
+
+fn open_laned(call: &mut Call, id: &str) -> Result<TaskRow, Halt> {
+    open_configured(call, &step(ALICE, 200), row(id, 200), "planner", None)
+}
+
+/// The task row keys of the host's acknowledged publications, in order.
+fn published_tasks(book: &Book) -> Vec<String> {
+    book.publications
+        .iter()
+        .filter_map(|writes| {
+            writes
+                .iter()
+                .find(|write| write.kind == KIND_TASK)
+                .map(|write| write.key.clone())
+        })
+        .collect()
+}
+
+/// RED today (no lane): ticket 2 publishes against the same gate bytes as ticket 1 and conflicts.
+/// With the lane, ticket 2 pends at its lane point with no host call after it, then publishes
+/// against ticket 1's written gate bytes; a ticket 3 arriving between the hand-off and ticket 2's
+/// replay queues behind it (no barging), and an active-to-active change takes no lane at all.
+#[test]
+fn quota_lane_serialises_counter_changes_fifo_on_fresh_reads() {
+    let host = Rc::new(RefCell::new(initialized(1)));
+    let lanes = Lanes::new();
+    let mut first = Call::laned(&host, &lanes, 1);
+    let mut second = Call::laned(&host, &lanes, 2);
+    let mut third = Call::laned(&host, &lanes, 3);
+    assert_eq!(open_laned(&mut first, "one"), Err(Halt::Pending));
+    assert!(first.pending.is_some(), "the head publishes");
+    assert_eq!(open_laned(&mut second, "two"), Err(Halt::Pending));
+    assert!(
+        second.pending.is_none(),
+        "a waiter publishes nothing while the head holds the lane"
+    );
+    assert!(
+        matches!(second.answers.last(), Some(Answer::Lane)),
+        "no host call after the lane point"
+    );
+
+    let mut active = Call::laned(&host, &lanes, 9);
+    assert_eq!(
+        transition(
+            &mut active,
+            &step(ALICE, 200),
+            "existing-0",
+            TaskState::Working,
+            &mut Vec::new()
+        ),
+        Err(Halt::Pending)
+    );
+    assert!(!active.answers.iter().any(|a| matches!(a, Answer::Lane)));
+    assert!(active
+        .offered()
+        .predicates
+        .iter()
+        .all(|predicate| predicate.kind != KIND_TASK_QUOTA));
+    assert!(active.commit(true));
+
+    assert!(first.commit(true));
+    let written = host.borrow().value(KIND_TASK_QUOTA, GLOBAL).cloned();
+    first.replay();
+    assert!(open_laned(&mut first, "one").is_ok());
+    assert_eq!(lanes.clock.woken(), vec![ticket(2)]);
+
+    assert_eq!(open_laned(&mut third, "three"), Err(Halt::Pending));
+    assert!(third.pending.is_none(), "a newcomer never barges");
+
+    second.replay();
+    assert_eq!(open_laned(&mut second, "two"), Err(Halt::Pending));
+    let gate = second
+        .offered()
+        .predicates
+        .iter()
+        .find(|predicate| predicate.kind == KIND_TASK_QUOTA && predicate.key == GLOBAL)
+        .map(|predicate| predicate.expected.clone());
+    assert_eq!(
+        gate,
+        Some(written),
+        "the woken ticket reads fresh gate bytes"
+    );
+    assert!(second.commit(true));
+    second.replay();
+    assert!(open_laned(&mut second, "two").is_ok());
+    assert_eq!(lanes.clock.woken(), vec![ticket(2), ticket(3)]);
+
+    third.replay();
+    assert_eq!(open_laned(&mut third, "three"), Err(Halt::Pending));
+    assert!(third.commit(true));
+    third.replay();
+    assert!(open_laned(&mut third, "three").is_ok());
+
+    for call in [&first, &second, &third] {
+        assert!(
+            call.committed.values().all(|applied| *applied),
+            "zero conflicts"
+        );
+    }
+    let book = host.borrow();
+    let order: Vec<String> = published_tasks(&book)
+        .into_iter()
+        .filter(|key| !key.ends_with("existing-0"))
+        .collect();
+    assert_eq!(order, ["one", "two", "three"].map(|id| task_key(ALICE, id)));
+    assert_eq!(total(&book), 4);
+    assert_eq!(principal_count(&book, ALICE), 4);
+}
+
+/// How the lane's head leaves without a confirmed store write.
+#[derive(Clone, Copy, Debug)]
+enum HeadExit {
+    Capacity,
+    NotReady,
+    CorruptCount,
+    MixedReads,
+    Panic,
+}
+
+/// RED first (no lane): the waiter never waits. With the lane, every exit of the head that is
+/// not PENDING releases it: the next ticket is woken and publishes.
+#[test]
+fn quota_lane_hands_off_on_every_head_exit() {
+    for exit in [
+        HeadExit::Capacity,
+        HeadExit::NotReady,
+        HeadExit::CorruptCount,
+        HeadExit::MixedReads,
+        HeadExit::Panic,
+    ] {
+        let host = Rc::new(RefCell::new(initialized(1)));
+        let lanes = Lanes::new();
+        let mut head = Call::laned(&host, &lanes, 1);
+        let mut leaving = Call::laned(&host, &lanes, 2);
+        let mut next = Call::laned(&host, &lanes, 3);
+        let complete = |call: &mut Call| {
+            transition(
+                call,
+                &step(ALICE, 200),
+                "existing-0",
+                TaskState::Completed,
+                &mut Vec::new(),
+            )
+        };
+        assert_eq!(open_laned(&mut head, "head"), Err(Halt::Pending));
+        assert_eq!(open_laned(&mut leaving, "leaving"), Err(Halt::Pending));
+        assert!(leaving.pending.is_none(), "{exit:?}: queued");
+        assert_eq!(complete(&mut next), Err(Halt::Pending));
+        assert!(next.pending.is_none(), "{exit:?}: queued");
+        assert!(head.commit(true));
+        head.replay();
+        assert!(open_laned(&mut head, "head").is_ok());
+        assert_eq!(lanes.clock.woken(), vec![ticket(2)], "{exit:?}");
+
+        let saved = host.borrow().clone();
+        let principal = format!("1/{ALICE}");
+        {
+            let mut book = host.borrow_mut();
+            let put = |book: &mut Book, key: &str, value: &[u8]| {
+                book.apply(&[Write {
+                    kind: KIND_TASK_QUOTA,
+                    key: key.into(),
+                    value: value.to_vec(),
+                }]);
+            };
+            let max = crate::task_quota::MAX_ACTIVE;
+            match exit {
+                HeadExit::Capacity => {
+                    let full = format!(r#"{{"version":1,"epoch":1,"active":{max}}}"#);
+                    put(&mut book, GLOBAL, full.as_bytes());
+                    put(&mut book, &principal, full.as_bytes());
+                }
+                HeadExit::NotReady => {
+                    put(&mut book, GLOBAL, br#"{"version":9,"epoch":1,"active":2}"#);
+                }
+                HeadExit::CorruptCount => put(&mut book, &principal, b"not a count"),
+                HeadExit::MixedReads => {
+                    put(
+                        &mut book,
+                        &principal,
+                        br#"{"version":1,"epoch":1,"active":99}"#,
+                    );
+                }
+                HeadExit::Panic => {}
+            }
+        }
+        if matches!(exit, HeadExit::Panic) {
+            leaving.before_get = Some((KIND_TASK_QUOTA.into(), principal.clone(), |_| {
+                panic!("the head panics inside the lane")
+            }));
+        }
+        leaving.replay();
+        let left = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            open_laned(&mut leaving, "leaving")
+        }));
+        match exit {
+            HeadExit::Panic => assert!(left.is_err()),
+            HeadExit::MixedReads => {}
+            _ => assert!(
+                matches!(left, Ok(Err(Halt::Failed(_)))),
+                "{exit:?}: {left:?}"
+            ),
+        }
+        assert!(leaving.pending.is_none(), "{exit:?}: no store write");
+        *host.borrow_mut() = saved;
+
+        assert_eq!(
+            lanes.clock.woken(),
+            vec![ticket(2), ticket(3)],
+            "{exit:?}: the next ticket is woken"
+        );
+        next.replay();
+        assert_eq!(complete(&mut next), Err(Halt::Pending));
+        assert!(
+            next.pending.is_some(),
+            "{exit:?}: the next ticket publishes"
+        );
+        assert!(next.commit(true), "{exit:?}");
+    }
+}
+
+/// A head that pends forever is evicted at `LANE_HEAD_NS`, and the waiter publishes.
+#[test]
+fn quota_lane_evicts_a_head_that_pends_forever() {
+    let host = Rc::new(RefCell::new(initialized(0)));
+    let lanes = Lanes::new();
+    let mut head = Call::laned(&host, &lanes, 1);
+    let mut next = Call::laned(&host, &lanes, 2);
+    assert_eq!(open_laned(&mut head, "stuck"), Err(Halt::Pending));
+    assert_eq!(open_laned(&mut next, "next"), Err(Halt::Pending));
+    assert!(next.pending.is_none());
+    lanes.lane.tick(crate::task_quota::LANE_HEAD_NS - 1);
+    assert!(lanes.clock.woken().is_empty());
+    lanes.clock.set(crate::task_quota::LANE_HEAD_NS);
+    lanes.lane.tick(crate::task_quota::LANE_HEAD_NS);
+    assert_eq!(lanes.clock.woken(), vec![ticket(2)]);
+    next.replay();
+    assert_eq!(open_laned(&mut next, "next"), Err(Halt::Pending));
+    assert!(next.pending.is_some());
+    assert!(next.commit(true));
+}
+
+/// RED on a RAM-only lane: the evicted head re-entered past its wait and was refused
+/// `LANE_TIMEOUT`. Admission is latched in the journal: it replays its steps, consumes its
+/// receipt and answers normally, and its release never moves the new head.
+#[test]
+fn quota_lane_admission_is_latched_across_eviction() {
+    let host = Rc::new(RefCell::new(initialized(0)));
+    let lanes = Lanes::new();
+    let mut first = Call::laned(&host, &lanes, 1);
+    let mut second = Call::laned(&host, &lanes, 2);
+    assert_eq!(open_laned(&mut first, "one"), Err(Halt::Pending));
+    assert!(first.pending.is_some());
+    assert_eq!(open_laned(&mut second, "two"), Err(Halt::Pending));
+    assert!(second.pending.is_none());
+
+    let evicted = crate::task_quota::LANE_HEAD_NS + 1;
+    lanes.clock.set(evicted);
+    lanes.lane.tick(evicted);
+    assert_eq!(lanes.lane.head(), Some(ticket(2)));
+    assert_eq!(lanes.clock.woken(), vec![ticket(2)]);
+
+    assert!(first.commit(true));
+    lanes
+        .clock
+        .set(evicted + crate::task_quota::LANE_WAIT_NS + 1);
+    first.replay();
+    assert!(open_laned(&mut first, "one").is_ok());
+    assert_eq!(
+        lanes.lane.head(),
+        Some(ticket(2)),
+        "the release moves no head"
+    );
+    assert_eq!(total(&host.borrow()), 1);
+    assert_eq!(principal_count(&host.borrow(), ALICE), 1);
+
+    second.replay();
+    assert_eq!(open_laned(&mut second, "two"), Err(Halt::Pending));
+    assert!(second.commit(true));
+    second.replay();
+    assert!(open_laned(&mut second, "two").is_ok());
+    assert_eq!(total(&host.borrow()), 2);
+}
+
+/// RED on r5 (the hint read from plane memory on every re-run): after the drain's listing and
+/// first release, another ticket consumed the hint and the re-run took the plain capacity `503`.
+/// The ticket's drain decision is latched: every re-run replays its listing and release
+/// receipts, runs the retried open, and is admitted.
+#[test]
+fn quota_refused_open_drain_decision_is_latched_per_ticket() {
+    let max = crate::task_quota::MAX_ACTIVE;
+    let mut book = initialized(0);
+    for id in ["owed-1", "owed-2"] {
+        open_configured(&mut book, &step(ALICE, 100), row(id, 100), "planner", None).unwrap();
+        transition(
+            &mut book,
+            &step(ALICE, 100),
+            id,
+            TaskState::Completed,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let key = task_key(ALICE, id);
+        let mut held: HeldTask =
+            serde_json::from_slice(book.value(KIND_TASK, &key).unwrap()).unwrap();
+        held.release_owed = true;
+        book.apply(&[Write {
+            kind: KIND_TASK,
+            key,
+            value: serde_json::to_vec(&held).unwrap(),
+        }]);
+    }
+    let full = format!(r#"{{"version":1,"epoch":1,"active":{max}}}"#).into_bytes();
+    book.apply(&[
+        Write {
+            kind: KIND_TASK_QUOTA,
+            key: GLOBAL.into(),
+            value: full.clone(),
+        },
+        Write {
+            kind: KIND_TASK_QUOTA,
+            key: format!("1/{ALICE}"),
+            value: full,
+        },
+    ]);
+    let host = Rc::new(RefCell::new(book));
+    let owed = std::sync::Arc::new(OwedHint::default());
+    let mut third = Call::new(&host);
+    third.owed = Some(owed.clone());
+    let envelope =
+        serde_json::json!({ "jsonrpc": "2.0", "id": 7, "method": "SendMessage", "params": {} });
+    let req = crate::task_hop::Request {
+        envelope: &envelope,
+        relayed: None,
+        relayed_bytes: None,
+        caller: ALICE,
+        member: "planner",
+        addressed: None,
+        now: 300,
+        sweep: false,
+    };
+    let mut latch = None;
+    let run = |call: &mut Call, latch: &mut Option<bool>| {
+        crate::task_hop::open_latched(
+            call,
+            &req,
+            &serde_json::json!(7),
+            &|_| None,
+            &mut Vec::new(),
+            latch,
+        )
+    };
+    assert_eq!(run(&mut third, &mut latch), Err(Halt::Pending));
+    assert_eq!(latch, Some(true), "the first refusal reads the hint");
+    assert!(third.commit(true), "the first release applies");
+
+    owed.deferred();
+    assert!(
+        owed.due(301),
+        "another ticket's refused open consumes the hint"
+    );
+
+    third.replay();
+    assert_eq!(run(&mut third, &mut latch), Err(Halt::Pending));
+    assert!(third.commit(true), "the second release applies");
+    third.replay();
+    assert_eq!(run(&mut third, &mut latch), Err(Halt::Pending));
+    assert!(third.commit(true), "the retried open applies");
+    third.replay();
+    let opened = run(&mut third, &mut latch).unwrap();
+    assert!(
+        matches!(opened, crate::task_hop::Opened::Hop { .. }),
+        "admitted, not the plain 503: {opened:?}"
+    );
+    let book = host.borrow();
+    assert_eq!(total(&book), max - 1);
+    assert_eq!(principal_count(&book, ALICE), max - 1);
+    for id in ["owed-1", "owed-2"] {
+        let held: HeldTask =
+            serde_json::from_slice(book.value(KIND_TASK, &task_key(ALICE, id)).unwrap()).unwrap();
+        assert!(!held.release_owed);
     }
 }

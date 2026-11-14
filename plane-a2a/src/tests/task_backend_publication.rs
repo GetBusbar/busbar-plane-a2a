@@ -139,7 +139,11 @@ fn run(state: crate::a2a::task::TaskState, event: bool, behavior: Behavior) {
     let mut row = crate::tasks::tests::row(LOCAL, 100);
     row.principal = CALLER.into();
     row.state = state.as_str().into();
-    let held = tasks::HeldTask { row, next_seq: 3 };
+    let held = tasks::HeldTask {
+        row,
+        next_seq: 3,
+        release_owed: false,
+    };
     let original = serde_json::to_vec(&held).unwrap();
     ROW.with(|row| *row.borrow_mut() = original.clone());
     DIALS.with(|calls| calls.set(0));
@@ -414,6 +418,7 @@ fn staged_read_guard_uses_empty_effects_despite_notifying_via() {
     let raw = serde_json::to_vec(&tasks::HeldTask {
         row: crate::tasks::tests::row(LOCAL, 100),
         next_seq: 3,
+        release_owed: false,
     })
     .unwrap();
     let mut applied = 0;

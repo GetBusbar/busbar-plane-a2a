@@ -73,6 +73,7 @@ pub(crate) fn submit(
     let genesis = HeldTask {
         row: row.clone(),
         next_seq: 1,
+        release_owed: false,
     };
     let at = Stamp {
         now: row.created_at,
@@ -817,7 +818,11 @@ fn the_sweep_holds_the_cap_with_terminal_tasks_only() {
         let mut row = row(&task, at);
         row.principal = ALICE.into();
         row.state = state.to_string();
-        HeldTask { row, next_seq: 2 }
+        HeldTask {
+            row,
+            next_seq: 2,
+            release_owed: false,
+        }
     };
     for i in 0..5 {
         book.hold(ALICE, &held(format!("act{i}"), "working", 5));

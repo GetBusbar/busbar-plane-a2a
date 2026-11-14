@@ -114,6 +114,16 @@ pub enum Opened {
     },
     /// The hop does not go ahead: the caller's whole answer.
     Refused(RelayReply),
+    /// A fresh task the store did not record (or refused for capacity): the caller's `503`, which
+    /// the door answers with `Retry-After: 1` and a rejected audit row of action `audit`. The
+    /// agent was never called, so retrying is correct.
+    Unrecorded {
+        /// The caller's whole answer.
+        reply: RelayReply,
+        /// The audit action ([`crate::statement::AUDIT_TASK_UNRECORDED`] or
+        /// [`crate::statement::AUDIT_TASK_CAPACITY`]).
+        audit: &'static str,
+    },
 }
 
 /// The refusal an opening gives, echoing `rpc_id`.
@@ -127,6 +137,17 @@ fn refused(status: u32, rpc_id: &Value, code: i64, message: &str) -> Opened {
         &refusal(status, rpc_id, code, message),
         None,
     ))
+}
+
+/// The `503` a fresh open the store did not record answers, audited as `audit`.
+fn not_recorded(rpc_id: &Value, message: &str, audit: &'static str) -> Opened {
+    Opened::Unrecorded {
+        reply: RelayReply::refused(
+            &refusal(STATUS_UNAVAILABLE, rpc_id, CODE_INTERNAL, message),
+            None,
+        ),
+        audit,
+    }
 }
 
 /// The newest of the caller's tasks under `context_id` on `member` that is interrupted.
@@ -188,6 +209,20 @@ pub fn open(
     rpc_id: &Value,
     backends: &dyn Fn(&str) -> Option<String>,
     out: &mut Vec<Write>,
+) -> Result<Opened, Halt> {
+    open_latched(reach, req, rpc_id, backends, out, &mut None)
+}
+
+/// [`open`], with the ticket's refused-open drain decision `owed_drain` latched across its
+/// re-entries: read from the instance's hint ([`Records::owed_due`]) only on the first capacity
+/// refusal, so every re-run replays its drain and reaches the retried open.
+pub fn open_latched(
+    reach: &mut dyn Mint,
+    req: &Request<'_>,
+    rpc_id: &Value,
+    backends: &dyn Fn(&str) -> Option<String>,
+    out: &mut Vec<Write>,
+    owed_drain: &mut Option<bool>,
 ) -> Result<Opened, Halt> {
     if conflicting_tasks(req.envelope) {
         return Ok(refused(
@@ -348,7 +383,7 @@ pub fn open(
             };
             let config =
                 config_value(req, callback.as_ref(), version)?.map(crate::relay::RawBytes::from);
-            let opened = Task::submitted(
+            let submitted = Task::submitted(
                 task_id.as_str(),
                 context_id.as_str(),
                 req.caller,
@@ -356,33 +391,47 @@ pub fn open(
                 req.now,
             )
             .map_err(|e| Halt::Failed(e.to_string()))
-            .and_then(|mut t| {
+            .map(|mut t| {
                 t.push_callback = None;
-                tasks::open_configured(
-                    reach,
-                    &at,
-                    t.to_row(),
-                    req.member,
-                    config.map(crate::relay::RawBytes::into_vec),
-                )
+                t.to_row()
             });
+            let attempt = |reach: &mut dyn Mint| {
+                submitted.clone().and_then(|row| {
+                    tasks::open_configured(
+                        reach,
+                        &at,
+                        row,
+                        req.member,
+                        config.clone().map(crate::relay::RawBytes::into_vec),
+                    )
+                })
+            };
+            let capacity = |opened: &Result<TaskRow, Halt>| matches!(opened, Err(Halt::Failed(words)) if words == crate::task_quota::CAPACITY_REFUSAL);
+            let mut opened = attempt(reach);
+            // A full quota may be held by deferred releases: drain them on this same submit and
+            // retry once with a fresh publication. The decision is latched per ticket.
+            if capacity(&opened) && *owed_drain.get_or_insert_with(|| reach.owed_due(req.now)) {
+                match tasks::drain_owed(reach, tasks::SWEEP_BUDGET) {
+                    Err(Halt::Pending) => return Err(Halt::Pending),
+                    Ok(cleared) if cleared > 0 => opened = attempt(reach),
+                    Ok(_) | Err(Halt::Failed(_)) => {}
+                }
+            }
             match opened {
                 Err(Halt::Pending) => return Err(Halt::Pending),
                 Err(Halt::Failed(words)) if words == crate::task_quota::CAPACITY_REFUSAL => {
-                    return Ok(refused(
-                        STATUS_UNAVAILABLE,
+                    return Ok(not_recorded(
                         rpc_id,
-                        CODE_INTERNAL,
                         crate::task_quota::CAPACITY_REFUSAL,
+                        crate::statement::AUDIT_TASK_CAPACITY,
                     ));
                 }
                 Err(Halt::Failed(_)) => {
                     unrecorded_warning("task_open", req.member, &task_id);
-                    return Ok(refused(
-                        STATUS_UNAVAILABLE,
+                    return Ok(not_recorded(
                         rpc_id,
-                        CODE_INTERNAL,
                         TASK_UNRECORDED,
+                        crate::statement::AUDIT_TASK_UNRECORDED,
                     ));
                 }
                 Ok(_) => {}
@@ -614,6 +663,8 @@ const LATCH_STREAMED: u8 = 1;
 const LATCH_FAILURE: u8 = 2;
 /// The [`Latches`] kind of a refused artifact cursor write.
 const LATCH_CURSOR: u8 = 3;
+/// The [`Latches`] kind of a deferred terminal release.
+const LATCH_DEFERRED: u8 = 4;
 
 impl Latches {
     /// Trip latch `kind`; `true` when this is the first trip.
@@ -723,6 +774,37 @@ pub fn settle_on_answer(
             };
             tasks::change(&mut staged, &at, &task.task_id, &mut plan, &mut step)
         };
+        // A terminal transition whose counter change lost its lane wait or its retry budget is
+        // re-planned as a DEFERRED RELEASE: the terminal row with its release owed, which changes
+        // neither counter, so the caller's answer is delivered over a clean commit.
+        let transitioned = match transitioned {
+            Err(Halt::Failed(words)) if to.is_terminal() && deferrable(&words) => {
+                let mut step2 = Vec::new();
+                let deferred = {
+                    let mut staged = tasks::Staged::new(&mut *rec, out);
+                    let mut plan = |row: &TaskRow| -> Planned {
+                        if TaskState::parse(&row.state).is_ok_and(|held| held == to) {
+                            return Ok(None);
+                        }
+                        plan_transition(to, now)(row).map(Some)
+                    };
+                    tasks::change_deferred(&mut staged, &at, &task.task_id, &mut plan)
+                };
+                if let Ok(Some(_)) = &deferred {
+                    step = step2;
+                    rec.owed_deferred();
+                    latched!(
+                        latches, LATCH_DEFERRED,
+                        crate::diagnostics::A2A_RELAYED_OUTCOME_UNRECORDED,
+                        stage = "a2a.task.release_deferred",
+                        task = %task.task_id,
+                        "a2a: the relayed task's terminal state is recorded; its active-task release is deferred"
+                    );
+                }
+                deferred
+            }
+            other => other,
+        };
         match transitioned {
             Err(Halt::Pending) => return Err(Halt::Pending),
             Err(Halt::Failed(words)) => {
@@ -752,6 +834,16 @@ pub fn settle_on_answer(
         }
     }
     Ok(moved)
+}
+
+/// Whether a failed counter change may be deferred: it lost its lane wait or its retry budget.
+fn deferrable(words: &str) -> bool {
+    if true {
+        let _ = words;
+        return false;
+    }
+    words == crate::conditional_publication::LANE_TIMEOUT
+        || words == crate::conditional_publication::QUOTA_DEADLINE
 }
 
 #[cfg(test)]

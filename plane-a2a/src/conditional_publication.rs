@@ -30,6 +30,9 @@ struct State {
     steps: Vec<Step>,
     quota_retry_started: Option<u64>,
     quota_retries: std::collections::BTreeMap<u32, bool>,
+    /// Each counter change's quota-lane admission, latched by the sequence of its lane point:
+    /// `true` proceeds, `false` failed its wait. A replay never consults the lane again.
+    lane: std::collections::BTreeMap<u32, bool>,
     cancelled: bool,
     broken: bool,
     /// A definitive refusal permits only the caller's error, including every partial suffix.
@@ -143,6 +146,11 @@ fn failed_at(reason: &'static str) -> Halt {
     );
     Halt::Failed("conditional task publication unavailable or inconsistent".into())
 }
+
+/// The words of a counter change whose quota retries ran past their budget.
+pub(crate) const QUOTA_DEADLINE: &str = "task quota contention deadline elapsed";
+/// The words of a counter change that waited past [`crate::task_quota::LANE_WAIT_NS`] for the lane.
+pub(crate) const LANE_TIMEOUT: &str = "task quota lane wait deadline elapsed";
 
 /// The width of a chain life, the host's opaque generation of one event chain.
 const CHAIN_LIFE_BYTES: usize = 8;
@@ -258,10 +266,76 @@ impl Journal {
             if permitted {
                 Ok(true)
             } else {
-                Err(Halt::Failed(
-                    "task quota contention deadline elapsed".into(),
-                ))
+                Err(Halt::Failed(QUOTA_DEADLINE.into()))
             }
+        })
+    }
+
+    /// Admit the counter change at `seq` to the quota lane, latched like [`Self::retry_quota`]: a
+    /// latched sequence answers its decision without consulting `lane`; a queued ticket latches
+    /// nothing and pends with no host call made.
+    pub(crate) fn lane(
+        &self,
+        seq: u32,
+        now_ns: u64,
+        lane: &crate::task_quota::QuotaLane,
+        ticket: Ticket,
+    ) -> Result<(), Halt> {
+        use crate::task_quota::Entry;
+        self.0.with_all(|all| {
+            let s = all.entry(()).or_default();
+            if s.cancelled || s.broken || s.response_only {
+                return Err(failed());
+            }
+            let admitted = if let Some(admitted) = s.lane.get(&seq) {
+                *admitted
+            } else {
+                if s.steps.last().is_some_and(|step| seq <= step.seq)
+                    || s.quota_retries
+                        .last_key_value()
+                        .is_some_and(|(last, _)| seq <= *last)
+                    || s.lane
+                        .last_key_value()
+                        .is_some_and(|(last, _)| seq <= *last)
+                {
+                    s.broken = true;
+                    return Err(failed());
+                }
+                let admitted = match lane.enter(ticket, now_ns) {
+                    Entry::Admitted => true,
+                    Entry::TimedOut => false,
+                    Entry::Queued => return Err(Halt::Pending),
+                };
+                s.lane.insert(seq, admitted);
+                admitted
+            };
+            if admitted {
+                Ok(())
+            } else {
+                Err(Halt::Failed(LANE_TIMEOUT.into()))
+            }
+        })
+    }
+
+    /// Whether this callback's latest submitted commit came back without applying (a lost
+    /// commit): its answer can only be the caller's audited refusal.
+    pub(crate) fn lost_commit(&self) -> bool {
+        self.0.with(&(), |s| {
+            s.is_some_and(|s| {
+                s.steps
+                    .iter()
+                    .rev()
+                    .find(|step| step.submitted && matches!(step.action, Action::Publish { .. }))
+                    .is_some_and(|step| {
+                        !matches!(
+                            step.action,
+                            Action::Publish {
+                                answer: Some(Ok(Decision::Applied)),
+                                ..
+                            }
+                        )
+                    })
+            })
         })
     }
 
@@ -350,7 +424,7 @@ impl Journal {
             if s.cancelled || s.broken {
                 return Err(failed());
             }
-            if s.quota_retries.contains_key(&seq) {
+            if s.quota_retries.contains_key(&seq) || s.lane.contains_key(&seq) {
                 s.broken = true;
                 return Err(failed());
             }
@@ -426,7 +500,7 @@ impl Journal {
             if s.cancelled || s.broken {
                 return Err(failed());
             }
-            if s.quota_retries.contains_key(&seq) {
+            if s.quota_retries.contains_key(&seq) || s.lane.contains_key(&seq) {
                 s.broken = true;
                 return Err(failed());
             }
@@ -622,6 +696,7 @@ impl Journal {
             {
                 s.steps.clear();
                 s.quota_retries.clear();
+                s.lane.clear();
                 s.quota_retry_started = None;
                 s.completed = true;
             }

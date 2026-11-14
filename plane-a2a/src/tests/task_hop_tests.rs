@@ -24,6 +24,35 @@ struct Desk {
     draws: usize,
     verdict: u64,
     refuse_publication: bool,
+    /// Every publication that writes a quota row conflicts, and its retries run out.
+    quota_conflicts: bool,
+    /// How a deferred release's drain publication is answered.
+    release: Release,
+    /// The instance's refused-open drain hint.
+    owed: Option<tasks::OwedHint>,
+    /// How many task-kind listings were made.
+    lists: usize,
+    /// The instance's quota lane, as one ticket.
+    lane: Option<DeskLane>,
+}
+
+/// How the double answers a publication that clears a deferred release.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Release {
+    Applied,
+    Blocked,
+    /// Applied, but the receipt is lost.
+    Indeterminate,
+}
+
+/// One ticket's quota lane over a [`Desk`]: its journal, the lane, and the clock.
+struct DeskLane {
+    journal: crate::conditional_publication::Journal,
+    lane: std::sync::Arc<crate::task_quota::QuotaLane>,
+    ticket: busbar_contract::abi::mechanism::ticket::Ticket,
+    now_ns: u64,
+    /// The lane point's sequence in this run; a re-run starts again at `0`.
+    seq: u32,
 }
 
 impl Records for Desk {
@@ -31,7 +60,39 @@ impl Records for Desk {
         self.book.get(kind, key)
     }
     fn list(&mut self, kind: &str, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, Halt> {
+        if kind == KIND_TASK {
+            self.lists += 1;
+        }
         self.book.list(kind, prefix)
+    }
+    fn retry_quota(&mut self) -> Result<bool, Halt> {
+        if self.quota_conflicts {
+            return Err(Halt::Failed(
+                crate::conditional_publication::QUOTA_DEADLINE.into(),
+            ));
+        }
+        Ok(false)
+    }
+    fn quota_lane(&mut self) -> Result<crate::task_quota::LaneHeld, Halt> {
+        let Some(lane) = self.lane.as_mut() else {
+            return Ok(crate::task_quota::LaneHeld::none());
+        };
+        let seq = lane.seq;
+        lane.seq += 1;
+        lane.journal
+            .lane(seq, lane.now_ns, &lane.lane, lane.ticket)?;
+        Ok(crate::task_quota::LaneHeld::held(
+            lane.lane.clone(),
+            lane.ticket,
+        ))
+    }
+    fn owed_due(&mut self, now: u64) -> bool {
+        self.owed.as_ref().is_some_and(|owed| owed.due(now))
+    }
+    fn owed_deferred(&mut self) {
+        if let Some(owed) = &self.owed {
+            owed.deferred();
+        }
     }
     fn observe_chain_life(&mut self, kind: &str, scope: &str) -> Result<Option<Vec<u8>>, Halt> {
         self.book.observe_chain_life(kind, scope)
@@ -45,7 +106,29 @@ impl Records for Desk {
         if self.refuse_publication {
             return Err(Halt::Failed("store refused publication".into()));
         }
-        self.book.publish(predicates, chains, writes)
+        if self.quota_conflicts
+            && writes
+                .iter()
+                .any(|write| write.kind == crate::records::KIND_TASK_QUOTA)
+        {
+            return Ok(false);
+        }
+        let releasing = predicates.iter().any(|predicate| {
+            predicate.kind == KIND_TASK
+                && predicate
+                    .expected
+                    .as_deref()
+                    .and_then(|bytes| serde_json::from_slice::<tasks::HeldTask>(bytes).ok())
+                    .is_some_and(|held| held.release_owed)
+        });
+        match (releasing, self.release) {
+            (true, Release::Blocked) => Ok(false),
+            (true, Release::Indeterminate) => {
+                self.book.publish(predicates, chains, writes)?;
+                Err(Halt::Failed("the receipt was lost".into()))
+            }
+            _ => self.book.publish(predicates, chains, writes),
+        }
     }
 }
 
@@ -77,6 +160,11 @@ fn desk() -> Desk {
         draws: 0,
         verdict: DEST_ALLOWED,
         refuse_publication: false,
+        quota_conflicts: false,
+        release: Release::Applied,
+        owed: None,
+        lists: 0,
+        lane: None,
     }
 }
 
@@ -114,7 +202,7 @@ fn opened_with(
 fn hop(opened: Opened) -> (TaskHop, Option<Vec<u8>>) {
     match opened {
         Opened::Hop { task, instead, .. } => (*task, instead),
-        Opened::Refused(reply) => panic!("refused: {reply:?}"),
+        refused => panic!("refused: {refused:?}"),
     }
 }
 
@@ -261,9 +349,10 @@ fn a_task_that_cannot_be_recorded_is_refused_503_in_the_engines_words() {
     let mut desk = desk();
     desk.refuse_publication = true;
     let before = desk.book.clone();
-    let Opened::Refused(reply) = opened(&mut desk, &send(json!({})), ALICE) else {
+    let Opened::Unrecorded { reply, audit } = opened(&mut desk, &send(json!({})), ALICE) else {
         panic!("not refused");
     };
+    assert_eq!(audit, crate::statement::AUDIT_TASK_UNRECORDED);
     assert_eq!(reply.status, 503);
     assert_eq!(
         desk.book, before,
@@ -372,7 +461,7 @@ fn with_callback(config: Value) -> Value {
 
 /// The refusal an opening answered: its status, code and message.
 fn refusal_of(opened: Opened) -> (u32, i64, String) {
-    let Opened::Refused(reply) = opened else {
+    let (Opened::Refused(reply) | Opened::Unrecorded { reply, .. }) = opened else {
         panic!("not refused: {opened:?}");
     };
     let doc: Value = serde_json::from_slice(&reply.body).unwrap();
@@ -1118,7 +1207,7 @@ fn a_refused_write_is_a_warning_the_first_time_and_debug_after() {
 fn an_opening_states_the_engines_answer_should_the_store_refuse_its_writes() {
     let unrecorded = |opened: Opened| match opened {
         Opened::Hop { unrecorded, .. } => unrecorded,
-        Opened::Refused(reply) => panic!("refused: {reply:?}"),
+        refused => panic!("refused: {refused:?}"),
     };
 
     let mut desk = desk();
@@ -1560,4 +1649,230 @@ fn streamed_submitted_does_not_regress_state_or_lose_its_artifact() {
         .row;
     assert_eq!(row.state, "working");
     assert_eq!(row.artifact_cursor, 1);
+}
+
+/// Settle `task` for Alice on its agent's `state` at 400, applying the writes.
+fn settle_desk(desk: &mut Desk, task: &TaskHop, state: TaskState) -> Result<Option<TaskRow>, Halt> {
+    let mut out = Vec::new();
+    let settled = settle_on_answer(
+        desk,
+        task,
+        &TaskSettled::Reported {
+            state,
+            backend_id: None,
+        },
+        ALICE,
+        400,
+        &mut out,
+        &Latches::default(),
+    );
+    desk.book.apply(&out);
+    settled
+}
+
+/// The instance-wide and Alice's active-task counts.
+fn counts(desk: &Desk) -> (u64, u64) {
+    let read = |key: &str| {
+        desk.book
+            .value(crate::records::KIND_TASK_QUOTA, key)
+            .map_or(0, |bytes| {
+                serde_json::from_slice::<Value>(bytes).unwrap()["active"]
+                    .as_u64()
+                    .unwrap()
+            })
+    };
+    (read("active/v1"), read(&format!("1/{ALICE}")))
+}
+
+/// Set the instance-wide and Alice's active-task counts.
+fn set_counts(desk: &mut Desk, (total, alice): (u64, u64)) {
+    let count = |n: u64| format!(r#"{{"version":1,"epoch":1,"active":{n}}}"#).into_bytes();
+    desk.book.apply(&[
+        Write {
+            kind: crate::records::KIND_TASK_QUOTA,
+            key: "active/v1".into(),
+            value: count(total),
+        },
+        Write {
+            kind: crate::records::KIND_TASK_QUOTA,
+            key: format!("1/{ALICE}"),
+            value: count(alice),
+        },
+    ]);
+}
+
+/// Alice's held task `task`, as stored.
+fn held_row(desk: &Desk, task: &str) -> tasks::HeldTask {
+    serde_json::from_slice(
+        desk.book
+            .value(KIND_TASK, &tasks::task_key(ALICE, task))
+            .expect("the task"),
+    )
+    .unwrap()
+}
+
+/// Open a fresh submit for Alice at `now` without the retention sweep, with the ticket's drain
+/// decision `latch`.
+fn open_unswept(desk: &mut Desk, now: u64, latch: &mut Option<bool>) -> Opened {
+    let envelope = send(json!({}));
+    let mut out = Vec::new();
+    let req = Request {
+        envelope: &envelope,
+        relayed: None,
+        relayed_bytes: None,
+        caller: ALICE,
+        member: MEMBER,
+        addressed: None,
+        now,
+        sweep: false,
+    };
+    let opened = open_latched(desk, &req, &json!(7), &|_| None, &mut out, latch).unwrap();
+    desk.book.apply(&out);
+    opened
+}
+
+/// RED today: the settle's lost quota release left the task active and the host faulted the
+/// owed answer. The settle now records the terminal row with its release owed (no counter
+/// change), the answer stands, and the next submit's sweep drains it: `-1` and the flag cleared
+/// in one commit. A drain whose receipt is lost after applying is never applied twice.
+#[test]
+fn a_settle_that_loses_its_release_defers_it_and_the_next_sweep_drains_it() {
+    for lost_receipt in [false, true] {
+        let mut desk = desk();
+        let start = counts(&desk);
+        let (task, _) = hop(opened(&mut desk, &send(json!({})), ALICE));
+        let held = counts(&desk);
+        assert_eq!(held, (start.0 + 1, start.1 + 1));
+
+        desk.quota_conflicts = true;
+        let moved = settle_desk(&mut desk, &task, TaskState::Completed)
+            .expect("the answer stands")
+            .expect("the task moved");
+        assert_eq!(moved.state, "completed");
+        let stored = held_row(&desk, MINTED);
+        assert_eq!(stored.row.state, "completed");
+        assert!(stored.release_owed, "the release is owed");
+        assert_eq!(counts(&desk), held, "no counter moved");
+
+        desk.quota_conflicts = false;
+        if lost_receipt {
+            desk.release = Release::Indeterminate;
+        }
+        desk.random[0] = 9;
+        let (next, _) = hop(opened(&mut desk, &send(json!({})), ALICE));
+        desk.release = Release::Applied;
+        assert!(!held_row(&desk, MINTED).release_owed, "drained");
+        assert_eq!(counts(&desk), held, "the new task's +1 and the drained -1");
+
+        assert!(settle_desk(&mut desk, &next, TaskState::Completed)
+            .unwrap()
+            .is_some());
+        assert_eq!(counts(&desk), start, "both counts are back");
+
+        let published = desk.book.publications.len();
+        desk.random[0] = 10;
+        let (_, _) = hop(opened(&mut desk, &send(json!({})), ALICE));
+        assert_eq!(
+            desk.book.publications.len(),
+            published + 1,
+            "a drained row is not released again"
+        );
+        assert_eq!(counts(&desk), (start.0 + 1, start.1 + 1));
+    }
+}
+
+/// Fill the instance and Alice's quota to the last two slots, then open two tasks whose settles
+/// defer their releases: both counts are full with two flagged rows.
+fn two_deferred(desk: &mut Desk) -> [String; 2] {
+    let max = crate::task_quota::MAX_ACTIVE;
+    set_counts(desk, (max - 2, max - 2));
+    let ids = [1u8, 2].map(|n| {
+        desk.random[0] = n;
+        let (task, _) = hop(opened_unswept_hop(desk));
+        task
+    });
+    desk.quota_conflicts = true;
+    for task in &ids {
+        assert!(settle_desk(desk, task, TaskState::Completed)
+            .unwrap()
+            .is_some());
+    }
+    desk.quota_conflicts = false;
+    assert_eq!(counts(desk), (max, max));
+    ids.map(|task| {
+        assert!(held_row(desk, &task.task_id).release_owed);
+        task.task_id
+    })
+}
+
+fn opened_unswept_hop(desk: &mut Desk) -> Opened {
+    open_unswept(desk, 300, &mut None)
+}
+
+/// RED first: with flagged rows filling the quota, the next open was refused and nothing drained
+/// them. A refused open now drains on the same submit (one listing, one release per flagged
+/// row) and retries once; the retry is admitted. The retention gate plays no part.
+#[test]
+fn a_refused_open_drains_deferred_releases_and_retries_on_the_same_submit() {
+    let max = crate::task_quota::MAX_ACTIVE;
+    let mut desk = desk();
+    desk.owed = Some(crate::tasks::OwedHint::default());
+    let owed = two_deferred(&mut desk);
+    let lists = desk.lists;
+    desk.random[0] = 3;
+    let mut latch = None;
+    let opened = open_unswept(&mut desk, 300, &mut latch);
+    let (task, _) = hop(opened);
+    assert_eq!(latch, Some(true));
+    assert_eq!(desk.lists, lists + 1, "one listing");
+    for id in &owed {
+        let stored = held_row(&desk, id);
+        assert!(!stored.release_owed, "{id} drained");
+        assert_eq!(stored.row.state, "completed");
+    }
+    assert!(held_row(&desk, &task.task_id).row.state != "completed");
+    assert_eq!(counts(&desk), (max - 1, max - 1));
+}
+
+/// A principal genuinely full: the first refusal after a restart drains (and finds nothing); the
+/// second inside the interval makes no listing.
+#[test]
+fn a_full_principal_lists_once_per_interval() {
+    let max = crate::task_quota::MAX_ACTIVE;
+    let mut desk = desk();
+    desk.owed = Some(crate::tasks::OwedHint::default());
+    set_counts(&mut desk, (max, max));
+    let lists = desk.lists;
+    for (now, listed) in [(300, 1), (310, 1)] {
+        let (status, _, message) = refusal_of(open_unswept(&mut desk, now, &mut None));
+        assert_eq!(
+            (status, message.as_str()),
+            (503, crate::task_quota::CAPACITY_REFUSAL)
+        );
+        assert_eq!(desk.lists, lists + listed, "at {now}");
+    }
+}
+
+/// A drain commit lost to another node: the open answers the capacity `503` with its rejected
+/// `a2a.task.capacity` audit row, which the host accepts after a lost commit.
+#[test]
+fn a_blocked_drain_answers_the_audited_capacity_refusal() {
+    let mut desk = desk();
+    desk.owed = Some(crate::tasks::OwedHint::default());
+    let owed = two_deferred(&mut desk);
+    desk.release = Release::Blocked;
+    desk.random[0] = 3;
+    let opened = open_unswept(&mut desk, 300, &mut None);
+    let Opened::Unrecorded { audit, .. } = &opened else {
+        panic!("refused: {opened:?}");
+    };
+    assert_eq!(*audit, crate::statement::AUDIT_TASK_CAPACITY);
+    let (status, code, message) = refusal_of(opened);
+    assert_eq!(
+        (status, code, message.as_str()),
+        (503, -32603, crate::task_quota::CAPACITY_REFUSAL)
+    );
+    for id in &owed {
+        assert!(held_row(&desk, id).release_owed, "{id} still owed");
+    }
 }
