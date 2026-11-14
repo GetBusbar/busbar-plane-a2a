@@ -60,8 +60,8 @@ fn the_unframable_sentence_bounds_both_words() {
         "a2a.hop.unframable: `GetTask` could not be carried to this agent over its \
          `SOAP?1.2??//x` binding"
     );
-    assert_eq!(bounded_word(""), "?");
-    assert_eq!(bounded_word(&"a".repeat(60)).len(), 48);
+    assert_eq!(bounded_word("").to_string(), "?");
+    assert_eq!(bounded_word(&"a".repeat(60)).to_string().len(), 48);
 }
 
 const BASE: &str = "https://vendor.example/a2a/v1?tenant=t1";
@@ -438,7 +438,7 @@ pub fn binding_of(card: Option<&Value>) -> String {
         .and_then(|card| card.get("url"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    select(card, endpoint).word
+    select(card, endpoint).word.to_string()
 }
 
 #[test]
@@ -448,7 +448,9 @@ fn advertised_empty_interfaces_do_not_silently_select_jsonrpc() {
 
 #[test]
 fn escaped_path_bytes_keep_uppercase_hex_without_per_byte_formatting() {
-    assert_eq!(percent("a/é%"), "a%2F%C3%A9%25");
+    let mut out = String::new();
+    percent_into(&mut out, "a/é%");
+    assert_eq!(out, "a%2F%C3%A9%25");
 }
 
 /// THE PATH-SEGMENT ENCODER'S TABLE, pinned byte for byte: the unreserved set passes, every other

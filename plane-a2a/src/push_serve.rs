@@ -25,7 +25,8 @@ use std::task::Poll;
 use busbar_contract::abi::mechanism::call::Outcome;
 use busbar_contract::abi::plane::{ServeIn, ServeOut, AUDIT_NONE};
 use busbar_contract::abi::sdk::{Instance, Lent, Out, ServiceError};
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::a2a::task::{Task, TaskState};
 use crate::plane_door::A2aDoor;
@@ -41,7 +42,26 @@ pub const UNAUTHORISED: &str =
 /// The sentence a spent push-volume budget answers with.
 pub const RATE_LIMITED: &str = "this task's push volume has exceeded its window budget";
 
-const JSON_FIELDS: &[(&str, &str)] = &[("content-type", crate::agent_arrival::JSON_MEDIA_TYPE)];
+const JSON_FIELD: (&str, &str) = ("content-type", crate::agent_arrival::JSON_MEDIA_TYPE);
+
+/// The `retry-after` a spent push-volume budget answers with: the window, in seconds.
+const RETRY_AFTER: &str = "60";
+const _: () = assert!(
+    crate::push::PUSH_RATE_WINDOW_SECS == 60,
+    "RETRY_AFTER spells the push-volume window"
+);
+
+/// The refusal document, `{"error":{"message":...}}`, borrowed.
+#[derive(Serialize)]
+struct RefusalBody<'a> {
+    error: RefusalError<'a>,
+}
+
+/// [`RefusalBody`]'s `error`.
+#[derive(Serialize)]
+struct RefusalError<'a> {
+    message: &'a str,
+}
 
 /// A refusal in the one shape this endpoint speaks: `{"error":{"message":...}}`, not a JSON-RPC
 /// envelope (the caller is an HTTP webhook client).
@@ -50,11 +70,30 @@ fn refused(
     out: &mut Out<'_, ServeOut>,
     status: u32,
     message: &str,
-    extra: &[(&str, &str)],
+    extra: Option<(&str, &str)>,
 ) -> Outcome {
-    let body = serde_json::to_vec(&json!({ "error": { "message": message } })).unwrap_or_default();
-    let fields = refusal_fields(status, extra);
-    out.answer(input, status, &fields, &body, AUDIT_NONE)
+    let body = crate::relay::json_bytes(&RefusalBody {
+        error: RefusalError { message },
+    })
+    .unwrap_or_default();
+    let (fields, n) = refusal_fields(status, extra);
+    out.answer(input, status, &fields[..n], &body, AUDIT_NONE)
+}
+
+/// A refusal's header fields, on the stack: the content type, `extra`, and a `401`'s bearer
+/// challenge; the first `n` of the array are set.
+fn refusal_fields<'a>(
+    status: u32,
+    extra: Option<(&'a str, &'a str)>,
+) -> ([(&'a str, &'a str); 3], usize) {
+    let mut fields = [JSON_FIELD; 3];
+    let mut n = 1;
+    let challenge = (status == 401).then_some(("www-authenticate", "Bearer"));
+    for field in extra.into_iter().chain(challenge) {
+        fields[n] = field;
+        n += 1;
+    }
+    (fields, n)
 }
 
 /// `202`, with no document: the report was taken, the move it recorded written to the task's
@@ -92,7 +131,7 @@ fn cached_refusal(
     message: &'static str,
 ) -> Outcome {
     state.refusal = Some((status, message));
-    let outcome = refused(input, out, status, message, &[]);
+    let outcome = refused(input, out, status, message, None);
     let short = outcome == Outcome::Failed
         && (out.get().reply_needed > input.reply_buf().cap() as u64
             || out.get().fields_needed as usize > input.fields_buf().cap()
@@ -143,7 +182,7 @@ fn signature(
     let mut bytes = zeroize::Zeroizing::new(vec![0u8; 1024]);
     let mut spans = vec![crate::task_door::ABSENT_SPAN; 2];
     match services.sign(handle, &data, &mut bytes, &mut spans) {
-        Ok(signature) => return Ok(zeroize::Zeroizing::new(signature.signature.to_vec())),
+        Ok(_) => return Ok(signature_alone(bytes, &spans)),
         Err(ServiceError::Short {
             bytes: needed,
             items,
@@ -155,9 +194,21 @@ fn signature(
         }
         Err(error) => return Err(error),
     }
-    services
-        .sign(handle, &data, &mut bytes, &mut spans)
-        .map(|s| zeroize::Zeroizing::new(s.signature.to_vec()))
+    services.sign(handle, &data, &mut bytes, &mut spans)?;
+    Ok(signature_alone(bytes, &spans))
+}
+
+/// The signature a successful sign wrote into `bytes` (where its first item's value span names),
+/// moved to the front of that same wiping buffer: the scratch is the answer, nothing copied out.
+fn signature_alone(
+    mut bytes: zeroize::Zeroizing<Vec<u8>>,
+    spans: &[busbar_contract::abi::host::service::ItemSpan],
+) -> zeroize::Zeroizing<Vec<u8>> {
+    let value = spans[0].value;
+    let (at, len) = (value.offset as usize, value.len as usize);
+    bytes.copy_within(at..at + len, 0);
+    bytes.truncate(len);
+    bytes
 }
 
 fn finish_prepared(
@@ -272,13 +323,12 @@ pub(crate) fn serve(
 
     if state.charge.is_none() {
         let Some(charge) = plane.pushes.charge(&task_id, now) else {
-            let window = crate::push::PUSH_RATE_WINDOW_SECS.to_string();
             return refused(
                 &input,
                 &mut out,
                 429,
                 RATE_LIMITED,
-                &[("retry-after", window.as_str())],
+                Some(("retry-after", RETRY_AFTER)),
             );
         };
         state.charge = Some(charge);
@@ -349,6 +399,7 @@ pub(crate) fn serve(
         now,
     };
     let mut plan = |row: &crate::TaskRow| -> tasks::Planned {
+        // TODO(cold): error: an unreadable held state is refused in its parser's words
         let held = TaskState::parse(&row.state).map_err(|error| error.to_string())?;
         if held == reported || !held.can_transition_to(reported) {
             return Ok(None);
@@ -391,15 +442,6 @@ fn finish_unchanged(
         instance.park(state);
     }
     outcome
-}
-
-fn refusal_fields<'a>(status: u32, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
-    let mut fields = JSON_FIELDS.to_vec();
-    fields.extend_from_slice(extra);
-    if status == 401 {
-        fields.push(("www-authenticate", "Bearer"));
-    }
-    fields
 }
 
 #[cfg(test)]

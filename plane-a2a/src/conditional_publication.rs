@@ -4,6 +4,23 @@
 //! One callback's replay journal for read-bound observations and atomic publication, where the host
 //! owns a submitted attempt and a wake neither acknowledges it nor permits a replacement candidate.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use std::sync::{Arc, Weak};
 
 use busbar_contract::abi::mechanism::call::Outcome;

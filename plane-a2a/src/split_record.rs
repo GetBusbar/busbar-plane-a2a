@@ -3,6 +3,23 @@
 
 //! A VALUE OF ANY SIZE AS HOST RECORDS OF AT MOST [`MAX_RECORD_BYTES`] EACH.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use busbar_contract::abi::sdk::digest::{lower_hex, sha256};
 use busbar_contract::bounded::MAX_RECORD_BYTES;
 
@@ -77,8 +94,16 @@ pub struct Joined {
 /// whole, and each split value reassembled from its parts and verified.
 #[must_use]
 pub fn rejoin(rows: Vec<(String, Vec<u8>)>) -> Joined {
-    let (parts, heads): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(key, _)| is_part(key));
-    let mut parts: std::collections::BTreeMap<String, Vec<u8>> = parts.into_iter().collect();
+    // The parts move into the index; every head and whole value moves on to be read.
+    let mut parts = std::collections::BTreeMap::new();
+    let mut heads = Vec::with_capacity(rows.len());
+    for (key, value) in rows {
+        if is_part(&key) {
+            parts.insert(key, value);
+        } else {
+            heads.push((key, value));
+        }
+    }
     let mut joined = Joined::default();
     for (key, value) in heads {
         let Some(head) = value.strip_prefix(HEAD_TAG.as_bytes()) else {

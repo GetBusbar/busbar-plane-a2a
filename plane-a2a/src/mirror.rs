@@ -14,6 +14,23 @@
 //! and only on a successful local answer about a task busbar holds as live, whose agent has named
 //! it; it is best effort, its outcome never changes the caller's answer, and it bills nothing.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use serde_json::{json, Value};
 
 use crate::binding::Binding;
@@ -62,10 +79,18 @@ pub fn callback_url(public_url: &str) -> Option<String> {
     crate::a2a::public::absolute(public_url, &crate::mounted_route(crate::PUSH_PATH_SUFFIX))
 }
 
+/// What the id of every config busbar registers starts with ([`config_id`]).
+const CONFIG_ID_PREFIX: &str = "busbar-";
+
 /// The id of the one config busbar registers for the agent's task `backend_task`.
 #[must_use]
 pub fn config_id(backend_task: &str) -> String {
-    format!("busbar-{backend_task}")
+    format!("{CONFIG_ID_PREFIX}{backend_task}")
+}
+
+/// Whether `id` is [`config_id`]`(backend_task)`, read off `id` without spelling the config id.
+fn is_config_id(id: &str, backend_task: &str) -> bool {
+    id.strip_prefix(CONFIG_ID_PREFIX) == Some(backend_task)
 }
 
 /// A create naming busbar's own callback.
@@ -266,6 +291,15 @@ pub fn landed(
 /// is not a JSON-RPC `result` holding a config whose `id` is exactly `config_id` has drifted.
 #[must_use]
 pub fn drifted(binding: Binding, answered: Option<(u16, &[u8])>, config_id: &str) -> bool {
+    drifted_from(binding, answered, &|id: &str| id == config_id)
+}
+
+/// [`drifted`], the config busbar holds named by `is_ours`.
+fn drifted_from(
+    binding: Binding,
+    answered: Option<(u16, &[u8])>,
+    is_ours: &dyn Fn(&str) -> bool,
+) -> bool {
     let Some((status, body)) = answered else {
         return true;
     };
@@ -276,20 +310,23 @@ pub fn drifted(binding: Binding, answered: Option<(u16, &[u8])>, config_id: &str
     !envelope
         .as_ref()
         .and_then(|v| v.get("result"))
-        .is_some_and(|r| holds_config(r, config_id))
+        .is_some_and(|r| holds_config(r, is_ours))
 }
 
 /// Whether `found` holds the config `config_id`, compared whole on its `id` member: a config itself
 /// (v1.0's `TaskPushNotificationConfig`), one nested as v0.3 nests it (`pushNotificationConfig`),
 /// or one of a listing (v1.0's `configs`, v0.3's bare array).
-fn holds_config(found: &Value, config_id: &str) -> bool {
+fn holds_config(found: &Value, is_ours: &dyn Fn(&str) -> bool) -> bool {
     match found {
-        Value::Array(items) => items.iter().any(|i| holds_config(i, config_id)),
+        Value::Array(items) => items.iter().any(|i| holds_config(i, is_ours)),
         Value::Object(member) => {
-            member.get("id").and_then(Value::as_str) == Some(config_id)
+            member
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(is_ours)
                 || ["pushNotificationConfig", "configs"]
                     .iter()
-                    .any(|m| member.get(*m).is_some_and(|v| holds_config(v, config_id)))
+                    .any(|m| member.get(*m).is_some_and(|v| holds_config(v, is_ours)))
         }
         _ => false,
     }
@@ -402,7 +439,11 @@ impl Flight {
                     self.method,
                     method::GET_PUSH_CONFIG | method::LIST_PUSH_CONFIGS
                 );
-                if read && drifted(self.hop.binding, answered, &config_id(&self.backend_task)) {
+                if read
+                    && drifted_from(self.hop.binding, answered, &|id: &str| {
+                        is_config_id(id, &self.backend_task)
+                    })
+                {
                     Stage::Rearm
                 } else {
                     Stage::Done
@@ -465,14 +506,17 @@ mod legs_tests;
 mod unleased_tests;
 
 fn reply_envelope(binding: Binding, body: &[u8]) -> Option<RequestJson> {
-    let id = Value::String(ORIGINATED_RPC_ID.into());
-    let envelope = crate::relay::RawBytes::from(
-        match binding {
-            Binding::HttpJson => crate::answer_bytes::rewrap(body, &id).ok(),
-
-            Binding::JsonRpc | Binding::Grpc => Some(body.to_vec()),
+    match binding {
+        Binding::HttpJson => {
+            let id = Value::String(ORIGINATED_RPC_ID.into());
+            let envelope = crate::relay::RawBytes::from(
+                crate::answer_bytes::rewrap(body, &id)
+                    .ok()
+                    .unwrap_or_default(),
+            );
+            crate::request_json::parse(&envelope).ok()
         }
-        .unwrap_or_default(),
-    );
-    crate::request_json::parse(&envelope).ok()
+        // The envelope is the answer itself: read where it lies, never copied first.
+        Binding::JsonRpc | Binding::Grpc => crate::request_json::parse(body).ok(),
+    }
 }

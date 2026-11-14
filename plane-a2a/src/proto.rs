@@ -253,10 +253,14 @@ impl Normal for pb::StreamResponse {
 impl Normal for pb::AgentInterface {
     fn normal(&mut self) -> Result<(), MissingPayload> {
         if self.protocol_binding.eq_ignore_ascii_case(GRPC_BINDING) {
-            if let Some(stripped) = self.url.strip_prefix("http://") {
-                let replacement = stripped.to_string();
-                custody::Wipe::wipe(&mut self.url);
-                self.url = replacement;
+            const SCHEME: &str = "http://";
+            if self.url.starts_with(SCHEME) {
+                // Shifted down in its own allocation; the bytes the shift leaves past the end are
+                // overwritten before the length drops, so no copy of the URL is left behind.
+                let len = self.url.len();
+                self.url.replace_range(..SCHEME.len(), "");
+                self.url.extend(std::iter::repeat_n('\0', SCHEME.len()));
+                self.url.truncate(len - SCHEME.len());
             }
         }
         Ok(())

@@ -3,6 +3,23 @@
 
 //! THE WELL-KNOWN TYPES the gRPC line's messages name (`google.protobuf.Struct`, `Value`, `ListValue`, `NullValue`, `Timestamp`), with their protobuf JSON mapping.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -300,7 +317,6 @@ impl<'de> Visitor<'de> for KindVisitor {
     fn visit_i32<E: de::Error>(self, v: i32) -> Result<value::Kind, E> {
         Ok(value::Kind::Number(v.into()))
     }
-    #[allow(clippy::cast_precision_loss)]
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<value::Kind, E> {
         if v > -EXACT && v < EXACT {
             return Ok(value::Kind::Number(v as f64));
@@ -319,7 +335,6 @@ impl<'de> Visitor<'de> for KindVisitor {
     fn visit_u32<E: de::Error>(self, v: u32) -> Result<value::Kind, E> {
         Ok(value::Kind::Number(v.into()))
     }
-    #[allow(clippy::cast_precision_loss, clippy::cast_sign_loss)]
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<value::Kind, E> {
         if v < EXACT as u64 {
             return Ok(value::Kind::Number(v as f64));
@@ -431,33 +446,41 @@ pub fn representable(seconds: i64, nanos: i32) -> bool {
 
 impl Timestamp {
     /// Its protobuf JSON form: a four-digit year in 0001–9999, the fraction in 0, 3, 6 or 9 digits, and UTC's `Z` suffix.
-    fn rfc3339(self) -> Result<String, &'static str> {
+    /// Written where it is displayed (a serializer's own buffer), never into a String of its own.
+    fn rfc3339(self) -> Result<Rfc3339, &'static str> {
         if !representable(self.seconds, self.nanos) {
             return Err("timestamp is outside the protobuf seconds or nanoseconds range");
         }
-        let (year, month, day) = civil_from_days(self.seconds.div_euclid(SECS_PER_DAY));
-        let of_day = self.seconds.rem_euclid(SECS_PER_DAY);
-        let nano = self.nanos;
-        let mut out = String::with_capacity(32);
-        let _ = write!(out, "{year:04}");
+        Ok(Rfc3339(self))
+    }
+}
+
+/// A representable [`Timestamp`]'s protobuf JSON form ([`Timestamp::rfc3339`]).
+struct Rfc3339(Timestamp);
+
+impl std::fmt::Display for Rfc3339 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (year, month, day) = civil_from_days(self.0.seconds.div_euclid(SECS_PER_DAY));
+        let of_day = self.0.seconds.rem_euclid(SECS_PER_DAY);
+        let nano = self.0.nanos;
+        write!(f, "{year:04}")?;
         let sec = of_day % 60;
-        let _ = write!(
-            out,
+        write!(
+            f,
             "-{month:02}-{day:02}T{:02}:{:02}:{sec:02}",
             of_day / 3600,
             of_day / 60 % 60
-        );
+        )?;
         if nano != 0 {
             if nano % 1_000_000 == 0 {
-                let _ = write!(out, ".{:03}", nano / 1_000_000);
+                write!(f, ".{:03}", nano / 1_000_000)?;
             } else if nano % 1_000 == 0 {
-                let _ = write!(out, ".{:06}", nano / 1_000);
+                write!(f, ".{:06}", nano / 1_000)?;
             } else {
-                let _ = write!(out, ".{nano:09}");
+                write!(f, ".{nano:09}")?;
             }
         }
-        out.push('Z');
-        Ok(out)
+        f.write_char('Z')
     }
 }
 
@@ -640,7 +663,7 @@ impl std::str::FromStr for Timestamp {
 
 impl Serialize for Timestamp {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-        ser.serialize_str(&self.rfc3339().map_err(ser::Error::custom)?)
+        ser.collect_str(&self.rfc3339().map_err(ser::Error::custom)?)
     }
 }
 

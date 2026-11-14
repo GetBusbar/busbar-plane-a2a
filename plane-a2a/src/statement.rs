@@ -119,34 +119,40 @@ pub const PUSH_TRUST_FROM: &str = "owned.agent_push.ca";
 /// or empty is the push trusting the public roots alone; present, it is a mapping holding
 /// [`PUSH_CA_KEY`] alone, a non-empty text.
 pub fn read_push_section(owned: &[u8]) -> Result<(), String> {
-    use serde_json::Value;
     if owned.is_empty() {
         return Ok(());
     }
-    let all: Value =
-        crate::request_json::from_slice(owned).map_err(|e| format!("`{PUSH_SECTION}`: {e}"))?;
+    // TODO(cold): config: the owned sections are read once, at validate or open
+    let all: serde_json::Value = crate::request_json::from_slice(owned)
+        .map_err(|e| config_refusal(format_args!("`{PUSH_SECTION}`: {e}")))?;
     match all.get(PUSH_SECTION) {
-        None | Some(Value::Null) => Ok(()),
-        Some(Value::Object(fields)) => {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::Object(fields)) => {
             for (key, value) in fields {
                 if key != PUSH_CA_KEY {
-                    return Err(format!(
+                    return Err(config_refusal(format_args!(
                         "`{PUSH_SECTION}.{key}` is not a key of `{PUSH_SECTION}:`; it holds \
                          `{PUSH_CA_KEY}` alone"
-                    ));
+                    )));
                 }
                 if !value.as_str().is_some_and(|text| !text.trim().is_empty()) {
-                    return Err(format!(
+                    return Err(config_refusal(format_args!(
                         "`{PUSH_SECTION}.{PUSH_CA_KEY}` must be the operator CA as PEM text"
-                    ));
+                    )));
                 }
             }
             Ok(())
         }
-        Some(_) => Err(format!(
+        Some(_) => Err(config_refusal(format_args!(
             "`{PUSH_SECTION}:` must be a mapping, `{{{PUSH_CA_KEY}: <PEM>}}`"
-        )),
+        ))),
     }
+}
+
+/// A settings refusal, in the grammar's words.
+fn config_refusal(why: std::fmt::Arguments<'_>) -> String {
+    // TODO(cold): config: a settings refusal is written once, at validate or open
+    std::fmt::format(why)
 }
 
 /// The three bindings, in the order the wire formats are named.
@@ -575,18 +581,18 @@ pub fn openapi_fragment(admin_prefix: &str) -> serde_json::Value {
     let Ok(serde_json::Value::Object(paths)) = crate::request_json::from_str(ADMIN_OPENAPI) else {
         return serde_json::Value::Object(serde_json::Map::new());
     };
-    serde_json::Value::Object(
-        paths
-            .into_iter()
-            .map(|(rel, item)| {
-                if rel == "components" {
-                    (rel, item)
-                } else {
-                    (format!("{admin_prefix}{rel}"), item)
-                }
-            })
-            .collect(),
-    )
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
+    let keyed = paths
+        .into_iter()
+        .map(|(rel, item)| {
+            if rel == "components" {
+                (rel, item)
+            } else {
+                (format!("{admin_prefix}{rel}"), item)
+            }
+        })
+        .collect();
+    serde_json::Value::Object(keyed)
 }
 
 /// `validate` and `open`: the settings blob read as the `agents:` section. An empty blob is the
@@ -612,14 +618,17 @@ type Pools = indexmap::IndexMap<String, Vec<String>>;
 /// object names its entry under `name`).
 fn lift_pools(settings: &[u8]) -> Option<(Vec<u8>, Pools)> {
     use busbar_contract::section::{POOL_MEMBERS_KEY, POOL_MEMBER_NAME_KEY, RESERVED_POOLS_KEY};
+    // TODO(cold): config: the settings are read once, at validate or open
     let mut section: indexmap::IndexMap<String, serde_json::Value> =
         crate::request_json::from_slice(settings).ok()?;
     let stated = section.shift_remove(RESERVED_POOLS_KEY)?;
+    // TODO(cold): config: the settings are read once, at validate or open
     let pools: Pools = stated
         .as_object()
         .into_iter()
         .flatten()
         .map(|(name, pool)| {
+            // TODO(cold): config: the settings are read once, at validate or open
             let members: Vec<String> = pool
                 .get(POOL_MEMBERS_KEY)
                 .and_then(serde_json::Value::as_array)
@@ -637,21 +646,27 @@ fn lift_pools(settings: &[u8]) -> Option<(Vec<u8>, Pools)> {
             (name.clone(), members)
         })
         .collect();
-    Some((serde_json::to_vec(&section).ok()?, pools))
+    // TODO(cold): config: the settings are read once, at validate or open
+    let rest = serde_json::to_vec(&section).ok()?;
+    Some((rest, pools))
 }
 
 /// The section `settings` read, in the grammar's words.
 fn read_section(settings: &[u8]) -> Result<AgentsCfg, String> {
     crate::request_json::from_slice::<AgentsCfg>(settings).map_err(|e| {
+        // TODO(cold): config: the settings are read once, at validate or open
         let mut text = e.to_string();
         if text.contains("invalid type:") || text.contains("invalid value:") {
             use zeroize::Zeroize;
             text.zeroize();
-            return "an agents setting has an invalid type or value".to_string();
+            return config_refusal(format_args!(
+                "an agents setting has an invalid type or value"
+            ));
         }
+        // TODO(cold): config: the settings are read once, at validate or open
         let at = format!(" at line {} column {}", e.line(), e.column());
         match text.strip_suffix(&at) {
-            Some(sentence) if e.line() > 0 => sentence.to_string(),
+            Some(sentence) if e.line() > 0 => config_refusal(format_args!("{sentence}")),
             _ => text,
         }
     })
@@ -664,16 +679,22 @@ fn read_section(settings: &[u8]) -> Result<AgentsCfg, String> {
 /// already.
 #[must_use]
 pub fn dealt_section(settings: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    match crate::request_json::from_slice::<serde_json::Map<String, serde_json::Value>>(settings) {
-        Ok(map) if map.len() == 1 => match map.get(crate::CONFIG_SECTION) {
-            Some(section) => serde_json::to_vec(section).map_or(
-                std::borrow::Cow::Borrowed(settings),
-                std::borrow::Cow::Owned,
-            ),
-            None => std::borrow::Cow::Borrowed(settings),
-        },
-        _ => std::borrow::Cow::Borrowed(settings),
-    }
+    // TODO(cold): config: the settings are read once, at validate or open
+    let dealt =
+        crate::request_json::from_slice::<serde_json::Map<String, serde_json::Value>>(settings);
+    let section = match &dealt {
+        Ok(map) if map.len() == 1 => map.get(crate::CONFIG_SECTION),
+        _ => None,
+    };
+    let Some(section) = section else {
+        return std::borrow::Cow::Borrowed(settings);
+    };
+    // TODO(cold): config: the settings are read once, at validate or open
+    let unwrapped = serde_json::to_vec(section);
+    unwrapped.map_or(
+        std::borrow::Cow::Borrowed(settings),
+        std::borrow::Cow::Owned,
+    )
 }
 
 /// ONE GENERATION'S SNAPSHOT, owned, for the SDK to publish until that generation's `retire`.
@@ -686,6 +707,7 @@ pub fn agents_snapshot_spec(public_url: Option<&str>, agents: &[&str]) -> Snapsh
             crate::a2a::public::absolute(p, crate::METADATA_PATH)?,
         ))
     });
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
     let (audience, resource_metadata, claims) = match admitted {
         Some((a, m)) => (
             Some(a),
@@ -698,21 +720,23 @@ pub fn agents_snapshot_spec(public_url: Option<&str>, agents: &[&str]) -> Snapsh
         ),
         None => (None, None, Vec::new()),
     };
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
+    let admin_routes = ADMIN_ROUTES
+        .iter()
+        .zip(ADMIN_VERBS)
+        .zip(ADMIN_AUDIT_VERBS)
+        .filter(|((r, _), _)| fronts || r.flags & busbar_contract::abi::plane::ROUTE_PUBLIC == 0)
+        .map(|((r, (verb, target)), audit)| {
+            AdminRouteSpec::new(verb, target, r.flags).audited(audit)
+        })
+        .collect();
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
+    let openapi = openapi_fragment("").to_string().into_bytes();
     SnapshotSpec {
         claims,
 
-        admin_routes: ADMIN_ROUTES
-            .iter()
-            .zip(ADMIN_VERBS)
-            .zip(ADMIN_AUDIT_VERBS)
-            .filter(|((r, _), _)| {
-                fronts || r.flags & busbar_contract::abi::plane::ROUTE_PUBLIC == 0
-            })
-            .map(|((r, (verb, target)), audit)| {
-                AdminRouteSpec::new(verb, target, r.flags).audited(audit)
-            })
-            .collect(),
-        openapi: Some(openapi_fragment("").to_string().into_bytes()),
+        admin_routes,
+        openapi: Some(openapi),
         audience,
         resource_metadata,
         resource_facts: None,
@@ -724,7 +748,8 @@ pub fn agents_snapshot_spec(public_url: Option<&str>, agents: &[&str]) -> Snapsh
 /// `/a2a/agents/<id>/`.
 #[must_use]
 pub fn agent_slash_claims(agents: &[&str]) -> Vec<ClaimSpec> {
-    agents
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
+    let claims = agents
         .iter()
         .filter_map(|agent| agent_slash_target(agent))
         .map(|target| {
@@ -737,13 +762,19 @@ pub fn agent_slash_claims(agents: &[&str]) -> Vec<ClaimSpec> {
             spec.refusal_dialect = u16::try_from(DIALECT_DOCUMENT).unwrap_or_default();
             spec
         })
-        .collect()
+        .collect();
+    claims
 }
 
 /// `/a2a/agents/<agent>/`, or `None` for a name that is not one plain path segment.
 #[must_use]
 pub fn agent_slash_target(agent: &str) -> Option<String> {
-    plain_segment(agent).then(|| format!("{}/agents/{agent}/", crate::MOUNT_PATH))
+    if !plain_segment(agent) {
+        return None;
+    }
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
+    let target = format!("{}/agents/{agent}/", crate::MOUNT_PATH);
+    Some(target)
 }
 
 /// Whether `name` is one plain path segment (unreserved characters only, not `.` or `..`).

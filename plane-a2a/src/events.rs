@@ -4,6 +4,23 @@
 //! One event off a relayed event stream, pure: the relay feeds it frames
 //! ([`crate::sse::SseReader`]) and the door writes what it answers.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use std::borrow::Cow;
 
 use busbar_contract::jsonrpc::{read_response, Reply};
@@ -210,15 +227,17 @@ pub fn reframe_events(buf: &[u8]) -> Vec<u8> {
         return buf.to_vec();
     };
     let mut out = RawBytes::default();
-    let mut event: Vec<&str> = Vec::new();
+    // Each event is a span of `text` (its lines, terminators included), cut where a blank line ends it.
+    let mut start = 0;
+    let mut end = 0;
     for line in text.split_inclusive('\n') {
-        event.push(line);
+        end += line.len();
         if line.trim_end_matches(['\r', '\n']).is_empty() {
-            reframe_event(&event, &mut out);
-            event.clear();
+            reframe_event(&text[start..end], &mut out);
+            start = end;
         }
     }
-    reframe_event(&event, &mut out);
+    reframe_event(&text[start..end], &mut out);
     out.into_vec()
 }
 
@@ -231,24 +250,33 @@ fn data_field(line: &str) -> Option<&str> {
     }
 }
 
-/// One event's `lines` (each with its terminator) onto `out`: its data lines replaced, where they
-/// join to a JSON-RPC `result`, by that result's own bytes.
-fn reframe_event(lines: &[&str], out: &mut RawBytes) {
-    let data: Vec<&str> = lines.iter().copied().filter_map(data_field).collect();
-    let joined = zeroize::Zeroizing::new(data.join("\n"));
-    let result = if data.is_empty() {
-        None
-    } else {
+/// One event's lines `event` (each with its terminator) onto `out`: its data lines replaced, where
+/// they join to a JSON-RPC `result`, by that result's own bytes.
+fn reframe_event(event: &str, out: &mut RawBytes) {
+    let lines = || event.split_inclusive('\n');
+    let mut data = lines().filter_map(data_field);
+    // One data line (the usual event) is its own join, borrowed; only a multi-line payload is
+    // joined into a buffer of its own.
+    let (first, second) = (data.next(), data.next());
+    let owned = second.map(|_| {
+        zeroize::Zeroizing::new(
+            lines()
+                .filter_map(data_field)
+                .enumerate()
+                .flat_map(|(n, line)| [if n == 0 { "" } else { "\n" }, line])
+                .collect::<String>(),
+        )
+    });
+    let joined = owned.as_deref().map(String::as_str).or(first);
+    let result = joined.and_then(|joined| {
         crate::answer_bytes::result_span(joined.as_bytes()).map(|span| &joined[span])
-    };
+    });
     let Some(result) = result else {
-        for line in lines {
-            out.extend_from_slice(line.as_bytes());
-        }
+        out.extend_from_slice(event.as_bytes());
         return;
     };
     let mut written = false;
-    for &line in lines {
+    for line in lines() {
         if data_field(line).is_none() {
             out.extend_from_slice(line.as_bytes());
             continue;

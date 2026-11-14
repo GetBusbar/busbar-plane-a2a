@@ -20,7 +20,24 @@ pub const MAX_CARDS: usize = 4096;
 /// a slow admitted unit may outlive any number of later refreshes.
 #[derive(Debug, Default)]
 pub struct Cards {
-    by_agent: Keyed<String, BTreeMap<u64, Arc<HeldCard>>>,
+    by_agent: Keyed<String, Generations>,
+}
+
+/// One agent's held cards, by live generation.
+type Generations = BTreeMap<u64, Arc<HeldCard>>;
+
+/// `agent`'s held cards in `m`, its entry made on its first card: the map owns the id from then on,
+/// and every later look borrows it.
+fn generations_of<'m>(
+    m: &'m mut BTreeMap<String, Generations>,
+    agent: &str,
+) -> &'m mut Generations {
+    if !m.contains_key(agent) {
+        // TODO(cold): config: the held map owns an agent's id once, on its first card
+        m.insert(agent.to_owned(), Generations::new());
+    }
+    m.get_mut(agent)
+        .expect("the agent's entry is held just above")
 }
 
 #[derive(Debug)]
@@ -52,7 +69,7 @@ impl Cards {
                     break;
                 }
             }
-            let cards = m.entry(agent.to_string()).or_default();
+            let cards = generations_of(m, agent);
             let held = cards
                 .values()
                 .find(|held| Arc::ptr_eq(&held.document, &card))
@@ -76,17 +93,15 @@ impl Cards {
                     break;
                 }
             }
-            m.entry(agent.to_string())
-                .or_default()
-                .insert(generation, HeldCard::new(Arc::new(card)));
+            generations_of(m, agent).insert(generation, HeldCard::new(Arc::new(card)));
             true
         })
     }
 
     /// Extend a completed warm to an unchanged registration without replacing a newer look.
     pub fn hold_shared_if_absent(&self, agent: &str, generation: u64, card: Arc<Value>) {
-        self.by_agent.with(&agent.to_string(), |held| {
-            if let Some(held) = held {
+        self.by_agent.with_all(|m| {
+            if let Some(held) = m.get_mut(agent) {
                 let cached = held
                     .values()
                     .find(|held| Arc::ptr_eq(&held.document, &card))
@@ -101,8 +116,8 @@ impl Cards {
     /// another generation.
     #[must_use]
     pub fn at(&self, agent: &str, generation: u64) -> Option<Arc<Value>> {
-        self.by_agent.with(&agent.to_string(), |held| {
-            held.and_then(|cards| {
+        self.by_agent.with_all(|m| {
+            m.get(agent).and_then(|cards| {
                 cards
                     .get(&generation)
                     .map(|card| Arc::clone(&card.document))
@@ -119,15 +134,18 @@ impl Cards {
     ) -> Result<Option<String>, Unfit> {
         let held = self
             .by_agent
-            .with(&agent.to_string(), |cards| {
-                cards.and_then(|cards| cards.get(&generation).cloned())
+            .with_all(|m| {
+                m.get(agent)
+                    .and_then(|cards| cards.get(&generation).cloned())
             })
             .ok_or(Unfit::NoCachedCard)?;
         match held.typed.get_or_init(|| {
-            crate::a2a::agent_card::parse(&held.document).ok_or(if held.document.is_object() {
-                Unreadable::NotACard
-            } else {
-                Unreadable::NotAnObject
+            crate::a2a::agent_card::parse(&held.document).ok_or_else(|| {
+                if held.document.is_object() {
+                    Unreadable::NotACard
+                } else {
+                    Unreadable::NotAnObject
+                }
             })
         }) {
             Ok(card) => crate::skill::judge(card, shape),
@@ -138,6 +156,7 @@ impl Cards {
     /// Drop every card held under `generation` (its retire).
     pub fn retire(&self, generation: u64) {
         self.by_agent.with_all(|m| {
+            // TODO(cold): config: a generation's retire visits each held agent once
             m.retain(|_, cards| {
                 cards.remove(&generation);
                 !cards.is_empty()

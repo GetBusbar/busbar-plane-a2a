@@ -82,8 +82,16 @@ impl CardCache {
     }
 
     pub(crate) fn retire(&self, generation: u64) {
-        self.entries
-            .with_all(|entries| entries.retain(|(held, _), _| *held != generation));
+        // Keys order by generation first, and `(generation, None)` is that generation's least key:
+        // its entries are one contiguous range, cut out by key instead of swept.
+        self.entries.with_all(|entries| {
+            let first: CacheKey = (generation, None);
+            let mut from = entries.split_off(&first);
+            if let Some(next) = generation.checked_add(1) {
+                let after: CacheKey = (next, None);
+                entries.append(&mut from.split_off(&after));
+            }
+        });
     }
 
     pub(crate) fn serve(
@@ -116,17 +124,13 @@ impl CardCache {
             return Ok(body);
         }
         let card = build()?;
-        let signed = sign_card(
-            &card,
-            &mut KnownKey {
-                signer,
-                kid: kid.clone(),
-            },
-        )?;
-        let body =
-            crate::relay::json_bytes(&signed).map_err(|_| "card encoding failed".to_string())?;
-        let etag = etag_of(&body);
-        let body = Arc::new(RawBytes::from(body));
+        let mut known = KnownKey { signer, kid };
+        let signed = sign_card(&card, &mut known)?;
+        let kid = known.kid;
+        let Ok(body) = crate::relay::json_bytes(&signed) else {
+            // TODO(cold): error: the refusal is the owned String this API returns
+            return Err("card encoding failed".to_string());
+        };
         if body.len() <= MAX_BYTES {
             let modified = self.entries.with(&key, |previous| {
                 previous
