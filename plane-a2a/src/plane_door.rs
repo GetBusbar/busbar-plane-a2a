@@ -3169,7 +3169,7 @@ fn hop_piece(
                 use busbar_contract::abi::plane::RefusalCode as Code;
                 let ends = if given.reason() == Code::CredentialUnavailable.code() {
                     let agent = if member.is_empty() {
-                        addressed.map(str::to_string).unwrap_or_default()
+                        addressed.unwrap_or_default()
                     } else {
                         member
                     };
