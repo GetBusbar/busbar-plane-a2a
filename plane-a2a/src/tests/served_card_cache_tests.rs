@@ -19,6 +19,19 @@ impl Signer for Unsigned {
     }
 }
 
+/// The own card's validators as the card GET writes them: the served ETag and `Last-Modified`.
+fn validators(
+    cache: &CardCache,
+    generation: u64,
+    served: &Served,
+    now: Option<u64>,
+) -> (String, Option<String>) {
+    (
+        served.etag.to_string(),
+        cache.last_modified(generation, &served.body, || now),
+    )
+}
+
 #[test]
 fn own_card_validators_follow_representation_and_generation() {
     let cache = CardCache::default();
@@ -28,34 +41,36 @@ fn own_card_validators_follow_representation_and_generation() {
             .unwrap()
     };
     let body = serve(1, true, serde_json::json!({}));
-    let initial = cache.validators(1, &body, Some(0));
+    let initial = validators(&cache, 1, &body, Some(0));
     assert_eq!(
         initial.0,
         "\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\""
     );
     assert_eq!(initial.1.as_deref(), Some("Thu, 01 Jan 1970 00:00:00 GMT"));
-    assert_eq!(cache.validators(1, &body, Some(60)), initial);
+    assert_eq!(validators(&cache, 1, &body, Some(60)), initial);
     let retry = serve(1, false, serde_json::json!({}));
     assert_eq!(
-        cache.validators(1, &retry, Some(120)),
+        validators(&cache, 1, &retry, Some(120)),
         initial,
         "short-write re-entry keeps validators"
     );
     let changed = serve(1, true, serde_json::json!({"name":"changed"}));
     // A cached own card is reused until its generation changes.
-    assert_eq!(changed, body);
+    assert_eq!(changed.body.as_slice(), body.body.as_slice());
     let changed = serve(2, true, serde_json::json!({"name":"changed"}));
-    let updated = cache.validators(2, &changed, Some(86_400));
+    let updated = validators(&cache, 2, &changed, Some(86_400));
     assert_ne!(updated.0, initial.0);
     assert_eq!(updated.1.as_deref(), Some("Fri, 02 Jan 1970 00:00:00 GMT"));
     let third = serve(3, true, serde_json::json!({}));
     assert_eq!(
-        cache.validators(3, &third, None).1,
+        validators(&cache, 3, &third, None).1,
         None,
         "no fabricated clock reading"
     );
     assert_eq!(
-        cache.validators(3, &third, Some(951_782_400)).1.as_deref(),
+        validators(&cache, 3, &third, Some(951_782_400))
+            .1
+            .as_deref(),
         Some("Tue, 29 Feb 2000 00:00:00 GMT")
     );
 }
@@ -92,6 +107,9 @@ fn cards_reuse_signatures_until_document_generation_or_key_changes() {
                 },
             )
             .unwrap()
+            .body
+            .as_slice()
+            .to_vec()
     };
     let first = serve(1, &source, &mut signer, true);
     assert_eq!(first, serve(1, &source, &mut signer, true));
@@ -139,16 +157,34 @@ fn cache_caps_entries_and_does_not_reuse_other_agents_documents() {
 fn own_card_etag_hashed_once() {
     let cache = CardCache::default();
     let hashes = ETAG_HASHES.with(Cell::get);
+    let clock = Cell::new(0);
     let mut first = None;
+    let mut bodies = Vec::new();
     for _ in 0..100 {
-        let body = cache
+        let served = cache
             .serve(1, true, None, None, &mut Unsigned, || {
                 Ok(serde_json::json!({}))
             })
             .unwrap();
-        let validators = cache.validators(1, &body, Some(0));
+        let validators = (
+            served.etag.to_string(),
+            cache.last_modified(1, &served.body, || {
+                clock.set(clock.get() + 1);
+                Some(0)
+            }),
+        );
         assert_eq!(first.get_or_insert_with(|| validators.clone()), &validators);
+        bodies.push(served.body);
     }
+    assert_eq!(clock.get(), 1, "the clock is read once, for the first GET");
+    assert!(
+        bodies.iter().all(|body| Arc::ptr_eq(body, &bodies[0])),
+        "every GET serves the cached bytes, never a copy"
+    );
+    assert_eq!(
+        first.as_ref().unwrap().1.as_deref(),
+        Some("Thu, 01 Jan 1970 00:00:00 GMT")
+    );
     assert_eq!(
         first.unwrap().0,
         "\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\""
