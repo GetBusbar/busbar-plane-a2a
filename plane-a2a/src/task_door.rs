@@ -221,10 +221,15 @@ impl<'h> Via<'h> {
         issued: u32,
         grown: &'h Grown,
     ) -> Self {
+        // The sizes a ticket's earlier and later generations of this slot named are dropped by
+        // key range: the book is ordered by slot, then generation.
         grown.with_all(|sizes| {
-            sizes.retain(|(slot, generation, _), _| {
-                *slot != ticket.slot || *generation == ticket.generation
-            })
+            if let Some(below) = ticket.generation.checked_sub(1) {
+                drop_sizes(sizes, ticket.slot, 0..=below);
+            }
+            if let Some(above) = ticket.generation.checked_add(1) {
+                drop_sizes(sizes, ticket.slot, above..=u32::MAX);
+            }
         });
         Self {
             host,
@@ -356,9 +361,11 @@ impl<'h> Via<'h> {
             return Err(halted(ServiceError::Unserved));
         };
         let handle = self.next_handle();
-        services
-            .random_fill(handle, buf)
-            .map_err(|e| Halt::Failed(format!("{e:?}")))
+        services.random_fill(handle, buf).map_err(|e| {
+            // TODO(cold): a random fill the host refused, in its words
+            let words = format!("{e:?}");
+            Halt::Failed(words)
+        })
     }
 
     /// The next handle, for a host service the connector does not wrap.
@@ -447,7 +454,9 @@ pub(crate) const ABSENT_SPAN: ItemSpan = ItemSpan {
 
 /// A records answer that is not a value, as the task store reads it.
 fn halted(e: ServiceError) -> Halt {
-    Halt::Failed(format!("{e:?}"))
+    // TODO(cold): a records answer that is not a value, in the host's words
+    let words = format!("{e:?}");
+    Halt::Failed(words)
 }
 
 /// What one issue of a records call answered: its value, PENDING, or short at a size.
@@ -800,7 +809,11 @@ impl Reach for Via<'_> {
         match judge_open_web(&services, handle, dest) {
             Poll::Pending => Err(Halt::Pending),
             Poll::Ready(Ok((verdict, _))) => Ok(verdict),
-            Poll::Ready(Err(e)) => Err(Halt::Failed(format!("{e:?}"))),
+            Poll::Ready(Err(e)) => {
+                // TODO(cold): a destination judgement the host refused, in its words
+                let words = format!("{e:?}");
+                Err(Halt::Failed(words))
+            }
         }
     }
 }
@@ -834,12 +847,24 @@ fn restored(plane: &A2aDoor, unit: u64, ticket: Ticket) {
     });
 }
 
+/// Drop every size `sizes` holds for ticket slot `slot` at a generation in `generations`, one key
+/// range of the ordered book: nothing outside it is read.
+fn drop_sizes(
+    sizes: &mut std::collections::BTreeMap<(u32, u32, u32), RecordSize>,
+    slot: u32,
+    generations: std::ops::RangeInclusive<u32>,
+) {
+    let (low, high) = generations.into_inner();
+    let range = (slot, low, 0)..=(slot, high, u32::MAX);
+    while let Some(key) = sizes.range(range.clone()).next().map(|(key, _)| *key) {
+        sizes.remove(&key);
+    }
+}
+
 pub(crate) fn forget_sizes(grown: &Grown, ticket: Ticket) {
     if ticket != Ticket::NONE {
         grown.with_all(|sizes| {
-            sizes.retain(|(slot, generation, _), _| {
-                *slot != ticket.slot || *generation != ticket.generation
-            })
+            drop_sizes(sizes, ticket.slot, ticket.generation..=ticket.generation);
         });
     }
 }
@@ -1081,7 +1106,8 @@ fn local_piece(
         let given = input.member().as_str().unwrap_or_default();
         if !given.is_empty() {
             plane.on_unit(unit, |u| {
-                u.pass.member = given.to_string();
+                u.pass.member.clear();
+                u.pass.member.push_str(given);
             });
         }
         return Some(Outcome::Ready);
@@ -1186,9 +1212,8 @@ fn local_piece(
                 }
                 Ok(()) => {}
             }
-            let staged = writes.clone();
             local::list_answer(
-                &mut tasks::Staged::new(&mut via, &staged),
+                &mut tasks::Staged::new(&mut via, &writes),
                 &envelope,
                 caller,
                 entry.now,
@@ -1302,7 +1327,6 @@ fn local_piece(
 /// Refresh what busbar last saw from the agent doing the work: the caller's live rows on this agent
 /// whose agent ids busbar learnt are the whitelist, and the agent is asked `ListTasks` (its default
 /// page) only when there is one.
-#[allow(clippy::too_many_arguments)]
 fn refresh_listed<'h>(
     plane: &'h A2aDoor,
     ticket: Ticket,
@@ -1438,7 +1462,7 @@ pub(crate) fn listed_backend_ids(
 ) -> std::collections::BTreeMap<String, String> {
     let mut ids = std::collections::BTreeMap::new();
     let mut ambiguous = std::collections::BTreeSet::new();
-    for task in rows
+    for mut task in rows
         .iter()
         .filter_map(|row| crate::a2a::task::Task::from_row(row).ok())
         .filter(|t| t.agent_id == member && !t.state.is_terminal())
@@ -1446,9 +1470,15 @@ pub(crate) fn listed_backend_ids(
         let Some(id) = backend(&task.task_id) else {
             continue;
         };
-        if let Some(previous) = ids.insert(id.clone(), task.task_id.clone()) {
-            if previous != task.task_id {
-                ambiguous.insert(id);
+        match ids.entry(id) {
+            std::collections::btree_map::Entry::Vacant(vacant) => {
+                vacant.insert(std::mem::take(&mut task.task_id));
+            }
+            // A far-end id two of the caller's tasks claim identifies neither.
+            std::collections::btree_map::Entry::Occupied(held) => {
+                if *held.get() != task.task_id {
+                    ambiguous.insert(held.key().clone());
+                }
             }
         }
     }
@@ -1535,6 +1565,7 @@ fn mirror_flight_inner(
         ticket,
         seq: via.issued(),
         key_id: None,
+        target: String::new(),
     };
     let Some(token) = signer
         .signed(&crate::push::token_input(&task.task_id))
@@ -1707,6 +1738,7 @@ fn framed_window(
 
 /// The first window's head: its fields, whether it states its length, and whether its body is one
 /// message (the gRPC line's: its last byte is a message boundary).
+#[derive(Clone, Copy)]
 struct WindowHead<'h> {
     fields: &'h [(&'h str, &'h str)],
     length: bool,
@@ -1721,6 +1753,19 @@ fn check_response_effects(response_only: bool, writes: &[Write]) -> Result<(), O
         return Err(Outcome::Failed);
     }
     Ok(())
+}
+
+/// `n` in decimal, written into `digits` (wide enough for any `usize`).
+fn decimal(mut n: usize, digits: &mut [u8; 20]) -> &[u8] {
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &digits[at..];
+        }
+    }
 }
 
 /// One window: on the first (`first`), its head; then as many bytes as the reply buffer holds.
@@ -1803,9 +1848,10 @@ fn window_core_inner(
         }
 
         if head.length {
+            let mut digits = [0_u8; 20];
             fields.push(OutField {
                 name: arena.span(crate::plane_door::H_CONTENT_LENGTH.as_bytes()),
-                value: arena.span(body.len().to_string().as_bytes()),
+                value: arena.span(decimal(body.len(), &mut digits)),
             });
         }
     }
@@ -1821,11 +1867,11 @@ fn window_core_inner(
     let audit = if response_only {
         None
     } else {
-        first.as_ref().and(
+        first.as_ref().and_then(|_| {
             plane
                 .units
-                .with(&unit, |u| u.and_then(|u| u.pass.audit.clone())),
-        )
+                .with(&unit, |u| u.and_then(|u| u.pass.audit.clone()))
+        })
     };
     if let Some((resource, applied)) = &audit {
         records.push(crate::statement::audit_write(
@@ -1913,6 +1959,8 @@ pub(crate) struct HostSigner<'a> {
     pub(crate) ticket: Ticket,
     pub(crate) seq: u32,
     key_id: Option<String>,
+    /// The entitlement target each check is written into, reused across the piece's checks.
+    target: String,
 }
 
 impl HostSigner<'_> {
@@ -1928,15 +1976,19 @@ impl HostSigner<'_> {
 }
 
 impl HostSigner<'_> {
-    /// `entitlement.check` of the unit's caller for `target` (`<scope kind>:<name>`), on the next
-    /// handle; a check the host cannot answer is no entitlement.
-    fn entitled(&mut self, target: &str) -> bool {
+    /// `entitlement.check` of the unit's caller for the agent `name` (`<scope kind>:<name>`), on
+    /// the next handle; a check the host cannot answer is no entitlement.
+    fn entitled(&mut self, name: &str) -> bool {
         let Some(services) = self.services else {
             return false;
         };
         let handle = crate::task_door::handle(self.ticket, self.seq);
         self.seq += 1;
-        services.entitled(handle, target).unwrap_or(false)
+        self.target.clear();
+        self.target.push_str(crate::statement::SCOPE);
+        self.target.push(':');
+        self.target.push_str(name);
+        services.entitled(handle, &self.target).unwrap_or(false)
     }
 }
 
@@ -1960,10 +2012,11 @@ fn extended_card(
     section: Option<&crate::a2a::config::AgentsCfg>,
     generation: u64,
     public_url: &str,
-    rpc: Value,
+    rpc: &Value,
 ) -> (u32, Vec<u8>) {
     use crate::served_card as served;
     let refusal = |status: u32, code: i64, message: &str| {
+        // TODO(cold): the extended card's refusal echoes the request id
         let refusal = crate::agent_arrival::AgentRefusal::new(
             status,
             Some(rpc.clone()),
@@ -1985,7 +2038,7 @@ fn extended_card(
     };
     let mut held = Vec::new();
     for (name, def) in agents {
-        if !signer.entitled(&format!("{}:{name}", crate::statement::SCOPE)) {
+        if !signer.entitled(name) {
             continue;
         }
         if crate::plane_door::admit_unit(plane, (name, def), None, generation, None).is_err() {
@@ -2011,7 +2064,7 @@ fn extended_card(
     {
         Ok(doc) => {
             let rpc =
-                crate::relay::RawBytes::from(crate::relay::json_bytes(&rpc).unwrap_or_default());
+                crate::relay::RawBytes::from(crate::relay::json_bytes(rpc).unwrap_or_default());
             let doc =
                 crate::relay::RawBytes::from(crate::relay::json_bytes(&doc).unwrap_or_default());
             (200, busbar_contract::jsonrpc::result_bytes(&rpc, &doc))
@@ -2023,10 +2076,25 @@ fn extended_card(
     }
 }
 
+/// The `error` member of a card route's error document.
+#[derive(serde::Serialize)]
+struct CardErrorBody<'a> {
+    code: &'a str,
+    message: &'a str,
+}
+
+/// A card route's error document, `{"error": {"code", "message"}}`.
+#[derive(serde::Serialize)]
+struct CardErrorDocument<'a> {
+    error: CardErrorBody<'a>,
+}
+
 /// An error document of the card routes: `{"error": {"code", "message"}}`.
 fn card_error(code: &str, message: &str) -> Vec<u8> {
-    crate::relay::json_bytes(&serde_json::json!({ "error": { "code": code, "message": message } }))
-        .unwrap_or_default()
+    crate::relay::json_bytes(&CardErrorDocument {
+        error: CardErrorBody { code, message },
+    })
+    .unwrap_or_default()
 }
 
 /// `on_piece` for a card read ([`crate::agent_arrival::CardAsk`]): its first piece is answered
@@ -2078,15 +2146,18 @@ pub fn card_piece(
         ticket: instance.ticket(),
         seq: issued,
         key_id: None,
+        target: String::new(),
     };
-    let public_url = plane.public_url.clone().unwrap_or_default();
+    let public_url = plane.public_url.as_deref().unwrap_or_default();
     let (status, body, own) = match ask {
         crate::agent_arrival::CardAsk::Own => {
             match plane
                 .card_cache
                 .serve(generation, !retry, None, None, &mut signer, || {
-                    served::self_card_document(&public_url, Vec::new())
-                        .ok_or_else(|| "own-card-public-url".to_string())
+                    served::self_card_document(public_url, Vec::new()).ok_or_else(|| {
+                        // TODO(cold): the phase an own card with no public URL failed in
+                        "own-card-public-url".to_string()
+                    })
                 }) {
                 Ok(served) => (200, served.body, Some(served.etag)),
                 Err(phase) => {
@@ -2105,8 +2176,8 @@ pub fn card_piece(
                 &mut signer,
                 section.as_deref(),
                 generation,
-                &public_url,
-                rpc,
+                public_url,
+                &rpc,
             );
             let body = crate::relay::RawBytes::from(body);
             plane.on_unit(unit, |u| {
@@ -2147,8 +2218,12 @@ pub fn card_piece(
                         Some(&held),
                         &mut signer,
                         || {
-                            served::rewrite_card(&held, &def.url, &public_url, &agent)
-                                .map_err(|_| "agent-card-rewrite".to_string())
+                            served::rewrite_card(&held, &def.url, public_url, &agent).map_err(
+                                |_| {
+                                    // TODO(cold): the phase an agent card rewrite failed in
+                                    "agent-card-rewrite".to_string()
+                                },
+                            )
                         },
                     ) {
                         Ok(served) => (200, served.body, None),

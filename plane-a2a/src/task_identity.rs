@@ -47,17 +47,36 @@ fn task_members(envelope: &Value) -> &'static [&'static str] {
     }
 }
 
+/// Task ids a request names, read off its envelope as they are walked: nothing is collected.
+#[derive(Clone)]
+pub struct TaskIds<I>(I);
+
+impl<'a, I: Iterator<Item = &'a str> + Clone> TaskIds<I> {
+    /// Whether the request names none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.clone().next().is_none()
+    }
+}
+
+impl<'a, I: Iterator<Item = &'a str>> Iterator for TaskIds<I> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        self.0.next()
+    }
+}
+
 /// The task ids a request names at the top of its `params`, in [`TASK_ID_MEMBERS`] order: the
 /// candidates for the task the request addresses.
 #[must_use]
-pub fn named_tasks(envelope: &Value) -> Vec<&str> {
-    let Some(params) = envelope.get("params").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    task_members(envelope)
-        .iter()
-        .filter_map(|m| params.get(*m).and_then(Value::as_str))
-        .collect()
+pub fn named_tasks(envelope: &Value) -> TaskIds<impl Iterator<Item = &str> + Clone + '_> {
+    let params = envelope.get("params").and_then(Value::as_object);
+    TaskIds(
+        task_members(envelope)
+            .iter()
+            .filter_map(move |m| params?.get(*m).and_then(Value::as_str)),
+    )
 }
 
 /// The `contextId` the caller's message names; empty when none.
@@ -71,43 +90,39 @@ pub fn context_of(envelope: &Value) -> &str {
 /// The task ids the caller's MESSAGE names (`params.message.taskId`, or `task_id`): how A2A v1.0
 /// continues a task (`Message.task_id`, a2a.proto:265-266).
 #[must_use]
-pub fn message_tasks(envelope: &Value) -> Vec<&str> {
-    let Some(message) =
-        crate::request_json::pointer(envelope, "/params/message").and_then(Value::as_object)
-    else {
-        return Vec::new();
-    };
-    TASK_ID_MEMBERS
-        .iter()
-        .filter(|m| **m != "id")
-        .filter_map(|m| message.get(*m).and_then(Value::as_str))
-        .collect()
+pub fn message_tasks(envelope: &Value) -> TaskIds<impl Iterator<Item = &str> + Clone + '_> {
+    let message = envelope
+        .pointer("/params/message")
+        .and_then(Value::as_object);
+    TaskIds(
+        TASK_ID_MEMBERS
+            .iter()
+            .filter(|m| **m != "id")
+            .filter_map(move |m| message?.get(*m).and_then(Value::as_str)),
+    )
 }
 
 /// Every task id a request ADDRESSES, and so every one [`translate_request`] may translate: the
 /// top-level members ([`named_tasks`]), then the message's ([`message_tasks`]).
 #[must_use]
-pub fn translatable(envelope: &Value) -> Vec<&str> {
-    let mut ids = named_tasks(envelope);
-    ids.extend(message_tasks(envelope));
-    ids
+pub fn translatable(envelope: &Value) -> TaskIds<impl Iterator<Item = &str> + Clone + '_> {
+    TaskIds(named_tasks(envelope).0.chain(message_tasks(envelope).0))
 }
 
 /// Every task a request's message REFERS to (`referenceTaskIds`, either spelling): translated with
 /// the task ids, never read as the task the request addresses.
 #[must_use]
-pub fn referenced_tasks(envelope: &Value) -> Vec<&str> {
-    let Some(message) =
-        crate::request_json::pointer(envelope, "/params/message").and_then(Value::as_object)
-    else {
-        return Vec::new();
-    };
-    crate::answer_bytes::REFERENCE_MEMBERS
-        .iter()
-        .filter_map(|m| message.get(*m).and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect()
+pub fn referenced_tasks(envelope: &Value) -> TaskIds<impl Iterator<Item = &str> + Clone + '_> {
+    let message = envelope
+        .pointer("/params/message")
+        .and_then(Value::as_object);
+    TaskIds(
+        crate::answer_bytes::REFERENCE_MEMBERS
+            .iter()
+            .filter_map(move |m| message?.get(*m).and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str),
+    )
 }
 
 /// TRANSLATE every busbar task id in a request's `params` (and its message's, the tasks its message
@@ -183,20 +198,35 @@ pub fn backend_task_id(result: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Every state a token can name.
+const STATES: [TaskState; 8] = [
+    TaskState::Submitted,
+    TaskState::Working,
+    TaskState::InputRequired,
+    TaskState::AuthRequired,
+    TaskState::Completed,
+    TaskState::Failed,
+    TaskState::Canceled,
+    TaskState::Rejected,
+];
+
 /// ONE READING OF A FAR END'S STATE TOKEN, in either A2A vocabulary (`input-required` or
 /// `TASK_STATE_INPUT_REQUIRED`); `None` for a token this build does not know.
 #[must_use]
 pub fn wire_state(token: &str) -> Option<TaskState> {
-    if let Ok(state) = TaskState::parse(token) {
+    if let Some(state) = STATES.into_iter().find(|state| state.as_str() == token) {
         return Some(state);
     }
-    TaskState::parse(
-        &token
-            .strip_prefix("TASK_STATE_")?
-            .to_ascii_lowercase()
-            .replace('_', "-"),
-    )
-    .ok()
+    // The ProtoJSON spelling: the word upper-cased, `_` for `-`, read without a lowered copy.
+    let tail = token.strip_prefix("TASK_STATE_")?;
+    STATES.into_iter().find(|state| {
+        let word = state.as_str().as_bytes();
+        word.len() == tail.len()
+            && tail.bytes().zip(word).all(|(byte, expected)| {
+                let byte = byte.to_ascii_lowercase();
+                (if byte == b'_' { b'-' } else { byte }) == *expected
+            })
+    })
 }
 
 /// The task state a `result` reports; `None` when it reports none this build can read (an artifact

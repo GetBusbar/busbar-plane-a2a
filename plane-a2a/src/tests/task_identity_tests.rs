@@ -143,8 +143,8 @@ fn a_held_id_is_translated_at_the_top_and_in_the_message_and_nothing_else_is() {
 fn the_named_tasks_and_context_are_read_where_the_engine_reads_them() {
     let env = json!({ "params": { "id": "a", "taskId": "b", "task_id": "c",
         "message": { "taskId": "d", "contextId": "ctx" } } });
-    assert_eq!(named_tasks(&env), vec!["a", "b", "c"]);
-    assert_eq!(translatable(&env), vec!["a", "b", "c", "d"]);
+    assert_eq!(named_tasks(&env).collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert_eq!(translatable(&env).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
     assert_eq!(context_of(&env), "ctx");
     assert_eq!(context_of(&json!({ "params": {} })), "");
 }
@@ -336,7 +336,7 @@ fn a_push_config_verbs_config_id_is_not_a_task() {
         "DeleteTaskPushNotificationConfig",
     ] {
         let env = json!({ "method": method, "params": { "taskId": "t1", "id": "c1" } });
-        assert_eq!(named_tasks(&env), vec!["t1"], "{method}");
+        assert_eq!(named_tasks(&env).collect::<Vec<_>>(), ["t1"], "{method}");
         let same = json!({ "method": method, "params": { "taskId": "t1", "id": "t1" } });
         let sent: Value = serde_json::from_slice(
             &translated(&same, &|id| (id == "t1").then(|| "far-t1".to_string()))
@@ -351,7 +351,7 @@ fn a_push_config_verbs_config_id_is_not_a_task() {
     }
     let v03 = json!({ "method": "tasks/pushNotificationConfig/get",
         "params": { "id": "t1", "pushNotificationConfigId": "c1" } });
-    assert_eq!(named_tasks(&v03), vec!["t1"]);
+    assert_eq!(named_tasks(&v03).collect::<Vec<_>>(), ["t1"]);
 }
 
 /// A TRANSLATED REQUEST IS THE CALLER'S OWN BYTES with only the translated ids spliced (Law 5):

@@ -187,7 +187,7 @@ fn the_trailers_state_the_calls_status_and_its_error_info() {
     let refused = CallStatus::with_error_info(
         Code::NotFound,
         "no such task",
-        ErrorInfo {
+        &ErrorInfo {
             reason: "TASK_NOT_FOUND".into(),
             domain: crate::ERROR_INFO_DOMAIN.into(),
             metadata: std::collections::BTreeMap::new(),

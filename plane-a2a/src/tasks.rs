@@ -384,6 +384,13 @@ pub fn task_key(caller: &str, task: &str) -> String {
     format!("{caller}/{task}")
 }
 
+/// The refusal of a change to a task the caller does not hold.
+fn no_such_task(task: &str) -> Halt {
+    // TODO(cold): the refusal names the task the caller does not hold
+    let words = format!("no such task `{task}`");
+    Halt::Failed(words)
+}
+
 /// Whether `caller` is a reference a key may start with: non-empty lower-case hex.
 #[must_use]
 pub fn is_caller(caller: &str) -> bool {
@@ -417,7 +424,14 @@ fn decode(bytes: &[u8]) -> Option<HeldTask> {
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, Halt> {
-    serde_json::to_vec(v).map_err(|e| Halt::Failed(e.to_string()))
+    match serde_json::to_vec(v) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            // TODO(cold): the words of a record that could not be encoded
+            let words = e.to_string();
+            Err(Halt::Failed(words))
+        }
+    }
 }
 
 /// One event's own bytes on its task's chain, in the declared length-prefixed framing: `ts` (its eight big-endian bytes), `kind`, `context_id`,
@@ -425,7 +439,7 @@ fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, Halt> {
 #[cfg(test)]
 #[must_use]
 pub fn suffix(ev: &TaskEventRow) -> Vec<u8> {
-    framed_suffix(
+    framed_event(
         ev.ts,
         [
             &ev.kind,
@@ -437,26 +451,14 @@ pub fn suffix(ev: &TaskEventRow) -> Vec<u8> {
     )
 }
 
-/// `suffix` of the event `seal_event` seals over `row` as `kind` at `ts`: the same bytes, read
-/// off the row itself rather than off an event holding copies of its strings.
-fn event_suffix(row: &TaskRow, kind: &str, ts: u64) -> Vec<u8> {
-    framed_suffix(
-        ts,
-        [
-            kind,
-            &row.context_id,
-            &row.principal,
-            &row.agent_id,
-            &row.state,
-        ],
-    )
-}
-
-/// `ts` then each of `texts`, every field after its length as eight big-endian bytes.
-fn framed_suffix(ts: u64, texts: [&str; 5]) -> Vec<u8> {
-    // Sized once: the `ts` field and every text field, each after its eight-byte length.
-    let len = 16 + texts.iter().map(|text| 8 + text.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(len);
+/// `ts`, then each of `texts`, each after its length as eight big-endian bytes, in one buffer sized
+/// for them.
+fn framed_event(ts: u64, texts: [&str; 5]) -> Vec<u8> {
+    const LEN: usize = std::mem::size_of::<u64>();
+    let size = texts
+        .iter()
+        .fold(LEN + LEN, |size, text| size + LEN + text.len());
+    let mut out = Vec::with_capacity(size);
     let mut field = |bytes: &[u8]| {
         out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
         out.extend_from_slice(bytes);
@@ -574,8 +576,8 @@ pub fn restore(rec: &mut dyn Records) -> Result<Restored, Halt> {
             .map(|(key, bytes)| (key, RawBytes::from(bytes)))
             .collect();
         if let Some((_, words)) = listed.iter().find(|(key, _)| *key == chain_scope) {
-            out.chain_breaks
-                .push((chain_scope, String::from_utf8_lossy(words).into_owned()));
+            let words = String::from_utf8_lossy(words).into_owned();
+            out.chain_breaks.push((chain_scope, words));
             continue;
         }
 
@@ -676,19 +678,31 @@ pub(crate) fn open_configured(
     if !is_caller(at.caller) {
         return Err(Halt::Failed("no caller to hold the task under".into()));
     }
-    row.principal = at.caller.to_string();
+    if row.principal != at.caller {
+        row.principal.clear();
+        row.principal.push_str(at.caller);
+    }
     for _ in 0..TRIES {
         let key = task_key(at.caller, &row.task_id);
         let chain = observe(rec, &key)?;
         if rec.get(KIND_TASK, &key)?.is_some() {
-            return Err(Halt::Failed(format!(
-                "task `{}` already exists",
-                row.task_id
-            )));
+            // TODO(cold): the refusal names the task that already exists
+            let words = format!("task `{}` already exists", row.task_id);
+            return Err(Halt::Failed(words));
         }
-        // The submitted event (chain position 1, stamped at the row's creation) and the delegated
-        // one (position 2): only their framed bytes are written.
-        let submitted = event_suffix(&row, EV_SUBMITTED, row.created_at);
+        let stamped = Stamp {
+            now: row.created_at,
+            ..*at
+        };
+        let genesis = HeldTask {
+            row: row.clone(),
+            next_seq: 1,
+        };
+        let submitted = seal_event(&genesis, &row, EV_SUBMITTED, at.request_id, stamped.now);
+        let held = HeldTask {
+            row: row.clone(),
+            next_seq: 2,
+        };
         let mut next = row.clone();
         next.agent_id = agent_id.to_string();
         next.updated_at = at.now;
@@ -698,7 +712,6 @@ pub(crate) fn open_configured(
             next_seq: 3,
             release_owed: false,
         };
-        let key = task_key(at.caller, &next.row.task_id);
         let mut writes = vec![
             Write {
                 kind: KIND_TASK,
@@ -738,10 +751,9 @@ pub(crate) fn open_configured(
             return Ok(next.row);
         }
     }
-    Err(Halt::Failed(format!(
-        "task `{}` kept changing under this open",
-        row.task_id
-    )))
+    // TODO(cold): the refusal names the task that kept changing under its open
+    let words = format!("task `{}` kept changing under this open", row.task_id);
+    Err(Halt::Failed(words))
 }
 
 /// What a change does to one held row: the new row and its event, `None` for nothing to do, or the
@@ -796,7 +808,7 @@ fn change_owed(
     let mut original_chain = None;
     for attempt in 0..TRIES {
         if !is_caller(at.caller) {
-            return Err(Halt::Failed(format!("no such task `{task}`")));
+            return Err(no_such_task(task));
         }
         let key = task_key(at.caller, task);
         let chain = observe(rec, &key)?;
@@ -809,7 +821,7 @@ fn change_owed(
             .and_then(decode)
             .filter(|h| !expired(&h.row, at.now))
         else {
-            return Err(Halt::Failed(format!("no such task `{task}`")));
+            return Err(no_such_task(task));
         };
         let Some((row, kind)) = plan(&held.row).map_err(Halt::Failed)? else {
             if attempt == 0 {
@@ -867,9 +879,9 @@ fn change_owed(
             return Ok(Some(row));
         }
     }
-    Err(Halt::Failed(format!(
-        "task `{task}` kept changing under this write"
-    )))
+    // TODO(cold): the refusal names the task that kept changing under its write
+    let words = format!("task `{task}` kept changing under this write");
+    Err(Halt::Failed(words))
 }
 
 /// Guard a backend mapping against the exact live task and its original chain incarnation.
@@ -884,14 +896,14 @@ pub(crate) fn guard_backend(rec: &mut dyn Records, at: &Stamp<'_>, task: &str) -
         let chain = observe(rec, &key)?;
         let raw = rec
             .get(KIND_TASK, &key)?
-            .ok_or_else(|| Halt::Failed(format!("no such task `{task}`")))?;
+            .ok_or_else(|| no_such_task(task))?;
         let held = decode(&raw).filter(|held| {
             !expired(&held.row, at.now)
                 && held.row.task_id == task
                 && held.row.principal == at.caller
         });
         if held.is_none() {
-            return Err(Halt::Failed(format!("no such task `{task}`")));
+            return Err(no_such_task(task));
         }
         if rec.publish(
             &[Predicate {
@@ -909,9 +921,9 @@ pub(crate) fn guard_backend(rec: &mut dyn Records, at: &Stamp<'_>, task: &str) -
             return Ok(());
         }
     }
-    Err(Halt::Failed(format!(
-        "task `{task}` kept changing under backend publication"
-    )))
+    // TODO(cold): the refusal names the task that kept changing under its publication
+    let words = format!("task `{task}` kept changing under backend publication");
+    Err(Halt::Failed(words))
 }
 
 /// TRANSITION task `task` to `to`, with the event the move names.
@@ -1130,7 +1142,7 @@ pub(crate) fn write_config(
         .filter(|held| !expired(&held.row, at.now))
         .is_none()
     {
-        return Err(Halt::Failed(format!("no such task `{task}`")));
+        return Err(no_such_task(task));
     }
     crate::task_quota::publish(
         rec,

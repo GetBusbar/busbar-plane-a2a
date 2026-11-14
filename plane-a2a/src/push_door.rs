@@ -75,7 +75,7 @@ pub(crate) fn captured(row: &TaskRow, config: Option<&PushConfig>) -> Option<Del
     task.push_callback = Some(cfg.url.clone());
     task.push_version.clone_from(&cfg.version);
     let mut delivery = Delivery::of(&task)?;
-    delivery.auth = cfg.authentication.clone();
+    delivery.auth.clone_from(&cfg.authentication);
     delivery.from_config = true;
     Some(delivery)
 }
