@@ -38,9 +38,9 @@ repository = "https://github.com/GetBusbar/busbar-plane-a2a"
 needless_update = "allow"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "92601152796081efe686ee2b211d3eed20eff7a1" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "92601152796081efe686ee2b211d3eed20eff7a1" }
-"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "92601152796081efe686ee2b211d3eed20eff7a1" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "de53a7b85b706ff189c5ced07ee224d7924d12fa" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "de53a7b85b706ff189c5ced07ee224d7924d12fa" }
+"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "de53a7b85b706ff189c5ced07ee224d7924d12fa" }
 "busbar-transport-grpc" = { "git" = "https://github.com/GetBusbar/busbar-transport-grpc", "rev" = "1d6e3fe4dd740f41e9e8a213e2d6a8d8dbeb076c" }
 "busbar-transport-http" = { "git" = "https://github.com/GetBusbar/busbar-transport-http", "rev" = "2880ff0c35083d7226df7ddc1493f717c0bb16c0" }
 "busbar-transport-tcp" = { "git" = "https://github.com/GetBusbar/busbar-transport-tcp", "rev" = "1428b87918713a91ff5af6c04d53db462158d5b7" }
@@ -121,7 +121,7 @@ url = "2"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
 webpki-roots = "1"
 zeroize = "1"
-"busbar-kernel" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "92601152796081efe686ee2b211d3eed20eff7a1" }
+"busbar-kernel" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "de53a7b85b706ff189c5ced07ee224d7924d12fa" }
 "metrics-exporter-prometheus" = { "default-features" = false, "version" = "0.18.3" }
 "serde_yaml" = { "package" = "serde_yaml_ng", "version" = "0.10" }
 "tikv-jemalloc-ctl" = "0.6"
