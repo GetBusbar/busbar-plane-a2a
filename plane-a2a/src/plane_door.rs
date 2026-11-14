@@ -783,6 +783,10 @@ impl A2aDoor {
         let plane = self;
         let cfg = agents_section(settings)?;
         statement::read_push_section(owned).map_err(Refusal::refused)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "config: a refreshed section lists its agent names once, for the snapshot spec"
+        )]
         let names: Vec<&str> = cfg.agents.keys().map(String::as_str).collect();
         let spec = statement::agents_snapshot_spec(plane.public_url.as_deref(), &names);
 
@@ -1417,6 +1421,10 @@ impl PlaneLife for A2aDoor {
             services: host.and_then(Services::of),
             ..A2aDoor::default()
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the opened section lists its agent names once, for the snapshot spec"
+        )]
         let names: Vec<&str> = cfg.agents.keys().map(String::as_str).collect();
         let spec = statement::agents_snapshot_spec(plane.public_url.as_deref(), &names);
         Ok(plane_life::Opened {

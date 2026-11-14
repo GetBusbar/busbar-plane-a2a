@@ -289,6 +289,7 @@ impl Task {
     }
 
     /// Move to `to`, or refuse.
+    #[cfg(test)]
     pub fn transition_to(&mut self, to: TaskState, now: u64) -> Result<(), TaskError> {
         if !self.state.can_transition_to(to) {
             return Err(TaskError::IllegalTransition {

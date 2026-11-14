@@ -163,10 +163,33 @@ pub fn agent_endpoint(public_url: &str, agent_id: &str) -> Option<String> {
 }
 
 /// The sentence that describes busbar's inbound credential, in either card version's spelling: it
-/// names [`CREDENTIAL_KIND_A2A_INBOUND`] and [`INBOUND_HEADER`] (a test holds the three together).
+/// names [`CREDENTIAL_KIND_A2A_INBOUND`] and [`INBOUND_HEADER`] (the assertion below holds the three together).
 const INBOUND_DESCRIPTION: &str = "A busbar credential of kind `a2a_inbound`, presented on the \
      `authorization` header. busbar authorises it against this fronted agent and meters the task \
      against the presenting key's budget.";
+
+/// Whether `needle` occurs in `hay`, read at compile time.
+const fn names(hay: &str, needle: &str) -> bool {
+    let (hay, needle) = (hay.as_bytes(), needle.as_bytes());
+    let mut at = 0;
+    while at + needle.len() <= hay.len() {
+        let mut i = 0;
+        while i < needle.len() && hay[at + i] == needle[i] {
+            i += 1;
+        }
+        if i == needle.len() {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+// The description names the credential kind and the header it is presented on.
+const _: () = assert!(
+    names(INBOUND_DESCRIPTION, CREDENTIAL_KIND_A2A_INBOUND)
+        && names(INBOUND_DESCRIPTION, INBOUND_HEADER)
+);
 
 /// THE ONE DESCRIPTION of how a caller authenticates to this plane (proto `SecurityScheme`, a oneof
 /// whose variant key names the mechanism).
@@ -232,7 +255,10 @@ fn published_interfaces(public_url: &str) -> Option<Vec<Value>> {
 /// fronted agent is enumerated from an unauthenticated path), the extended card the caller's.
 #[must_use]
 pub fn self_card_document(public_url: &str, skills: Vec<Value>) -> Option<Value> {
-    Some(json!({
+    let interfaces = published_interfaces(public_url)?;
+    // The built members are moved in at their places (a member a `json!` names is serialized
+    // again, a deep copy).
+    let mut card = json!({
         "name": "busbar",
         "description":
             "An AI gateway. Agents reach the agents busbar fronts through this endpoint; busbar \
@@ -240,7 +266,7 @@ pub fn self_card_document(public_url: &str, skills: Vec<Value>) -> Option<Value>
              the public card — an authenticated caller is shown the ones it may reach.",
         "version": crate::plane_door::VERSION,
         "provider": { "organization": "busbar", "url": "https://getbusbar.com" },
-        "supportedInterfaces": published_interfaces(public_url)?,
+        "supportedInterfaces": null,
         "defaultInputModes": ["text/plain", "application/json"],
         "defaultOutputModes": ["text/plain", "application/json"],
         "capabilities": {
@@ -248,10 +274,15 @@ pub fn self_card_document(public_url: &str, skills: Vec<Value>) -> Option<Value>
             "pushNotifications": true,
             "extendedAgentCard": true,
         },
-        "skills": skills,
-        "securitySchemes": Value::Object(inbound_security_schemes()),
-        "securityRequirements": inbound_security_requirement(),
-    }))
+        "skills": null,
+        "securitySchemes": null,
+        "securityRequirements": null,
+    });
+    card["supportedInterfaces"] = Value::Array(interfaces);
+    card["skills"] = Value::Array(skills);
+    card["securitySchemes"] = Value::Object(inbound_security_schemes());
+    card["securityRequirements"] = inbound_security_requirement();
+    Some(card)
 }
 
 /// Why a fronted agent's card could not be served.
