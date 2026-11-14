@@ -760,11 +760,7 @@ fn create_push_config(
     let value = crate::relay::RawBytes::from(
         crate::push::record_value(&stored).map_err(|e| Halt::Failed(e.to_string()))?,
     );
-    let at = tasks::Stamp {
-        caller,
-        request_id: &task.task_id,
-        now,
-    };
+    let at = tasks::Stamp { caller, now };
     if let Err(message) = judge_callback(reach, url)? {
         return Ok(err(rpc_id, INVALID_PARAMS, message));
     }
@@ -872,11 +868,7 @@ fn delete_push_config(
         return Ok(err(rpc_id, TASK_NOT_FOUND, NO_SUCH_TASK));
     };
     let wanted = config_id_wanted(dialect, params);
-    let at = tasks::Stamp {
-        caller,
-        request_id: &task.task_id,
-        now,
-    };
+    let at = tasks::Stamp { caller, now };
     for _ in tasks::attempts() {
         let expected = rec
             .get(KIND_PUSH_CONFIG, &task_key(caller, &task.task_id))?

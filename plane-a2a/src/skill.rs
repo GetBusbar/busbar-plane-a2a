@@ -59,7 +59,7 @@ impl TaskShape {
                 .is_some_and(reads_as_stream),
             requires_push_notifications: CALLBACK_CONFIG_POINTERS
                 .into_iter()
-                .any(|p| envelope.pointer(p).is_some_and(Value::is_object)),
+                .any(|p| crate::request_json::pointer(envelope, p).is_some_and(Value::is_object)),
             output_modes: requested_output_modes(envelope)
                 .and_then(Value::as_array)
                 .map(|a| {
@@ -82,8 +82,7 @@ fn requested_output_modes(envelope: &Value) -> Option<&Value> {
 
 /// Validate the request fields that structural fit reads, before a send request is routed.
 pub(crate) fn validate_fields(envelope: &Value) -> Result<(), &'static str> {
-    if envelope
-        .pointer("/params/metadata/skill")
+    if crate::request_json::pointer(envelope, "/params/metadata/skill")
         .is_some_and(|skill| !skill.is_null() && !skill.is_string())
     {
         return Err("params.metadata.skill must be a string");

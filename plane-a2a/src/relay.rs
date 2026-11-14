@@ -418,10 +418,11 @@ impl RawBytes {
     fn clear(&mut self) {
         #[cfg(test)]
         crate::tests::raw_custody_probe::before_wipe(&self.0);
-        self.0.as_mut_slice().zeroize();
+        crate::request_json::wipe_bytes(self.0.as_mut_slice());
         #[cfg(test)]
         crate::tests::raw_custody_probe::after_wipe(&self.0);
-        self.0.zeroize();
+        crate::request_json::wipe_spare(&mut self.0);
+        self.0.clear();
     }
 
     pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
@@ -1599,7 +1600,9 @@ impl HopRelay {
             Ok((result, Some(spliced))) => {
                 let spliced = RawBytes::from(spliced);
 
-                let result = crate::answer_bytes::read_json(result).unwrap_or_default();
+                let result =
+                    crate::request_json::parse_to(result, task_identity::RESULT_FACTS_DEPTH)
+                        .unwrap_or_default();
 
                 let state = if !task.addressed && task_identity::names_no_task(&result) {
                     TaskState::Completed

@@ -68,7 +68,6 @@ fn resumed_inline_config_survives_a_fresh_delivery_book_and_delete_stops_future_
     let mut d = desk();
     let at = Stamp {
         caller: ALICE,
-        request_id: "r",
         now: 150,
     };
     let mut out = Vec::new();
@@ -224,7 +223,6 @@ fn failed_resume_is_retryable_storage_failure() {
     let mut d = desk();
     let at = Stamp {
         caller: ALICE,
-        request_id: "r",
         now: 150,
     };
     let mut writes = Vec::new();

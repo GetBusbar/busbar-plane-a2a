@@ -51,6 +51,9 @@ prost = { workspace = true, features = ["derive"] }
 pbjson = { workspace = true }
 # The gRPC line's status details, written as gRPC writes a binary field (unpadded base64).
 base64 = { workspace = true }
+# The request reader's string scan: the next quote or backslash, and the next escape, found a
+# word at a time.
+memchr = { workspace = true }
 
 [build-dependencies]
 # The message and ProtoJSON code generators `build.rs` runs, and the protoc they drive.
@@ -67,3 +70,9 @@ jsonschema = { workspace = true }
 # fixture implementor of the SEALED `KernelSeal` trait; this crate's test harnesses used to
 # forge their own. Dev-only and feature-gated, so it is absent from every release build.
 busbar-contract = { workspace = true, features = ["test-seal"] }
+
+# The relayed hop's cost through the door's own table: allocations, bytes and thread CPU per
+# unit (`cargo bench -p busbar-plane-a2a --bench relay`). No harness: it prints its own table.
+[[bench]]
+name = "relay"
+harness = false

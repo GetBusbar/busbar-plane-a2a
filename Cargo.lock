@@ -336,6 +336,7 @@ dependencies = [
  "busbar-contract",
  "indexmap",
  "jsonschema",
+ "memchr",
  "pbjson",
  "pbjson-build",
  "proc-macro2",

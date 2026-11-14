@@ -2224,11 +2224,7 @@ fn settle_task(
                 backend,
                 ..Default::default()
             });
-            let at = tasks::Stamp {
-                caller,
-                request_id: &task.task_id,
-                now,
-            };
+            let at = tasks::Stamp { caller, now };
             match tasks::guard_backend(&mut via, &at, &task.task_id) {
                 Err(Halt::Pending) => return pend(hop, settles),
                 Err(Halt::Failed(_)) => {
@@ -2782,15 +2778,24 @@ fn hop_piece(
             hop.member = given_member.to_string();
         }
     }
-    let member_owned = unit
-        .hop
-        .as_ref()
-        .map(|h| h.member.clone())
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| given_member.to_string());
-    let member = member_owned.as_str();
     let section = unit.section.clone();
-    let def = section.as_ref().and_then(|s| s.agents.get(member));
+    // The member the piece is about: the hop's, else the piece's own. Borrowed, never copied per
+    // piece: the section's own key for an agent it holds (`section` is this piece's `Arc`), the
+    // piece's name as lent; owned only for a hop member the section does not hold.
+    let (member_name, def) = {
+        let held = unit
+            .hop
+            .as_ref()
+            .map(|h| h.member.as_str())
+            .filter(|m| !m.is_empty());
+        let named = held.unwrap_or(given_member);
+        match section.as_ref().and_then(|s| s.agents.get_key_value(named)) {
+            Some((key, def)) => (std::borrow::Cow::Borrowed(key.as_str()), Some(def)),
+            None if held.is_some() => (std::borrow::Cow::Owned(named.to_string()), None),
+            None => (std::borrow::Cow::Borrowed(given_member), None),
+        }
+    };
+    let member: &str = &member_name;
     let url = def.map(|def| def.url.as_str());
 
     if unit.agent.is_none() && unit.pool.is_none() {
@@ -2803,7 +2808,7 @@ fn hop_piece(
             unit.pool = Some(given_pool.to_string());
         }
     }
-    let addressed = unit.agent.clone();
+    let addressed = unit.agent.as_deref();
     let generation = unit.generation;
     let framed = unit.framed;
     let target_line = unit.envelope.is_some() && framed.is_none();
@@ -2857,7 +2862,7 @@ fn hop_piece(
                 pool: &pool,
                 members,
                 member,
-                addressed: addressed.as_deref(),
+                addressed,
                 caller,
                 generation,
             };
@@ -2883,12 +2888,12 @@ fn hop_piece(
 
         let admission = match (&def, attempt && !hop.admitted) {
             (Some(def), true) => {
-                let admitted = match caller_stands(reach, pass, member, addressed.as_deref()) {
+                let admitted = match caller_stands(reach, pass, member, addressed) {
                     Some(refusal) => Err(refusal),
                     None => admit_unit(
                         reach.plane,
                         (member, def),
-                        addressed.as_deref(),
+                        addressed,
                         unit.generation,
                         hop.request.as_deref(),
                     ),
@@ -2912,7 +2917,7 @@ fn hop_piece(
             Some(reply)
         } else if attempt {
             let skill = hop.skill.clone();
-            let request = (caller, member, addressed.as_deref());
+            let request = (caller, member, addressed);
             match open_task(reach, hop, pass, request, skill, &mut writes) {
                 Err(outcome) => return (outcome, false),
                 Ok(refused) => refused,
@@ -2920,12 +2925,12 @@ fn hop_piece(
         } else if refused && breaker_refused && !hop.left {
             let agent = match member {
                 "" => addressed
-                    .clone()
+                    .map(str::to_string)
                     .or_else(|| pooled.as_ref().and_then(|(_, m)| m.first().cloned()))
                     .unwrap_or_default(),
                 member => member.to_string(),
             };
-            let request = (caller, agent.as_str(), addressed.as_deref());
+            let request = (caller, agent.as_str(), addressed);
             match open_task(reach, hop, pass, request, None, &mut writes) {
                 Err(outcome) => return (outcome, false),
                 Ok(_) => None,
@@ -2996,7 +3001,7 @@ fn hop_piece(
                 use busbar_contract::abi::plane::RefusalCode as Code;
                 let ends = if given.reason() == Code::CredentialUnavailable.code() {
                     let agent = if member.is_empty() {
-                        addressed.clone().unwrap_or_default()
+                        addressed.map(str::to_string).unwrap_or_default()
                     } else {
                         member.to_string()
                     };

@@ -6,12 +6,44 @@
 use std::ops::{Deref, DerefMut};
 
 use serde_json::Value;
-use zeroize::Zeroize;
 
 use crate::proto::custody::{Decode, Guard, Seed, Wipe};
 
 #[path = "request_json_decode.rs"]
 mod decode;
+
+/// [`Value::pointer`] without its per-token allocations: serde_json unescapes every reference
+/// token with two `str::replace` calls (two `String`s per token) even when the token holds no
+/// `~`. A pointer with no `~` walks the same objects and array indices borrowed; one with a `~`
+/// is serde_json's own walk.
+pub(crate) fn pointer<'v>(value: &'v Value, pointer: &str) -> Option<&'v Value> {
+    if pointer.is_empty() {
+        return Some(value);
+    }
+    if !pointer.starts_with('/') {
+        return None;
+    }
+    if pointer.contains('~') {
+        return value.pointer(pointer);
+    }
+    pointer
+        .split('/')
+        .skip(1)
+        .try_fold(value, |target, token| match target {
+            Value::Object(map) => map.get(token),
+            Value::Array(list) => array_index(token).and_then(|at| list.get(at)),
+            _ => None,
+        })
+}
+
+/// An array reference token's index, read as serde_json's pointer reads it: no sign and no
+/// leading zero.
+fn array_index(token: &str) -> Option<usize> {
+    if token.starts_with('+') || (token.starts_with('0') && token.len() != 1) {
+        return None;
+    }
+    token.parse().ok()
+}
 
 pub(crate) fn valid(bytes: &[u8]) -> bool {
     decode::validate(bytes)
@@ -20,6 +52,13 @@ pub(crate) fn valid(bytes: &[u8]) -> bool {
 /// Read a JSON document with the established last-member-wins object semantics.
 pub(crate) fn parse(bytes: &[u8]) -> Result<RequestJson, serde_json::Error> {
     decode::parse(bytes, true)
+}
+
+/// [`parse`], every array and object nested `prune_at` deep or deeper judged but kept empty
+/// (`decode::parse_to`): for a reader that looks no deeper, the same document at a fraction of
+/// the work, and nothing deeper ever materialized.
+pub(crate) fn parse_to(bytes: &[u8], prune_at: usize) -> Result<RequestJson, serde_json::Error> {
+    decode::parse_to(bytes, prune_at)
 }
 
 pub(crate) fn parse_str(text: &str) -> Result<RequestJson, serde_json::Error> {
@@ -36,6 +75,33 @@ pub(crate) fn from_slice<T: serde::de::DeserializeOwned>(
 
 pub(crate) fn from_str<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
     from_slice(text.as_bytes())
+}
+
+/// [`from_slice`] into a [`RequestJson`], without the second tree: `from_slice` reads the
+/// document, then copies every node of it into a new one through the `&Value` deserializer.
+/// That copy is the identity on every node but a number, which it re-reads as serde_json's
+/// `&Value` hands a number on (an arbitrary-precision lexeme that is no exact `u64`/`i64`/`u128`/
+/// `i128`/`f64` arrives as serde_json's number map); so each number alone is passed through that
+/// same deserialization, in place. Same document, same refusals, one tree.
+pub(crate) fn from_slice_request(bytes: &[u8]) -> Result<RequestJson, serde_json::Error> {
+    let mut document = decode::parse(bytes, false)?;
+    renumber(&mut document)?;
+    Ok(document)
+}
+
+/// Pass every number in `value` through [`RequestJson`]'s own deserialization from `&Value`.
+fn renumber(value: &mut Value) -> Result<(), serde_json::Error> {
+    use serde::Deserialize as _;
+    match value {
+        Value::Number(_) => {
+            let number = std::mem::take(value);
+            *value = RequestJson::deserialize(&number)?.into_value();
+        }
+        Value::Array(values) => values.iter_mut().try_for_each(renumber)?,
+        Value::Object(members) => members.values_mut().try_for_each(renumber)?,
+        Value::Null | Value::Bool(_) | Value::String(_) => {}
+    }
+    Ok(())
 }
 
 /// A parsed request and every clone of it wipe their strings when their owner ends.
@@ -196,14 +262,41 @@ impl DerefMut for RequestJson {
     }
 }
 
+/// WIPE `bytes`: one bulk zero fill the compiler may not remove ([`zeroize::optimization_barrier`]
+/// observes the wiped memory afterwards, as the zeroize crate documents for non-volatile wipes).
+/// The same guarantee as `Zeroize` on a byte slice, whose volatile writes go one byte at a time:
+/// wiping the 64-256 KiB records scratches one relayed task-opening unit lends the host took
+/// ~1.1 ms of its ~1.3 ms that way (`benches/relay.rs`, `send_task`), ~20 us as one fill.
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    zeroize::optimization_barrier(bytes);
+}
+
+/// [`wipe_bytes`] the spare capacity past `bytes`' length, as `Zeroize` on a `Vec` does (a host may
+/// have written anywhere in a buffer it was lent).
+pub(crate) fn wipe_spare(bytes: &mut Vec<u8>) {
+    let spare = bytes.spare_capacity_mut();
+    spare.fill(std::mem::MaybeUninit::new(0));
+    zeroize::optimization_barrier(spare);
+}
+
 pub(crate) fn wipe_string(value: &mut String) {
     #[cfg(test)]
     crate::tests::request_custody_probe::observe(false, value);
 
-    value.as_mut_str().zeroize();
+    // The String's own allocation, wiped in place as bytes (one bulk fill, not one volatile
+    // write per byte) and kept by `value`, as `Zeroize` on a String keeps it.
+    let mut bytes = std::mem::take(value).into_bytes();
+    wipe_bytes(&mut bytes);
     #[cfg(test)]
-    crate::tests::request_custody_probe::observe(true, value);
-    value.zeroize();
+    {
+        *value = String::from_utf8(bytes).expect("zero bytes are UTF-8");
+        crate::tests::request_custody_probe::observe(true, value);
+        bytes = std::mem::take(value).into_bytes();
+    }
+    wipe_spare(&mut bytes);
+    bytes.clear();
+    *value = String::from_utf8(bytes).unwrap_or_default();
 }
 
 fn wipe(value: &mut Value) {

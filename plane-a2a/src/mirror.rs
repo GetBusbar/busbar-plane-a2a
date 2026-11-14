@@ -446,8 +446,7 @@ pub fn listed_states(
         .iter()
         .filter_map(|entry| {
             let busbar = ours.get(entry.get("id")?.as_str()?)?;
-            let state = entry
-                .pointer("/status/state")
+            let state = crate::request_json::pointer(entry, "/status/state")
                 .and_then(Value::as_str)
                 .and_then(crate::task_identity::wire_state)?;
             Some((busbar.clone(), state))

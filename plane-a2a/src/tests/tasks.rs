@@ -459,11 +459,7 @@ pub(crate) fn row(task: &str, now: u64) -> TaskRow {
 
 /// `caller`'s step at `now`.
 pub(crate) fn step(caller: &str, now: u64) -> Stamp<'_> {
-    Stamp {
-        caller,
-        request_id: "req-1",
-        now,
-    }
+    Stamp { caller, now }
 }
 
 /// Submit `task` for `caller` at `now` and apply it.
@@ -1487,4 +1483,38 @@ fn retention_reports_unreadable_rows_without_leaking_their_bytes() {
         error,
         Halt::Failed("unreadable task record during retention".into())
     );
+}
+
+/// The framed event bytes a change and an opening write are the bytes of the event `seal_event`
+/// seals, byte for byte, at every chain position and for every field length.
+#[test]
+fn event_suffix_frames_the_sealed_events_bytes() {
+    let mut subject = row("task-suffix", 1_700_000_000);
+    for (principal, agent, state) in [
+        ("", "", ""),
+        ("p", "agent-a", "working"),
+        (
+            "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "vendor",
+            "input-required",
+        ),
+    ] {
+        subject.principal = principal.to_string();
+        subject.agent_id = agent.to_string();
+        subject.state = state.to_string();
+        for (seq, kind, ts) in [
+            (1, EV_SUBMITTED, 0),
+            (2, EV_DELEGATED, u64::MAX),
+            (7, "x", 42),
+        ] {
+            let held = HeldTask {
+                row: subject.clone(),
+                next_seq: seq,
+            };
+            assert_eq!(
+                event_suffix(&subject, kind, ts),
+                suffix(&seal_event(&held, &subject, kind, "request", ts))
+            );
+        }
+    }
 }
