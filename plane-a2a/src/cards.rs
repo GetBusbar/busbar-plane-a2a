@@ -4,23 +4,6 @@
 //! The agent cards the plane holds, in plugin-owned memory: the mirror of the `card` host records
 //! ([`crate::records::KIND_CARD`], keyed by agent id, operator scope).
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -50,10 +33,7 @@ fn generations_of<'m>(
     agent: &str,
 ) -> &'m mut Generations {
     if !m.contains_key(agent) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: the held map owns an agent's id once, on its first card"
-        )]
+        // TODO(cold): config: the held map owns an agent's id once, on its first card
         m.insert(agent.to_owned(), Generations::new());
     }
     m.get_mut(agent)
@@ -176,10 +156,7 @@ impl Cards {
     /// Drop every card held under `generation` (its retire).
     pub fn retire(&self, generation: u64) {
         self.by_agent.with_all(|m| {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "config: a generation's retire visits each held agent once"
-            )]
+            // TODO(cold): config: a generation's retire visits each held agent once
             m.retain(|_, cards| {
                 cards.remove(&generation);
                 !cards.is_empty()

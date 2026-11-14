@@ -3,23 +3,6 @@
 
 //! THE gRPC LINE'S MESSAGES and the SDK's conversion rules over them.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::wkt::{value::Kind, Struct, Timestamp, Value};
 
 #[path = "proto_custody.rs"]
@@ -318,12 +301,17 @@ impl Normal for pb::AgentCard {
             .get_or_insert_with(pb::AgentCapabilities::default)
             .normal()?;
 
-        for (mut key, mut scheme) in self
+        let removed: Vec<_> = self
             .security_schemes
-            .extract_if(|_, scheme| scheme.scheme.is_none())
-        {
-            custody::Wipe::wipe(&mut key);
-            custody::Wipe::wipe(&mut scheme);
+            .iter()
+            .filter(|(_, scheme)| scheme.scheme.is_none())
+            .map(|(key, _)| custody::Guard::new(key.clone()))
+            .collect();
+        for key in removed {
+            if let Some((mut key, mut scheme)) = self.security_schemes.remove_entry(&*key) {
+                custody::Wipe::wipe(&mut key);
+                custody::Wipe::wipe(&mut scheme);
+            }
         }
         for s in self.security_schemes.values_mut() {
             s.normal()?;

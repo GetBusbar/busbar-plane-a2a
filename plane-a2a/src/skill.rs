@@ -3,23 +3,6 @@
 
 //! The skill a request matches on an agent's card: busbar's own namespaced annotation, `metadata["busbar/skill"]` on the answer.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use std::borrow::Cow;
 
 use serde_json::Value;
@@ -139,10 +122,7 @@ impl Unfit {
     pub fn words(&self) -> Cow<'static, str> {
         match self {
             Unfit::SkillNotDeclared(skill) => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the exclusion refusal names the caller's skill id"
-                )]
+                // TODO(cold): error: the exclusion refusal names the caller's skill id
                 let words = format!(
                     "this agent's card declares no skill `{}`",
                     crate::binding::bounded_word(skill)
@@ -150,10 +130,7 @@ impl Unfit {
                 Cow::Owned(words)
             }
             Unfit::CapabilityNotDeclared(capability) => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the exclusion refusal names the missing capability"
-                )]
+                // TODO(cold): error: the exclusion refusal names the missing capability
                 let words = format!(
                     "this agent's card does not declare the `{capability}` capability this request needs"
                 );

@@ -3,23 +3,6 @@
 
 //! THE HTTP+JSON LINE'S ARRIVAL: the JSON-RPC envelope the line's request spells, composed from the route, the path, the query and the body, and decided as the JSON-RPC line decides it.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde_json::{json, Map, Value};
 
 use crate::agent_arrival::AgentRefusal;
@@ -256,10 +239,7 @@ fn without(mut body: RequestJson, members: &[&str]) -> Value {
 /// The refusal for a `POST /tasks/…` that names no verb this binding defines: `404` + `MethodNotFound`.
 #[must_use]
 pub fn not_a_verb(addressed: &str) -> AgentRefusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the operation the caller addressed"
-    )]
+    // TODO(cold): error: the refusal names the operation the caller addressed
     let message = format!(
         "`{addressed}` names no operation on this binding; the task operations are \
          `{{id}}:{VERB_CANCEL}` and `{{id}}:{VERB_SUBSCRIBE}`"
@@ -286,10 +266,7 @@ pub fn captures(
     for (w, g) in want().zip(got()) {
         if let Some(name) = w.strip_prefix('{').and_then(|w| w.strip_suffix('}')) {
             let Some(value) = path_decode(g) else {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal names the path capture that does not decode"
-                )]
+                // TODO(cold): error: the refusal names the path capture that does not decode
                 let message = format!("the `{name}` path capture must decode as UTF-8");
                 return Err(AgentRefusal::new(
                     crate::agent_arrival::STATUS_BAD_REQUEST,

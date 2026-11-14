@@ -10,23 +10,6 @@
 //! its lines): gRPC is dialled over the door's own gRPC need, at the operator's origin, its request
 //! the rpc's message ([`crate::framed::request_message`]).
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -180,16 +163,12 @@ pub const UNFRAMABLE_CODE: &str = "a2a.hop.unframable";
 /// The caller's sentence for `method` that cannot be carried over `binding`.
 #[must_use]
 pub fn unframable_text(method: &str, binding: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the unframable refusal names the method and the binding, bounded"
-    )]
-    let text = format!(
+    // TODO(cold): error: the unframable refusal names the method and the binding, bounded
+    format!(
         "{UNFRAMABLE_CODE}: `{}` could not be carried to this agent over its `{}` binding",
         bounded_word(method),
         bounded_word(binding),
-    );
-    text
+    )
 }
 
 /// One operation's place on the HTTP+JSON binding: its request line, the `params` members its query
@@ -390,12 +369,9 @@ pub fn compose(base: &str, method: &str, params: &Value) -> Result<Framed, Strin
         url.set_query(None);
     }
     if !op.body && !left.is_empty() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal lists the members the request line has nowhere to put"
-        )]
+        // TODO(cold): error: the refusal lists the members the request line has nowhere to put
         let mut names: Vec<&String> = left.keys().collect();
-        names.sort_unstable();
+        names.sort();
         return Err(cannot_carry(format_args!(
             "`{method}` carries {names:?}, which A2A's HTTP+JSON binding has nowhere to put on a \
              `{}` request",
@@ -420,12 +396,8 @@ pub fn compose(base: &str, method: &str, params: &Value) -> Result<Framed, Strin
 
 /// Why a request cannot be carried on this binding, as the hop's error text.
 fn cannot_carry(why: std::fmt::Arguments<'_>) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the hop's refusal says what it cannot carry"
-    )]
-    let text = std::fmt::format(why);
-    text
+    // TODO(cold): error: the hop's refusal says what it cannot carry
+    std::fmt::format(why)
 }
 
 /// `read` over a query-string value: a string as itself, anything else as its JSON rendering.

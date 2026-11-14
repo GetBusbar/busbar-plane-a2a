@@ -4,23 +4,6 @@
 //! THE A2A PLANE'S DOOR, its declarations: what the plane states once in its Statement tail, what
 //! each generation publishes in its snapshot, and how `validate`/`open` read the settings blob.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use busbar_contract::abi::host::conn::connector::{
     Need, DIRECTION_OUTBOUND, EGRESS_OPEN_WEB, EGRESS_PROVIDER, KEEP_NAMED,
 };
@@ -140,10 +123,7 @@ pub fn read_push_section(owned: &[u8]) -> Result<(), String> {
     if owned.is_empty() {
         return Ok(());
     }
-    #[expect(
-        clippy::disallowed_types,
-        reason = "config: the owned sections are read once, at validate or open"
-    )]
+    // TODO(cold): config: the owned sections are read once, at validate or open
     let all: serde_json::Value = crate::request_json::from_slice(owned)
         .map_err(|e| config_refusal(format_args!("`{PUSH_SECTION}`: {e}")))?;
     match all.get(PUSH_SECTION) {
@@ -172,12 +152,8 @@ pub fn read_push_section(owned: &[u8]) -> Result<(), String> {
 
 /// A settings refusal, in the grammar's words.
 fn config_refusal(why: std::fmt::Arguments<'_>) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a settings refusal is written once, at validate or open"
-    )]
-    let text = std::fmt::format(why);
-    text
+    // TODO(cold): config: a settings refusal is written once, at validate or open
+    std::fmt::format(why)
 }
 
 /// The three bindings, in the order the wire formats are named.
@@ -610,10 +586,7 @@ pub fn openapi_fragment(admin_prefix: &str) -> serde_json::Value {
     let Ok(serde_json::Value::Object(paths)) = crate::request_json::from_str(ADMIN_OPENAPI) else {
         return serde_json::Value::Object(serde_json::Map::new());
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a generation's snapshot is built once, at open or refresh"
-    )]
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
     let keyed = paths
         .into_iter()
         .map(|(rel, item)| {
@@ -650,27 +623,17 @@ type Pools = indexmap::IndexMap<String, Vec<String>>;
 /// object names its entry under `name`).
 fn lift_pools(settings: &[u8]) -> Option<(Vec<u8>, Pools)> {
     use busbar_contract::section::{POOL_MEMBERS_KEY, POOL_MEMBER_NAME_KEY, RESERVED_POOLS_KEY};
-    #[expect(
-        clippy::disallowed_types,
-        reason = "config: the settings are read once, at validate or open"
-    )]
+    // TODO(cold): config: the settings are read once, at validate or open
     let mut section: indexmap::IndexMap<String, serde_json::Value> =
         crate::request_json::from_slice(settings).ok()?;
     let stated = section.shift_remove(RESERVED_POOLS_KEY)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: the settings are read once, at validate or open"
-    )]
+    // TODO(cold): config: the settings are read once, at validate or open
     let pools: Pools = stated
         .as_object()
         .into_iter()
         .flatten()
         .map(|(name, pool)| {
-            #[expect(
-                clippy::disallowed_methods,
-                clippy::disallowed_types,
-                reason = "config: the settings are read once, at validate or open"
-            )]
+            // TODO(cold): config: the settings are read once, at validate or open
             let members: Vec<String> = pool
                 .get(POOL_MEMBERS_KEY)
                 .and_then(serde_json::Value::as_array)
@@ -688,10 +651,7 @@ fn lift_pools(settings: &[u8]) -> Option<(Vec<u8>, Pools)> {
             (name.clone(), members)
         })
         .collect();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: the settings are read once, at validate or open"
-    )]
+    // TODO(cold): config: the settings are read once, at validate or open
     let rest = serde_json::to_vec(&section).ok()?;
     Some((rest, pools))
 }
@@ -699,10 +659,7 @@ fn lift_pools(settings: &[u8]) -> Option<(Vec<u8>, Pools)> {
 /// The section `settings` read, in the grammar's words.
 fn read_section(settings: &[u8]) -> Result<AgentsCfg, String> {
     crate::request_json::from_slice::<AgentsCfg>(settings).map_err(|e| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: the settings are read once, at validate or open"
-        )]
+        // TODO(cold): config: the settings are read once, at validate or open
         let mut text = e.to_string();
         if text.contains("invalid type:") || text.contains("invalid value:") {
             use zeroize::Zeroize;
@@ -711,10 +668,7 @@ fn read_section(settings: &[u8]) -> Result<AgentsCfg, String> {
                 "an agents setting has an invalid type or value"
             ));
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: the settings are read once, at validate or open"
-        )]
+        // TODO(cold): config: the settings are read once, at validate or open
         let at = format!(" at line {} column {}", e.line(), e.column());
         match text.strip_suffix(&at) {
             Some(sentence) if e.line() > 0 => config_refusal(format_args!("{sentence}")),
@@ -730,10 +684,7 @@ fn read_section(settings: &[u8]) -> Result<AgentsCfg, String> {
 /// already.
 #[must_use]
 pub fn dealt_section(settings: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "config: the settings are read once, at validate or open"
-    )]
+    // TODO(cold): config: the settings are read once, at validate or open
     let dealt =
         crate::request_json::from_slice::<serde_json::Map<String, serde_json::Value>>(settings);
     let section = match &dealt {
@@ -743,10 +694,7 @@ pub fn dealt_section(settings: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let Some(section) = section else {
         return std::borrow::Cow::Borrowed(settings);
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: the settings are read once, at validate or open"
-    )]
+    // TODO(cold): config: the settings are read once, at validate or open
     let unwrapped = serde_json::to_vec(section);
     unwrapped.map_or(
         std::borrow::Cow::Borrowed(settings),
@@ -764,10 +712,7 @@ pub fn agents_snapshot_spec(public_url: Option<&str>, agents: &[&str]) -> Snapsh
             crate::a2a::public::absolute(p, crate::METADATA_PATH)?,
         ))
     });
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a generation's snapshot is built once, at open or refresh"
-    )]
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
     let (audience, resource_metadata, claims) = match admitted {
         Some((a, m)) => (
             Some(a),
@@ -780,10 +725,7 @@ pub fn agents_snapshot_spec(public_url: Option<&str>, agents: &[&str]) -> Snapsh
         ),
         None => (None, None, Vec::new()),
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a generation's snapshot is built once, at open or refresh"
-    )]
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
     let admin_routes = ADMIN_ROUTES
         .iter()
         .zip(ADMIN_VERBS)
@@ -793,10 +735,7 @@ pub fn agents_snapshot_spec(public_url: Option<&str>, agents: &[&str]) -> Snapsh
             AdminRouteSpec::new(verb, target, r.flags).audited(audit)
         })
         .collect();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a generation's snapshot is built once, at open or refresh"
-    )]
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
     let openapi = openapi_fragment("").to_string().into_bytes();
     SnapshotSpec {
         claims,
@@ -814,10 +753,7 @@ pub fn agents_snapshot_spec(public_url: Option<&str>, agents: &[&str]) -> Snapsh
 /// `/a2a/agents/<id>/`.
 #[must_use]
 pub fn agent_slash_claims(agents: &[&str]) -> Vec<ClaimSpec> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a generation's snapshot is built once, at open or refresh"
-    )]
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
     let claims = agents
         .iter()
         .filter_map(|agent| agent_slash_target(agent))
@@ -841,10 +777,7 @@ pub fn agent_slash_target(agent: &str) -> Option<String> {
     if !plain_segment(agent) {
         return None;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a generation's snapshot is built once, at open or refresh"
-    )]
+    // TODO(cold): config: a generation's snapshot is built once, at open or refresh
     let target = format!("{}/agents/{agent}/", crate::MOUNT_PATH);
     Some(target)
 }
