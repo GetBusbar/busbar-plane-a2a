@@ -668,6 +668,8 @@ pub struct A2aDoor {
     kept_registrations: Keyed<(), std::collections::BTreeSet<String>>,
     /// The sizes short host-records answers named, per handle ([`crate::task_door::Grown`]).
     pub(crate) grown: crate::task_door::Grown,
+    /// The records scratches pieces answer into, reused across pieces ([`crate::task_door::ScratchPool`]).
+    pub(crate) scratch: crate::task_door::ScratchPool,
     /// Each agent's verify-on-call flight: one look at a time.
     pub(crate) flights: Flights,
     /// Each registered agent's trust: the skills of the card an operator approved (`approve`), the
@@ -710,6 +712,7 @@ impl Default for A2aDoor {
             newest: Default::default(),
             kept_registrations: Default::default(),
             grown: Default::default(),
+            scratch: Default::default(),
             flights: Default::default(),
             trust: Default::default(),
             latches: Default::default(),
@@ -808,7 +811,8 @@ fn warm_cards(plane: &A2aDoor, ticket: Ticket, issued: u32) -> (Poll<bool>, u32)
             })
             .clone()
     });
-    let mut via = Via::new(host, plane.services, ticket, issued, &plane.grown);
+    let mut via =
+        Via::new(host, plane.services, ticket, issued, &plane.grown).pooled(&plane.scratch);
     let cards = match via.list(crate::records::KIND_CARD, "") {
         Err(Halt::Pending) => return (Poll::Pending, via.issued()),
         Err(Halt::Failed(why)) => {
@@ -1310,6 +1314,7 @@ slot!(
             None => {
                 let Some(host) = plane.host.as_ref() else { return Outcome::Failed; };
                 let mut via = Via::new(host, plane.services, ticket, 0, &plane.grown)
+                    .pooled(&plane.scratch)
                     .publishing(journal);
                 let initialized = crate::task_quota::initialize(&mut via);
                 if let Some(outcome) = journal.pending(&plane.publication_leases, &mut out) {
@@ -2021,13 +2026,16 @@ impl Reach<'_> {
     /// pieces made; `None` when the instance was opened without host tables.
     fn via(&self, issued: u32) -> Option<Via<'_>> {
         let host = self.plane.host.as_ref()?;
-        Some(Via::new(
-            host,
-            self.plane.services,
-            self.ticket,
-            issued,
-            &self.plane.grown,
-        ))
+        Some(
+            Via::new(
+                host,
+                self.plane.services,
+                self.ticket,
+                issued,
+                &self.plane.grown,
+            )
+            .pooled(&self.plane.scratch),
+        )
     }
 
     /// Now, in seconds, from the host's clock.

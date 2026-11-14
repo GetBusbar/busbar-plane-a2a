@@ -295,6 +295,7 @@ pub(crate) fn serve(
         );
     }
     let mut via = crate::task_door::Via::new(host, plane.services, ticket, 2, &plane.grown)
+        .pooled(&plane.scratch)
         .publishing(&state.publication);
 
     let pend = |state: Admitted, out: &mut Out<'_, ServeOut>| {

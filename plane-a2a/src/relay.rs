@@ -440,12 +440,24 @@ impl RawBytes {
         }
     }
 
-    /// Grow initialized scratch without freeing an unwiped old allocation.
+    /// Grow initialized scratch without freeing an unwiped old allocation. Cold: a pooled scratch
+    /// grows only when a piece asks for more than it has ever held.
+    #[cold]
     pub(crate) fn grow_zeroed(&mut self, len: usize) {
         if len > self.0.len() {
             self.reserve_for(len);
             self.0.resize(len, 0);
         }
+    }
+
+    /// Wipe the first `len` initialized bytes in place, keeping the allocation for reuse.
+    pub(crate) fn wipe_prefix(&mut self, len: usize) {
+        let len = len.min(self.0.len());
+        #[cfg(test)]
+        crate::tests::raw_custody_probe::before_wipe(&self.0[..len]);
+        self.0[..len].zeroize();
+        #[cfg(test)]
+        crate::tests::raw_custody_probe::after_wipe(&self.0[..len]);
     }
 
     fn discard_prefix(&mut self, count: usize) {

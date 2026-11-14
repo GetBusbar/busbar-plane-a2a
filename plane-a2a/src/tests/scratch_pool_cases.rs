@@ -162,7 +162,7 @@ const TICKET: Ticket = Ticket {
 
 /// One piece's records calls on `plane`, as the door opens a piece.
 fn piece<'h>(plane: &'h A2aDoor, host: &'h Host, services: Services) -> Via<'h> {
-    Via::new(host, Some(services), TICKET, 0, &plane.grown)
+    Via::new(host, Some(services), TICKET, 0, &plane.grown).pooled(&plane.scratch)
 }
 
 /// The lend size of one records answer.
