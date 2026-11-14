@@ -77,7 +77,7 @@ impl CardCache {
                 })?
             }
         };
-        Some(http_date(modified))
+        http_date(modified)
     }
 
     pub(crate) fn retire(&self, generation: u64) {

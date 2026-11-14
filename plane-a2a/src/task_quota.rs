@@ -281,7 +281,7 @@ fn counted(
         let total = gate.active.ok_or_else(failed)?;
         let mut guarded = predicates.to_vec();
         let mut mutations = writes.to_vec();
-        guarded.push(gate_predicate(&gate_bytes));
+        guarded.push(gate_predicate(gate_bytes));
         {
             let key = principal_key(gate.epoch, principal);
             let raw = rec.get(KIND_TASK_QUOTA, &key)?;

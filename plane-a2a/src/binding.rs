@@ -400,15 +400,25 @@ fn cannot_carry(why: std::fmt::Arguments<'_>) -> String {
     std::fmt::format(why)
 }
 
-/// Percent-encode one path segment against an allowlist, so no `/`, `?`, `#` or `%` in an id can
-/// re-point the request line ([`compose`] refuses the dot segments, which the allowlist passes).
-fn percent(raw: &str) -> String {
+/// `read` over a query-string value: a string as itself, anything else as its JSON rendering.
+fn with_scalar<R>(value: &Value, read: impl FnOnce(&str) -> R) -> R {
+    match value.as_str() {
+        Some(text) => read(text),
+        None => read(&Zeroizing::new(value.to_string())),
+    }
+}
+
+/// Percent-encode one path segment onto `out` against an allowlist, so no `/`, `?`, `#` or `%` in
+/// an id can re-point the request line ([`compose`] refuses the dot segments, which the allowlist
+/// passes).
+fn percent_into(out: &mut String, raw: &str) {
     const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'-')
         .remove(b'.')
         .remove(b'_')
         .remove(b'~');
-    percent_encoding::utf8_percent_encode(raw, SEGMENT).to_string()
+    out.reserve(raw.len());
+    out.extend(percent_encoding::utf8_percent_encode(raw, SEGMENT));
 }
 
 #[cfg(test)]

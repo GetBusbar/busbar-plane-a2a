@@ -87,20 +87,19 @@ impl CallStatus {
 
     /// A status whose details carry `info`, as the error model's `google.rpc.Status` does.
     #[must_use]
-    pub fn with_error_info(code: Code, message: impl Into<String>, info: ErrorInfo) -> Self {
-        let message = message.into();
-        let details = rpc::Status {
+    pub fn with_error_info(code: Code, message: impl Into<String>, info: &ErrorInfo) -> Self {
+        let mut status = rpc::Status {
             code: code as i32,
-            message: message.clone(),
+            message: message.into(),
             details: vec![rpc::Any {
                 type_url: crate::ERROR_INFO_TYPE.to_string(),
                 value: info.encode_to_vec(),
             }],
-        }
-        .encode_to_vec();
+        };
+        let details = status.encode_to_vec();
         CallStatus {
             code,
-            message,
+            message: std::mem::take(&mut status.message),
             details,
         }
     }
@@ -620,7 +619,7 @@ pub fn status_for_error(error: &Value, http: u32) -> CallStatus {
         None => status_for_http(http).code(),
     };
     match error_info_of(error) {
-        Some(info) => CallStatus::with_error_info(code, message, info),
+        Some(info) => CallStatus::with_error_info(code, message, &info),
         None => CallStatus::new(code, message),
     }
 }

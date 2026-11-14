@@ -12,6 +12,25 @@ use crate::proto::custody::{Decode, Guard, Seed, Wipe};
 #[path = "request_json_decode.rs"]
 mod decode;
 
+#[cfg(test)]
+thread_local! {
+    /// What a parse reports to under test: [`crate::stage_probe`]'s count once its `reset`
+    /// installs it. Unset it does nothing, so this file still compiles where it is borrowed
+    /// without the probe.
+    pub(crate) static ON_PARSE: std::cell::Cell<fn()> =
+        const { std::cell::Cell::new(unwatched as fn()) };
+}
+
+/// The parse hook before anything watches it.
+#[cfg(test)]
+fn unwatched() {}
+
+/// Report one parse to [`ON_PARSE`].
+#[cfg(test)]
+fn parsed() {
+    ON_PARSE.with(|hook| hook.get()());
+}
+
 /// [`Value::pointer`] without its per-token allocations: serde_json unescapes every reference
 /// token with two `str::replace` calls (two `String`s per token) even when the token holds no
 /// `~`. A pointer with no `~` walks the same objects and array indices borrowed; one with a `~`
@@ -88,6 +107,8 @@ pub(crate) fn from_str<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, 
 /// `i128`/`f64` arrives as serde_json's number map); so each number alone is passed through that
 /// same deserialization, in place. Same document, same refusals, one tree.
 pub(crate) fn from_slice_request(bytes: &[u8]) -> Result<RequestJson, serde_json::Error> {
+    #[cfg(test)]
+    parsed();
     let mut document = decode::parse(bytes, false)?;
     renumber(&mut document)?;
     Ok(document)

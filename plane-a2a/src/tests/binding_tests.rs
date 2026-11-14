@@ -9,6 +9,13 @@ use serde_json::{json, Map};
 use super::*;
 use crate::answer_bytes::rewrap;
 
+/// One path segment, percent-encoded on its own.
+fn percent(raw: &str) -> String {
+    let mut out = String::new();
+    percent_into(&mut out, raw);
+    out
+}
+
 fn card(words: &[&str]) -> Value {
     json!({ "supportedInterfaces": words.iter()
         .map(|w| json!({ "url": "https://ignored.example", "protocolBinding": w, "protocolVersion": "1.0" }))

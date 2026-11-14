@@ -1948,6 +1948,8 @@ slot!(
             let envelope = h.request.as_deref().filter(|_| h.opening)?;
             task_hop::unopened(envelope, h.relay.id())
         });
+        // The shape is read again only by a hop's attempts; a unit with no hop keeps none.
+        let shape = if hop.is_some() { shape } else { crate::skill::TaskShape::default() };
         let mut unit = AgentUnit {
             hop,
             envelope,
@@ -2105,6 +2107,7 @@ impl<'p> Reach<'p> {
                 issued,
                 &self.plane.grown,
             )
+            .pooled(&self.plane.scratch)
             .laned(&self.plane.lane, &self.plane.owed),
         )
     }
@@ -3054,16 +3057,11 @@ fn hop_piece(
         // card look runs, verify-on-call reads that verdict rather than asking again.
         let mut judged = false;
         let admission = match (&def, attempt && !hop.admitted) {
-            (Some(def), true) => {
-                let admitted = match caller_stands(reach, pass, member, addressed) {
+            (Some(_), true) => {
+                let stands = caller_stands(reach, pass, member, addressed, pooled.is_some());
+                let admitted = match stands {
                     Some(refusal) => Err(refusal),
-                    None => admit_shape(
-                        reach.plane,
-                        (member, def),
-                        addressed,
-                        unit.generation,
-                        &unit.shape,
-                    ),
+                    None => admit_shape(reach.plane, member, addressed, generation, &unit.shape),
                 };
                 match admitted {
                     Ok(skill) => {
@@ -3084,22 +3082,24 @@ fn hop_piece(
         let opened = if let Some(reply) = pool_refusal.or(admission) {
             Some(reply)
         } else if attempt {
-            let skill = hop.skill.clone();
             let request = (caller, member, addressed);
-            match open_task(reach, hop, pass, request, skill, &mut writes) {
+            match open_task(reach, hop, pass, request, true, &mut writes) {
                 Err(outcome) => return (outcome, false),
                 Ok(refused) => refused,
             }
         } else if refused && breaker_refused && !hop.left {
             let agent = match member {
                 "" => addressed
-                    .map(str::to_string)
-                    .or_else(|| pooled.as_ref().and_then(|(_, m)| m.first().cloned()))
+                    .or_else(|| {
+                        pooled
+                            .as_ref()
+                            .and_then(|(_, m)| m.first().map(String::as_str))
+                    })
                     .unwrap_or_default(),
                 member => member,
             };
-            let request = (caller, agent.as_str(), addressed);
-            match open_task(reach, hop, pass, request, None, &mut writes) {
+            let request = (caller, agent, addressed);
+            match open_task(reach, hop, pass, request, false, &mut writes) {
                 Err(outcome) => return (outcome, false),
                 Ok(_) => None,
             }
