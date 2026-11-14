@@ -43,6 +43,8 @@ pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// All bindings use invalid-parameters semantics; no task or backend attempt has begun.
 #[must_use]
 pub fn request_body_refusal(body: &[u8]) -> Option<AgentRefusal> {
+    #[cfg(test)]
+    crate::stage_probe::tick(crate::stage_probe::Derive::BodySize);
     (body.len() > MAX_REQUEST_BYTES).then(|| {
         AgentRefusal::unnamed(
             STATUS_BAD_REQUEST,
@@ -368,6 +370,8 @@ pub(crate) fn supports_version(version: &str) -> bool {
 pub fn head_refusal<'a>(
     field: impl Fn(&str) -> Option<&'a str>,
 ) -> Result<&'static str, AgentRefusal> {
+    #[cfg(test)]
+    crate::stage_probe::tick(crate::stage_probe::Derive::HeadCheck);
     if let Some(ct) = field(H_CONTENT_TYPE) {
         let media = ct.split(';').next().unwrap_or_default().trim();
         if !is_json_media_type(media) {

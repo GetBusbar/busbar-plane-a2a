@@ -18,10 +18,17 @@ pub(crate) enum Derive {
     /// `entitlement.check` of the principal's standing
     /// ([`busbar_contract::abi::host::service::ENTITLEMENT_STANDING`]).
     StandingCheck,
+    /// A request's [`crate::skill::TaskShape`] read off its envelope.
+    TaskShape,
+    /// The request line's media type and version judged ([`crate::agent_arrival::head_refusal`]).
+    HeadCheck,
+    /// The request body measured against the admission limit
+    /// ([`crate::agent_arrival::request_body_refusal`]).
+    BodySize,
 }
 
 /// How many [`Derive`] variants there are.
-const DERIVES: usize = Derive::StandingCheck as usize + 1;
+const DERIVES: usize = Derive::BodySize as usize + 1;
 
 thread_local! {
     static COUNTS: Cell<[u32; DERIVES]> = const { Cell::new([0; DERIVES]) };

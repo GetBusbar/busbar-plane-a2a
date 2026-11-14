@@ -244,15 +244,44 @@ impl Fixture {
     }
 
     /// `arrive` of `body` at `target` on the agent route: its outcome and refusal status.
-    #[allow(unsafe_code)]
     fn arrive(&self, unit: u64, target: &str, body: &[u8]) -> (Outcome, u32) {
-        let (verb, route) = AGENT_ROUTE;
+        self.arrive_at(unit, AGENT_ROUTE, target, &[], body)
+    }
+
+    /// [`Self::arrive`] with the head `fields`.
+    fn arrive_with(
+        &self,
+        unit: u64,
+        target: &str,
+        fields: &[(&str, &str)],
+        body: &[u8],
+    ) -> (Outcome, u32) {
+        self.arrive_at(unit, AGENT_ROUTE, target, fields, body)
+    }
+
+    /// `arrive` of `body` at `target` on the route `(verb, route)`, with the head `fields`: its
+    /// outcome and refusal status.
+    #[allow(unsafe_code)]
+    fn arrive_at(
+        &self,
+        unit: u64,
+        (verb, route): (&str, &str),
+        target: &str,
+        fields: &[(&str, &str)],
+        body: &[u8],
+    ) -> (Outcome, u32) {
         let claim = statement::ROUTES
             .iter()
             .position(|r| r.verb == verb && r.target == route)
             .expect("the door routes the agent endpoint");
         let mut units = [z::<UnitCount>(); 8];
-        let fields: [Field; 0] = [];
+        let fields: Vec<Field> = fields
+            .iter()
+            .map(|(name, value)| Field {
+                name: text(name.as_bytes()),
+                value: text(value.as_bytes()),
+            })
+            .collect();
         let mut i: ArriveIn = blank_in();
         i.head = InHead {
             size: size_of::<ArriveIn>() as u32,
@@ -458,5 +487,83 @@ fn an_untrusted_agent_whose_card_does_not_fit_is_left_to_cores_trust_refusal() {
         refused,
         crate::skill::STATUS_UNFIT,
         "the catalogue's refusal"
+    );
+}
+
+/// SP-P5: the request's task shape is read once, at arrival, and carried on the unit: the arrival's
+/// card fit and the attempt's read it (one shape, two fits).
+#[test]
+fn a2a_task_shape_read_once_per_unit() {
+    let door = Fixture::open();
+    stage_probe::reset();
+    let (arrived, _) = door.arrive(13, "/a2a/agents/vendor", CARD_READ);
+    assert_eq!(arrived, Outcome::Ready);
+    let attempt = door.attempt(13, b"vendor");
+    assert_eq!(attempt.outcome, Outcome::Ready, "{attempt:?}");
+    assert_eq!(
+        stage_probe::count(Derive::TaskShape),
+        1,
+        "one shape per unit, read at arrival"
+    );
+}
+
+/// SP-P6: an arrival's request line is judged once and its body measured once: the JSON-RPC line
+/// relays the caller's own body, measured before anything read it.
+#[test]
+fn a2a_head_and_body_size_judged_once_on_the_jsonrpc_line() {
+    let door = Fixture::open();
+    stage_probe::reset();
+    let (arrived, _) = door.arrive(14, "/a2a/agents/vendor", CARD_READ);
+    assert_eq!(arrived, Outcome::Ready);
+    assert_eq!(
+        stage_probe::count(Derive::HeadCheck),
+        1,
+        "one head judgement"
+    );
+    assert_eq!(stage_probe::count(Derive::BodySize), 1, "one body measure");
+}
+
+/// SP-P6: on the HTTP+JSON line the head is judged before the body is composed and never again;
+/// the composed envelope, a different body, is measured on its own.
+#[test]
+fn a2a_head_judged_once_on_the_rest_line() {
+    let door = Fixture::open();
+    stage_probe::reset();
+    let route = ("GET", "/a2a/extendedAgentCard");
+    let _ = door.arrive_at(15, route, "/a2a/extendedAgentCard", &[], b"");
+    assert_eq!(
+        stage_probe::count(Derive::HeadCheck),
+        1,
+        "one head judgement"
+    );
+    assert_eq!(
+        stage_probe::count(Derive::BodySize),
+        2,
+        "the caller's body, then the envelope it composed"
+    );
+}
+
+/// SP-P6: a body past the admission limit is still refused before anything reads it, and a head
+/// that names an unsupported version is still refused in its own words.
+#[test]
+fn an_oversized_body_and_an_unspoken_version_are_still_refused() {
+    let door = Fixture::open();
+    let big = vec![b' '; agent_arrival::MAX_REQUEST_BYTES + 1];
+    let (_, refused) = door.arrive(16, "/a2a/agents/vendor", &big);
+    assert_eq!(
+        refused,
+        agent_arrival::STATUS_BAD_REQUEST,
+        "the size refusal"
+    );
+    let (_, refused) = door.arrive_with(
+        17,
+        "/a2a/agents/vendor",
+        &[(agent_arrival::H_VERSION, "9.9")],
+        CARD_READ,
+    );
+    assert_eq!(
+        refused,
+        agent_arrival::STATUS_BAD_REQUEST,
+        "the version refusal"
     );
 }
