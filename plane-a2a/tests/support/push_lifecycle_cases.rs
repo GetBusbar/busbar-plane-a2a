@@ -2149,10 +2149,3 @@ fn canceled_owed_append_is_acknowledged_only_after_its_exact_late_applied() {
         1
     );
 }
-
-/// The relayed-hop cost harness over this module's scripted host, run by the `relay` bench
-/// target (`benches/relay.rs`, `harness = false`, so built without `cfg(test)`); a test binary
-/// never compiles it.
-#[cfg(not(test))]
-#[path = "../../benches/support/relay_door.rs"]
-pub mod bench;

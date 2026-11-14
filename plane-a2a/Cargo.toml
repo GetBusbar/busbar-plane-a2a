@@ -70,9 +70,3 @@ jsonschema = { workspace = true }
 # fixture implementor of the SEALED `KernelSeal` trait; this crate's test harnesses used to
 # forge their own. Dev-only and feature-gated, so it is absent from every release build.
 busbar-contract = { workspace = true, features = ["test-seal"] }
-
-# The relayed hop's cost through the door's own table: allocations, bytes and thread CPU per
-# unit (`cargo bench -p busbar-plane-a2a --bench relay`). No harness: it prints its own table.
-[[bench]]
-name = "relay"
-harness = false
