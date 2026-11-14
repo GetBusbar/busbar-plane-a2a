@@ -35,6 +35,16 @@ fn the_tail_declares_the_task_kind_as_terminal_only() {
     assert_eq!(TAIL.record_retentions_len, RECORD_RETENTIONS.len());
 }
 
+/// The pinned core's `docs/a2a.md` against [`PIN_MECHANISMS`] (design mcp-issuer §5).
+#[path = "docs_pin_sync.rs"]
+mod docs_pin_sync;
+
+/// The tail's pin mechanism tokens, read here beside [`s`]'s table: a tail string is found by
+/// address, so the constant is read in this module.
+fn mechanism_tokens() -> Vec<&'static str> {
+    PIN_MECHANISMS.iter().map(|m| s(m.token)).collect()
+}
+
 fn s(a: AbiStr) -> &'static str {
     if a.is_absent() {
         return "";
