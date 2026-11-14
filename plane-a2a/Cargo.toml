@@ -31,8 +31,10 @@ busbar-contract = { workspace = true }
 # Serialization and deserialization of the plane's config, records and wire values.
 serde = { workspace = true }
 # The object notation the codec speaks. The adapter hands values across the seam and never invents
-# a second parser.
-serde_json = { workspace = true }
+# a second parser. `preserve_order`: a parsed object keeps its members in the order written, so the
+# `agents:` section and its `pools` reach their IndexMaps in the operator's order (the section is
+# read through a `serde_json::Value`).
+serde_json = { workspace = true, features = ["preserve_order"] }
 # The wiped buffers a push_config record's value passes through (it carries the caller's webhook
 # credential).
 zeroize = { workspace = true }
