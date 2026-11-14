@@ -345,6 +345,7 @@ impl busbar_contract::persistence::PersistenceBackend for Refusing {
     fn commit(
         &self,
         candidate: busbar_contract::persistence::PreparedCandidate,
+        commit_key: busbar_contract::persistence::CommitKey,
     ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
         use busbar_contract::persistence::{Failure, Mutation};
         if candidate.candidate().mutations.iter().any(|mutation| {
@@ -356,7 +357,7 @@ impl busbar_contract::persistence::PersistenceBackend for Refusing {
         }) {
             return Box::pin(async { Err(Failure::Refused) });
         }
-        self.inner.commit(candidate)
+        self.inner.commit(candidate, commit_key)
     }
 }
 
