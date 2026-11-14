@@ -183,3 +183,77 @@ fn an_addressed_task_is_read_once_and_still_translated() {
     let sent: Value = serde_json::from_slice(&instead.expect("translated")).unwrap();
     assert_eq!(sent["params"]["id"], "far-t1");
 }
+
+/// The lane's host reach in a test: no clock, and the tickets woken.
+#[derive(Default)]
+struct Woken(std::sync::Mutex<Vec<busbar_contract::abi::mechanism::ticket::Ticket>>);
+
+impl crate::task_quota::LaneHost for Woken {
+    fn now_ns(&self, _ticket: busbar_contract::abi::mechanism::ticket::Ticket) -> Option<u64> {
+        None
+    }
+
+    fn wake(&self, ticket: busbar_contract::abi::mechanism::ticket::Ticket) {
+        self.0.lock().unwrap().push(ticket);
+    }
+}
+
+/// RED before the lane: the open never waited, so there was no lane deadline to answer. A fresh
+/// open whose quota lane is held by a head whose store read pends forever waits; past
+/// `LANE_WAIT_NS` a tick wakes it and it answers the audited `503` `-32603` `TASK_UNRECORDED`
+/// (the door adds `Retry-After: 1` and the rejected `a2a.task.unrecorded` row), committing
+/// nothing.
+#[test]
+fn an_open_past_its_lane_wait_is_an_audited_503_that_commits_nothing() {
+    use busbar_contract::abi::mechanism::ticket::Ticket;
+    let mut desk = desk();
+    let lane = std::sync::Arc::new(crate::task_quota::QuotaLane::default());
+    let woken = std::sync::Arc::new(Woken::default());
+    lane.attach(woken.clone());
+    let (head, waiter) = (
+        Ticket {
+            slot: 1,
+            generation: 1,
+        },
+        Ticket {
+            slot: 2,
+            generation: 1,
+        },
+    );
+    assert_eq!(lane.enter(head, 0), crate::task_quota::Entry::Admitted);
+    desk.lane = Some(DeskLane {
+        journal: crate::conditional_publication::Journal::default(),
+        lane: lane.clone(),
+        ticket: waiter,
+        now_ns: 0,
+        seq: 0,
+    });
+    let before = desk.book.clone();
+    let envelope = send(json!({}));
+    let (result, _) = open_captured(&mut desk, &envelope);
+    assert_eq!(
+        result,
+        Err(Halt::Pending),
+        "the waiter pends behind the head"
+    );
+    assert_eq!(desk.book, before);
+
+    let past = crate::task_quota::LANE_WAIT_NS + 1;
+    lane.tick(past);
+    assert!(woken.0.lock().unwrap().contains(&waiter));
+    let rerun = desk.lane.as_mut().unwrap();
+    rerun.seq = 0;
+    rerun.now_ns = past;
+    let (result, lines) = open_captured(&mut desk, &envelope);
+    let Ok(Opened::Unrecorded { reply, audit }) = result else {
+        panic!("an audited refusal: {result:?}");
+    };
+    assert_eq!(audit, crate::statement::AUDIT_TASK_UNRECORDED);
+    let (status, code, message) = refusal_of(Opened::Unrecorded { reply, audit });
+    assert_eq!(
+        (status, code, message.as_str()),
+        (503, -32603, TASK_UNRECORDED)
+    );
+    assert_eq!(desk.book, before, "no commit");
+    assert!(!stage_warnings(&lines, "task_open").is_empty());
+}

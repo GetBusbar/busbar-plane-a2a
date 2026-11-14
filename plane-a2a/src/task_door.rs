@@ -162,6 +162,12 @@ pub struct Via<'h> {
     spans: Vec<ItemSpan>,
     publication: Option<crate::conditional_publication::Journal>,
     effects: crate::conditional_publication::Draft,
+    /// The instance's quota lane and refused-open drain hint, when this piece's counter changes
+    /// are serialised.
+    lane: Option<(
+        std::sync::Arc<crate::task_quota::QuotaLane>,
+        &'h crate::tasks::OwedHint,
+    )>,
 }
 
 impl<'h> Via<'h> {
@@ -189,12 +195,24 @@ impl<'h> Via<'h> {
             spans: Vec::new(),
             publication: None,
             effects: crate::conditional_publication::Draft::default(),
+            lane: None,
         }
     }
 
     /// Use this callback's replay owner for conditional observations and publication.
     pub(crate) fn publishing(mut self, journal: &crate::conditional_publication::Journal) -> Self {
         self.publication = Some(journal.clone());
+        self
+    }
+
+    /// Serialise this piece's counter changes through the instance's `lane`, and read its
+    /// refused-open drain hint `owed`.
+    pub(crate) fn laned(
+        mut self,
+        lane: &std::sync::Arc<crate::task_quota::QuotaLane>,
+        owed: &'h crate::tasks::OwedHint,
+    ) -> Self {
+        self.lane = Some((lane.clone(), owed));
         self
     }
 
@@ -470,6 +488,28 @@ fn decode_notification_config(bytes: Option<&[u8]>) -> Result<Option<local::Push
 }
 
 impl Records for Via<'_> {
+    fn quota_lane(&mut self) -> Result<crate::task_quota::LaneHeld, Halt> {
+        let (Some(journal), Some((lane, _))) = (self.publication.clone(), self.lane.clone()) else {
+            return Ok(crate::task_quota::LaneHeld::none());
+        };
+        let Poll::Ready(Ok(reading)) = self.conn.clock_now() else {
+            return Err(Halt::Failed("quota lane clock unavailable".into()));
+        };
+        let handle = self.next_handle();
+        journal.lane(handle.seq, reading.mono_ns, &lane, self.ticket)?;
+        Ok(crate::task_quota::LaneHeld::held(lane, self.ticket))
+    }
+
+    fn owed_due(&mut self, now: u64) -> bool {
+        self.lane.as_ref().is_some_and(|(_, owed)| owed.due(now))
+    }
+
+    fn owed_deferred(&mut self) {
+        if let Some((_, owed)) = &self.lane {
+            owed.deferred();
+        }
+    }
+
     fn retry_quota(&mut self) -> Result<bool, Halt> {
         let journal = self
             .publication
@@ -1004,8 +1044,9 @@ fn local_piece(
         });
         Some((u.pass.issued, entry))
     })?;
-    let mut via =
-        Via::new(host, plane.services, instance.ticket(), base, &plane.grown).publishing(journal);
+    let mut via = Via::new(host, plane.services, instance.ticket(), base, &plane.grown)
+        .publishing(journal)
+        .laned(&plane.lane, &plane.owed);
 
     let raw = composed
         .as_deref()
@@ -1293,8 +1334,10 @@ fn refresh_listed<'h>(
         }
     };
     let publication = via.publication.clone();
+    let lane = via.lane.clone();
     *via = Via::new(host, plane.services, ticket, after, &plane.grown);
     via.publication = publication;
+    via.lane = lane;
     let states = crate::mirror::listed_states(
         binding,
         answered.as_ref().map(|(s, b)| (*s, b.as_slice())),

@@ -335,7 +335,12 @@ fn listing_fixture(fail_second_config: bool, fail_task: bool) {
                     crate::records::KIND_TASK.into(),
                     tasks::task_key("a11ce", id),
                 ),
-                serde_json::to_vec(&tasks::HeldTask { row, next_seq: 1 }).unwrap(),
+                serde_json::to_vec(&tasks::HeldTask {
+                    row,
+                    next_seq: 1,
+                    release_owed: false,
+                })
+                .unwrap(),
             );
             let cfg = local::PushConfig {
                 id: "config".into(),

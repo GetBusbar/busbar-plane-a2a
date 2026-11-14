@@ -26,6 +26,7 @@ impl Records for Host {
             serde_json::to_vec(&HeldTask {
                 row: tests::row("task", 100),
                 next_seq: 3,
+                release_owed: false,
             })
             .unwrap(),
         ))
@@ -113,7 +114,14 @@ fn canary_book() -> tests::Book {
     let mut book = tests::Book::default();
     let mut row = tests::row("task", 100);
     row.push_callback = std::str::from_utf8(SECRET).unwrap().to_string();
-    book.hold(tests::ALICE, &HeldTask { row, next_seq: 2 });
+    book.hold(
+        tests::ALICE,
+        &HeldTask {
+            row,
+            next_seq: 2,
+            release_owed: false,
+        },
+    );
     book
 }
 

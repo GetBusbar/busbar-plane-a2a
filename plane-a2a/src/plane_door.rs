@@ -214,6 +214,12 @@ pub struct Hop {
     /// re-entry never queues one twice.
     queued: usize,
     sweep: Option<bool>,
+    /// Whether a refused open drains deferred releases: read once per ticket, on its first
+    /// capacity refusal, and kept across its re-entries ([`task_hop::open_latched`]).
+    owed_drain: Option<bool>,
+    /// A fresh open the store did not record: the audit action its refusal carries, with
+    /// `Retry-After` ([`task_hop::Opened::Unrecorded`]).
+    unrecorded_open: Option<&'static str>,
     /// What the piece in flight files for earlier deliveries, taken once across its re-entries.
     owed: Option<Vec<crate::push::OwedReceipt>>,
     /// The ATTEMPT passed the admission gate: its re-entries do not judge it again.
@@ -393,6 +399,8 @@ enum AnswerHead {
 
 /// The head field a whole answer states its length in.
 pub(crate) const H_CONTENT_LENGTH: &str = "content-length";
+/// The head field a refusal the caller may retry states its wait in, in seconds.
+const H_RETRY_AFTER: &str = "retry-after";
 
 /// The head fields an answer in events starts with.
 const EVENTS_HEAD: [(&str, &str); 2] = [
@@ -662,6 +670,10 @@ pub struct A2aDoor {
     /// The push-volume bound on busbar's own callback ([`crate::push::PushLimiter`]).
     pub(crate) pushes: crate::push::PushLimiter,
     pub(crate) sweeps: tasks::SweepGate,
+    /// The instance's quota lane: one counter change at a time ([`crate::task_quota::QuotaLane`]).
+    pub(crate) lane: Arc<crate::task_quota::QuotaLane>,
+    /// Whether a refused open drains deferred releases ([`tasks::OwedHint`]).
+    pub(crate) owed: tasks::OwedHint,
     /// The newest refresh generation published.
     newest: Keyed<(), u64>,
     /// The registrations a `refresh` keeps unchanged, whose current approvals publication keeps.
@@ -707,6 +719,8 @@ impl Default for A2aDoor {
             tokens: Default::default(),
             pushes: Default::default(),
             sweeps: Default::default(),
+            lane: Default::default(),
+            owed: Default::default(),
             newest: Default::default(),
             kept_registrations: Default::default(),
             grown: Default::default(),
@@ -1391,6 +1405,9 @@ impl PlaneLife for A2aDoor {
             services: host.and_then(Services::of),
             ..A2aDoor::default()
         };
+        if let Some(host) = plane.host {
+            plane.lane.attach(Arc::new(LaneReach(host)));
+        }
         let names: Vec<&str> = cfg.agents.keys().map(String::as_str).collect();
         let spec = statement::agents_snapshot_spec(plane.public_url.as_deref(), &names);
         Ok(plane_life::Opened {
@@ -1490,6 +1507,7 @@ impl PlaneLife for A2aDoor {
         }
 
         let now = input.now_ns();
+        let lane_due = tick_lane(plane, instance.ticket(), now);
         let unwarmed = !plane.cards_warmed.get(&()).unwrap_or(false);
         if unwarmed && !plane.warm_refused.get(&()).unwrap_or(false) {
             let landed = match warm_cards(plane, instance.ticket(), 0).0 {
@@ -1528,6 +1546,11 @@ impl PlaneLife for A2aDoor {
             (false, _) => due,
             (true, 0) => again,
             (true, _) => due.min(again),
+        };
+        let next = match (next, lane_due) {
+            (_, None) => next,
+            (0, Some(lane)) => lane,
+            (next, Some(lane)) => next.min(lane),
         };
         out.set(|o| &o.next_tick_ns, next);
         outcome
@@ -1606,6 +1629,7 @@ impl PlaneLife for A2aDoor {
             crate::task_door::cancelled(plane, UnitCancel::of(&input));
             plane.deliveries.wake();
             let woken = plane.flights.abandon(input.cancel().ticket());
+            plane.lane.abandon(input.cancel().ticket());
             if let Some(host) = plane.host.as_ref() {
                 for waiter in woken {
                     host.wake(waiter);
@@ -2021,13 +2045,16 @@ impl Reach<'_> {
     /// pieces made; `None` when the instance was opened without host tables.
     fn via(&self, issued: u32) -> Option<Via<'_>> {
         let host = self.plane.host.as_ref()?;
-        Some(Via::new(
-            host,
-            self.plane.services,
-            self.ticket,
-            issued,
-            &self.plane.grown,
-        ))
+        Some(
+            Via::new(
+                host,
+                self.plane.services,
+                self.ticket,
+                issued,
+                &self.plane.grown,
+            )
+            .laned(&self.plane.lane, &self.plane.owed),
+        )
     }
 
     /// Now, in seconds, from the host's clock.
@@ -2053,6 +2080,40 @@ impl Reach<'_> {
                 .map_err(|_| ())
         })
     }
+}
+
+/// The host reach the quota lane uses outside a call: the monotonic clock and the ticket wake.
+struct LaneReach(StaticHost);
+
+impl crate::task_quota::LaneHost for LaneReach {
+    fn now_ns(&self, ticket: Ticket) -> Option<u64> {
+        match self.0.connector(ticket).clock_now() {
+            Poll::Ready(Ok(reading)) => Some(reading.mono_ns),
+            _ => None,
+        }
+    }
+
+    fn wake(&self, ticket: Ticket) {
+        self.0.wake(ticket);
+    }
+}
+
+/// TICK THE QUOTA LANE on the driver ticket: evict a head past its deadline and wake every waiter
+/// past its own, on the host's monotonic clock. Answers the tick the lane next wants, in the
+/// tick's own clock (`now`), or `None` when the lane is empty.
+fn tick_lane(plane: &A2aDoor, ticket: Ticket, now: u64) -> Option<u64> {
+    let mono = plane
+        .host
+        .as_ref()
+        .and_then(|host| match host.connector(ticket).clock_now() {
+            Poll::Ready(Ok(reading)) => Some(reading.mono_ns),
+            _ => None,
+        })?;
+    plane.lane.tick(mono);
+    plane
+        .lane
+        .next_deadline_ns()
+        .map(|deadline| now.saturating_add(deadline.saturating_sub(mono)).max(1))
 }
 
 /// OPEN the task `hop` is about, at its first ATTEMPT ([`task_hop::open`]): its identity on the
@@ -2135,7 +2196,14 @@ fn open_task(
         now,
         sweep: *hop.sweep.get_or_insert_with(|| reach.plane.sweeps.due(now)),
     };
-    let opened = match task_hop::open(&mut via, &req, hop.relay.id(), &backends, writes) {
+    let opened = match task_hop::open_latched(
+        &mut via,
+        &req,
+        hop.relay.id(),
+        &backends,
+        writes,
+        &mut hop.owed_drain,
+    ) {
         Err(Halt::Pending) => return Err(Outcome::Pending),
         Err(Halt::Failed(_)) => return Err(Outcome::Failed),
         Ok(opened) => opened,
@@ -2144,9 +2212,15 @@ fn open_task(
     hop.opening = false;
     hop.now = None;
     hop.sweep = None;
+    hop.owed_drain = None;
     match opened {
         Opened::Refused(reply) => {
             pass.unrecorded = None;
+            Ok(Some(reply))
+        }
+        Opened::Unrecorded { reply, audit } => {
+            pass.unrecorded = None;
+            hop.unrecorded_open = Some(audit);
             Ok(Some(reply))
         }
         Opened::Hop {
@@ -3130,6 +3204,10 @@ fn hop_piece(
         crate::binding::Binding::HttpJson => crate::binding::BINDING_TARGET,
         crate::binding::Binding::Grpc => crate::binding::BINDING_FRAMED,
     };
+    // A fresh open the store did not record answers its caller with `Retry-After` and an audit
+    // row; after a lost commit it is the caller-only shape alone (no lane).
+    let unrecorded_open = hop.unrecorded_open;
+    let lost_commit = unrecorded_open.is_some() && pass.publication.lost_commit();
     let ob = &mut hop.outbox;
     let (mut reply, mut fields, mut records, mut arena, mut units) = (
         input.reply_buf(),
@@ -3187,6 +3265,9 @@ fn hop_piece(
                 (relay::H_CONTENT_TYPE, (*content_type).into()),
                 (H_CONTENT_LENGTH, ob.bytes.len().to_string().into()),
             ]);
+            if unrecorded_open.is_some() {
+                head_fields(&[(H_RETRY_AFTER, "1".into())]);
+            }
             status = *s;
         }
         Some(AnswerHead::Events) => {
@@ -3223,8 +3304,15 @@ fn hop_piece(
             left,
         ));
     }
+    if let Some(action) = unrecorded_open.filter(|_| caller_head && !response_only) {
+        records.push(statement::audit_rejected_as(
+            &mut arena,
+            action,
+            &statement::agent_resource(member),
+        ));
+    }
 
-    let lane = (!member.is_empty() && !response_only)
+    let lane = (!member.is_empty() && !response_only && !lost_commit)
         .then(|| arena.span(statement::agent_resource(member).as_bytes()));
     let wait_member = wait_member
         .filter(|_| !response_only)

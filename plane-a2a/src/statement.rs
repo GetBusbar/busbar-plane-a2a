@@ -825,6 +825,27 @@ pub fn audit_write(
     }
 }
 
+/// The audit action of a fresh open the store did not record (`503`, `Retry-After`).
+pub const AUDIT_TASK_UNRECORDED: &str = "a2a.task.unrecorded";
+/// The audit action of a fresh open refused for active-task capacity.
+pub const AUDIT_TASK_CAPACITY: &str = "a2a.task.capacity";
+
+/// A rejected audit record write of `action` for `resource`, its words in `arena`.
+#[must_use]
+pub fn audit_rejected_as(
+    arena: &mut busbar_contract::abi::sdk::HostBuf<'_, u8>,
+    action: &str,
+    resource: &str,
+) -> busbar_contract::abi::plane::RecordWrite {
+    use busbar_contract::abi::plane::{AUDIT_REJECTED, RECORD_AUDIT};
+    busbar_contract::abi::plane::RecordWrite {
+        kind: AUDIT_REJECTED,
+        op: RECORD_AUDIT,
+        key: arena.span(action.as_bytes()),
+        value: arena.span(resource.as_bytes()),
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/statement.rs"]
 mod tests;

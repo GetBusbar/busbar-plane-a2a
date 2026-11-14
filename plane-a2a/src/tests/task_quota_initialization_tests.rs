@@ -27,6 +27,7 @@ fn quota_populated_store_without_ready_gate_is_never_reconstructed() {
                             &HeldTask {
                                 row: held,
                                 next_seq: 1,
+                                release_owed: false,
                             },
                         );
                     }
@@ -75,6 +76,7 @@ fn quota_empty_initialization_refuses_orphaned_task_state_or_principal_counts() 
                 let held = HeldTask {
                     row: row("orphan", 100),
                     next_seq: 1,
+                    release_owed: false,
                 };
                 (
                     task_key(ALICE, "orphan"),
