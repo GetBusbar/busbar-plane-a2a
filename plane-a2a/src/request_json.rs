@@ -13,6 +13,25 @@ use crate::proto::custody::{Decode, Guard, Seed, Wipe};
 #[path = "request_json_decode.rs"]
 mod decode;
 
+#[cfg(test)]
+thread_local! {
+    /// What a parse reports to under test: [`crate::stage_probe`]'s count once its `reset`
+    /// installs it. Unset it does nothing, so this file still compiles where it is borrowed
+    /// without the probe (`tests/typed_custody.rs`).
+    pub(crate) static ON_PARSE: std::cell::Cell<fn()> =
+        const { std::cell::Cell::new(unwatched as fn()) };
+}
+
+/// The parse hook before anything watches it.
+#[cfg(test)]
+fn unwatched() {}
+
+/// Report one parse to [`ON_PARSE`].
+#[cfg(test)]
+fn parsed() {
+    ON_PARSE.with(|hook| hook.get()());
+}
+
 pub(crate) fn valid(bytes: &[u8]) -> bool {
     decode::validate(bytes)
 }
@@ -20,7 +39,7 @@ pub(crate) fn valid(bytes: &[u8]) -> bool {
 /// Read a JSON document with the established last-member-wins object semantics.
 pub(crate) fn parse(bytes: &[u8]) -> Result<RequestJson, serde_json::Error> {
     #[cfg(test)]
-    crate::stage_probe::tick(crate::stage_probe::Derive::RequestParse);
+    parsed();
     decode::parse(bytes, true)
 }
 
@@ -33,7 +52,7 @@ pub(crate) fn from_slice<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
 ) -> Result<T, serde_json::Error> {
     #[cfg(test)]
-    crate::stage_probe::tick(crate::stage_probe::Derive::RequestParse);
+    parsed();
     let document = decode::parse(bytes, false)?;
     T::deserialize(&*document)
 }

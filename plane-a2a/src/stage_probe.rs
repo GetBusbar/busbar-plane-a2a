@@ -54,7 +54,14 @@ pub(crate) fn count(derive: Derive) -> u32 {
     COUNTS.with(|counts| counts.get()[derive as usize])
 }
 
-/// Start this thread's counts again from zero.
+/// Start this thread's counts again from zero, with request JSON parses
+/// ([`crate::request_json::ON_PARSE`]) counted as [`Derive::RequestParse`].
 pub(crate) fn reset() {
     COUNTS.with(|counts| counts.set([0; DERIVES]));
+    crate::request_json::ON_PARSE.with(|hook| hook.set(request_parsed));
+}
+
+/// Count one request JSON parse.
+fn request_parsed() {
+    tick(Derive::RequestParse);
 }
