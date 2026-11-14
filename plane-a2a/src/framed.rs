@@ -87,21 +87,20 @@ impl CallStatus {
 
     /// A status whose details carry `info`, as the error model's `google.rpc.Status` does.
     #[must_use]
-    pub fn with_error_info(code: Code, message: impl Into<String>, info: &ErrorInfo) -> Self {
-        // TODO(cold): an error status's details name the ErrorInfo type they carry
-        let type_url = crate::ERROR_INFO_TYPE.to_string();
-        let mut status = rpc::Status {
+    pub fn with_error_info(code: Code, message: impl Into<String>, info: ErrorInfo) -> Self {
+        let message = message.into();
+        let details = rpc::Status {
             code: code as i32,
-            message: message.into(),
+            message: message.clone(),
             details: vec![rpc::Any {
-                type_url,
+                type_url: crate::ERROR_INFO_TYPE.to_string(),
                 value: info.encode_to_vec(),
             }],
-        };
-        let details = status.encode_to_vec();
+        }
+        .encode_to_vec();
         CallStatus {
             code,
-            message: std::mem::take(&mut status.message),
+            message,
             details,
         }
     }
@@ -217,10 +216,6 @@ pub const DEFAULT_VERSION: &str = "1.0";
 /// The JSON-RPC id the composed request is framed under. gRPC has no correlation member, so there
 /// is nothing of the caller's to echo; the answer is read back under it and never leaves the plane.
 pub const COMPOSED_ID: i64 = 1;
-
-/// [`COMPOSED_ID`] as the JSON number the composed request is framed under.
-const COMPOSED_ID_JSON: &[u8] = b"1";
-const _: () = assert!(COMPOSED_ID == 1, "COMPOSED_ID_JSON spells COMPOSED_ID");
 
 /// Every rpc of the service, by its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,8 +349,8 @@ pub(crate) fn composed(
     });
     let mut bytes = crate::relay::RawBytes::default();
     serde_json::to_writer(&mut bytes, &params).expect("JSON Value serialization succeeds");
-    Ok(busbar_contract::jsonrpc::request_bytes(
-        COMPOSED_ID_JSON,
+    let envelope = busbar_contract::jsonrpc::request_bytes(
+        COMPOSED_ID.to_string().as_bytes(),
         rpc.name(),
         Some(bytes.as_slice()),
     );
@@ -367,81 +362,21 @@ pub(crate) fn composed(
     ))
 }
 
-/// Legacy marker for a send with no message. [`compose`] now refuses that request before the
-/// door creates a unit, so this marker cannot authorize synthesising a missing required message.
-#[must_use]
-pub fn mints_message_id(rpc: Rpc, message: &[u8]) -> bool {
-    matches!(rpc, Rpc::SendMessage | Rpc::SendStreamingMessage)
-        && pb::SendMessageRequest::decode(message).is_ok_and(|m| m.message.is_none())
-}
-
-/// A version-7 UUID (RFC 9562) over `unix_ms` and ten random bytes, as the SDK's model minted a
-/// message id, written lower-case and hyphenated.
-#[must_use]
-pub fn message_id_v7(unix_ms: u64, random: &[u8; 10]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut b = [0_u8; 16];
-    b[..6].copy_from_slice(&unix_ms.to_be_bytes()[2..]);
-    b[6..].copy_from_slice(random);
-    b[6] = 0x70 | (b[6] & 0x0f);
-    b[8] = 0x80 | (b[8] & 0x3f);
-    let mut digits = [0_u8; 32];
-    for (pair, byte) in digits.as_chunks_mut::<2>().0.iter_mut().zip(b) {
-        pair[0] = HEX[usize::from(byte >> 4)];
-        pair[1] = HEX[usize::from(byte & 0x0f)];
-    }
-    let hex = std::str::from_utf8(&digits).expect("hex digits are ASCII");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
-/// Legacy splice helper: `envelope` with `id` as its message's `messageId`. The door validates
-/// the required message through [`compose`] before constructing the unit that can call this.
-#[must_use]
-pub fn with_message_id(envelope: &Value, id: &str) -> Value {
-    let mut envelope = RequestJson::new(envelope.clone());
-    if let Some(params) = envelope.get_mut("params").and_then(Value::as_object_mut) {
-        let message = params
-            .entry("message")
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(m) = message.as_object_mut() {
-            if let Some(previous) = m.insert("messageId".into(), Value::String(id.to_string())) {
-                drop(RequestJson::new(previous));
-            }
-        }
-    }
-    envelope.into_value()
-}
-
 /// PROTOBUF IN, CANONICAL JSON OUT: `message` decoded as `M` (a parse error is `INTERNAL` with the
 /// decoder's words), carried through the model's rules, written as its ProtoJSON.
 fn to_params<M>(message: &[u8]) -> Result<Value, CallStatus>
 where
     M: prost::Message + Default + Normal + serde::Serialize,
 {
-    let mut m = match M::decode(message) {
-        Ok(m) => m,
-        Err(e) => {
-            // TODO(cold): an undecodable request is refused with the decoder's words
-            let words = e.to_string();
-            return Err(CallStatus::internal(words));
-        }
-    };
-    if let Err(e) = m.normal() {
-        // TODO(cold): a request the model refuses is refused with the model's words
-        let words = format!("the request could not be read: {e}");
-        return Err(CallStatus::invalid_argument(words));
-    }
+    #[cfg(test)]
+    crate::stage_probe::tick(crate::stage_probe::Derive::ProtoDecode);
+    let mut m = M::decode(message).map_err(|e| CallStatus::internal(e.to_string()))?;
+    m.normal()
+        .map_err(|e| CallStatus::invalid_argument(format!("the request could not be read: {e}")))?;
     serde_json::to_value(&m).map_err(|e| {
-        // TODO(cold): a request with no ProtoJSON reading is refused with the mapper's words
-        let words = format!("the request could not be read: ProtoJSON error: {e}");
-        CallStatus::invalid_argument(words)
+        CallStatus::invalid_argument(format!(
+            "the request could not be read: ProtoJSON error: {e}"
+        ))
     })
 }
 
@@ -671,7 +606,6 @@ const STATUS_INTERNAL: u32 = 500;
 /// maps through the section 5.4 table ([`grpc_code`]), else falls back to `http`'s mapping.
 #[must_use]
 pub fn status_for_error(error: &Value, http: u32) -> CallStatus {
-    // TODO(cold): a far end's error is relayed as a status with its message
     let message = error
         .get("message")
         .and_then(Value::as_str)
@@ -686,7 +620,7 @@ pub fn status_for_error(error: &Value, http: u32) -> CallStatus {
         None => status_for_http(http).code(),
     };
     match error_info_of(error) {
-        Some(info) => CallStatus::with_error_info(code, message, &info),
+        Some(info) => CallStatus::with_error_info(code, message, info),
         None => CallStatus::new(code, message),
     }
 }
@@ -715,7 +649,6 @@ fn error_info_of(error: &Value) -> Option<ErrorInfo> {
         .and_then(Value::as_array)?
         .iter()
         .find(|d| d.get("@type").and_then(Value::as_str) == Some(crate::ERROR_INFO_TYPE))?;
-    // TODO(cold): a far end's ErrorInfo is transcribed into the error status's details
     let metadata: std::collections::BTreeMap<String, String> = info
         .get("metadata")
         .and_then(Value::as_object)
@@ -725,8 +658,7 @@ fn error_info_of(error: &Value) -> Option<ErrorInfo> {
                 .collect()
         })
         .unwrap_or_default();
-    // TODO(cold): a far end's ErrorInfo is transcribed into the error status's details
-    let transcribed = ErrorInfo {
+    Some(ErrorInfo {
         reason: info
             .get("reason")
             .and_then(Value::as_str)
@@ -738,8 +670,7 @@ fn error_info_of(error: &Value) -> Option<ErrorInfo> {
             .unwrap_or("")
             .to_string(),
         metadata,
-    };
-    Some(transcribed)
+    })
 }
 
 /// The status for an HTTP answer that is not a JSON-RPC answer: the standard gRPC
@@ -755,9 +686,7 @@ pub fn status_for_http(status: u32) -> CallStatus {
         413 => Code::ResourceExhausted,
         _ => Code::Unknown,
     };
-    // TODO(cold): a status for an answer that is not a JSON-RPC answer names its HTTP status
-    let message = format!("busbar answered HTTP {status}");
-    CallStatus::new(code, message)
+    CallStatus::new(code, format!("busbar answered HTTP {status}"))
 }
 
 /// THE MEMBERS OF BUSBAR'S OWN AGENT CARD THAT THE NORMATIVE `a2a.proto` DOES NOT MODEL, as
@@ -885,12 +814,10 @@ fn encoded<M>(params: &Value) -> Result<Vec<u8>, String>
 where
     M: prost::Message + Normal + serde::de::DeserializeOwned,
 {
-    let unrendered = |e: &dyn std::fmt::Display| {
-        // TODO(cold): a request that cannot be rendered as protobuf is refused with why
-        format!("the request could not be rendered as protobuf: {e}")
-    };
-    let mut m: M = serde::Deserialize::deserialize(params).map_err(|e| unrendered(&e))?;
-    m.normal().map_err(|e| unrendered(&e))?;
+    let mut m: M = serde::Deserialize::deserialize(params)
+        .map_err(|e| format!("the request could not be rendered as protobuf: {e}"))?;
+    m.normal()
+        .map_err(|e| format!("the request could not be rendered as protobuf: {e}"))?;
     Ok(m.encode_to_vec())
 }
 
@@ -898,23 +825,11 @@ fn decoded<M>(message: &[u8]) -> Result<Value, String>
 where
     M: prost::Message + Default + Normal + serde::Serialize,
 {
-    let mut m = match M::decode(message) {
-        Ok(m) => m,
-        Err(e) => {
-            // TODO(cold): an answer that does not decode is refused with the decoder's words
-            let words = format!("the answer is not a readable message: {e}");
-            return Err(words);
-        }
-    };
-    if let Err(e) = m.normal() {
-        // TODO(cold): an answer the model refuses is refused with the model's words
-        let words = format!("the answer could not be read: {e}");
-        return Err(words);
-    }
-    serde_json::to_value(&m).map_err(|e| {
-        // TODO(cold): an answer with no ProtoJSON reading is refused with the mapper's words
-        format!("the answer could not be rendered: {e}")
-    })
+    let mut m =
+        M::decode(message).map_err(|e| format!("the answer is not a readable message: {e}"))?;
+    m.normal()
+        .map_err(|e| format!("the answer could not be read: {e}"))?;
+    serde_json::to_value(&m).map_err(|e| format!("the answer could not be rendered: {e}"))
 }
 
 /// The message at the head of `buf`: its payload's length and how many bytes it takes with its
@@ -933,12 +848,10 @@ pub fn take_message(buf: &[u8]) -> Result<Option<(usize, usize)>, String> {
     let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
 
     if len > crate::relay::MAX_REPLY_BYTES {
-        // TODO(cold): the refusal names a declared message size past the reply ceiling
-        let refusal = format!(
+        return Err(format!(
             "the far end declared a {len}-byte message, past the {}-byte reply ceiling",
             crate::relay::MAX_REPLY_BYTES
-        );
-        return Err(refusal);
+        ));
     }
     if buf.len() < MESSAGE_PREFIX + len {
         return Ok(None);

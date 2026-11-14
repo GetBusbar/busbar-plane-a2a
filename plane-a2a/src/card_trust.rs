@@ -310,17 +310,16 @@ pub fn host_of(url: &str) -> Option<String> {
 #[must_use]
 pub fn refused_name(url: &str, verdict: u64) -> Option<String> {
     let host = host_of(url).unwrap_or_default();
-    let why =
-        match verdict {
-            svc::DEST_ALLOWED => return None,
-            svc::DEST_SCHEME | svc::DEST_PLAINTEXT => {
-                return scheme_refusal(url)
-                    .or_else(|| Some(format!("agent card URL `{url}` has no host")))
-            }
-            svc::DEST_NO_HOST => return Some(format!("agent card URL `{url}` has no host")),
-            svc::DEST_METADATA => "a cloud-metadata name",
-            svc::DEST_INTERNAL => {
-                "a loopback name; list it in `advanced.allow_destinations` if reaching it is \
+    let why = match verdict {
+        svc::DEST_ALLOWED => return None,
+        svc::DEST_SCHEME | svc::DEST_PLAINTEXT => {
+            return scheme_refusal(url)
+                .or_else(|| Some(format!("agent card URL `{url}` has no host")))
+        }
+        svc::DEST_NO_HOST => return Some(format!("agent card URL `{url}` has no host")),
+        svc::DEST_METADATA => "a cloud-metadata name",
+        svc::DEST_INTERNAL => {
+            "a loopback name; list it in `advanced.allow_destinations` if reaching it is \
              deliberate"
         }
         svc::DEST_OBFUSCATED => {
