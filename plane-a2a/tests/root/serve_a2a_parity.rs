@@ -1332,7 +1332,7 @@ async fn actual_a2a_relay_keeps_whole_narrow_short_and_lifecycle_both_ways() {
         };
         let sections = BTreeMap::from([(
             "agents",
-            serde_yaml::to_value(serde_json::json!({"vendor": entry})).unwrap(),
+            busbar_contract::yaml::to_value(serde_json::json!({"vendor": entry})).unwrap(),
         )]);
         let tables = app.serve_tables.clone();
         let mut served = crate::root::serve::compose_planes(
