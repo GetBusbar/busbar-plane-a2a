@@ -4,7 +4,6 @@
 //! Exercises session projection through the door path.
 
 #[path = "support/door_facts.rs"]
-#[allow(dead_code)]
 mod door_facts;
 
 use busbar_contract::abi::mechanism::call::{InHead, OutHead, Outcome};

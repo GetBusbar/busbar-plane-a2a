@@ -4,7 +4,6 @@
 //! THE DOOR-DRIVEN TESTS' FACTS ARE THE DOOR'S.
 
 #[path = "../../tests/support/door_facts.rs"]
-#[allow(dead_code)]
 mod stated;
 
 #[test]
@@ -45,7 +44,6 @@ fn the_door_driven_tests_restate_the_doors_own_constants() {
 }
 
 #[path = "../../tests/support/root_facts.rs"]
-#[allow(dead_code)]
 mod root_stated;
 
 /// THE ROOT LEG'S RESTATED FACTS ARE THE DOOR'S OWN: each constant `tests/root/mod.rs` names is equal to the private item it restates.

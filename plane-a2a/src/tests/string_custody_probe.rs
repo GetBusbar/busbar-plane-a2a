@@ -15,7 +15,6 @@ pub(super) struct Scope {
 
 thread_local! { pub(super) static SCOPE: RefCell<Scope> = RefCell::new(Scope::default()); }
 
-#[allow(dead_code)]
 pub(crate) fn observe(after_wipe: bool, text: &str) {
     SCOPE.with(|scope| {
         let mut scope = scope.borrow_mut();

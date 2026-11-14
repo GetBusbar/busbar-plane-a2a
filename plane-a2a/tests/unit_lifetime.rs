@@ -6,7 +6,6 @@
 //! `cancel`), over a host whose services and connector are this file's.
 
 #[path = "support/door_facts.rs"]
-#[allow(dead_code)]
 mod door_facts;
 
 #[path = "support/task_door_lifecycle_cases.rs"]
@@ -931,7 +930,6 @@ fn open_with(section: &[u8]) -> Door {
     let f = lifecycle().open.expect("the door opens");
     // SAFETY: `f` is the door's own slot, called over an `in` and an `out` laid out as its ABI
     // states and live for the call.
-    #[allow(unused_unsafe)]
     let ret = unsafe {
         f(
             std::ptr::null_mut(),
@@ -991,7 +989,6 @@ impl Door {
         let f = ops().arrive.expect("arrive");
         // SAFETY: `f` is the door's own slot, called over an `in` and an `out` laid out as its ABI
         // states and live for the call.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1036,7 +1033,6 @@ impl Door {
         let f = ops().on_piece.expect("on_piece");
         // SAFETY: the Door retains these exact boxed frames and every original lent allocation
         // through PENDING. A resume changes only FLAG_RESUME; terminal SHORT ends this loan.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1121,7 +1117,6 @@ impl Door {
         let f = ops().refusal.expect("refusal");
         // SAFETY: `f` is the door's own slot, called over an `in` and an `out` laid out as its ABI
         // states and live for the call.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1216,7 +1211,6 @@ impl Door {
         let f = ops().serve.expect("serve");
         // SAFETY: complete semantic input and every original lent allocation are owned by the
         // typed boxed frame until terminal; an owned Door retains it across Pending.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1276,7 +1270,6 @@ impl Door {
         let f = lifecycle().tick.expect("tick");
         // SAFETY: `f` is the door's own slot, called over an `in` and an `out` laid out as its ABI
         // states and live for the call.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1317,7 +1310,6 @@ impl Door {
         let f = lifecycle().drive.expect("drive");
         // SAFETY: the per-Door boxed driver frames and original sessions loan remain owned
         // across Pending, matching worker::Action::Drive's persistent frame and resume flag.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,
@@ -1347,7 +1339,6 @@ impl Door {
         let f = lifecycle().cancel.expect("cancel");
         // SAFETY: `f` is the door's own slot, called over an `in` and an `out` laid out as its ABI
         // states and live for the call.
-        #[allow(unused_unsafe)]
         let ret = unsafe {
             f(
                 self.instance,

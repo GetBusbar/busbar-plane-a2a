@@ -19,7 +19,6 @@ use busbar_kernel::{
 /// The plane's private facts and the protobuf words this leg sends and reads, restated as data
 /// (the crate's unit test `door_facts` holds each to the item it restates).
 #[path = "../support/root_facts.rs"]
-#[allow(dead_code)]
 mod root_facts;
 
 #[path = "serve_a2a_parity.rs"]
