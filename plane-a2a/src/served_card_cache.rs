@@ -19,7 +19,25 @@ struct Cached {
     source: Option<Arc<Value>>,
     kid: Option<String>,
     body: Arc<RawBytes>,
+    /// The ETag of `body`, computed once when it was cached.
+    etag: Arc<str>,
     modified: Option<u64>,
+}
+
+/// A served card: its signed bytes, shared with the cache entry that holds them, and their ETag.
+pub(crate) struct Served {
+    /// The signed representation.
+    pub(crate) body: Arc<RawBytes>,
+    /// The strong validator of `body`.
+    pub(crate) etag: Arc<str>,
+}
+
+/// The strong ETag of `body`: its quoted sha256.
+fn etag_of(body: &[u8]) -> Arc<str> {
+    use busbar_contract::abi::sdk::digest::{lower_hex, sha256};
+    #[cfg(test)]
+    ETAG_HASHES.with(|n| n.set(n.get() + 1));
+    Arc::from(format!("\"{}\"", lower_hex(&sha256(body))))
 }
 
 #[derive(Default)]
@@ -28,27 +46,38 @@ pub(crate) struct CardCache {
 }
 
 impl CardCache {
-    /// Validators describe the actual signed representation. Its modification
-    /// time stays stable while those bytes remain cached, including short-write
-    /// re-entry, and is learned only from a successful host-clock reading.
-    pub(crate) fn validators(
+    /// The own card's `Last-Modified`: the modification time of the actual signed
+    /// representation `body`. It stays stable while those bytes remain cached, including
+    /// short-write re-entry, and is learned only from a successful host-clock reading: `now` is
+    /// read only while the cached bytes have none yet.
+    pub(crate) fn last_modified(
         &self,
         generation: u64,
-        body: &[u8],
-        now: Option<u64>,
-    ) -> (String, Option<String>) {
-        use busbar_contract::abi::sdk::digest::{lower_hex, sha256};
-        #[cfg(test)]
-        ETAG_HASHES.with(|n| n.set(n.get() + 1));
-        let etag = format!("\"{}\"", lower_hex(&sha256(body)));
-        let modified = self.entries.with(&(generation, None), |cached| {
-            let cached = cached.filter(|cached| cached.body.as_slice() == body)?;
-            if cached.modified.is_none() {
-                cached.modified = now;
+        body: &Arc<RawBytes>,
+        now: impl FnOnce() -> Option<u64>,
+    ) -> Option<String> {
+        let key = (generation, None);
+        let same = |cached: &Cached| {
+            Arc::ptr_eq(&cached.body, body) || cached.body.as_slice() == body.as_slice()
+        };
+        let known = self.entries.with(&key, |cached| {
+            cached.filter(|c| same(c)).map(|c| c.modified)
+        })?;
+        let modified = match known {
+            Some(modified) => modified,
+            None => {
+                // The clock is a host crossing: read outside the entry's lock.
+                let now = now()?;
+                self.entries.with(&key, |cached| {
+                    let cached = cached.filter(|c| same(c))?;
+                    if cached.modified.is_none() {
+                        cached.modified = Some(now);
+                    }
+                    cached.modified
+                })?
             }
-            cached.modified
-        });
-        (etag, modified.map(http_date))
+        };
+        Some(http_date(modified))
     }
 
     pub(crate) fn retire(&self, generation: u64) {
@@ -64,7 +93,7 @@ impl CardCache {
         source: Option<&Arc<Value>>,
         signer: &mut dyn Signer,
         build: impl FnOnce() -> Result<Value, String>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Served, String> {
         let key = (generation, agent.map(str::to_owned));
         let kid = signer.kid();
         if let Some(body) = self.entries.with(&key, |cached| {
@@ -78,9 +107,12 @@ impl CardCache {
                             _ => false,
                         }
                 })
-                .map(|cached| cached.body.clone())
+                .map(|cached| Served {
+                    body: cached.body.clone(),
+                    etag: cached.etag.clone(),
+                })
         }) {
-            return Ok(body.as_slice().to_vec());
+            return Ok(body);
         }
         let card = build()?;
         let signed = sign_card(
@@ -92,16 +124,19 @@ impl CardCache {
         )?;
         let body =
             crate::relay::json_bytes(&signed).map_err(|_| "card encoding failed".to_string())?;
+        let etag = etag_of(&body);
+        let body = Arc::new(RawBytes::from(body));
         if body.len() <= MAX_BYTES {
             let modified = self.entries.with(&key, |previous| {
                 previous
-                    .filter(|previous| previous.body.as_slice() == body)
+                    .filter(|previous| previous.body.as_slice() == body.as_slice())
                     .and_then(|previous| previous.modified)
             });
             let cached = Cached {
                 source: source.cloned(),
                 kid,
-                body: Arc::new(RawBytes::from(body.clone())),
+                body: body.clone(),
+                etag: etag.clone(),
                 modified,
             };
             self.entries.with_all(|entries| {
@@ -118,7 +153,7 @@ impl CardCache {
                 entries.insert(key, cached);
             });
         }
-        Ok(body)
+        Ok(Served { body, etag })
     }
 }
 

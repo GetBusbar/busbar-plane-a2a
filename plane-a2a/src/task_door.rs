@@ -1554,6 +1554,11 @@ fn window(
     window_with(plane, unit, input, out, answer, writes, &[JSON_HEAD])
 }
 
+/// A card answer's bytes, held as a served card's are: wiped when the last holder drops them.
+fn raw_body(body: Vec<u8>) -> std::sync::Arc<crate::relay::RawBytes> {
+    std::sync::Arc::new(crate::relay::RawBytes::from(body))
+}
+
 /// The head a JSON answer starts with.
 const JSON_HEAD: (&str, &str) = (crate::relay::H_CONTENT_TYPE, JSON_MEDIA_TYPE);
 
@@ -1991,13 +1996,13 @@ pub fn card_piece(
                     served::self_card_document(&public_url, Vec::new())
                         .ok_or_else(|| "own-card-public-url".to_string())
                 }) {
-                Ok(body) => (200, body, true),
+                Ok(served) => (200, served.body, Some(served.etag)),
                 Err(phase) => {
                     tracing::warn!(phase = %phase, "A2A own card could not be built or signed");
                     (
                         500,
-                        card_error("internal", "the agent card could not be built"),
-                        false,
+                        raw_body(card_error("internal", "the agent card could not be built")),
+                        None,
                     )
                 }
             }
@@ -2036,7 +2041,7 @@ pub fn card_piece(
             } else {
                 body.into_vec()
             };
-            (status, body, false)
+            (status, raw_body(body), None)
         }
         crate::agent_arrival::CardAsk::Agent => {
             let agent = agent.unwrap_or_default();
@@ -2054,7 +2059,7 @@ pub fn card_piece(
                                 .map_err(|_| "agent-card-rewrite".to_string())
                         },
                     ) {
-                        Ok(body) => (200, body, false),
+                        Ok(served) => (200, served.body, None),
                         Err(phase) => {
                             tracing::warn!(
                                 phase = %phase,
@@ -2062,19 +2067,22 @@ pub fn card_piece(
                             );
                             (
                                 502,
-                                card_error("upstream_error", "the agent card could not be served"),
-                                false,
+                                raw_body(card_error(
+                                    "upstream_error",
+                                    "the agent card could not be served",
+                                )),
+                                None,
                             )
                         }
                     }
                 }
                 _ => (
                     503,
-                    card_error(
+                    raw_body(card_error(
                         "unavailable",
                         "no agent card has been fetched for this registration yet",
-                    ),
-                    false,
+                    )),
+                    None,
                 ),
             }
         }
@@ -2086,20 +2094,22 @@ pub fn card_piece(
             "A2A card could not be built, signed or served"
         );
     }
-    let body = crate::relay::RawBytes::from(body);
     let seq = signer.seq;
-    let done = if own {
-        let now = plane.host.as_ref().and_then(|host| {
-            match host.connector(instance.ticket()).clock_now() {
-                Poll::Ready(Ok(reading)) => Some(reading.wall_ns / 1_000_000_000),
-                _ => None,
-            }
+    let done = if let Some(etag) = own {
+        // The ETag came with the cached body; the clock is read only while the cached bytes have
+        // no modification time yet.
+        let modified = plane.card_cache.last_modified(generation, &body, || {
+            plane.host.as_ref().and_then(|host| {
+                match host.connector(instance.ticket()).clock_now() {
+                    Poll::Ready(Ok(reading)) => Some(reading.wall_ns / 1_000_000_000),
+                    _ => None,
+                }
+            })
         });
-        let (etag, modified) = plane.card_cache.validators(generation, &body, now);
         let mut own_head = vec![
             (crate::relay::H_CACHE_CONTROL, OWN_CARD_CACHE_CONTROL),
             (crate::relay::H_CONTENT_TYPE, OWN_CARD_MEDIA_TYPE),
-            ("etag", etag.as_str()),
+            ("etag", &*etag),
         ];
         if let Some(modified) = modified.as_deref() {
             own_head.push(("last-modified", modified));
@@ -2109,12 +2119,19 @@ pub fn card_piece(
             unit,
             &input,
             &mut out,
-            (status, &body),
+            (status, body.as_slice()),
             &[],
             &own_head,
         )
     } else {
-        window(plane, unit, &input, &mut out, (status, &body), &[])
+        window(
+            plane,
+            unit,
+            &input,
+            &mut out,
+            (status, body.as_slice()),
+            &[],
+        )
     };
     if done == Outcome::Ready {
         plane.on_unit(unit, |u| {
