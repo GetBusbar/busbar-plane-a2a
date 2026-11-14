@@ -2634,7 +2634,7 @@ fn caller_stands(
         (Ok(true), _) => None,
         (Ok(false), Some(_)) => Some(agent_arrival::not_live()),
         (Ok(false), None) => Some(agent_arrival::scope_refusal("")),
-        (Err(()), _) => Some(entitlement_unavailable(None)),
+        (Err(()), _) => Some(grant_unavailable(None)),
     }
 }
 
@@ -2691,7 +2691,7 @@ fn pool_gate(
             match entitled(reach, pass, &statement::agent_resource(gate.member)) {
                 Ok(true) => Gate::Go,
                 Err(()) => Gate::Refuse(relay::RelayReply::refused(
-                    &entitlement_unavailable(Some(hop.relay.id().clone())),
+                    &grant_unavailable(Some(hop.relay.id().clone())),
                     None,
                 )),
                 Ok(false) => {
@@ -2700,7 +2700,7 @@ fn pool_gate(
                         Ok(live) => live,
                         Err(()) => {
                             return Gate::Refuse(relay::RelayReply::refused(
-                                &entitlement_unavailable(Some(hop.relay.id().clone())),
+                                &grant_unavailable(Some(hop.relay.id().clone())),
                                 None,
                             ))
                         }
@@ -2723,7 +2723,7 @@ fn pool_gate(
                     Ok(granted) => granted,
                     Err(()) => {
                         return Gate::Refuse(relay::RelayReply::refused(
-                            &entitlement_unavailable(Some(hop.relay.id().clone())),
+                            &grant_unavailable(Some(hop.relay.id().clone())),
                             None,
                         ))
                     }
@@ -2845,7 +2845,7 @@ fn entitled(
     }
 }
 
-fn entitlement_unavailable(id: Option<serde_json::Value>) -> agent_arrival::AgentRefusal {
+fn grant_unavailable(id: Option<serde_json::Value>) -> agent_arrival::AgentRefusal {
     agent_arrival::AgentRefusal::new(
         503,
         id,

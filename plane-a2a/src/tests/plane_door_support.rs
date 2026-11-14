@@ -144,7 +144,7 @@ fn a_clock_failure_retains_pending_task_settlements() {
 }
 
 #[test]
-fn an_unavailable_entitlement_service_is_retryable_not_a_denial() {
+fn an_unavailable_grant_service_is_retryable_not_a_denial() {
     let plane = A2aDoor::default();
     let reach = Reach::new(&plane, Ticket::NONE);
     let refused = caller_stands(
