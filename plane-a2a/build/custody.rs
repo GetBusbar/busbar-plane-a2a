@@ -13,7 +13,7 @@ pub(super) fn messages(source: &str) -> syn::Result<String> {
     let mut file = syn::parse_file(source)?;
     message_items(&mut file.items)?;
     let tokens: proc_macro2::TokenStream = parse_quote! { #file };
-    Ok(tokens.to_string())
+    Ok(source_text(tokens))
 }
 
 fn message_items(items: &mut Vec<Item>) -> syn::Result<()> {
@@ -147,7 +147,7 @@ pub(super) fn serde(source: &str) -> syn::Result<String> {
     let mut guards = Guards { locals: locals.0 };
     guards.visit_file_mut(&mut file);
     let tokens: proc_macro2::TokenStream = parse_quote! { #file };
-    Ok(tokens.to_string())
+    Ok(source_text(tokens))
 }
 
 #[derive(Default)]
@@ -289,6 +289,55 @@ impl VisitMut for Guards {
                         self.visit_type_mut(ty);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// `tokens` as source text, as `TokenStream`'s own `Display` writes it, except that a statement
+/// opening with `if` right after a closing brace starts a new line: on one line, `} if` reads as an
+/// `else if` missing its `else` (clippy's `suspicious_else_formatting` over the included file).
+fn source_text(tokens: proc_macro2::TokenStream) -> String {
+    let mut out = String::new();
+    write_tokens(tokens, &mut out);
+    out
+}
+
+fn write_tokens(tokens: proc_macro2::TokenStream, out: &mut String) {
+    use proc_macro2::{Delimiter, Spacing, TokenTree};
+    let mut after_brace = false;
+    for token in tokens {
+        if after_brace && matches!(&token, TokenTree::Ident(ident) if ident == "if") {
+            out.push('\n');
+        }
+        after_brace = false;
+        match token {
+            TokenTree::Group(group) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Brace => ("{ ", "}"),
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push_str(open);
+                write_tokens(group.stream(), out);
+                out.push_str(close);
+                out.push(' ');
+                after_brace = group.delimiter() == Delimiter::Brace;
+            }
+            TokenTree::Punct(punct) => {
+                out.push(punct.as_char());
+                if punct.spacing() == Spacing::Alone {
+                    out.push(' ');
+                }
+            }
+            TokenTree::Ident(ident) => {
+                out.push_str(&ident.to_string());
+                out.push(' ');
+            }
+            TokenTree::Literal(literal) => {
+                out.push_str(&literal.to_string());
+                out.push(' ');
             }
         }
     }

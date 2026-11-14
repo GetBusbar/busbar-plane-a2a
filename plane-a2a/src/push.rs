@@ -17,7 +17,7 @@ use busbar_contract::vocab;
 use crate::a2a::task::Task;
 
 /// At most this many attempts for one notification: the first and up to two retries.
-pub const MAX_ATTEMPTS: u32 = 3;
+const MAX_ATTEMPTS: u32 = 3;
 
 /// The wait before the 2nd and the 3rd attempt, before jitter, milliseconds.
 pub(crate) const RETRY_DELAYS_MS: [u64; (MAX_ATTEMPTS - 1) as usize] = [250, 500];
@@ -170,7 +170,8 @@ impl DeliveryAuth {
 /// # Errors
 /// What the encoder answers; no error quotes the credential.
 pub fn record_value<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
-    busbar_contract::abi::sdk::cred::record::to_vec(value).map(|mut v| std::mem::take(&mut *v))
+    busbar_contract::abi::sdk::cred::record::to_vec(value)
+        .map(busbar_contract::secure::SecureVec::into_vec)
 }
 
 /// Written, not derived: the credential never reaches a log line, an assert message or a panic.

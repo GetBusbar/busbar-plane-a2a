@@ -418,7 +418,7 @@ pub fn head_refusal<'a>(
 
 /// The `Origin` refusal: a request driven from a browser origin that is neither loopback nor one
 /// this plane lists (it lists none).
-pub fn origin_refusal<'a>(field: impl Fn(&str) -> Option<&'a str>) -> Result<(), AgentRefusal> {
+fn origin_refusal<'a>(field: impl Fn(&str) -> Option<&'a str>) -> Result<(), AgentRefusal> {
     match field(H_ORIGIN) {
         Some(origin) if !busbar_contract::jsonrpc::origin_admitted(origin, &[]) => Err(
             AgentRefusal::unnamed(STATUS_FORBIDDEN, CODE_UNSUPPORTED_OPERATION, ORIGIN_REFUSED),

@@ -270,7 +270,7 @@ pub fn wire_state(state: TaskState) -> &'static str {
 /// One task row as an A2A `Task`: id, context and state, and nothing busbar does not hold. The row
 /// is one [`list_tasks`] read back whole, so its state token is one this binary knows.
 #[must_use]
-pub fn task_json(task: &crate::TaskRow) -> Value {
+fn task_json(task: &crate::TaskRow) -> Value {
     json!({
         "id": task.task_id,
         "contextId": task.context_id,
@@ -328,7 +328,7 @@ fn member<'a>(params: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> 
 
 /// THE PAGE CURSOR: the sort key of the last row returned, `"<updated_at>:<task_id>"`.
 #[must_use]
-pub fn cursor_of(task: &crate::TaskRow) -> String {
+fn cursor_of(task: &crate::TaskRow) -> String {
     format!("{}:{}", task.updated_at, task.task_id)
 }
 
@@ -624,7 +624,9 @@ pub fn delivery_auth(cfg: &Value) -> Result<Option<DeliveryAuth>, String> {
     Ok(Some(DeliveryAuth {
         scheme: scheme.to_string(),
 
-        credentials: Cred::captured(Zeroizing::new(credentials.as_bytes().to_vec())),
+        credentials: Cred::captured(busbar_contract::secure::SecureVec::from(
+            credentials.as_bytes(),
+        )),
     }))
 }
 

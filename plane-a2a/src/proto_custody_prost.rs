@@ -68,9 +68,7 @@ pub(crate) mod encoding {
     pub(crate) mod bytes {
         use super::*;
         use crate::proto::custody::{Guard, Wipe};
-        pub(crate) use ::prost::encoding::bytes::{
-            encode, encode_repeated, encoded_len, encoded_len_repeated,
-        };
+        pub(crate) use ::prost::encoding::bytes::{encode, encoded_len};
 
         pub(crate) fn merge(
             wire: WireType,
@@ -160,9 +158,7 @@ pub(crate) mod encoding {
         use super::*;
         use crate::proto::custody::prost::MapValue;
         use crate::proto::custody::{Guard, Wipe};
-        pub(crate) use ::prost::encoding::hash_map::{
-            encode, encode_with_default, encoded_len, encoded_len_with_default,
-        };
+        pub(crate) use ::prost::encoding::hash_map::{encode, encoded_len};
         use std::collections::HashMap;
 
         pub(crate) fn merge<V, B, KM, VM>(
@@ -261,10 +257,8 @@ pub(crate) mod encoding {
 
         use super::*;
         use crate::proto::custody::prost::MapValue;
-        use crate::proto::custody::{Guard, Wipe};
-        pub(crate) use ::prost::encoding::btree_map::{
-            encode, encode_with_default, encoded_len, encoded_len_with_default,
-        };
+        use crate::proto::custody::Guard;
+        pub(crate) use ::prost::encoding::btree_map::{encode, encoded_len};
 
         pub(crate) fn merge<V, B, KM, VM>(
             key_merge: KM,

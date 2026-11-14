@@ -372,7 +372,7 @@ pub fn literal_url(host: &str) -> Option<String> {
 
 /// A card host that resolved to nothing.
 #[must_use]
-pub fn no_addresses(host: &str) -> String {
+fn no_addresses(host: &str) -> String {
     // TODO(cold): the refusal names the card host that resolved to nothing
     format!(
         "agent card host `{host}` resolved to no addresses at all; there is nothing to connect to \

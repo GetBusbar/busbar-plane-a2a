@@ -440,7 +440,7 @@ fn rest_binding_refuses_nonobject_params_and_nonstring_path_identifiers() {
 /// The binding at the card's primary endpoint. Consumers with an operator endpoint use
 /// [`select`] so a matching additional interface is chosen coherently with that endpoint.
 #[must_use]
-pub fn binding_of(card: Option<&Value>) -> String {
+fn binding_of(card: Option<&Value>) -> String {
     let endpoint = card
         .and_then(|card| card.get("url"))
         .and_then(Value::as_str)
