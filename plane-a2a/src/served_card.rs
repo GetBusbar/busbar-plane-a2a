@@ -4,6 +4,23 @@
 //! The cards busbar serves: busbar's own card at the well-known path, and a fronted agent's card
 //! with every URL rewritten through busbar.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use serde_json::{json, Map, Value};
 
 /// The security-scheme NAME busbar advertises on every card it serves.
