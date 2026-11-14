@@ -266,7 +266,7 @@ impl DerefMut for RequestJson {
 /// observes the wiped memory afterwards, as the zeroize crate documents for non-volatile wipes).
 /// The same guarantee as `Zeroize` on a byte slice, whose volatile writes go one byte at a time:
 /// wiping the 64-256 KiB records scratches one relayed task-opening unit lends the host took
-/// ~1.1 ms of its ~1.3 ms that way (the relay bench of commit f8c74758b4, `send_task`), ~20 us as one fill.
+/// ~1.1 ms of its ~1.3 ms that way (`benches/relay.rs`, `send_task`), ~20 us as one fill.
 pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
     bytes.fill(0);
     zeroize::optimization_barrier(bytes);
