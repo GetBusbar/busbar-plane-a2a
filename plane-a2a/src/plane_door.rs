@@ -1911,13 +1911,22 @@ slot!(
         if hop.as_ref().is_some_and(Hop::streams) {
             out.stream();
         }
-        let unit = AgentUnit {
+        // A HOP THAT WOULD OPEN A FRESH TASK answers a store refusal before its opening (the
+        // kernel ends the unit `durability_unavailable` ahead of the first ATTEMPT) as the task it
+        // could not record; the opening replaces this with its own answer
+        // ([`task_hop::unopened`]).
+        let unopened = hop.as_ref().and_then(|h| {
+            let envelope = h.request.as_deref().filter(|_| h.opening)?;
+            task_hop::unopened(envelope, h.relay.id())
+        });
+        let mut unit = AgentUnit {
             hop,
             envelope,
             framed,
             pool,
             ..AgentUnit::new(disposition, agent, section, generation)
         };
+        unit.pass.unrecorded = unopened;
         plane.units.insert(given.unit(), unit);
         Outcome::Ready
     }

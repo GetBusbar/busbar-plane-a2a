@@ -532,6 +532,17 @@ fn config_value(
     Ok(Some(value))
 }
 
+/// The answer of a request that would OPEN A FRESH TASK when the store refuses a write its unit
+/// needs before the opening records the task (the kernel ends the unit `durability_unavailable`
+/// ahead of its first ATTEMPT, as when the caller's binding cannot be written): the task could not
+/// be recorded, `503`, `-32603`, [`TASK_UNRECORDED`], echoing `rpc_id`, as the opening itself
+/// answers a refused record. `None` for a request that names a task: its opening reads that task
+/// before it decides what a refused write means.
+pub(crate) fn unopened(envelope: &Value, rpc_id: &Value) -> Option<AgentRefusal> {
+    (task_identity::translatable(envelope).is_empty() && !addresses_a_task(envelope))
+        .then(|| refusal(STATUS_UNAVAILABLE, rpc_id, CODE_INTERNAL, TASK_UNRECORDED))
+}
+
 /// Whether `envelope` is ADDRESSED to a task, so that a task the caller does not hold refuses it:
 fn addresses_a_task(envelope: &Value) -> bool {
     is_task_verb(envelope) || !task_identity::message_tasks(envelope).is_empty()
