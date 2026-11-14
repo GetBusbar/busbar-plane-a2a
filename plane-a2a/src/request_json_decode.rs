@@ -95,6 +95,13 @@ impl<'a> Cursor<'a> {
         }
         self.whitespace();
         match self.peek()? {
+            b'[' | b'{' if self.retain && depth >= self.prune_at => {
+                // Validation alone answers an empty array or object (below), never its members.
+                self.retain = false;
+                let pruned = self.value(depth);
+                self.retain = true;
+                pruned
+            }
             b'"' => Some(RequestJson::new(if self.retain {
                 Value::String(self.string()?.take())
             } else {

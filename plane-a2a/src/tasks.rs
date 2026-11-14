@@ -686,21 +686,9 @@ pub(crate) fn open_configured(
                 row.task_id
             )));
         }
-        let genesis = HeldTask {
-            row: row.clone(),
-            next_seq: 1,
-            release_owed: false,
-        };
-        let stamped = Stamp {
-            now: row.created_at,
-            ..*at
-        };
-        let submitted = seal_event(&genesis, &row, EV_SUBMITTED, at.request_id, stamped.now);
-        let held = HeldTask {
-            row: row.clone(),
-            next_seq: 2,
-            release_owed: false,
-        };
+        // The submitted event (chain position 1, stamped at the row's creation) and the delegated
+        // one (position 2): only their framed bytes are written.
+        let submitted = event_suffix(&row, EV_SUBMITTED, row.created_at);
         let mut next = row.clone();
         next.agent_id = agent_id.to_string();
         next.updated_at = at.now;
