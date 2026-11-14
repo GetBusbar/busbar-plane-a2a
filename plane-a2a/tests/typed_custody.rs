@@ -28,7 +28,6 @@ mod request_json;
 #[path = "../src/wkt.rs"]
 mod wkt;
 
-#[allow(clippy::all, clippy::pedantic)]
 mod pb {
     include!(concat!(env!("OUT_DIR"), "/lf.a2a.v1.rs"));
     include!(concat!(env!("OUT_DIR"), "/lf.a2a.v1.serde.rs"));

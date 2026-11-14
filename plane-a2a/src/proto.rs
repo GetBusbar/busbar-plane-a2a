@@ -9,13 +9,7 @@ use crate::wkt::{value::Kind, Struct, Timestamp, Value};
 pub(crate) mod custody;
 
 /// The `lf.a2a.v1` package.
-#[allow(
-    missing_docs,
-    clippy::all,
-    clippy::pedantic,
-    unknown_lints,
-    clippy::useless_borrows_in_formatting
-)]
+#[allow(missing_docs, unknown_lints, clippy::useless_borrows_in_formatting)]
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/lf.a2a.v1.rs"));
     include!(concat!(env!("OUT_DIR"), "/lf.a2a.v1.serde.rs"));

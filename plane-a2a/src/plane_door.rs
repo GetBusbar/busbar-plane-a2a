@@ -5051,7 +5051,8 @@ pub fn rewritten_params(rewrite: &[u8]) -> Result<Option<serde_json::Value>, Str
 }
 
 /// The sentence a committed rewrite busbar cannot read back is refused with.
-pub(crate) const UNREADABLE_REWRITE: &str = "a rewrite hook attached to this agent committed a rewrite \
+pub(crate) const UNREADABLE_REWRITE: &str =
+    "a rewrite hook attached to this agent committed a rewrite \
      that busbar could not read back. The submission is refused rather than relayed with the \
      params the hook said it had replaced.";
 
