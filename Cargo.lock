@@ -337,7 +337,7 @@ version = "1.6.0"
 dependencies = [
  "base64",
  "busbar-contract",
- "httpdate",
+ "foldhash 0.2.0",
  "indexmap",
  "jsonschema",
  "memchr",

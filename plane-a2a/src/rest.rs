@@ -3,8 +3,6 @@
 
 //! THE HTTP+JSON LINE'S ARRIVAL: the JSON-RPC envelope the line's request spells, composed from the route, the path, the query and the body, and decided as the JSON-RPC line decides it.
 
-use std::collections::HashMap;
-
 use serde_json::{json, Map, Value};
 
 use crate::agent_arrival::AgentRefusal;
@@ -146,8 +144,8 @@ pub fn json_scalar(raw: &str) -> Value {
 
 /// Decode the query into a name-to-value map using form encoding.
 #[must_use]
-pub fn query_map(query: Option<&str>) -> Option<HashMap<String, String>> {
-    let mut map = HashMap::new();
+pub fn query_map(query: Option<&str>) -> Option<foldhash::HashMap<String, String>> {
+    let mut map = foldhash::HashMap::default();
     let Some(raw) = query else {
         return Some(map);
     };
