@@ -368,8 +368,6 @@ fn to_params<M>(message: &[u8]) -> Result<Value, CallStatus>
 where
     M: prost::Message + Default + Normal + serde::Serialize,
 {
-    #[cfg(test)]
-    crate::stage_probe::tick(crate::stage_probe::Derive::ProtoDecode);
     let mut m = M::decode(message).map_err(|e| CallStatus::internal(e.to_string()))?;
     m.normal()
         .map_err(|e| CallStatus::invalid_argument(format!("the request could not be read: {e}")))?;

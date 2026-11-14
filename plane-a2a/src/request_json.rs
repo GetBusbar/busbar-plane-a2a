@@ -19,8 +19,6 @@ pub(crate) fn valid(bytes: &[u8]) -> bool {
 
 /// Read a JSON document with the established last-member-wins object semantics.
 pub(crate) fn parse(bytes: &[u8]) -> Result<RequestJson, serde_json::Error> {
-    #[cfg(test)]
-    crate::stage_probe::tick(crate::stage_probe::Derive::RequestParse);
     decode::parse(bytes, true)
 }
 
@@ -32,8 +30,6 @@ pub(crate) fn parse_str(text: &str) -> Result<RequestJson, serde_json::Error> {
 pub(crate) fn from_slice<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
 ) -> Result<T, serde_json::Error> {
-    #[cfg(test)]
-    crate::stage_probe::tick(crate::stage_probe::Derive::RequestParse);
     let document = decode::parse(bytes, false)?;
     T::deserialize(&*document)
 }
