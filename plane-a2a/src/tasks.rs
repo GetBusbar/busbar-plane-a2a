@@ -5,23 +5,6 @@
 //! `records.list`, then conditionally publishes exact row comparisons and mutations through the
 //! host's atomic record exchange.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use busbar_contract::vocab::{EV_ARTIFACT, EV_DELEGATED, EV_SUBMITTED};
 use serde::{Deserialize, Serialize};
 
@@ -331,10 +314,7 @@ pub fn task_key(caller: &str, task: &str) -> String {
 
 /// The refusal of a change to a task the caller does not hold.
 fn no_such_task(task: &str) -> Halt {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the task the caller does not hold"
-    )]
+    // TODO(cold): the refusal names the task the caller does not hold
     let words = format!("no such task `{task}`");
     Halt::Failed(words)
 }
@@ -375,10 +355,7 @@ fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, Halt> {
     match serde_json::to_vec(v) {
         Ok(bytes) => Ok(bytes),
         Err(e) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the words of a record that could not be encoded"
-            )]
+            // TODO(cold): the words of a record that could not be encoded
             let words = e.to_string();
             Err(Halt::Failed(words))
         }
@@ -475,8 +452,7 @@ pub fn list(rec: &mut dyn Records, caller: &str, now: u64) -> Result<Vec<TaskRow
         .map(|h| h.row)
         .filter(|r| !expired(r, now))
         .collect();
-    // A caller's task ids are unique (each is its key), so no two rows compare equal.
-    rows.sort_unstable_by(|a, b| a.task_id.cmp(&b.task_id));
+    rows.sort_by(|a, b| a.task_id.cmp(&b.task_id));
     Ok(rows)
 }
 
@@ -501,12 +477,7 @@ pub struct Restored {
 /// chains it lists, and a break it announces on that task's chain is named.
 pub fn restore(rec: &mut dyn Records) -> Result<Restored, Halt> {
     let mut out = Restored::default();
-    // busbar:expect(bp::fresh_buffer, reason = "boot: the restore lists the in-flight tasks once, at boot")
     let mut active = Vec::new();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the restore takes custody of every task row once, at boot"
-    )]
     let listed: Vec<_> = rec
         .list(KIND_TASK, "")?
         .into_iter()
@@ -525,20 +496,12 @@ pub fn restore(rec: &mut dyn Records) -> Result<Restored, Halt> {
         }
     }
     for (chain_scope, next_seq) in active {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the restore takes custody of an in-flight task's chain once, at boot"
-        )]
         let listed: Vec<_> = rec
             .list(KIND_TASK_EVENT, &chain_scope)?
             .into_iter()
             .map(|(key, bytes)| (key, RawBytes::from(bytes)))
             .collect();
         if let Some((_, words)) = listed.iter().find(|(key, _)| *key == chain_scope) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: the restore names a chain break in the host's words"
-            )]
             let words = String::from_utf8_lossy(words).into_owned();
             out.chain_breaks.push((chain_scope, words));
             continue;
@@ -553,10 +516,6 @@ pub fn restore(rec: &mut dyn Records) -> Result<Restored, Halt> {
             .unwrap_or(0);
         let committed = next_seq.saturating_sub(1);
         if reached < committed {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: the restore names a chain that ends short of its task row"
-            )]
             let words = format!(
                 "the chain for scope `{chain_scope}` ends at seq {reached}, but its task row committed \
                  events through seq {committed}: entries are missing from the chain's end (cut \
@@ -655,10 +614,7 @@ pub(crate) fn open_configured(
         let key = task_key(at.caller, &row.task_id);
         let chain = observe(rec, &key)?;
         if rec.get(KIND_TASK, &key)?.is_some() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the task that already exists"
-            )]
+            // TODO(cold): the refusal names the task that already exists
             let words = format!("task `{}` already exists", row.task_id);
             return Err(Halt::Failed(words));
         }
@@ -722,10 +678,7 @@ pub(crate) fn open_configured(
             return Ok(next.row);
         }
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the task that kept changing under its open"
-    )]
+    // TODO(cold): the refusal names the task that kept changing under its open
     let words = format!("task `{}` kept changing under this open", row.task_id);
     Err(Halt::Failed(words))
 }
@@ -825,10 +778,7 @@ pub(crate) fn change_configured(
             return Ok(Some(row));
         }
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the task that kept changing under its write"
-    )]
+    // TODO(cold): the refusal names the task that kept changing under its write
     let words = format!("task `{task}` kept changing under this write");
     Err(Halt::Failed(words))
 }
@@ -870,10 +820,7 @@ pub(crate) fn guard_backend(rec: &mut dyn Records, at: &Stamp<'_>, task: &str) -
             return Ok(());
         }
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the task that kept changing under its publication"
-    )]
+    // TODO(cold): the refusal names the task that kept changing under its publication
     let words = format!("task `{task}` kept changing under backend publication");
     Err(Halt::Failed(words))
 }

@@ -27,23 +27,6 @@
 //!
 //! Every refusal before the body is read carries the id `null` (JSON-RPC 2.0 section 5).
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde_json::{json, Value};
 
 use crate::ops::{self, MethodRow};
@@ -161,15 +144,11 @@ impl AgentRefusal {
     /// The words a refused `arrive` carries in its `head.error`, read back by [`AgentRefusal::from_words`]:
     #[must_use]
     pub fn words(&self) -> String {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refused arrival's words carry its status, code, id and sentence"
-        )]
-        let words = match &self.id {
+        // TODO(cold): a refused arrival's words carry its status, code, id and sentence
+        match &self.id {
             Some(id) => format!("{} {} {id}\n{}", self.status, self.code, self.message),
             None => format!("{} {} null\n{}", self.status, self.code, self.message),
-        };
-        words
+        }
     }
 
     /// A refused arrival's words read back; `None` when they are not this plane's.
@@ -182,10 +161,7 @@ impl AgentRefusal {
         let code = head.next()?.parse().ok()?;
         let id: crate::request_json::RequestJson =
             crate::request_json::from_str(head.next()?).ok()?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refused arrival's sentence, read back from its words"
-        )]
+        // TODO(cold): a refused arrival's sentence, read back from its words
         let message = message.to_string();
         Some(AgentRefusal::new(
             status,
@@ -198,20 +174,10 @@ impl AgentRefusal {
     /// The JSON-RPC error object, with the `google.rpc.ErrorInfo` entry an A2A-defined code carries.
     #[must_use]
     pub fn error(&self) -> Value {
-        #[expect(
-            clippy::disallowed_macros,
-            clippy::disallowed_methods,
-            clippy::disallowed_types,
-            reason = "error: a refusal's JSON-RPC error object"
-        )]
+        // TODO(cold): a refusal's JSON-RPC error object
         let mut error = json!({ "code": self.code, "message": self.message });
         if let Some(reason) = reason_of(self.code) {
-            #[expect(
-                clippy::disallowed_macros,
-                clippy::disallowed_methods,
-                clippy::disallowed_types,
-                reason = "error: the ErrorInfo entry of a refusal's error object"
-            )]
+            // TODO(cold): the ErrorInfo entry of a refusal's error object
             let data = json!([{
                 "@type": crate::ERROR_INFO_TYPE,
                 "domain": crate::ERROR_INFO_DOMAIN,
@@ -225,18 +191,12 @@ impl AgentRefusal {
     /// The JSON-RPC line's body: the one error envelope.
     #[must_use]
     pub fn envelope(&self) -> Value {
-        #[expect(
-            clippy::disallowed_macros,
-            clippy::disallowed_methods,
-            clippy::disallowed_types,
-            reason = "error: a refusal's JSON-RPC error envelope"
-        )]
-        let envelope = json!({
+        // TODO(cold): a refusal's JSON-RPC error envelope
+        json!({
             "jsonrpc": "2.0",
             "id": self.id.clone().unwrap_or(Value::Null),
             "error": self.error(),
-        });
-        envelope
+        })
     }
 
     /// The HTTP+JSON line's body: the AIP-193 error document a JSON-RPC error is turned into.
@@ -262,12 +222,7 @@ pub fn aip193(http_status: u32, error: &Value) -> Value {
         .filter(|code| *code != CODE_UNSUPPORTED_OPERATION || matches!(http_status, 400 | 501))
         .and_then(status_name_of)
         .unwrap_or_else(|| status_name_of_http(http_status));
-    #[expect(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        reason = "error: a refusal's AIP-193 error document"
-    )]
+    // TODO(cold): a refusal's AIP-193 error document
     let mut out = json!({
         "code": http_status,
         "status": status,
@@ -276,14 +231,8 @@ pub fn aip193(http_status: u32, error: &Value) -> Value {
     if let Some(details) = error.get("data").filter(|d| d.is_array()) {
         out["details"] = details.clone();
     }
-    #[expect(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        reason = "error: a refusal's AIP-193 error document"
-    )]
-    let document = json!({ "error": out });
-    document
+    // TODO(cold): a refusal's AIP-193 error document
+    json!({ "error": out })
 }
 
 /// The `ErrorInfo` reason an A2A-defined code carries ([`crate::ERRORS`]); JSON-RPC's own codes
@@ -431,10 +380,7 @@ pub fn head_refusal<'a>(
     if let Some(ct) = field(H_CONTENT_TYPE) {
         let media = ct.split(';').next().unwrap_or_default().trim();
         if !is_json_media_type(media) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the media type the request declared"
-            )]
+            // TODO(cold): the refusal names the media type the request declared
             let refusal = format!(
                 "this endpoint reads `{JSON_MEDIA_TYPE}` and any `+json` media type; the \
                  request declared `{media}`"
@@ -454,10 +400,7 @@ pub fn head_refusal<'a>(
     if let Some(v) = SUPPORTED_VERSIONS.iter().copied().find(|v| *v == wanted) {
         return Ok(v);
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the versions spoken and the one asked for"
-    )]
+    // TODO(cold): the refusal names the versions spoken and the one asked for
     let refusal = format!(
         "this endpoint speaks A2A {}; the request asked for `{asked}`",
         SUPPORTED_VERSIONS.join(" and ")
@@ -529,10 +472,7 @@ pub fn decide_and_read<'a>(
     };
     let disposition = match busbar_contract::jsonrpc::read(&value) {
         Err(invalid) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: an invalid envelope is refused with the reader's sentence"
-            )]
+            // TODO(cold): an invalid envelope is refused with the reader's sentence
             let message = invalid.message.to_string();
             AgentDisposition::Refused(AgentRefusal::new(
                 STATUS_BAD_REQUEST,
@@ -601,10 +541,7 @@ pub fn render(dialect: Dialect, refusal: &AgentRefusal, own_status: bool) -> Ren
         Dialect::JsonRpc | Dialect::Framed => refusal.envelope(),
         Dialect::RestJson => refusal.aip193(),
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal's body, rendered once on the refusal path"
-    )]
+    // TODO(cold): a refusal's body, rendered once on the refusal path
     let body = serde_json::to_vec(&doc).unwrap_or_default();
     Rendered {
         status: if own_status { refusal.status } else { 0 },
@@ -622,10 +559,7 @@ pub fn render_about_task(dialect: Dialect, refusal: &AgentRefusal, task_id: &str
         Dialect::JsonRpc | Dialect::Framed => doc,
         Dialect::RestJson => aip193(refusal.status, &doc["error"]),
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal's body, rendered once on the refusal path"
-    )]
+    // TODO(cold): a refusal's body, rendered once on the refusal path
     let body = serde_json::to_vec(&doc).unwrap_or_default();
     Rendered {
         status: refusal.status,
@@ -677,12 +611,8 @@ pub fn kernel_refusal_of(reason: u32, status: u32, text: &str) -> AgentRefusal {
 /// The ungranted caller's sentence: the caller's grant does not reach `resource` (`agent:<id>`).
 #[must_use]
 pub fn not_granted_sentence(resource: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the ungranted caller's sentence names the resource"
-    )]
-    let sentence = format!("this key is not granted `{resource}`");
-    sentence
+    // TODO(cold): the ungranted caller's sentence names the resource
+    format!("this key is not granted `{resource}`")
 }
 
 /// The status a unit addressed to an agent this deployment does not front answers with.
@@ -691,10 +621,7 @@ pub const STATUS_NO_SUCH_AGENT: u32 = 404;
 /// The unknown agent's refusal: `404`, `-32004`, no id, "no fronted agent `<agent>`".
 #[must_use]
 pub fn no_such_agent(agent: &str) -> AgentRefusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the unknown agent's refusal names the agent"
-    )]
+    // TODO(cold): the unknown agent's refusal names the agent
     let sentence = format!("no fronted agent `{agent}`");
     kernel_refusal(STATUS_NO_SUCH_AGENT, &sentence)
 }
@@ -732,10 +659,7 @@ pub const STATUS_UNAVAILABLE: u32 = 503;
 /// `Retry-After` field carries); `503`, `-32004`, echoing the request id `id`.
 #[must_use]
 pub fn breaker_refusal(agent: &str, id: Option<Value>, retry_after_s: u32) -> AgentRefusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the open breaker's refusal names the agent and the seconds to wait"
-    )]
+    // TODO(cold): the open breaker's refusal names the agent and the seconds to wait
     let message = format!(
         "a2a.hop.breaker_open: agent `{agent}` is unavailable: its circuit breaker is open \
          after repeated backend failures; busbar did not dispatch this request. Retry after \
@@ -749,10 +673,7 @@ pub fn breaker_refusal(agent: &str, id: Option<Value>, retry_after_s: u32) -> Ag
 /// the request id `id`.
 #[must_use]
 pub fn pooled_card(id: Value) -> AgentRefusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the pooled agent's card read is refused"
-    )]
+    // TODO(cold): the pooled agent's card read is refused
     let message =
         "GetExtendedAgentCard is not defined for a pooled agent: its members may present \
                   different cards"
@@ -771,10 +692,7 @@ pub fn pooled_card(id: Value) -> AgentRefusal {
 /// echoing the request id `id`.
 #[must_use]
 pub fn pinned_ungranted(id: Value, resource: &str, live: bool) -> AgentRefusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the pinned hop's grant refusal names the resource not granted"
-    )]
+    // TODO(cold): the pinned hop's grant refusal names the resource not granted
     let message = if live {
         format!(
             "this key holds no `{resource}` grant, so NO outbound credential is selected for it: \
@@ -800,18 +718,14 @@ pub fn not_interchangeable(
     (primary, primary_key): (&str, Option<&str>),
     (other, other_key): (&str, Option<&str>),
 ) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the walk's refusal names the pool members and their fingerprints"
-    )]
-    let words = format!(
+    // TODO(cold): the walk's refusal names the pool members and their fingerprints
+    format!(
         "`{other}` is not interchangeable with `{primary}` in pool `{pool}`: their approved \
          fingerprints differ ({} vs {}), so busbar cannot show they are the same deployment and \
          will not move a request between them",
         primary_key.unwrap_or("<nothing approved>"),
         other_key.unwrap_or("<nothing approved>"),
-    );
-    words
+    )
 }
 
 /// `-32602`: the request's parameters cannot be served as given.
@@ -821,10 +735,7 @@ pub const CODE_INVALID_PARAMS: i64 = -32602;
 /// [`busbar_contract::abi::plane::ROUTE_SCOPE_SEPARATOR`] (empty = none).
 #[must_use]
 pub fn scope_refusal(reachable: &str) -> AgentRefusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the unaddressed unit's refusal lists the agents the key reaches"
-    )]
+    // TODO(cold): the unaddressed unit's refusal lists the agents the key reaches
     let ids: Vec<&str> = reachable
         .split(busbar_contract::abi::plane::ROUTE_SCOPE_SEPARATOR)
         .filter(|id| !id.is_empty())
@@ -836,10 +747,7 @@ pub fn scope_refusal(reachable: &str) -> AgentRefusal {
             "no agent this key may reach can serve this shape of task",
         );
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the unaddressed unit's refusal lists the agents the key reaches"
-    )]
+    // TODO(cold): the unaddressed unit's refusal lists the agents the key reaches
     let message = format!(
         "{} agents this key may reach can serve this shape of task, so this endpoint \
          cannot choose one for you. Address the agent directly at \

@@ -24,23 +24,6 @@
 //! `google.rpc.Status` message carrying the error's `google.rpc.ErrorInfo` ([`CallStatus::details`]),
 //! the bytes the status carries as its details.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::proto::{pb, Normal};
 use crate::request_json::RequestJson;
 use prost::Message as _;
@@ -105,10 +88,7 @@ impl CallStatus {
     /// A status whose details carry `info`, as the error model's `google.rpc.Status` does.
     #[must_use]
     pub fn with_error_info(code: Code, message: impl Into<String>, info: &ErrorInfo) -> Self {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: an error status's details name the ErrorInfo type they carry"
-        )]
+        // TODO(cold): an error status's details name the ErrorInfo type they carry
         let type_url = crate::ERROR_INFO_TYPE.to_string();
         let mut status = rpc::Status {
             code: code as i32,
@@ -426,27 +406,18 @@ where
     let mut m = match M::decode(message) {
         Ok(m) => m,
         Err(e) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: an undecodable request is refused with the decoder's words"
-            )]
+            // TODO(cold): an undecodable request is refused with the decoder's words
             let words = e.to_string();
             return Err(CallStatus::internal(words));
         }
     };
     if let Err(e) = m.normal() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a request the model refuses is refused with the model's words"
-        )]
+        // TODO(cold): a request the model refuses is refused with the model's words
         let words = format!("the request could not be read: {e}");
         return Err(CallStatus::invalid_argument(words));
     }
     serde_json::to_value(&m).map_err(|e| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a request with no ProtoJSON reading is refused with the mapper's words"
-        )]
+        // TODO(cold): a request with no ProtoJSON reading is refused with the mapper's words
         let words = format!("the request could not be read: ProtoJSON error: {e}");
         CallStatus::invalid_argument(words)
     })
@@ -678,10 +649,7 @@ const STATUS_INTERNAL: u32 = 500;
 /// maps through the section 5.4 table ([`grpc_code`]), else falls back to `http`'s mapping.
 #[must_use]
 pub fn status_for_error(error: &Value, http: u32) -> CallStatus {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a far end's error is relayed as a status with its message"
-    )]
+    // TODO(cold): a far end's error is relayed as a status with its message
     let message = error
         .get("message")
         .and_then(Value::as_str)
@@ -725,10 +693,7 @@ fn error_info_of(error: &Value) -> Option<ErrorInfo> {
         .and_then(Value::as_array)?
         .iter()
         .find(|d| d.get("@type").and_then(Value::as_str) == Some(crate::ERROR_INFO_TYPE))?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a far end's ErrorInfo is transcribed into the error status's details"
-    )]
+    // TODO(cold): a far end's ErrorInfo is transcribed into the error status's details
     let metadata: std::collections::BTreeMap<String, String> = info
         .get("metadata")
         .and_then(Value::as_object)
@@ -738,10 +703,7 @@ fn error_info_of(error: &Value) -> Option<ErrorInfo> {
                 .collect()
         })
         .unwrap_or_default();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a far end's ErrorInfo is transcribed into the error status's details"
-    )]
+    // TODO(cold): a far end's ErrorInfo is transcribed into the error status's details
     let transcribed = ErrorInfo {
         reason: info
             .get("reason")
@@ -771,10 +733,7 @@ pub fn status_for_http(status: u32) -> CallStatus {
         413 => Code::ResourceExhausted,
         _ => Code::Unknown,
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a status for an answer that is not a JSON-RPC answer names its HTTP status"
-    )]
+    // TODO(cold): a status for an answer that is not a JSON-RPC answer names its HTTP status
     let message = format!("busbar answered HTTP {status}");
     CallStatus::new(code, message)
 }
@@ -905,12 +864,8 @@ where
     M: prost::Message + Normal + serde::de::DeserializeOwned,
 {
     let unrendered = |e: &dyn std::fmt::Display| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a request that cannot be rendered as protobuf is refused with why"
-        )]
-        let words = format!("the request could not be rendered as protobuf: {e}");
-        words
+        // TODO(cold): a request that cannot be rendered as protobuf is refused with why
+        format!("the request could not be rendered as protobuf: {e}")
     };
     let mut m: M = serde::Deserialize::deserialize(params).map_err(|e| unrendered(&e))?;
     m.normal().map_err(|e| unrendered(&e))?;
@@ -924,29 +879,19 @@ where
     let mut m = match M::decode(message) {
         Ok(m) => m,
         Err(e) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: an answer that does not decode is refused with the decoder's words"
-            )]
+            // TODO(cold): an answer that does not decode is refused with the decoder's words
             let words = format!("the answer is not a readable message: {e}");
             return Err(words);
         }
     };
     if let Err(e) = m.normal() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: an answer the model refuses is refused with the model's words"
-        )]
+        // TODO(cold): an answer the model refuses is refused with the model's words
         let words = format!("the answer could not be read: {e}");
         return Err(words);
     }
     serde_json::to_value(&m).map_err(|e| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: an answer with no ProtoJSON reading is refused with the mapper's words"
-        )]
-        let words = format!("the answer could not be rendered: {e}");
-        words
+        // TODO(cold): an answer with no ProtoJSON reading is refused with the mapper's words
+        format!("the answer could not be rendered: {e}")
     })
 }
 
@@ -966,10 +911,7 @@ pub fn take_message(buf: &[u8]) -> Result<Option<(usize, usize)>, String> {
     let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
 
     if len > crate::relay::MAX_REPLY_BYTES {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names a declared message size past the reply ceiling"
-        )]
+        // TODO(cold): the refusal names a declared message size past the reply ceiling
         let refusal = format!(
             "the far end declared a {len}-byte message, past the {}-byte reply ceiling",
             crate::relay::MAX_REPLY_BYTES

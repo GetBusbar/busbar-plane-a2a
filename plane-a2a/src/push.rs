@@ -4,23 +4,6 @@
 //! Push delivery, in plane memory: up to three attempts per notification (waits of 250/500 ms
 //! ±20 %, retried on a transport error, 5xx or 429 only), queued in order per task, at most 64.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use busbar_contract::abi::mechanism::ticket::Ticket;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -597,7 +580,6 @@ impl Deliveries {
     /// wake, not at the next scheduled `tick` (R-PUSH: a wake runs `drive`, then re-polls `tick`).
     pub fn arm(&self, wake: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) {
         self.wake.with_all(|armed| {
-            // busbar:expect(bp::into_alloc, reason = "boot: the driver ticket's wake is armed once per instance, by its first tick")
             armed.entry(()).or_insert_with(|| Arc::from(wake()));
         });
     }

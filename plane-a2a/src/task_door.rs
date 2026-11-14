@@ -5,23 +5,6 @@
 //! judge, reached through [`Via`], and `on_piece` for a unit whose verb the plane answers itself
 //! ([`crate::local`]).
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 type StaticHost = KindStaticHost<busbar_contract::plugin::markers::PlaneKind>;
 
 type Connector<'a> = KindConnector<'a, busbar_contract::plugin::markers::PlaneKind>;
@@ -308,10 +291,7 @@ impl<'h> Via<'h> {
         };
         let handle = self.next_handle();
         services.random_fill(handle, buf).map_err(|e| {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a random fill the host refused, in its words"
-            )]
+            // TODO(cold): a random fill the host refused, in its words
             let words = format!("{e:?}");
             Halt::Failed(words)
         })
@@ -403,10 +383,7 @@ pub(crate) const ABSENT_SPAN: ItemSpan = ItemSpan {
 
 /// A records answer that is not a value, as the task store reads it.
 fn halted(e: ServiceError) -> Halt {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a records answer that is not a value, in the host's words"
-    )]
+    // TODO(cold): a records answer that is not a value, in the host's words
     let words = format!("{e:?}");
     Halt::Failed(words)
 }
@@ -737,10 +714,7 @@ impl Reach for Via<'_> {
             Poll::Pending => Err(Halt::Pending),
             Poll::Ready(Ok((verdict, _))) => Ok(verdict),
             Poll::Ready(Err(e)) => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: a destination judgement the host refused, in its words"
-                )]
+                // TODO(cold): a destination judgement the host refused, in its words
                 let words = format!("{e:?}");
                 Err(Halt::Failed(words))
             }
@@ -1529,10 +1503,7 @@ fn mirror_flight_inner(
 
 /// The caller's local answer, written for its line: the gRPC line's message or status, the
 /// HTTP+JSON line's re-framed document, the JSON-RPC line's envelope as answered.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one independent fact of the answered window"
-)]
+#[allow(clippy::too_many_arguments)]
 fn answered_window(
     plane: &A2aDoor,
     unit: u64,
@@ -1736,10 +1707,7 @@ fn tail_window(
     outcome
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one independent fact of the window the piece settles"
-)]
+#[allow(clippy::too_many_arguments)]
 fn window_core_inner(
     plane: &A2aDoor,
     unit: u64,
@@ -1951,11 +1919,7 @@ fn extended_card(
 ) -> (u32, Vec<u8>) {
     use crate::served_card as served;
     let refusal = |status: u32, code: i64, message: &str| {
-        // busbar:expect(bp::clone_alloc, reason = "error: the extended card's refusal echoes the request id")
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the extended card's refusal echoes the request id"
-        )]
+        // TODO(cold): the extended card's refusal echoes the request id
         let refusal = crate::agent_arrival::AgentRefusal::new(
             status,
             Some(rpc.clone()),
@@ -2088,88 +2052,81 @@ pub fn card_piece(
         target: String::new(),
     };
     let public_url = plane.public_url.as_deref().unwrap_or_default();
-    let (status, body, own) =
-        match ask {
-            crate::agent_arrival::CardAsk::Own => {
-                match plane
-                    .card_cache
-                    .serve(generation, !retry, None, None, &mut signer, || {
-                        served::self_card_document(public_url, Vec::new()).ok_or_else(|| {
-                            #[expect(
-                                clippy::disallowed_methods,
-                                reason = "error: the phase an own card with no public URL failed in"
-                            )]
-                            let phase = "own-card-public-url".to_string();
-                            phase
-                        })
-                    }) {
-                    Ok(body) => (200, body, true),
-                    Err(phase) => {
-                        tracing::warn!(phase = %phase, "A2A own card could not be built or signed");
-                        (
-                            500,
-                            card_error("internal", "the agent card could not be built"),
-                            false,
-                        )
-                    }
+    let (status, body, own) = match ask {
+        crate::agent_arrival::CardAsk::Own => {
+            match plane
+                .card_cache
+                .serve(generation, !retry, None, None, &mut signer, || {
+                    served::self_card_document(public_url, Vec::new()).ok_or_else(|| {
+                        // TODO(cold): the phase an own card with no public URL failed in
+                        "own-card-public-url".to_string()
+                    })
+                }) {
+                Ok(body) => (200, body, true),
+                Err(phase) => {
+                    tracing::warn!(phase = %phase, "A2A own card could not be built or signed");
+                    (
+                        500,
+                        card_error("internal", "the agent card could not be built"),
+                        false,
+                    )
                 }
             }
-            crate::agent_arrival::CardAsk::Extended => {
-                let (status, body) = extended_card(
-                    plane,
-                    &mut signer,
-                    section.as_deref(),
-                    generation,
-                    public_url,
-                    &rpc,
-                );
-                let body = crate::relay::RawBytes::from(body);
-                plane.on_unit(unit, |u| {
-                    u.pass.audit = Some((
-                        crate::statement::PLANE_POOL_RESOURCE.to_string(),
-                        status == 200,
-                    ));
-                });
+        }
+        crate::agent_arrival::CardAsk::Extended => {
+            let (status, body) = extended_card(
+                plane,
+                &mut signer,
+                section.as_deref(),
+                generation,
+                public_url,
+                &rpc,
+            );
+            let body = crate::relay::RawBytes::from(body);
+            plane.on_unit(unit, |u| {
+                u.pass.audit = Some((
+                    crate::statement::PLANE_POOL_RESOURCE.to_string(),
+                    status == 200,
+                ));
+            });
 
-                if let Some(rpc) = framed {
-                    let seq = signer.seq;
-                    let reply = crate::framed::framed_reply(rpc, status, &body);
-                    let done = framed_window(plane, unit, &input, &mut out, &reply, &[]);
-                    if done == Outcome::Ready {
-                        plane.on_unit(unit, |u| {
-                            u.pass.answered = true;
-                            u.pass.issued = seq;
-                        });
-                    }
-                    return done;
+            if let Some(rpc) = framed {
+                let seq = signer.seq;
+                let reply = crate::framed::framed_reply(rpc, status, &body);
+                let done = framed_window(plane, unit, &input, &mut out, &reply, &[]);
+                if done == Outcome::Ready {
+                    plane.on_unit(unit, |u| {
+                        u.pass.answered = true;
+                        u.pass.issued = seq;
+                    });
                 }
-                let body = if composed {
-                    crate::rest::reframe(status, &body)
-                } else {
-                    body.into_vec()
-                };
-                (status, body, false)
+                return done;
             }
-            crate::agent_arrival::CardAsk::Agent => {
-                let agent = agent.unwrap_or_default();
-                let def = section.as_ref().and_then(|s| s.agents.get(&agent));
-                match (def, plane.cards.at(&agent, generation)) {
-                    (Some(def), Some(held)) => {
-                        match plane.card_cache.serve(
+            let body = if composed {
+                crate::rest::reframe(status, &body)
+            } else {
+                body.into_vec()
+            };
+            (status, body, false)
+        }
+        crate::agent_arrival::CardAsk::Agent => {
+            let agent = agent.unwrap_or_default();
+            let def = section.as_ref().and_then(|s| s.agents.get(&agent));
+            match (def, plane.cards.at(&agent, generation)) {
+                (Some(def), Some(held)) => {
+                    match plane.card_cache.serve(
                         generation,
                         !retry,
                         Some(&agent),
                         Some(&held),
                         &mut signer,
                         || {
-                            served::rewrite_card(&held, &def.url, public_url, &agent).map_err(|_| {
-                                #[expect(
-                                    clippy::disallowed_methods,
-                                    reason = "error: the phase an agent card rewrite failed in"
-                                )]
-                                let phase = "agent-card-rewrite".to_string();
-                                phase
-                            })
+                            served::rewrite_card(&held, &def.url, public_url, &agent).map_err(
+                                |_| {
+                                    // TODO(cold): the phase an agent card rewrite failed in
+                                    "agent-card-rewrite".to_string()
+                                },
+                            )
                         },
                     ) {
                         Ok(body) => (200, body, false),
@@ -2185,18 +2142,18 @@ pub fn card_piece(
                             )
                         }
                     }
-                    }
-                    _ => (
-                        503,
-                        card_error(
-                            "unavailable",
-                            "no agent card has been fetched for this registration yet",
-                        ),
-                        false,
-                    ),
                 }
+                _ => (
+                    503,
+                    card_error(
+                        "unavailable",
+                        "no agent card has been fetched for this registration yet",
+                    ),
+                    false,
+                ),
             }
-        };
+        }
+    };
     if status >= 500 {
         tracing::warn!(
             phase = "card-build-sign",

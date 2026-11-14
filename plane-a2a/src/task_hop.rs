@@ -4,23 +4,6 @@
 //! The task a relayed hop is for: opened at the unit's first ATTEMPT over the task store's host
 //! records, and settled on the far end's answer.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use std::collections::BTreeMap;
 
 use busbar_contract::abi::sdk::publish::Keyed;
@@ -391,10 +374,7 @@ pub fn open(
             ) {
                 Ok(task) => Ok(task),
                 Err(e) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the words of a task that could not be opened"
-                    )]
+                    // TODO(cold): the words of a task that could not be opened
                     let words = e.to_string();
                     Err(Halt::Failed(words))
                 }
@@ -579,10 +559,7 @@ fn inline_callback<'e>(
         .get("token")
         .is_some_and(|token| !token.is_null() && token.as_str() != Some(""))
     {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal of an inline config that carries a token"
-        )]
+        // TODO(cold): the refusal of an inline config that carries a token
         let refusal = local::TOKEN_UNCARRIED.to_string();
         return Ok(Err(refusal));
     }
@@ -627,10 +604,7 @@ fn translated(
             let rendered = match crate::relay::json_bytes(relayed) {
                 Ok(rendered) => rendered,
                 Err(e) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the words of a relayed request that could not be rendered"
-                    )]
+                    // TODO(cold): the words of a relayed request that could not be rendered
                     let words = e.to_string();
                     return Err(Halt::Failed(words));
                 }

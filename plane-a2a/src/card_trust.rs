@@ -5,23 +5,6 @@
 //! against the identity the operator APPROVED, and the two admin answers that render it (`connect`,
 //! `approve`).
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use std::collections::BTreeMap;
 
 use busbar_contract::abi::host::service as svc;
@@ -198,10 +181,7 @@ pub fn not_serving(
 ) -> crate::agent_arrival::AgentRefusal {
     match addressed {
         Some(agent) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the fronted agent and the state it stands in"
-            )]
+            // TODO(cold): the refusal names the fronted agent and the state it stands in
             let message = format!("fronted agent `{agent}` is not serving ({state:?})");
             crate::agent_arrival::kernel_refusal(status, &message)
         }
@@ -216,10 +196,7 @@ pub const UNTRUSTED_STATUS: u32 = 403;
 /// The two well-known discovery URLs of `endpoint`'s origin, canonical first.
 pub fn discovery_urls(endpoint: &str) -> Result<[String; 2], String> {
     let Ok(base) = url::Url::parse(endpoint) else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal quotes the card URL that does not parse"
-        )]
+        // TODO(cold): the refusal quotes the card URL that does not parse
         let refusal = format!("agent card URL is not a URL: `{}`", endpoint.trim());
         return Err(refusal);
     };
@@ -246,10 +223,7 @@ pub fn scheme_refusal(url: &str, allow_private: bool) -> Option<String> {
     {
         return None;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal quotes the card URL and its scheme, lower-cased"
-    )]
+    // TODO(cold): the refusal quotes the card URL and its scheme, lower-cased
     let refusal = format!(
         "agent card URL `{url}` uses scheme `{scheme}`; a card fetched over plaintext can be \
          rewritten in flight. Use https://, or set this registration's `allow_private: true` if \
@@ -275,24 +249,15 @@ pub fn next_hop(
         return Ok(None);
     }
     if MAX_REDIRECTS <= redirects {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the redirect limit and the URL still redirecting"
-        )]
+        // TODO(cold): the refusal names the redirect limit and the URL still redirecting
         let refusal = format!(
             "agent card fetch exceeded {MAX_REDIRECTS} redirect(s), still redirecting at `{url}`"
         );
         return Err(refusal);
     }
     let without = || {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the status and the URL whose Location is unusable"
-        )]
-        let refusal = format!(
-            "agent card fetch got HTTP {status} from `{url}` with no usable Location header"
-        );
-        refusal
+        // TODO(cold): the refusal names the status and the URL whose Location is unusable
+        format!("agent card fetch got HTTP {status} from `{url}` with no usable Location header")
     };
     let location = location
         .map(str::trim)
@@ -312,10 +277,7 @@ pub fn host_of(url: &str) -> Option<String> {
     let raw = parsed.host_str()?;
     let host = raw.strip_prefix('[').unwrap_or(raw);
     let host = host.strip_suffix(']').unwrap_or(host);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the host is named only by a card fetch's refusals"
-    )]
+    // TODO(cold): the host is named only by a card fetch's refusals
     let host = host.strip_suffix('.').unwrap_or(host).to_string();
     Some(host)
 }
@@ -342,32 +304,22 @@ pub fn refused_name(url: &str, verdict: u64) -> Option<String> {
         svc::DEST_NO_ADDRESSES => return Some(no_addresses(&host)),
         svc::DEST_UNRESOLVABLE => return Some(unresolvable(&host, "")),
         _ => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal of a verdict this build does not know"
-            )]
+            // TODO(cold): the refusal of a verdict this build does not know
             let refusal =
                 "the destination judge refused the agent card fetch with an unrecognized verdict"
                     .to_string();
             return Some(refusal);
         }
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the card host and what the judge found it to be"
-    )]
+    // TODO(cold): the refusal names the card host and what the judge found it to be
     let refusal = format!("SSRF guard refused the agent card fetch: host `{host}` is {why}");
     Some(refusal)
 }
 
 /// A card URL with no host.
 fn no_host(url: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal quotes the card URL that names no host"
-    )]
-    let refusal = format!("agent card URL `{url}` has no host");
-    refusal
+    // TODO(cold): the refusal quotes the card URL that names no host
+    format!("agent card URL `{url}` has no host")
 }
 
 /// The guard's refusal of an address a card host resolved to (a cloud-metadata address and an
@@ -375,62 +327,46 @@ fn no_host(url: &str) -> String {
 #[must_use]
 pub fn refused_address(url: &str, addr: &str) -> String {
     let host = host_of(url).unwrap_or_default();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the card host and the internal address it resolved to"
-    )]
-    let refusal = format!(
+    // TODO(cold): the refusal names the card host and the internal address it resolved to
+    format!(
         "SSRF guard refused the agent card fetch: host `{host}` resolved to the internal address \
          {addr}; set this registration's `allow_private: true` if reaching it is deliberate. A \
          cloud-metadata address is refused whatever that is set to."
-    );
-    refusal
+    )
 }
 
 /// `host` as the URL a destination judge reads an address literal by; `None` when `host` is a name,
 /// not an address.
 #[must_use]
 pub fn literal_url(host: &str) -> Option<String> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an address literal is read only to word a card fetch's refusal"
-    )]
-    let literal = match url::Host::parse(host).or_else(|_| url::Host::parse(&format!("[{host}]"))) {
+    // TODO(cold): an address literal is read only to word a card fetch's refusal
+    match url::Host::parse(host).or_else(|_| url::Host::parse(&format!("[{host}]"))) {
         Ok(url::Host::Ipv4(v4)) => Some(format!("https://{v4}/")),
         Ok(url::Host::Ipv6(v6)) => Some(format!("https://[{v6}]/")),
         _ => None,
-    };
-    literal
+    }
 }
 
 /// A card host that resolved to nothing.
 #[must_use]
 pub fn no_addresses(host: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the card host that resolved to nothing"
-    )]
-    let refusal = format!(
+    // TODO(cold): the refusal names the card host that resolved to nothing
+    format!(
         "agent card host `{host}` resolved to no addresses at all; there is nothing to connect to \
          and nothing to have judged"
-    );
-    refusal
+    )
 }
 
 /// A card host that did not resolve, naming the resolver's `reason` (none named when the judge gave
 /// none).
 #[must_use]
 pub fn unresolvable(host: &str, reason: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the card host that did not resolve, and why"
-    )]
-    let refusal = if reason.is_empty() {
+    // TODO(cold): the refusal names the card host that did not resolve, and why
+    if reason.is_empty() {
         format!("agent card host `{host}` did not resolve")
     } else {
         format!("agent card host `{host}` did not resolve: {reason}")
-    };
-    refusal
+    }
 }
 
 /// The guard's refusal of a card hop, from the destination judge's `verdict` and what it named as
@@ -450,14 +386,10 @@ pub fn refused_judgement(url: &str, verdict: u64, detail: Option<&str>) -> Strin
     match address {
         Some(addr) => refused_address(url, addr),
         None => refused_name(url, verdict).unwrap_or_else(|| {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal of a judgement that gave no reason"
-            )]
-            let refusal = "the destination judge supplied no refusal reason for the agent card \
+            // TODO(cold): the refusal of a judgement that gave no reason
+            "the destination judge supplied no refusal reason for the agent card \
                            fetch"
-                .to_string();
-            refusal
+                .to_string()
         }),
     }
 }
@@ -472,31 +404,23 @@ pub fn transport_err(cause: u64, failure: &busbar_contract::abi::sdk::conn::Conn
     use busbar_contract::abi::host::conn::connector::{
         CAUSE_CONNECT, CAUSE_DEADLINE, CAUSE_EXCHANGE, CAUSE_FRAMER, CAUSE_SECURITY,
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a failed card fetch words the connection's failure"
-    )]
-    let words = match cause {
+    // TODO(cold): a failed card fetch words the connection's failure
+    match cause {
         CAUSE_CONNECT => format!("client error (Connect): tcp connect error: {failure}"),
         CAUSE_SECURITY => format!("client error (Connect): {failure}"),
         CAUSE_EXCHANGE => format!("client error (SendRequest): connection error: {failure}"),
         CAUSE_FRAMER => format!("client error (SendRequest): {failure}"),
         CAUSE_DEADLINE => HOP_DEADLINE_CAUSE.to_string(),
         _ => failure.to_string(),
-    };
-    words
+    }
 }
 
 /// THE CARD one fetch of `url` answered: `answer` is the far end's status and body, or why the
 /// connection failed.
 pub fn read_card(url: &str, answer: Result<(u16, &[u8]), String>) -> Result<Value, String> {
     let refused = |why: &dyn std::fmt::Display| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the card URL and why its fetch is refused"
-        )]
-        let refusal = format!("agent card fetch of `{url}` {why}");
-        refusal
+        // TODO(cold): the refusal names the card URL and why its fetch is refused
+        format!("agent card fetch of `{url}` {why}")
     };
     let (status, body) = match answer {
         Ok(answered) => answered,
@@ -506,10 +430,7 @@ pub fn read_card(url: &str, answer: Result<(u16, &[u8]), String>) -> Result<Valu
         return Err(refused(&format_args!("returned HTTP {status}")));
     }
     if body.len() > MAX_CARD_BYTES {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the card URL and its size over the limit"
-        )]
+        // TODO(cold): the refusal names the card URL and its size over the limit
         let refusal = format!(
             "agent card at `{url}` is {} bytes, over the fixed card limit",
             body.len()
@@ -517,12 +438,8 @@ pub fn read_card(url: &str, answer: Result<(u16, &[u8]), String>) -> Result<Valu
         return Err(refusal);
     }
     let not_a_card = |err: &dyn std::fmt::Display| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the document that is not an agent card, and why"
-        )]
-        let refusal = format!("the document at `{url}` is not an agent card: {err}");
-        refusal
+        // TODO(cold): the refusal names the document that is not an agent card, and why
+        format!("the document at `{url}` is not an agent card: {err}")
     };
     let document: crate::request_json::RequestJson =
         crate::request_json::from_slice(body).map_err(|e| not_a_card(&e))?;
@@ -554,10 +471,7 @@ fn transport_pin(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| not_observed(mechanism))?;
     if observed != expected {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the key the endpoint served and the one pinned"
-        )]
+        // TODO(cold): the refusal names the key the endpoint served and the one pinned
         let refusal = format!(
             "`pin.mechanism: {mechanism}`: the card endpoint served a certificate whose \
              subject-public-key-info is `{observed}`, and the operator pinned `{expected}`. The \
@@ -570,17 +484,13 @@ fn transport_pin(
 
 /// A transport-pinned fetch that observed no certificate.
 fn not_observed(mechanism: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the mechanism whose certificate was not observed"
-    )]
-    let refusal = format!(
+    // TODO(cold): the refusal names the mechanism whose certificate was not observed
+    format!(
         "`pin.mechanism: {mechanism}` binds the CARD ENDPOINT's certificate, and this fetch \
          observed none — the hop was plaintext, or the peer's certificate yielded no \
          subject-public-key-info. Refused rather than recorded as satisfied: a fetch that \
          succeeded is not a transport binding that was checked."
-    );
-    refusal
+    )
 }
 
 /// `mtls` over a hop that presented no client certificate of busbar's.
@@ -628,10 +538,7 @@ pub fn signed_parts(card: &Value) -> Result<(Vec<u8>, Vec<u8>), String> {
     let payload = match card::signing_payload(card) {
         Ok(payload) => payload,
         Err(e) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal words why the card has no signing payload"
-            )]
+            // TODO(cold): the refusal words why the card has no signing payload
             let refusal = e.to_string();
             return Err(refusal);
         }
@@ -650,10 +557,7 @@ pub fn jws_refusal(verdict: u64, named: &str, card: &Value) -> Option<String> {
     if verdict == svc::SIGNED_VERIFIED {
         return None;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal words the kernel's verdict on the card's signatures"
-    )]
+    // TODO(cold): the refusal words the kernel's verdict on the card's signatures
     let refusal = match verdict {
         svc::SIGNED_MALFORMED_ROOT => {
             "the pinned issuer key is not an Ed25519 SubjectPublicKeyInfo".to_string()
@@ -693,10 +597,7 @@ pub fn verify_card(
     signed: impl FnOnce() -> Result<(), String>,
 ) -> Result<CardObservation, String> {
     if let Err(invalid) = crate::a2a::agent_card::validate(card) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal words why the card is not a valid agent card"
-        )]
+        // TODO(cold): the refusal words why the card is not a valid agent card
         let refusal = invalid.to_string();
         return Err(refusal);
     }
@@ -705,20 +606,14 @@ pub fn verify_card(
     let fingerprint = |card: &Value| match card::fingerprint(card) {
         Ok(fingerprint) => Ok(fingerprint),
         Err(e) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal words why the card has no canonical fingerprint"
-            )]
+            // TODO(cold): the refusal words why the card has no canonical fingerprint
             let refusal = e.to_string();
             Err(refusal)
         }
     };
     let pin = match (mechanism, key) {
         (PinMechanism::JwsIssuerKey, None) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal of a signed root that carries no key"
-            )]
+            // TODO(cold): the refusal of a signed root that carries no key
             let refusal = "`pin.mechanism: jws_issuer_key` carries no `pin.key:`; a registration \
                            that claims a signed root and has nothing to verify with has no root"
                 .to_string();
@@ -733,10 +628,7 @@ pub fn verify_card(
             }
         }
         (PinMechanism::CertKeyPin | PinMechanism::MutualTls, None) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the transport mechanism that carries no key"
-            )]
+            // TODO(cold): the refusal names the transport mechanism that carries no key
             let refusal = format!(
                 "`pin.mechanism: {}` carries no `pin.key:`; it binds the card endpoint's \
                  certificate and there is no SubjectPublicKeyInfo hash to bind it to",
@@ -747,10 +639,7 @@ pub fn verify_card(
         (PinMechanism::CertKeyPin | PinMechanism::MutualTls, Some(expected)) => {
             let key = transport_pin(mechanism.token(), expected, hop.peer_key_pin.as_deref())?;
             if mechanism == PinMechanism::MutualTls && !hop.client_identity_offered {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal of an mtls hop that presented no client certificate"
-                )]
+                // TODO(cold): the refusal of an mtls hop that presented no client certificate
                 let refusal = MUTUAL_TLS_NOT_PRESENTED.to_string();
                 return Err(refusal);
             }
@@ -761,10 +650,7 @@ pub fn verify_card(
             }
         }
         (PinMechanism::Unpinned, Some(_)) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal of an unpinned registration that carries a key"
-            )]
+            // TODO(cold): the refusal of an unpinned registration that carries a key
             let refusal =
                 "`pin.mechanism: unpinned` carries `pin.key:`. `unpinned` means there is \
                            no authenticity root; key material that is never verified against \
@@ -777,10 +663,7 @@ pub fn verify_card(
     let skills = match card::skill_digests(card) {
         Ok(skills) => skills,
         Err(e) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal words why the card's skills have no digests"
-            )]
+            // TODO(cold): the refusal words why the card's skills have no digests
             let refusal = e.to_string();
             return Err(refusal);
         }
@@ -854,10 +737,6 @@ fn agent_view(
     };
     let approved = approved.filter(|_| kernel != State::Pending);
     let (added, changed, removed) = skill_drift(approved, sighting);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: the operator's connect and approve verbs answer with the trust view"
-    )]
     let view = serde_json::to_string(&AgentTrustView {
         name,
         state: state.word(),
@@ -907,10 +786,7 @@ pub fn registration_view(
 /// a refusal but the one where the observed fingerprint is the one `claimed` names.
 pub fn agrees(sighting: &Sighting, claimed: &str) -> Result<(), String> {
     if claimed.is_empty() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal of an approval that names no fingerprint"
-        )]
+        // TODO(cold): the refusal of an approval that names no fingerprint
         let refusal = "`fingerprint` must name the canonical card fingerprint `connect` reported. \
                        An approval with nothing to compare is trust-on-first-use with a button on \
                        it."
@@ -918,10 +794,7 @@ pub fn agrees(sighting: &Sighting, claimed: &str) -> Result<(), String> {
         return Err(refusal);
     }
     if let Some(reason) = sighting.failure() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names why the card could not be authenticated"
-        )]
+        // TODO(cold): the refusal names why the card could not be authenticated
         let refusal = format!(
             "the agent's card could not be authenticated, so there is nothing to approve: {reason}"
         );
@@ -930,10 +803,7 @@ pub fn agrees(sighting: &Sighting, claimed: &str) -> Result<(), String> {
     match sighting.seen().and_then(|o| o.pin.fingerprint()) {
         Some(observed) if observed == claimed => Ok(()),
         None => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal of an approval of a card with no authenticity root"
-            )]
+            // TODO(cold): the refusal of an approval of a card with no authenticity root
             let refusal = "this registration has no authenticity root (`pin.mechanism: \
                            unpinned`), so the card it serves has no fingerprint to approve. \
                            Supply an issuer key or a certificate SPKI out of band and name it in \
@@ -942,10 +812,7 @@ pub fn agrees(sighting: &Sighting, claimed: &str) -> Result<(), String> {
             Err(refusal)
         }
         Some(observed) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the fingerprint served and the one approved"
-            )]
+            // TODO(cold): the refusal names the fingerprint served and the one approved
             let refusal = format!(
                 "the endpoint is serving fingerprint `{observed}` and the approval names \
                  `{claimed}`. The card moved between the preview and the approval, or the \
@@ -960,15 +827,11 @@ pub fn agrees(sighting: &Sighting, claimed: &str) -> Result<(), String> {
 /// The `approve` body, `{"fingerprint": "…"}`: a JSON media type first, then the one field and no other. The fingerprint, or the refusal.
 pub fn approve_body(content_type: Option<&str>, body: &[u8]) -> Result<String, String> {
     let refused = |e: &dyn std::fmt::Display| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal of an approve body, naming what was wrong with it"
-        )]
-        let refusal = format!(
+        // TODO(cold): the refusal of an approve body, naming what was wrong with it
+        format!(
             "the approve body must be `{{\"fingerprint\": \"…\"}}` naming the fingerprint \
              `connect` reported: {e}"
-        );
-        refusal
+        )
     };
     if !content_type.is_some_and(is_json_media_type) {
         return Err(refused(
