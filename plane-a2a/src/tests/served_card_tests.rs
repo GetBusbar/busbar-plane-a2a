@@ -970,3 +970,20 @@ fn fronted_card_with_only_explicitly_unsupported_versions_is_refused() {
         );
     }
 }
+
+/// UNPADDED BASE64URL, pinned byte for byte at every tail length and over the bytes that differ
+/// from the standard alphabet.
+#[test]
+fn b64url_matches_its_fixture_table() {
+    for (raw, want) in [
+        (&b""[..], ""),
+        (b"f", "Zg"),
+        (b"fo", "Zm8"),
+        (b"foo", "Zm9v"),
+        (b"foob", "Zm9vYg"),
+        (&[0xfb, 0xff, 0xbf][..], "-_-_"),
+        (&[0xfb, 0xff], "-_8"),
+    ] {
+        assert_eq!(b64url(raw), want, "{raw:?}");
+    }
+}

@@ -162,44 +162,17 @@ pub fn query_map(query: Option<&str>) -> Option<HashMap<String, String>> {
 /// anything else verbatim; invalid UTF-8 is refused.
 #[must_use]
 pub fn form_decode(s: &str) -> Option<String> {
-    percent_decode(s, true)
-}
-
-/// The one `%XX` decoding loop: `%XX` is the byte, `+` a space only where `plus_is_space`, anything
-/// else verbatim; `None` when the decoded bytes are not UTF-8.
-fn percent_decode(s: &str, plus_is_space: bool) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if plus_is_space && bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push(h * 16 + l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).ok()
-}
-
-/// One hex digit's value.
-fn hex(b: u8) -> Option<u8> {
-    (b as char).to_digit(16).and_then(|d| u8::try_from(d).ok())
+    path_decode(&s.replace('+', " "))
 }
 
 /// One path capture, percent-decoded as the router decoded it (`%XX` is the byte; `+` stays a
 /// `+`), or `None` when the decoded bytes are not UTF-8.
 #[must_use]
 pub fn path_decode(s: &str) -> Option<String> {
-    percent_decode(s, false)
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8()
+        .ok()
+        .map(std::borrow::Cow::into_owned)
 }
 
 /// A request object's `params`, or the empty object when no body was supplied.

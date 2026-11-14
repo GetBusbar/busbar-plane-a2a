@@ -46,14 +46,11 @@ pub trait Signer {
     fn sign(&mut self, input: &[u8]) -> Option<Vec<u8>>;
 }
 
-/// Unpadded base64url (RFC 7515 section 2), over the contract's one base64 alphabet.
+/// Unpadded base64url (RFC 7515 section 2).
 #[must_use]
 pub fn b64url(bytes: &[u8]) -> String {
-    busbar_contract::media::base64_encode(bytes)
-        .replace('+', "-")
-        .replace('/', "_")
-        .trim_end_matches('=')
-        .to_string()
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// SIGN `card` with busbar's key: the card with busbar's signature under `signatures`, any earlier

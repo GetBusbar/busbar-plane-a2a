@@ -51,7 +51,12 @@ tracing = { workspace = true }
 # ProtoJSON mapping is pbjson's (`pbjson`; the well-known types are the plane's own, `src/wkt.rs`).
 prost = { workspace = true, features = ["derive"] }
 pbjson = { workspace = true }
-# The gRPC line's status details, written as gRPC writes a binary field (unpadded base64).
+# The served card's Last-Modified (IMF-fixdate).
+httpdate = { workspace = true }
+# REST path captures and query components, and the outbound path segments (RFC 3986 percent codec).
+percent-encoding = { workspace = true }
+# The gRPC line's status details, written as gRPC writes a binary field (unpadded base64), and the
+# served card's JWS segments (base64url).
 base64 = { workspace = true }
 # The request reader's string scan: the next quote or backslash, and the next escape, found a
 # word at a time.
