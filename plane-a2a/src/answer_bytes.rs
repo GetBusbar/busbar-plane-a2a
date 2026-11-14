@@ -201,27 +201,46 @@ pub fn result_reply(id: &Value, result: &[u8]) -> Vec<u8> {
 }
 
 /// An HTTP+JSON answer `body` re-framed as the JSON-RPC envelope answering `id`, its `result` the body's own bytes (an empty body is `null`).
-pub fn rewrap(body: &[u8], id: &Value) -> Result<Vec<u8>, String> {
+pub fn rewrap(body: &[u8], id: &Value) -> Result<Vec<u8>, &'static str> {
+    const NOT_JSON: &str = "the answer is not JSON";
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(result_reply(id, b"null"));
     }
-    let span = document(body).ok_or_else(|| "the answer is not JSON".to_string())?;
+    let span = document(body).ok_or(NOT_JSON)?;
     with_readable(&body[span.clone()], |bytes| {
         serde_json::from_slice::<serde::de::IgnoredAny>(bytes)
     })
-    .map_err(|e| format!("the answer is not JSON: {e}"))?;
+    .map_err(|_| NOT_JSON)?;
     Ok(result_reply(id, &body[span]))
 }
 
 /// The edits to one object: values replaced, and members appended before its closing brace.
 #[derive(Default)]
 struct Edits {
-    replace: Vec<(Range<usize>, RawBytes)>,
+    /// Each span replaced, and the index in `values` of its bytes (one value may replace several
+    /// spans: a duplicated member's every occurrence).
+    replace: Vec<(Range<usize>, usize)>,
+    values: Vec<RawBytes>,
+    /// The closing braces a member was appended before.
+    appended: std::collections::BTreeSet<usize>,
 }
 
 impl Edits {
     fn set(&mut self, at: Range<usize>, bytes: Vec<u8>) {
-        self.replace.push((at, bytes.into()));
+        let value = self.values.len();
+        self.values.push(bytes.into());
+        self.replace.push((at, value));
+    }
+
+    /// How many edits are held, to [`Self::truncate`] back to.
+    fn mark(&self) -> (usize, usize) {
+        (self.replace.len(), self.values.len())
+    }
+
+    /// Drop the edits made since `mark`.
+    fn truncate(&mut self, (replace, values): (usize, usize)) {
+        self.replace.truncate(replace);
+        self.values.truncate(values);
     }
 
     /// Set `key` of the object `obj` (its members `ms`) to `value`: every occurrence replaced, or the member appended.
@@ -234,13 +253,15 @@ impl Edits {
         value: Vec<u8>,
     ) {
         let value = RawBytes::from(value);
-        let mut found = false;
-        for m in ms.iter().filter(|m| m.key == key) {
-            self.set(m.value.clone(), value.to_vec());
-            found = true;
-        }
-        if !found {
+        let mut found = ms.iter().filter(|m| m.key == key).peekable();
+        if found.peek().is_none() {
             self.append(b, obj, ms.is_empty(), key, &value);
+            return;
+        }
+        let held = self.values.len();
+        self.values.push(value);
+        for m in found {
+            self.replace.push((m.value.clone(), held));
         }
     }
 
@@ -248,10 +269,7 @@ impl Edits {
         let close = obj.end - 1;
         debug_assert_eq!(b[close], b'}');
 
-        let earlier = self
-            .replace
-            .iter()
-            .any(|(r, _)| r.start == close && r.end == close);
+        let earlier = !self.appended.insert(close);
         let mut ins = RawBytes::default();
         if !empty || earlier {
             ins.extend_from_slice(b",");
@@ -263,12 +281,14 @@ impl Edits {
     }
 
     fn apply(mut self, b: &[u8]) -> Vec<u8> {
-        self.replace.sort_by_key(|(r, _)| r.start);
+        // A value's index orders the edits made at one offset (appends before one brace) as made.
+        self.replace
+            .sort_unstable_by_key(|(r, value)| (r.start, *value));
         let mut out = RawBytes::default();
         let mut at = 0;
-        for (r, bytes) in self.replace {
+        for (r, value) in &self.replace {
             out.extend_from_slice(&b[at..r.start]);
-            out.extend_from_slice(&bytes);
+            out.extend_from_slice(&self.values[*value]);
             at = r.end;
         }
         out.extend_from_slice(&b[at..]);
@@ -282,22 +302,43 @@ fn json_str(s: &str) -> Vec<u8> {
     out.into_vec()
 }
 
-/// The span of every item of the array spanning `span` (`b[span.start]` is `[`), in byte order.
-fn array_items(b: &[u8], span: &Range<usize>) -> Option<Vec<Range<usize>>> {
+/// The span of every item of the array spanning `span` (`b[span.start]` is `[`), in byte order,
+/// read as they are walked: `Some(None)` is an item that does not read, and ends the walk.
+fn array_items<'b>(b: &'b [u8], span: &Range<usize>) -> Option<ArrayItems<'b>> {
     if b.get(span.start) != Some(&b'[') {
         return None;
     }
-    let mut out = Vec::new();
-    let mut j = past_blank(b, span.start + 1);
-    while j < span.end - 1 {
-        let item = value_at(b, j)?;
-        j = past_blank(b, item.end);
-        out.push(item);
-        if b.get(j) == Some(&b',') {
-            j = past_blank(b, j + 1);
+    Some(ArrayItems {
+        b,
+        at: past_blank(b, span.start + 1),
+        end: span.end - 1,
+    })
+}
+
+/// The walk [`array_items`] answers.
+struct ArrayItems<'b> {
+    b: &'b [u8],
+    at: usize,
+    end: usize,
+}
+
+impl Iterator for ArrayItems<'_> {
+    type Item = Option<Range<usize>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at >= self.end {
+            return None;
         }
+        let Some(item) = value_at(self.b, self.at) else {
+            self.at = self.end;
+            return Some(None);
+        };
+        self.at = past_blank(self.b, item.end);
+        if self.b.get(self.at) == Some(&b',') {
+            self.at = past_blank(self.b, self.at + 1);
+        }
+        Some(Some(item))
     }
-    Some(out)
 }
 
 /// The string the JSON value at `span` spells, when it is one.
@@ -315,7 +356,16 @@ fn translate_list(
     to: &dyn Fn(&str) -> Option<String>,
     e: &mut Edits,
 ) {
-    for item in array_items(b, list).unwrap_or_default() {
+    let Some(items) = array_items(b, list) else {
+        return;
+    };
+    // A list with an item that does not read is translated not at all.
+    let mark = e.mark();
+    for item in items {
+        let Some(item) = item else {
+            e.truncate(mark);
+            return;
+        };
         if let Some(id) = string_at(b, &item).and_then(|s| to(&s)) {
             e.set(item, json_str(&id));
         }
@@ -421,6 +471,7 @@ pub fn rewrite_identity(
     }
     if let Some(history) = last(&ms, "history").filter(|m| b[m.value.start] == b'[') {
         for item in array_items(b, &history.value)? {
+            let item = item?;
             if b[item.start] == b'{' {
                 message_identity(b, &item, (task_id, context_id), &refer, &mut e);
             }

@@ -20,6 +20,8 @@
     )
 )]
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use crate::a2a::agent_card::AgentCard;
@@ -134,28 +136,43 @@ pub enum Unfit {
 impl Unfit {
     /// The caller's sentence for this exclusion (a skill id is the caller's own word, bounded).
     #[must_use]
-    pub fn words(&self) -> String {
+    pub fn words(&self) -> Cow<'static, str> {
         match self {
-            Unfit::SkillNotDeclared(skill) => format!(
-                "this agent's card declares no skill `{}`",
-                crate::binding::bounded_word(skill)
+            Unfit::SkillNotDeclared(skill) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the exclusion refusal names the caller's skill id"
+                )]
+                let words = format!(
+                    "this agent's card declares no skill `{}`",
+                    crate::binding::bounded_word(skill)
+                );
+                Cow::Owned(words)
+            }
+            Unfit::CapabilityNotDeclared(capability) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the exclusion refusal names the missing capability"
+                )]
+                let words = format!(
+                    "this agent's card does not declare the `{capability}` capability this request needs"
+                );
+                Cow::Owned(words)
+            }
+            Unfit::ModesIncompatible => Cow::Borrowed(
+                "this agent's card produces none of the output modes 
+                 this request accepts in `acceptedOutputModes`",
             ),
-            Unfit::CapabilityNotDeclared(capability) => format!(
-                "this agent's card does not declare the `{capability}` capability this request needs"
-            ),
-            Unfit::ModesIncompatible => "this agent's card produces none of the output modes \
-                                         this request accepts in `acceptedOutputModes`"
-                .to_string(),
             Unfit::Unreadable(Unreadable::NotAnObject) => {
-                "this agent's held card cannot be read: it is not a JSON object".to_string()
+                Cow::Borrowed("this agent's held card cannot be read: it is not a JSON object")
             }
-            Unfit::Unreadable(Unreadable::NotACard) => {
-                "this agent's held card cannot be read: a member it declares has the wrong type"
-                    .to_string()
-            }
-            Unfit::NoCachedCard => "busbar holds no card for this agent yet, so the request \
-                                    cannot be judged against what the agent declares"
-                .to_string(),
+            Unfit::Unreadable(Unreadable::NotACard) => Cow::Borrowed(
+                "this agent's held card cannot be read: a member it declares has the wrong type",
+            ),
+            Unfit::NoCachedCard => Cow::Borrowed(
+                "busbar holds no card for this agent yet, so the request 
+                 cannot be judged against what the agent declares",
+            ),
         }
     }
 }

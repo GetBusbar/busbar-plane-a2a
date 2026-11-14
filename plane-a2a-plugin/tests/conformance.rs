@@ -366,7 +366,7 @@ mod actual_admission {
             .iter()
             .map(|need| need.transport.as_str())
             .collect();
-        needs.sort();
+        needs.sort_unstable();
         needs.dedup();
         let mut declarations: Vec<_> = declared["needs"]
             .as_array()
@@ -374,7 +374,7 @@ mod actual_admission {
             .iter()
             .map(|need| need.as_str().unwrap())
             .collect();
-        declarations.sort();
+        declarations.sort_unstable();
         declarations.dedup();
         assert_eq!(needs, declarations);
         #[cfg(debug_assertions)]

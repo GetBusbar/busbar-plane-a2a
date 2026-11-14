@@ -92,11 +92,11 @@ fn active(held: &HeldTask) -> bool {
         .is_terminal()
 }
 
-fn gate_predicate(bytes: &[u8]) -> Predicate {
+fn gate_predicate(bytes: Vec<u8>) -> Predicate {
     Predicate {
         kind: KIND_TASK_QUOTA,
         key: GLOBAL.into(),
-        expected: Some(bytes.to_vec()),
+        expected: Some(bytes),
     }
 }
 
@@ -125,8 +125,8 @@ fn initialization_empty(rec: &mut dyn Records, expected: Option<&[u8]>) -> Resul
 }
 
 /// Finish only an empty initialization, guarded by the exact durable initializing bytes.
-fn bootstrap(rec: &mut dyn Records, gate: &Gate, bytes: &[u8]) -> Result<bool, Halt> {
-    if !initialization_empty(rec, Some(bytes))? {
+fn bootstrap(rec: &mut dyn Records, gate: &Gate, bytes: Vec<u8>) -> Result<bool, Halt> {
+    if !initialization_empty(rec, Some(&bytes))? {
         return Ok(false);
     }
     rec.publish(
@@ -188,7 +188,7 @@ fn ready(rec: &mut dyn Records) -> Result<(Gate, Vec<u8>), Halt> {
             }
             (gate, bytes)
         };
-        if bootstrap(rec, &gate, &bytes)? {
+        if bootstrap(rec, &gate, bytes)? {
             // Read again on a fresh replay handle: another admitted transaction may already
             // have changed the ready count after the activation receipt.
             continue;
@@ -225,32 +225,33 @@ pub(crate) fn publish(
                 .iter()
                 .filter(|p| p.kind == KIND_TASK && p.key == write.key);
             let observed = observed.next().ok_or_else(failed)?;
-            let before = observed
+            let mut before = observed
                 .expected
                 .as_deref()
                 .map(|bytes| task(bytes, &write.key))
                 .transpose()?;
-            let after = (!write.value.is_empty())
+            let mut after = (!write.value.is_empty())
                 .then(|| task(&write.value, &write.key))
                 .transpose()?;
-            let principal = after
-                .as_ref()
-                .or(before.as_ref())
-                .ok_or_else(failed)?
-                .row
-                .principal
-                .clone();
-            if before
-                .as_ref()
-                .is_some_and(|held| held.row.principal != principal)
-            {
-                return Err(failed());
+            if let (Some(before), Some(after)) = (&before, &after) {
+                if before.row.principal != after.row.principal {
+                    return Err(failed());
+                }
             }
-            Ok((
-                principal,
+            let (was, is) = (
                 before.as_ref().is_some_and(active),
                 after.as_ref().is_some_and(active),
-            ))
+            );
+            // The decoded row is this closure's own: its principal moves out, not copied.
+            let principal = std::mem::take(
+                &mut after
+                    .as_mut()
+                    .or(before.as_mut())
+                    .ok_or_else(failed)?
+                    .row
+                    .principal,
+            );
+            Ok((principal, was, is))
         })
         .transpose()?;
     let mut mixed_reads = crate::tasks::attempts();
@@ -259,7 +260,7 @@ pub(crate) fn publish(
         let total = gate.active.ok_or_else(failed)?;
         let mut guarded = predicates.to_vec();
         let mut mutations = writes.to_vec();
-        guarded.push(gate_predicate(&gate_bytes));
+        guarded.push(gate_predicate(gate_bytes));
         if let Some((principal, before, after)) = &mutation {
             let key = principal_key(gate.epoch, principal);
             let raw = rec.get(KIND_TASK_QUOTA, &key)?;

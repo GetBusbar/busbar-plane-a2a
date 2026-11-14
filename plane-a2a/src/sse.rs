@@ -75,11 +75,11 @@ impl SseReader {
     }
 
     /// The events the last [`Self::feed`] finished, in order, each borrowed from the reader's
-    /// buffer (none copied out).
+    /// buffer (none copied out). [`Self::feed`] kept only the spans that read as UTF-8.
     pub fn frames(&self) -> impl Iterator<Item = &str> {
         self.frames
             .iter()
-            .filter_map(|frame| std::str::from_utf8(&self.buf.buffer()[frame.clone()]).ok())
+            .map(|frame| std::str::from_utf8(&self.buf.buffer()[frame.clone()]).unwrap_or_default())
     }
 
     /// How many bytes are held waiting for a terminator. The ceiling check reads this: a backend

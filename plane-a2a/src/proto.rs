@@ -270,10 +270,14 @@ impl Normal for pb::StreamResponse {
 impl Normal for pb::AgentInterface {
     fn normal(&mut self) -> Result<(), MissingPayload> {
         if self.protocol_binding.eq_ignore_ascii_case(GRPC_BINDING) {
-            if let Some(stripped) = self.url.strip_prefix("http://") {
-                let replacement = stripped.to_string();
-                custody::Wipe::wipe(&mut self.url);
-                self.url = replacement;
+            const SCHEME: &str = "http://";
+            if self.url.starts_with(SCHEME) {
+                // Shifted down in its own allocation; the bytes the shift leaves past the end are
+                // overwritten before the length drops, so no copy of the URL is left behind.
+                let len = self.url.len();
+                self.url.replace_range(..SCHEME.len(), "");
+                self.url.extend(std::iter::repeat_n('\0', SCHEME.len()));
+                self.url.truncate(len - SCHEME.len());
             }
         }
         Ok(())
@@ -314,17 +318,12 @@ impl Normal for pb::AgentCard {
             .get_or_insert_with(pb::AgentCapabilities::default)
             .normal()?;
 
-        let removed: Vec<_> = self
+        for (mut key, mut scheme) in self
             .security_schemes
-            .iter()
-            .filter(|(_, scheme)| scheme.scheme.is_none())
-            .map(|(key, _)| custody::Guard::new(key.clone()))
-            .collect();
-        for key in removed {
-            if let Some((mut key, mut scheme)) = self.security_schemes.remove_entry(&*key) {
-                custody::Wipe::wipe(&mut key);
-                custody::Wipe::wipe(&mut scheme);
-            }
+            .extract_if(|_, scheme| scheme.scheme.is_none())
+        {
+            custody::Wipe::wipe(&mut key);
+            custody::Wipe::wipe(&mut scheme);
         }
         for s in self.security_schemes.values_mut() {
             s.normal()?;

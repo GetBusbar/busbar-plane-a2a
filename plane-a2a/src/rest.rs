@@ -20,8 +20,6 @@
     )
 )]
 
-use std::collections::HashMap;
-
 use serde_json::{json, Map, Value};
 
 use crate::agent_arrival::AgentRefusal;
@@ -163,8 +161,8 @@ pub fn json_scalar(raw: &str) -> Value {
 
 /// Decode the query into a name-to-value map using form encoding.
 #[must_use]
-pub fn query_map(query: Option<&str>) -> Option<HashMap<String, String>> {
-    let mut map = HashMap::new();
+pub fn query_map(query: Option<&str>) -> Option<foldhash::HashMap<String, String>> {
+    let mut map = foldhash::HashMap::default();
     let Some(raw) = query else {
         return Some(map);
     };
@@ -258,15 +256,15 @@ fn without(mut body: RequestJson, members: &[&str]) -> Value {
 /// The refusal for a `POST /tasks/…` that names no verb this binding defines: `404` + `MethodNotFound`.
 #[must_use]
 pub fn not_a_verb(addressed: &str) -> AgentRefusal {
-    AgentRefusal::new(
-        STATUS_NOT_FOUND,
-        None,
-        CODE_METHOD_NOT_FOUND,
-        format!(
-            "`{addressed}` names no operation on this binding; the task operations are \
-             `{{id}}:{VERB_CANCEL}` and `{{id}}:{VERB_SUBSCRIBE}`"
-        ),
-    )
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal names the operation the caller addressed"
+    )]
+    let message = format!(
+        "`{addressed}` names no operation on this binding; the task operations are \
+         `{{id}}:{VERB_CANCEL}` and `{{id}}:{VERB_SUBSCRIBE}`"
+    );
+    AgentRefusal::new(STATUS_NOT_FOUND, None, CODE_METHOD_NOT_FOUND, message)
 }
 
 /// The path variables `target` binds against `route`'s pattern, by name, each decoded as the router decoded it.
@@ -287,14 +285,19 @@ pub fn captures(
     let mut out = Vec::new();
     for (w, g) in want().zip(got()) {
         if let Some(name) = w.strip_prefix('{').and_then(|w| w.strip_suffix('}')) {
-            let value = path_decode(g).ok_or_else(|| {
-                AgentRefusal::new(
+            let Some(value) = path_decode(g) else {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the refusal names the path capture that does not decode"
+                )]
+                let message = format!("the `{name}` path capture must decode as UTF-8");
+                return Err(AgentRefusal::new(
                     crate::agent_arrival::STATUS_BAD_REQUEST,
                     None,
                     crate::agent_arrival::CODE_INVALID_PARAMS,
-                    format!("the `{name}` path capture must decode as UTF-8"),
-                )
-            })?;
+                    message,
+                ));
+            };
             out.push((name, value));
         }
     }

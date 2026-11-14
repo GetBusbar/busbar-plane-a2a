@@ -91,8 +91,9 @@ pub fn speakable(word: &str) -> Option<Binding> {
 pub struct Selected<'a> {
     /// The configured endpoint, unchanged: advertised URLs are compared, never dialled.
     pub endpoint: &'a str,
-    /// The card's binding word; an unsupported word remains explicit for refusal.
-    pub word: String,
+    /// The card's binding word, borrowed from the card; an unsupported word remains explicit for
+    /// refusal.
+    pub word: &'a str,
 }
 
 /// Select HOW the configured endpoint speaks without changing WHERE the operator sends it.
@@ -100,7 +101,7 @@ pub struct Selected<'a> {
 /// first speakable declared interface. An absent or malformed interface declaration never
 /// implies an older protocol or an invented transport.
 #[must_use]
-pub fn select<'a>(card: Option<&Value>, configured_url: &'a str) -> Selected<'a> {
+pub fn select<'a>(card: Option<&'a Value>, configured_url: &'a str) -> Selected<'a> {
     let configured = url::Url::parse(configured_url).ok();
     let endpoint_matches = |advertised: &str| {
         configured.as_ref().is_some_and(|configured| {
@@ -130,11 +131,10 @@ pub fn select<'a>(card: Option<&Value>, configured_url: &'a str) -> Selected<'a>
                     .or_else(|| words().find(|word| speakable(word).is_some()))
                     .or_else(|| words().next())
                     .unwrap_or("INVALID")
-                    .to_string()
             }
-            _ => "INVALID".to_string(),
+            _ => "INVALID",
         },
-        None => BINDING_JSONRPC.to_string(),
+        None => BINDING_JSONRPC,
     };
     Selected {
         endpoint: configured_url,
@@ -143,25 +143,35 @@ pub fn select<'a>(card: Option<&Value>, configured_url: &'a str) -> Selected<'a>
 }
 
 /// One untrusted word made safe for a caller's error body: at most 48 characters of an
-/// identifier-shaped alphabet, everything else `?`.
+/// identifier-shaped alphabet, everything else `?` (a lone `?` for the empty word), written where
+/// the body is.
 #[must_use]
-pub fn bounded_word(word: &str) -> String {
-    const MAX: usize = 48;
-    let mut out: String = word
-        .chars()
-        .take(MAX)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/') {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect();
-    if out.is_empty() {
-        out.push('?');
+pub fn bounded_word(word: &str) -> BoundedWord<'_> {
+    BoundedWord(word)
+}
+
+/// [`bounded_word`]'s word, displayed bounded.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundedWord<'w>(&'w str);
+
+impl std::fmt::Display for BoundedWord<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        const MAX: usize = 48;
+        if self.0.is_empty() {
+            return f.write_char('?');
+        }
+        for c in self.0.chars().take(MAX) {
+            f.write_char(
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/') {
+                    c
+                } else {
+                    '?'
+                },
+            )?;
+        }
+        Ok(())
     }
-    out
 }
 
 /// The stable token of a hop the plane cannot frame.
@@ -170,11 +180,16 @@ pub const UNFRAMABLE_CODE: &str = "a2a.hop.unframable";
 /// The caller's sentence for `method` that cannot be carried over `binding`.
 #[must_use]
 pub fn unframable_text(method: &str, binding: &str) -> String {
-    format!(
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the unframable refusal names the method and the binding, bounded"
+    )]
+    let text = format!(
         "{UNFRAMABLE_CODE}: `{}` could not be carried to this agent over its `{}` binding",
         bounded_word(method),
         bounded_word(binding),
-    )
+    );
+    text
 }
 
 /// One operation's place on the HTTP+JSON binding: its request line, the `params` members its query
@@ -276,44 +291,58 @@ impl Drop for Framed {
 /// Why the request cannot be carried on this binding (never shown to the caller).
 pub fn compose(base: &str, method: &str, params: &Value) -> Result<Framed, String> {
     let op = rest_op(method).ok_or_else(|| {
-        format!("`{method}` is not one of the eleven operations A2A's HTTP+JSON binding defines")
+        cannot_carry(format_args!(
+            "`{method}` is not one of the eleven operations A2A's HTTP+JSON binding defines"
+        ))
     })?;
-    let base = url::Url::parse(base).map_err(|e| format!("the agent URL does not parse: {e}"))?;
+    let mut url = url::Url::parse(base)
+        .map_err(|e| cannot_carry(format_args!("the agent URL does not parse: {e}")))?;
     let mut remaining = RequestJson::new(Value::Object(
         params
             .as_object()
-            .ok_or_else(|| format!("`{method}` params must be an object"))?
+            .ok_or_else(|| cannot_carry(format_args!("`{method}` params must be an object")))?
             .clone(),
     ));
     let left = remaining
         .as_object_mut()
         .expect("an object was constructed");
-    let mut path = String::new();
+    // The request line is written straight into the target the request carries: the operator's
+    // path, then the operation's, then (once the URL has judged it) the query.
+    let mut framed = Framed {
+        verb: op.verb,
+        target: String::new(),
+        has_body: op.body,
+        body: Vec::new(),
+    };
+    let path = &mut framed.target;
+    path.push_str(url.path().trim_end_matches('/'));
 
     if let Some(tenant) = left.remove("tenant") {
         let tenant = RequestJson::new(tenant);
-        let tenant = Zeroizing::new(if tenant.is_null() {
-            String::new()
-        } else {
-            scalar(&tenant)
-        });
-        if tenant.as_str() == "." || tenant.as_str() == ".." {
-            return Err(format!(
-                "`{method}`'s `tenant` is a dot segment, which would re-point the request line"
-            ));
-        }
-        if !tenant.is_empty() {
-            path.push('/');
-            path.push_str(&percent(&tenant));
+        if !tenant.is_null() {
+            with_scalar(&tenant, |tenant| {
+                if tenant == "." || tenant == ".." {
+                    return Err(cannot_carry(format_args!(
+                        "`{method}`'s `tenant` is a dot segment, which would re-point the request line"
+                    )));
+                }
+                if !tenant.is_empty() {
+                    path.push('/');
+                    percent_into(path, tenant);
+                }
+                Ok(())
+            })?;
         }
     }
     let mut rest = op.path;
     while let Some(open) = rest.find('{') {
         path.push_str(&rest[..open]);
-        let close = rest[open..]
-            .find('}')
-            .ok_or_else(|| format!("the route template `{}` is malformed", op.path))?
-            + open;
+        let close = rest[open..].find('}').ok_or_else(|| {
+            cannot_carry(format_args!(
+                "the route template `{}` is malformed",
+                op.path
+            ))
+        })? + open;
         let name = &rest[open + 1..close];
 
         let spellings: &[&str] = match name {
@@ -325,33 +354,34 @@ pub fn compose(base: &str, method: &str, params: &Value) -> Result<Framed, Strin
             .iter()
             .find_map(|s| left.remove(*s))
             .or_else(|| left.remove(name))
-            .ok_or_else(|| format!("`{method}` names no `{name}` to address"))?;
+            .ok_or_else(|| cannot_carry(format_args!("`{method}` names no `{name}` to address")))?;
         let value = RequestJson::new(value);
         let value = value
             .as_str()
-            .ok_or_else(|| format!("`{method}`'s `{name}` must be a string"))?;
+            .ok_or_else(|| cannot_carry(format_args!("`{method}`'s `{name}` must be a string")))?;
         if value.is_empty() {
-            return Err(format!("`{method}`'s `{name}` is empty"));
+            return Err(cannot_carry(format_args!("`{method}`'s `{name}` is empty")));
         }
 
         if value == "." || value == ".." {
-            return Err(format!(
+            return Err(cannot_carry(format_args!(
                 "`{method}`'s `{name}` is a dot segment, which would re-point the request line"
-            ));
+            )));
         }
-        path.push_str(&percent(value));
+        percent_into(path, value);
         rest = &rest[close + 1..];
     }
     path.push_str(rest);
-    let mut url = base.clone();
-    url.set_path(&format!("{}{path}", base.path().trim_end_matches('/')));
+    url.set_path(path.as_str());
     {
         let mut query = url.query_pairs_mut();
         for name in op.query {
             if let Some(value) = left.remove(*name) {
                 let value = RequestJson::new(value);
                 if !value.is_null() {
-                    query.append_pair(name, &Zeroizing::new(scalar(&value)));
+                    with_scalar(&value, |value| {
+                        query.append_pair(name, value);
+                    });
                 }
             }
         }
@@ -360,44 +390,57 @@ pub fn compose(base: &str, method: &str, params: &Value) -> Result<Framed, Strin
         url.set_query(None);
     }
     if !op.body && !left.is_empty() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal lists the members the request line has nowhere to put"
+        )]
         let mut names: Vec<&String> = left.keys().collect();
-        names.sort();
-        return Err(format!(
+        names.sort_unstable();
+        return Err(cannot_carry(format_args!(
             "`{method}` carries {names:?}, which A2A's HTTP+JSON binding has nowhere to put on a \
              `{}` request",
             op.verb
-        ));
+        )));
     }
-    let body = if op.body {
-        crate::relay::json_bytes(&remaining)
-            .map_err(|e| format!("the request params could not be rendered: {e}"))?
-    } else {
-        Vec::new()
-    };
-    let mut target = url.path().to_string();
+    path.clear();
+    path.push_str(url.path());
     if let Some(query) = url.query() {
-        target.push('?');
-        target.push_str(query);
+        path.push('?');
+        path.push_str(query);
     }
-    Ok(Framed {
-        verb: op.verb,
-        target,
-        has_body: op.body,
-        body,
-    })
+    if op.body {
+        framed.body = crate::relay::json_bytes(&remaining).map_err(|e| {
+            cannot_carry(format_args!(
+                "the request params could not be rendered: {e}"
+            ))
+        })?;
+    }
+    Ok(framed)
 }
 
-/// A query-string value: a string as itself, anything else as its JSON rendering.
-fn scalar(value: &Value) -> String {
-    value
-        .as_str()
-        .map_or_else(|| value.to_string(), str::to_string)
+/// Why a request cannot be carried on this binding, as the hop's error text.
+fn cannot_carry(why: std::fmt::Arguments<'_>) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the hop's refusal says what it cannot carry"
+    )]
+    let text = std::fmt::format(why);
+    text
 }
 
-/// Percent-encode one path segment against an allowlist, so no `/`, `?`, `#` or `%` in an id can
-/// re-point the request line ([`compose`] refuses the dot segments, which the allowlist passes).
-fn percent(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+/// `read` over a query-string value: a string as itself, anything else as its JSON rendering.
+fn with_scalar<R>(value: &Value, read: impl FnOnce(&str) -> R) -> R {
+    match value.as_str() {
+        Some(text) => read(text),
+        None => read(&Zeroizing::new(value.to_string())),
+    }
+}
+
+/// Percent-encode one path segment onto `out` against an allowlist, so no `/`, `?`, `#` or `%` in
+/// an id can re-point the request line ([`compose`] refuses the dot segments, which the allowlist
+/// passes).
+fn percent_into(out: &mut String, raw: &str) {
+    out.reserve(raw.len());
     for b in raw.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(b as char);
@@ -408,7 +451,6 @@ fn percent(raw: &str) -> String {
             out.push(char::from(HEX[usize::from(b & 15)]));
         }
     }
-    out
 }
 
 #[cfg(test)]

@@ -93,11 +93,14 @@ pub struct Joined {
 /// One kind's `rows` (`(key, value)`, as `records.list` answers them) read back: each value written
 /// whole, and each split value reassembled from its parts and verified.
 #[must_use]
-pub fn rejoin(rows: Vec<(String, Vec<u8>)>) -> Joined {
-    let (parts, heads): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(key, _)| is_part(key));
-    let mut parts: std::collections::BTreeMap<String, Vec<u8>> = parts.into_iter().collect();
+pub fn rejoin(mut rows: Vec<(String, Vec<u8>)>) -> Joined {
+    // The parts move out of `rows` into the index; what stays is every head and whole value.
+    let mut parts = std::collections::BTreeMap::new();
+    for (key, value) in rows.extract_if(.., |(key, _)| is_part(key)) {
+        parts.insert(key, value);
+    }
     let mut joined = Joined::default();
-    for (key, value) in heads {
+    for (key, value) in rows {
         let Some(head) = value.strip_prefix(HEAD_TAG.as_bytes()) else {
             joined.whole.push((key, value));
             continue;
