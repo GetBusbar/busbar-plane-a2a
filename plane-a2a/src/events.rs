@@ -4,6 +4,23 @@
 //! One event off a relayed event stream, pure: the relay feeds it frames
 //! ([`crate::sse::SseReader`]) and the door writes what it answers.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use std::borrow::Cow;
 
 use busbar_contract::jsonrpc::{read_response, Reply};

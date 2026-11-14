@@ -14,6 +14,23 @@
 //! and only on a successful local answer about a task busbar holds as live, whose agent has named
 //! it; it is best effort, its outcome never changes the caller's answer, and it bills nothing.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use serde_json::{json, Value};
 
 use crate::binding::Binding;

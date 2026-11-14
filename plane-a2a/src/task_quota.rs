@@ -10,6 +10,23 @@
 //! initialization may resume under the same durable gate; ready current-format stores restart
 //! directly from their persisted quota state.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use serde::{Deserialize, Serialize};
 
 use crate::records::{KIND_PUSH_CONFIG, KIND_TASK, KIND_TASK_EVENT, KIND_TASK_QUOTA};

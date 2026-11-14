@@ -3,6 +3,23 @@
 
 //! A VALUE OF ANY SIZE AS HOST RECORDS OF AT MOST [`MAX_RECORD_BYTES`] EACH.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use busbar_contract::abi::sdk::digest::{lower_hex, sha256};
 use busbar_contract::bounded::MAX_RECORD_BYTES;
 
