@@ -384,7 +384,7 @@ pub fn message_id_v7(unix_ms: u64, random: &[u8; 10]) -> String {
     b[6] = 0x70 | (b[6] & 0x0f);
     b[8] = 0x80 | (b[8] & 0x3f);
     let mut digits = [0_u8; 32];
-    for (pair, byte) in digits.chunks_exact_mut(2).zip(b) {
+    for (pair, byte) in digits.as_chunks_mut::<2>().0.iter_mut().zip(b) {
         pair[0] = HEX[usize::from(byte >> 4)];
         pair[1] = HEX[usize::from(byte & 0x0f)];
     }

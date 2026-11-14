@@ -26,9 +26,10 @@ use busbar_contract::vocab::{EV_ARTIFACT, EV_DELEGATED, EV_SUBMITTED};
 use serde::{Deserialize, Serialize};
 
 use crate::a2a::task::{plan_transition, readable_row, TaskState};
+use crate::record::DIGEST_VERSION_LEN_PREFIXED;
 use crate::records::{retention_of, KIND_PUSH_CONFIG, KIND_TASK, KIND_TASK_EVENT};
 use crate::relay::RawBytes;
-use crate::TaskRow;
+use crate::{TaskEventRow, TaskRow};
 
 /// How long a terminal task stays readable after its terminal transition, in seconds.
 pub const TERMINAL_TTL_SECS: u64 = 300;
@@ -386,9 +387,8 @@ fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, Halt> {
 
 /// One event's own bytes on its task's chain, in the declared length-prefixed framing: `ts` (its eight big-endian bytes), `kind`, `context_id`,
 /// `principal`, `agent_id`, `state`, each after its length as eight big-endian bytes.
-#[cfg(test)]
 #[must_use]
-pub fn suffix(ev: &crate::TaskEventRow) -> Vec<u8> {
+pub fn suffix(ev: &TaskEventRow) -> Vec<u8> {
     framed_event(
         ev.ts,
         [
@@ -397,21 +397,6 @@ pub fn suffix(ev: &crate::TaskEventRow) -> Vec<u8> {
             &ev.principal,
             &ev.agent_id,
             &ev.state,
-        ],
-    )
-}
-
-/// The chain bytes (`suffix`) of event `kind` over `row`, stamped `ts`, read straight off the row: its chain
-/// fields are the host's, so the event row itself is never built.
-fn event_suffix(row: &TaskRow, kind: &str, ts: u64) -> Vec<u8> {
-    framed_event(
-        ts,
-        [
-            kind,
-            &row.context_id,
-            &row.principal,
-            &row.agent_id,
-            &row.state,
         ],
     )
 }
@@ -437,15 +422,14 @@ fn framed_event(ts: u64, texts: [&str; 5]) -> Vec<u8> {
 
 /// Event `kind` over `row` at `held`'s chain position, stamped `ts`; its chain fields are the
 /// host's.
-#[cfg(test)]
 fn seal_event(
     held: &HeldTask,
     row: &TaskRow,
     kind: &str,
     request_id: &str,
     ts: u64,
-) -> crate::TaskEventRow {
-    crate::TaskEventRow {
+) -> TaskEventRow {
+    TaskEventRow {
         task_id: row.task_id.clone(),
         seq: held.next_seq,
         ts,
@@ -457,7 +441,7 @@ fn seal_event(
         request_id: request_id.to_string(),
         prev_hash: String::new(),
         hash: String::new(),
-        digest_version: crate::record::DIGEST_VERSION_LEN_PREFIXED,
+        digest_version: DIGEST_VERSION_LEN_PREFIXED,
     }
 }
 
@@ -609,7 +593,7 @@ fn commit(
     let mut config = crate::proto::custody::Guard::new(config);
     let (expected, chain) = observed;
     let expected = expected.map(crate::relay::RawBytes::from);
-    let event = event_suffix(&row, kind, at.now);
+    let ev = seal_event(held, &row, kind, at.request_id, at.now);
     let next = HeldTask {
         next_seq: held
             .next_seq
@@ -627,7 +611,7 @@ fn commit(
         Write {
             kind: KIND_TASK_EVENT,
             key: key.clone(),
-            value: event,
+            value: suffix(&ev),
         },
     ];
     let mut predicates = vec![Predicate {
@@ -682,11 +666,19 @@ pub(crate) fn open_configured(
             now: row.created_at,
             ..*at
         };
-        let submitted = event_suffix(&row, EV_SUBMITTED, stamped.now);
+        let genesis = HeldTask {
+            row: row.clone(),
+            next_seq: 1,
+        };
+        let submitted = seal_event(&genesis, &row, EV_SUBMITTED, at.request_id, stamped.now);
+        let held = HeldTask {
+            row: row.clone(),
+            next_seq: 2,
+        };
         let mut next = row.clone();
         next.agent_id = agent_id.to_string();
         next.updated_at = at.now;
-        let delegated = event_suffix(&next, EV_DELEGATED, at.now);
+        let delegated = seal_event(&held, &next, EV_DELEGATED, at.request_id, at.now);
         let next = HeldTask {
             row: next,
             next_seq: 3,
@@ -700,12 +692,12 @@ pub(crate) fn open_configured(
             Write {
                 kind: KIND_TASK_EVENT,
                 key: key.clone(),
-                value: submitted,
+                value: suffix(&submitted),
             },
             Write {
                 kind: KIND_TASK_EVENT,
                 key: key.clone(),
-                value: delegated,
+                value: suffix(&delegated),
             },
         ];
         let mut predicates = vec![Predicate {
