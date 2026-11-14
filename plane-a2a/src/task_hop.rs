@@ -203,6 +203,7 @@ pub fn holder(
 
 /// OPEN the task request `req` is for; its record writes go to `out`. `backends` answers the far
 /// end's id busbar learnt for one of the caller's task ids.
+#[cfg(test)]
 pub fn open(
     reach: &mut dyn Mint,
     req: &Request<'_>,
@@ -779,7 +780,6 @@ pub fn settle_on_answer(
         // neither counter, so the caller's answer is delivered over a clean commit.
         let transitioned = match transitioned {
             Err(Halt::Failed(words)) if to.is_terminal() && deferrable(&words) => {
-                let mut step2 = Vec::new();
                 let deferred = {
                     let mut staged = tasks::Staged::new(&mut *rec, out);
                     let mut plan = |row: &TaskRow| -> Planned {
@@ -791,7 +791,6 @@ pub fn settle_on_answer(
                     tasks::change_deferred(&mut staged, &at, &task.task_id, &mut plan)
                 };
                 if let Ok(Some(_)) = &deferred {
-                    step = step2;
                     rec.owed_deferred();
                     latched!(
                         latches, LATCH_DEFERRED,
