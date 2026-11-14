@@ -152,8 +152,14 @@ fn an_unavailable_entitlement_service_is_retryable_not_a_denial() {
         plane: &plane,
         ticket: Ticket::NONE,
     };
-    let refused =
-        caller_stands(&reach, &mut Default::default(), "planner", Some("planner")).unwrap();
+    let refused = caller_stands(
+        &reach,
+        &mut Default::default(),
+        "planner",
+        Some("planner"),
+        false,
+    )
+    .unwrap();
     assert_eq!(refused.status, 503);
     assert!(refused.message.contains("entitlement service"));
 }
@@ -189,7 +195,8 @@ fn a_missing_clock_fails_verification_without_a_false_demotion() {
             &mut Default::default(),
             "planner",
             &cfg.agents["planner"],
-            1
+            1,
+            false
         ),
         Poll::Ready(Err(Outcome::Failed))
     );
