@@ -195,9 +195,9 @@ fn a_records_piece_on_a_warm_instance_allocates_no_scratch() {
     assert_eq!(read, Ok(100), "the measured piece");
     eprintln!("[alloc] a2a records piece, {ANSWER}-byte lend: {cost:?}");
     assert!(
-        cost.largest < 4_096 && cost.bytes < ANSWER as u64,
-        "a records piece on a warm instance is over its budget (largest < 4096, bytes < {ANSWER}): \
-         measured {cost:?}"
+        cost.largest < 4_096 && cost.bytes < ANSWER as u64 && cost.zeroed <= 1_024,
+        "a records piece on a warm instance is over its budget (largest < 4096, bytes < {ANSWER}, \
+         zeroed <= 1024): measured {cost:?}"
     );
 }
 
