@@ -70,11 +70,9 @@ impl std::fmt::Display for CanonicalError {
     }
 }
 
-/// The RFC 8785 canonical serialization of `value`.
-pub fn canonicalize(value: &Value) -> Result<String, CanonicalError> {
-    let mut out = String::new();
-    write_value(value, &mut out)?;
-    Ok(out)
+/// The RFC 8785 canonical serialization of `value`, written onto the end of `out`.
+pub fn canonicalize(value: &Value, out: &mut String) -> Result<(), CanonicalError> {
+    write_value(value, out)
 }
 
 pub(super) fn write_value(value: &Value, out: &mut String) -> Result<(), CanonicalError> {
@@ -82,7 +80,7 @@ pub(super) fn write_value(value: &Value, out: &mut String) -> Result<(), Canonic
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
-        Value::Number(n) => out.push_str(&number(n)?),
+        Value::Number(n) => write_number(n, out)?,
         Value::String(s) => write_string(s, out),
         Value::Array(items) => {
             out.push('[');
@@ -96,7 +94,7 @@ pub(super) fn write_value(value: &Value, out: &mut String) -> Result<(), Canonic
         }
         Value::Object(map) => {
             let mut names: Vec<&String> = map.keys().collect();
-            names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            names.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             out.push('{');
             for (i, name) in names.iter().enumerate() {
                 if i > 0 {
@@ -113,7 +111,7 @@ pub(super) fn write_value(value: &Value, out: &mut String) -> Result<(), Canonic
 }
 
 /// RFC 8785 section 3.2.2.2: the SHORTEST escape wins, `\u` only below U+0020, and every other character is emitted literally as UTF-8.
-pub(super) fn write_string(s: &str, out: &mut String) {
+pub(crate) fn write_string(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -124,7 +122,10 @@ pub(super) fn write_string(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                // Writing into a String cannot fail.
+                let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32));
+            }
             c => out.push(c),
         }
     }
@@ -132,7 +133,7 @@ pub(super) fn write_string(s: &str, out: &mut String) {
 }
 
 /// RFC 8785 section 3.2.2.3: EVERY number is an IEEE-754 double, printed as ECMAScript `Number.prototype.toString`.
-fn number(n: &serde_json::Number) -> Result<String, CanonicalError> {
+fn write_number(n: &serde_json::Number, out: &mut String) -> Result<(), CanonicalError> {
     let f = if let Some(i) = n.as_i64() {
         i as f64
     } else if let Some(u) = n.as_u64() {
@@ -143,33 +144,43 @@ fn number(n: &serde_json::Number) -> Result<String, CanonicalError> {
     if !f.is_finite() {
         return Err(CanonicalError::NonFiniteNumber);
     }
-    Ok(ecmascript_number(f))
+    write_ecmascript_number(f, out);
+    Ok(())
 }
 
-/// ECMAScript `Number::toString` for a finite double (ECMA-262 Number::toString steps 5-12).
-fn ecmascript_number(f: f64) -> String {
+/// `count` zero digits onto `out`.
+fn push_zeros(out: &mut String, count: i32) {
+    for _ in 0..count {
+        out.push('0');
+    }
+}
+
+/// ECMAScript `Number::toString` for a finite double (ECMA-262 Number::toString steps 5-12), written onto `out`.
+fn write_ecmascript_number(f: f64, out: &mut String) {
+    use std::fmt::Write as _;
     if f == 0.0 {
-        return "0".to_string();
+        out.push('0');
+        return;
     }
     let (digits, point) = shortest_digits(f.abs());
+    let digits = digits.as_str();
     let k = digits.len() as i32;
 
     let n = point + 1;
-    let mut out = String::new();
     if f < 0.0 {
         out.push('-');
     }
     if k <= n && n <= 21 {
-        out.push_str(&digits);
-        out.push_str(&"0".repeat((n - k) as usize));
+        out.push_str(digits);
+        push_zeros(out, n - k);
     } else if 0 < n && n <= 21 {
         out.push_str(&digits[..n as usize]);
         out.push('.');
         out.push_str(&digits[n as usize..]);
     } else if -6 < n && n <= 0 {
         out.push_str("0.");
-        out.push_str(&"0".repeat((-n) as usize));
-        out.push_str(&digits);
+        push_zeros(out, -n);
+        out.push_str(digits);
     } else {
         let e = n - 1;
         out.push_str(&digits[..1]);
@@ -179,36 +190,91 @@ fn ecmascript_number(f: f64) -> String {
         }
         out.push('e');
         out.push(if e < 0 { '-' } else { '+' });
-        out.push_str(&e.abs().to_string());
+        // Writing an integer into a String cannot fail.
+        let _ = write!(out, "{}", e.abs());
     }
-    out
 }
 
+/// ASCII text formatted on the stack: a double's digits, never longer than `N` bytes.
+#[derive(Clone, Copy)]
+struct Ascii<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Ascii<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    /// The text written so far.
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or_default()
+    }
+
+    /// `s` in its own buffer, or `None` when it does not fit.
+    fn of(s: &str) -> Option<Self> {
+        let mut out = Self::new();
+        std::fmt::Write::write_str(&mut out, s).ok()?;
+        Some(out)
+    }
+}
+
+impl<const N: usize> std::fmt::Write for Ascii<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        let slot = self.buf.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+        slot.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// The digits `{abs:e}` prints, enough for the shortest round-trip form of any double.
+type ShortDigits = Ascii<32>;
+
+/// The digits `{abs:.800e}` prints: a double's exact decimal expansion fits.
+type ExactDigits = Ascii<832>;
+
 /// The shortest decimal digit string that round-trips to `abs` (a finite positive double) and the decimal exponent of its first digit, with an exact halfway tie settled to the even last digit.
-fn shortest_digits(abs: f64) -> (String, i32) {
-    let (digits, exp) = split_scientific(&format!("{abs:e}"));
-    let k = digits.len();
+fn shortest_digits(abs: f64) -> (ShortDigits, i32) {
+    use std::fmt::Write as _;
+    let mut scientific = ShortDigits::new();
+    // `{:e}` of a double is at most 24 bytes, so it fits.
+    let _ = write!(scientific, "{abs:e}");
+    let (digits, exp) = split_scientific::<32>(scientific.as_str());
+    let k = digits.len;
     let halfway = |precision: usize| {
-        let (exact, exact_exp) = split_scientific(&format!("{abs:.precision$e}"));
-        let exact = exact.trim_end_matches('0');
-        (exact_exp == exp && exact.len() == k + 1 && exact.ends_with('5'))
-            .then(|| exact.to_string())
+        let mut full = ExactDigits::new();
+        write!(full, "{abs:.precision$e}").ok()?;
+        let (exact, exact_exp) = split_scientific::<832>(full.as_str());
+        let exact = exact.as_str().trim_end_matches('0');
+        if exact_exp == exp && exact.len() == k + 1 && exact.ends_with('5') {
+            ShortDigits::of(&exact[..k])
+        } else {
+            None
+        }
     };
-    let Some(exact) = halfway(HALFWAY_SCREEN_DIGITS).and_then(|_| halfway(800)) else {
+    let Some(lower) = halfway(HALFWAY_SCREEN_DIGITS).and_then(|_| halfway(800)) else {
         return (digits, exp);
     };
-    let lower = exact[..k].to_string();
-    let mut upper = lower.clone().into_bytes();
+    let mut upper = lower;
 
-    if let Some(last) = upper.last_mut() {
+    if let Some(last) = upper.buf[..upper.len].last_mut() {
         if *last == b'9' {
             return (digits, exp);
         }
         *last += 1;
     }
-    let upper = String::from_utf8(upper).unwrap_or_default();
-    let round_trips = |d: &str| format!("{d}e{}", exp - (k as i32 - 1)).parse::<f64>() == Ok(abs);
-    if !(round_trips(&lower) && round_trips(&upper)) {
+    let round_trips = |d: &str| {
+        let mut text = Ascii::<64>::new();
+        write!(text, "{d}e{}", exp - (k as i32 - 1)).is_ok()
+            && text.as_str().parse::<f64>() == Ok(abs)
+    };
+    if !(round_trips(lower.as_str()) && round_trips(upper.as_str())) {
         return (digits, exp);
     }
     let even = |d: &str| {
@@ -216,7 +282,7 @@ fn shortest_digits(abs: f64) -> (String, i32) {
             .last()
             .is_some_and(|b| (b - b'0').is_multiple_of(2))
     };
-    if even(&lower) {
+    if even(lower.as_str()) {
         (lower, exp)
     } else {
         (upper, exp)
@@ -228,9 +294,14 @@ fn shortest_digits(abs: f64) -> (String, i32) {
 const HALFWAY_SCREEN_DIGITS: usize = 40;
 
 /// `d.ddde-N` (Rust `{:e}`) to its digits with the point removed and its decimal exponent.
-fn split_scientific(s: &str) -> (String, i32) {
+fn split_scientific<const N: usize>(s: &str) -> (Ascii<N>, i32) {
     let (mantissa, exp) = s.split_once('e').unwrap_or((s, "0"));
-    (mantissa.replace('.', ""), exp.parse().unwrap_or(0))
+    let mut digits = Ascii::<N>::new();
+    for piece in mantissa.split('.') {
+        // The mantissa is never longer than the text it came from, which fit in `N`.
+        let _ = std::fmt::Write::write_str(&mut digits, piece);
+    }
+    (digits, exp.parse().unwrap_or(0))
 }
 
 #[cfg(test)]

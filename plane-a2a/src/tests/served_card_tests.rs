@@ -970,3 +970,38 @@ fn fronted_card_with_only_explicitly_unsupported_versions_is_refused() {
         );
     }
 }
+
+/// The inbound scheme's description is the sentence the credential's kind and header name.
+#[test]
+fn the_inbound_description_names_the_credential_kind_and_header() {
+    assert_eq!(
+        INBOUND_DESCRIPTION,
+        format!(
+            "A busbar credential of kind `{CREDENTIAL_KIND_A2A_INBOUND}`, presented on the \
+             `{INBOUND_HEADER}` header. busbar authorises it against this fronted agent and \
+             meters the task against the presenting key's budget."
+        )
+    );
+}
+
+/// The base64url form drops the padding and swaps the two alphabet bytes, and nothing else.
+#[test]
+fn b64url_is_the_unpadded_url_alphabet() {
+    for input in [
+        &b""[..],
+        b"f",
+        b"fo",
+        b"foo",
+        b"\xfb\xff",
+        b"\xff\xfe\xfd\xfc",
+    ] {
+        let standard = busbar_contract::media::base64_encode(input);
+        assert_eq!(
+            b64url(input),
+            standard
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+        );
+    }
+}

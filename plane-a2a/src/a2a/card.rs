@@ -72,12 +72,26 @@ impl From<CanonicalError> for CardError {
     }
 }
 
+thread_local! {
+    /// The canonical form a card or skill is hashed from, reused across hashes on this thread.
+    static CANONICAL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The tagged SHA-256 of `value`'s canonical form, written into this thread's reused buffer.
+fn canonical_digest(value: &Value) -> Result<String, CanonicalError> {
+    CANONICAL.with_borrow_mut(|canonical| {
+        canonical.clear();
+        canonicalize(value, canonical)?;
+        Ok(sha256_tagged(canonical.as_bytes()))
+    })
+}
+
 /// THE PINNED FINGERPRINT: a hash of the canonical WHOLE card, signatures included.
 pub fn fingerprint(card: &Value) -> Result<String, CardError> {
     if !card.is_object() {
         return Err(CardError::NotAnObject);
     }
-    Ok(sha256_tagged(canonicalize(card)?.as_bytes()))
+    canonical_digest(card).map_err(CardError::from)
 }
 
 /// THE JWS PAYLOAD: the canonical card with `signatures` removed, because a signature cannot cover itself.
@@ -215,7 +229,7 @@ fn write_message(
         return write_value(value, out);
     };
     let mut fields: Vec<_> = obj.iter().collect();
-    fields.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+    fields.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
     out.push('{');
     let mut separator = "";
     for (name, value) in fields {
@@ -251,7 +265,7 @@ fn write_message(
             }
             Some(Member::Map(inner)) if value.is_object() => {
                 let mut entries: Vec<_> = value.as_object().into_iter().flatten().collect();
-                entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                entries.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
                 out.push('{');
                 for (index, (key, item)) in entries.into_iter().enumerate() {
                     if index != 0 {
@@ -288,9 +302,14 @@ pub fn skill_digests(card: &Value) -> Result<BTreeMap<String, String>, CardError
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or(CardError::SkillWithoutId)?;
-        let digest = sha256_tagged(canonicalize(skill)?.as_bytes());
+        let digest = canonical_digest(skill)?;
         if out.insert(id.to_string(), digest).is_some() {
-            return Err(CardError::DuplicateSkillId(id.to_string()));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the skill id the card declares twice"
+            )]
+            let id = id.to_string();
+            return Err(CardError::DuplicateSkillId(id));
         }
     }
     Ok(out)

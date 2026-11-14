@@ -247,14 +247,23 @@ impl HopRefusal {
             }
             HopRefusal::Transport => "busbar could not reach this agent's backend",
         };
-        format!("{}: {sentence}", self.client_code())
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refused hop's sentence is rendered once, for its refusal"
+        )]
+        let text: String = format!("{}: {sentence}", self.client_code());
+        text
     }
 
     /// The operator's sentence: it names the backend's `url` on purpose, because a journal line is
     /// for diagnosing the backend.
     #[must_use]
     pub fn operator(self, url: &str, status: Option<u32>) -> String {
-        match self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refused hop's journal sentence is rendered once, for its refusal"
+        )]
+        let text: String = match self {
             HopRefusal::Status => match status {
                 Some(status) => format!("the backend agent at `{url}` answered HTTP {status}"),
                 None => format!("the backend agent at `{url}` answered outside 2xx"),
@@ -275,7 +284,8 @@ impl HopRefusal {
             HopRefusal::Transport => {
                 format!("the relayed hop to `{url}` ended before its answer completed")
             }
-        }
+        };
+        text
     }
 
     /// The caller's answer: the one error envelope, `-32006` with its `ErrorInfo`, at `502`.
@@ -1116,14 +1126,12 @@ impl HopRelay {
                 if message {
                     self.instead_sent = true;
                 }
-                let len = bytes.as_ref().map_or(
-                    if replacement.is_some() {
-                        0
-                    } else {
-                        piece.bytes.len()
-                    },
-                    |bytes| bytes.len(),
-                );
+                let unreplaced = if replacement.is_some() {
+                    0
+                } else {
+                    piece.bytes.len()
+                };
+                let len = bytes.as_ref().map_or(unreplaced, |bytes| bytes.len());
 
                 let prefix = if message && self.binding == Binding::Grpc {
                     crate::framed::MESSAGE_PREFIX
@@ -1272,9 +1280,16 @@ impl HopRelay {
         let id = &self.id;
         let mut body = RawBytes::default();
         for frame in frames {
-            let wrapped =
-                rest.then(|| zeroize::Zeroizing::new(events::rewrap(frame, id).into_owned()));
-            let frame = wrapped.as_deref().map(String::as_str).unwrap_or(frame);
+            // A rewrap that had to build new text is wiped when the frame is done; one that is a
+            // view of the frame copies nothing.
+            let mut wrapped = None;
+            let frame = match rest.then(|| events::rewrap(frame, id)) {
+                None => frame,
+                Some(std::borrow::Cow::Borrowed(view)) => view,
+                Some(std::borrow::Cow::Owned(text)) => {
+                    wrapped.insert(zeroize::Zeroizing::new(text)).as_str()
+                }
+            };
             let read = events::read_event(frame, id, task_id, context_id, skill, references);
             match read {
                 Ok(mut event) => {
@@ -1469,15 +1484,12 @@ impl HopRelay {
         let ended = self.grpc.ended.as_ref().filter(|e| !e.ok())?;
         let code = ended.a2a_code().unwrap_or(CODE_INTERNAL);
         let id = serialized_json(&self.id);
-        Some(
-            busbar_contract::jsonrpc::error_bytes(
-                &id,
-                code,
-                &format!("grpc-status {}", ended.code),
-                None,
-            )
-            .into(),
-        )
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the error answer names the gRPC status the call ended with"
+        )]
+        let message = format!("grpc-status {}", ended.code);
+        Some(busbar_contract::jsonrpc::error_bytes(&id, code, &message, None).into())
     }
 
     /// A gRPC far end's whole answer, as the JSON-RPC envelope the one reader reads: a call that

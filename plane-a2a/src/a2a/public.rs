@@ -29,7 +29,8 @@ pub fn absolute(public_url: &str, path: &str) -> Option<String> {
     u.set_path(path);
     u.set_query(None);
     u.set_fragment(None);
-    Some(u.to_string())
+    // The URL's own serialization, moved out.
+    Some(u.into())
 }
 
 #[cfg(test)]
