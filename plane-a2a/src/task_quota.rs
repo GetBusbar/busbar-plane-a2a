@@ -442,10 +442,6 @@ impl QuotaLane {
     /// else queued once behind the others. A waiter past its deadline fails its wait; a head past
     /// its deadline is evicted first.
     pub(crate) fn enter(&self, ticket: Ticket, now_ns: u64) -> Entry {
-        if true {
-            let _ = (ticket, now_ns);
-            return Entry::Admitted;
-        }
         let (entry, woken) = {
             let mut s = self.lock();
             s.seen_ns = s.seen_ns.max(now_ns);
