@@ -2485,6 +2485,8 @@ fn of_unit<T>(
 /// pends, so it rides no ticket): [`svc::DISTRUST_NONE`] serves, any other `DISTRUST_*` refuses.
 pub(crate) fn verdict(plane: &A2aDoor, agent: &str) -> u64 {
     use busbar_contract::abi::host::service as svc;
+    #[cfg(test)]
+    crate::stage_probe::tick(crate::stage_probe::Derive::TrustVerdict);
     let Some(services) = plane.services else {
         return svc::DISTRUST_UNKNOWN;
     };
@@ -2496,16 +2498,24 @@ pub(crate) fn verdict(plane: &A2aDoor, agent: &str) -> u64 {
 
 /// An arrival addressed to `member` states its trust facts (the agent, as the counterparty): the
 /// kernel's Approve judges them and refuses an agent its trust book does not serve (`untrusted`,
-/// rendered by `refusal` in the admission's words).
+/// rendered by `refusal` in the admission's words). The arrival asks the trust book nothing of its
+/// own (SINGLE-PATH SP-AP4: the verdict is core's): its card is fitted first, and only a card that
+/// does not fit asks the verdict, so an agent the book does not serve is still refused by core for
+/// its trust, never by the catalogue for its card.
 fn admit_addressed(
     plane: &A2aDoor,
-    (member, def): (&str, &crate::a2a::config::AgentDefCfg),
+    (member, _def): (&str, &crate::a2a::config::AgentDefCfg),
     generation: u64,
     envelope: Option<&serde_json::Value>,
     out: &mut Out<'_, ArriveOut>,
 ) -> Result<(), agent_arrival::AgentRefusal> {
-    if verdict(plane, member) == busbar_contract::abi::host::service::DISTRUST_NONE {
-        admit_unit(plane, (member, def), Some(member), generation, envelope)?;
+    let shape = envelope
+        .map(crate::skill::TaskShape::of)
+        .unwrap_or_default();
+    if let Err(unfit) = card_fit(plane, member, Some(member), generation, &shape) {
+        if verdict(plane, member) == busbar_contract::abi::host::service::DISTRUST_NONE {
+            return Err(unfit);
+        }
     }
     out.trust(member, None, None);
     Ok(())
@@ -2547,6 +2557,19 @@ fn admit_shape(
             UNTRUSTED_STATUS,
         ));
     }
+    card_fit(plane, member, addressed, generation, shape)
+}
+
+/// THE CATALOGUE half of [`admit_shape`]: `member`'s held card fitted to `shape`, the trust book not
+/// asked; no held card, or one the shape does not fit, excludes the agent in the catalogue's words.
+fn card_fit(
+    plane: &A2aDoor,
+    member: &str,
+    addressed: Option<&str>,
+    generation: u64,
+    shape: &crate::skill::TaskShape,
+) -> Result<Option<String>, agent_arrival::AgentRefusal> {
+    use crate::card_trust::{not_serving, UNTRUSTED_STATUS};
     let excluded = |unfit: crate::skill::Unfit| match (unfit, addressed) {
         (crate::skill::Unfit::NoCachedCard, _) => not_serving(
             addressed,
@@ -2561,22 +2584,30 @@ fn admit_shape(
 
 /// The caller's identity, the ordered gate's first step (a key that is disabled, deleted or past
 /// its row's `expires_at` is `KeyNotLive`, `401`, before anything else is judged), asked of the
-/// kernel at the unit's attempt: `entitlement.check` of the unit's caller for `member`'s agent
-/// scope, whose identity step refuses a principal that is not live (the kernel's own auth chain
-/// admits a key row past its `expires_at`; this plane's admission never did).
+/// kernel again at the unit's attempt, after any wait since ingress: a key revoked or expired while
+/// the unit waited is not dispatched. A unit routed directly to the agent it addressed (not
+/// `pooled`) asks its STANDING only (SINGLE-PATH SP-AP3): core's Approve (`granted_to`) already
+/// decided its `agent:<member>` grant on this unit. A pooled or scope-routed unit's grant on
+/// `member` is not that question, so it asks `entitlement.check` of `member`'s agent scope, whose
+/// identity step refuses a principal that is not live.
 fn caller_stands(
     reach: &Reach<'_>,
     pass: &mut crate::task_door::Pass,
     member: &str,
     addressed: Option<&str>,
+    pooled: bool,
 ) -> Option<agent_arrival::AgentRefusal> {
     if addressed.is_some_and(|a| a != member) {
         return None;
     }
-    match (
-        entitled(reach, pass, &statement::agent_resource(member)),
-        addressed,
-    ) {
+    let scope;
+    let target = if addressed.is_some() && !pooled {
+        busbar_contract::abi::host::service::ENTITLEMENT_STANDING
+    } else {
+        scope = statement::agent_resource(member);
+        scope.as_str()
+    };
+    match (entitled(reach, pass, target), addressed) {
         (Ok(true), _) => None,
         (Ok(false), Some(_)) => Some(agent_arrival::not_live()),
         (Ok(false), None) => Some(agent_arrival::scope_refusal("")),
@@ -2768,6 +2799,14 @@ fn entitled(
     pass: &mut crate::task_door::Pass,
     target: &str,
 ) -> Result<bool, ()> {
+    #[cfg(test)]
+    crate::stage_probe::tick(
+        if target == busbar_contract::abi::host::service::ENTITLEMENT_STANDING {
+            crate::stage_probe::Derive::StandingCheck
+        } else {
+            crate::stage_probe::Derive::ScopeCheck
+        },
+    );
     let handle = crate::task_door::handle(reach.ticket, pass.issued);
     pass.issued += 1;
     match reach
@@ -2991,9 +3030,14 @@ fn hop_piece(
         }
         let mut writes = std::mem::take(&mut hop.held_writes);
 
+        // Whether this piece's own admission asked the trust book and was served (SP-AP4): until a
+        // card look runs, verify-on-call reads that verdict rather than asking again.
+        let mut judged = false;
         let admission = match (&def, attempt && !hop.admitted) {
             (Some(def), true) => {
-                let admitted = match caller_stands(reach, pass, member, addressed) {
+                let stands =
+                    caller_stands(reach, pass, member, addressed.as_deref(), pooled.is_some());
+                let admitted = match stands {
                     Some(refusal) => Err(refusal),
                     None => admit_unit(
                         reach.plane,
@@ -3007,6 +3051,7 @@ fn hop_piece(
                     Ok(skill) => {
                         hop.admitted = true;
                         hop.skill = skill;
+                        judged = true;
                         None
                     }
                     Err(refusal) => Some(relay::RelayReply::refused(&refusal, None)),
@@ -3067,7 +3112,7 @@ fn hop_piece(
 
         let demoted = match (&def, attempt && opened.is_none()) {
             (Some(def), true) => {
-                match verify_agent_on_call(reach, hop, pass, member, def, unit.generation) {
+                match verify_agent_on_call(reach, hop, pass, member, def, unit.generation, judged) {
                     Poll::Pending => {
                         hop.held_writes = writes;
                         return (Outcome::Pending, false);
@@ -4572,11 +4617,19 @@ fn kernel_serves(
     member: &str,
     standing: &crate::card_trust::TrustStanding,
 ) -> bool {
-    !matches!(standing.sighting, crate::card_trust::Sighting::Failed(_))
+    sighted_well(standing)
         && verdict(plane, member) == busbar_contract::abi::host::service::DISTRUST_NONE
 }
 
+/// Whether `standing`'s last sighting did not fail: the plane's half of [`kernel_serves`].
+fn sighted_well(standing: &crate::card_trust::TrustStanding) -> bool {
+    !matches!(standing.sighting, crate::card_trust::Sighting::Failed(_))
+}
+
 /// Reverify a due registration through its single flight before allowing an outbound hop.
+/// `judged`: this piece's admission already asked the trust book and was served; with no look due,
+/// nothing has changed the verdict since, so it is read rather than asked again (SP-AP4). A look
+/// (this unit's, or one it waited on) asks it afresh.
 fn verify_agent_on_call(
     reach: &Reach<'_>,
     hop: &mut Hop,
@@ -4584,6 +4637,7 @@ fn verify_agent_on_call(
     member: &str,
     def: &crate::a2a::config::AgentDefCfg,
     generation: u64,
+    judged: bool,
 ) -> Poll<Result<bool, Outcome>> {
     let plane = reach.plane;
     let key = member.to_string();
@@ -4625,7 +4679,12 @@ fn verify_agent_on_call(
     }
     if hop.verifying.is_none() {
         if !cadence.due(&standing.ledger, now_ms) {
-            return Poll::Ready(Ok(serves(&standing)));
+            let serving = if judged {
+                sighted_well(&standing)
+            } else {
+                serves(&standing)
+            };
+            return Poll::Ready(Ok(serving));
         }
 
         if let Some(seen) = plane.flights.join(&key, reach.ticket) {
@@ -5468,6 +5527,10 @@ mod card_refusal_equivalence_tests;
 #[cfg(test)]
 #[path = "tests/originated_trust_tests.rs"]
 mod originated_trust_tests;
+
+#[cfg(test)]
+#[path = "tests/single_path.rs"]
+mod single_path_tests;
 
 busbar_contract::plugin_door! {
     ops: busbar_contract::abi::plane::Ops,
