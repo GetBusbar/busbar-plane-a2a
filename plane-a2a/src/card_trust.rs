@@ -14,7 +14,7 @@ use crate::a2a::card;
 use crate::a2a::config::{AgentDefCfg, AgentPinCfg, PinMechanism};
 
 /// The well-known card path an agent pinned to an older protocol revision still serves.
-pub const WELL_KNOWN_CARD_PATH_LEGACY: &str = "/.well-known/agent.json";
+pub(crate) const WELL_KNOWN_CARD_PATH_LEGACY: &str = "/.well-known/agent.json";
 
 /// The largest card body accepted: a card is a small JSON document. This bounds what is PARSED; the
 /// read itself is bounded by the SDK exchange's own reply ceiling
@@ -370,8 +370,7 @@ pub fn literal_url(host: &str) -> Option<String> {
 
 /// A card host that resolved to nothing.
 #[must_use]
-pub fn no_addresses(host: &str) -> String {
-    // TODO(cold): the refusal names the card host that resolved to nothing
+pub(crate) fn no_addresses(host: &str) -> String {
     format!(
         "agent card host `{host}` resolved to no addresses at all; there is nothing to connect to \
          and nothing to have judged"
@@ -416,7 +415,7 @@ pub fn refused_judgement(url: &str, verdict: u64, detail: Option<&str>) -> Strin
 }
 
 /// The words the HTTP client gives a hop whose deadline passed.
-pub const HOP_DEADLINE_CAUSE: &str = "governed egress hop exceeded its deadline";
+pub(crate) const HOP_DEADLINE_CAUSE: &str = "governed egress hop exceeded its deadline";
 
 /// The connection's failure in words: what the card fetch prints after "failed: ", the HTTP
 /// client's error with its cause chain flattened.

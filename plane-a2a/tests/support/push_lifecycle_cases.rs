@@ -1090,7 +1090,6 @@ fn piece_sized(
         frame.output.head = out_head::<OnPieceOut>();
         // SAFETY: the same per-Door boxed frames and all original loans survive Pending;
         // only the host's authoritative receipt extension is renewed for this crossing.
-        #[allow(unused_unsafe)]
         let outcome = unsafe {
             f(
                 door.instance,

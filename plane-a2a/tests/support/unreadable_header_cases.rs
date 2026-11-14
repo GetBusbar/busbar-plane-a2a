@@ -22,7 +22,6 @@ fn arrive_with_field(door: &Door, unit: u64, name: &[u8], value: &[u8]) -> (Outc
     o.head = out_head::<ArriveOut>();
     let arrive = ops().arrive.unwrap();
     // SAFETY: the door's published ABI slot receives live input/output and field buffers.
-    #[allow(unused_unsafe)]
     let ret = unsafe {
         arrive(
             door.instance,

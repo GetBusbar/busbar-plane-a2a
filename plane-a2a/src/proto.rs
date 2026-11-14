@@ -8,14 +8,8 @@ use crate::wkt::{value::Kind, Struct, Timestamp, Value};
 #[path = "proto_custody.rs"]
 pub(crate) mod custody;
 
-/// The `lf.a2a.v1` package.
-#[allow(
-    missing_docs,
-    clippy::all,
-    clippy::pedantic,
-    unknown_lints,
-    clippy::useless_borrows_in_formatting
-)]
+/// The `lf.a2a.v1` package (generated; `proto` is crate-private, so its items are not exported and
+/// need no docs).
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/lf.a2a.v1.rs"));
     include!(concat!(env!("OUT_DIR"), "/lf.a2a.v1.serde.rs"));

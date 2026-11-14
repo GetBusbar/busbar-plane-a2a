@@ -6,8 +6,7 @@
 
 /// DIGEST FRAMING VERSION 1 — the LEGACY ambiguous pipe-join (`{prev_hash}|{task_id}|…|{state}`),
 /// retained only so a chain persisted before the fix still verifies.
-#[cfg(test)]
-pub const DIGEST_VERSION_LEGACY_PIPE: u8 = 1;
+pub(crate) const DIGEST_VERSION_LEGACY_PIPE: u8 = 1;
 
 /// DIGEST FRAMING VERSION 2 — the INJECTIVE length-prefixed framing every new event is sealed
 /// under, so no field's content can be read as another field's.

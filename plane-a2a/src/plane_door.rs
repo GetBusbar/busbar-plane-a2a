@@ -1110,7 +1110,7 @@ pub const MAX_BACKEND_IDS: usize = 100_000;
 
 /// The longest far-end task id the instance holds, in bytes: the far end's id is untrusted input,
 /// so the map is bounded in bytes as well as in entries ([`MAX_BACKEND_IDS`]).
-pub const MAX_BACKEND_ID_BYTES: usize = 1024;
+pub(crate) const MAX_BACKEND_ID_BYTES: usize = 1024;
 
 /// Maximum retained task-key bytes per backend-id entry.
 const MAX_BACKEND_KEY_BYTES: usize = 4096;
@@ -1237,7 +1237,7 @@ fn agent_named(target: &str) -> Option<&str> {
 
 /// [`ArriveOut::refusal`]: the arrival is refused in the plane's own words, at its own status (the
 /// words ride in the head's error, and `refusal` renders them).
-pub const REFUSED_IN_OWN_WORDS: u32 = 1;
+pub(crate) const REFUSED_IN_OWN_WORDS: u32 = 1;
 
 /// [`ArriveOut::refusal`]: no line of this door serves the arrival (a 404).
 pub const UNSERVED: u32 = 2;
@@ -5277,13 +5277,14 @@ pub fn rewritten_params(rewrite: &[u8]) -> Result<Option<serde_json::Value>, Str
 }
 
 /// The sentence a committed rewrite busbar cannot read back is refused with.
-pub const UNREADABLE_REWRITE: &str = "a rewrite hook attached to this agent committed a rewrite \
+pub(crate) const UNREADABLE_REWRITE: &str =
+    "a rewrite hook attached to this agent committed a rewrite \
      that busbar could not read back. The submission is refused rather than relayed with the \
      params the hook said it had replaced.";
 
 /// The status a committed rewrite busbar cannot read back is refused with: A2A section 5.4's
 /// `InternalError` row.
-pub const UNREADABLE_REWRITE_STATUS: u32 = 500;
+pub(crate) const UNREADABLE_REWRITE_STATUS: u32 = 500;
 
 /// The refusal of a committed rewrite busbar cannot read back: a conformant A2A internal error
 /// (`-32603` at `500`) echoing the request id `id`.

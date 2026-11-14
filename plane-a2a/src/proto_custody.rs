@@ -13,7 +13,6 @@ use serde::{Deserialize, Deserializer};
 use zeroize::Zeroize;
 
 #[path = "proto_custody_prost.rs"]
-#[allow(dead_code, unused_imports)]
 pub(crate) mod prost;
 
 /// Wipe only initialized values. Containers drain keys as well as recursively owned values.

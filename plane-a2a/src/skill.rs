@@ -165,7 +165,7 @@ pub enum Unreadable {
 }
 
 /// The HTTP status of the unsupported-operation refusal when an agent's card does not fit.
-pub const STATUS_UNFIT: u32 = crate::agent_arrival::STATUS_BAD_REQUEST;
+pub(crate) const STATUS_UNFIT: u32 = crate::agent_arrival::STATUS_BAD_REQUEST;
 
 /// The refusal of a request an agent's held card does not fit:
 #[must_use]

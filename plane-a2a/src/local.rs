@@ -160,7 +160,7 @@ fn err(rpc_id: &Value, code: i64, message: impl Into<String>) -> LocalAnswer {
 }
 
 /// The words when the store would not take a push config's registration.
-pub const CONFIG_UNRECORDED: &str = "the push notification config could not be recorded";
+pub(crate) const CONFIG_UNRECORDED: &str = "the push notification config could not be recorded";
 
 /// The words when the store would not take a push config's removal: the config stays and the
 /// caller retries.
@@ -270,7 +270,7 @@ pub fn wire_state(state: TaskState) -> &'static str {
 /// One task row as an A2A `Task`: id, context and state, and nothing busbar does not hold. The row
 /// is one [`list_tasks`] read back whole, so its state token is one this binary knows.
 #[must_use]
-pub fn task_json(task: &crate::TaskRow) -> Value {
+pub(crate) fn task_json(task: &Task) -> Value {
     json!({
         "id": task.task_id,
         "contextId": task.context_id,
@@ -307,10 +307,10 @@ fn state_of_suffix(suffix: &str) -> Option<TaskState> {
 }
 
 /// The page size a caller that asks for none gets.
-pub const DEFAULT_PAGE_SIZE: usize = 50;
+pub(crate) const DEFAULT_PAGE_SIZE: usize = 50;
 /// The largest page size: `ListTasksRequest.page_size` "The maximum value is 100" (a2a.proto); a
 /// caller asking for more gets this many.
-pub const MAX_PAGE_SIZE: usize = 100;
+pub(crate) const MAX_PAGE_SIZE: usize = 100;
 
 /// An integer that arrives as a number or, per the schema's `anyOf`, as a decimal string.
 fn as_int(v: Option<&Value>) -> Option<i64> {
@@ -328,7 +328,7 @@ fn member<'a>(params: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> 
 
 /// THE PAGE CURSOR: the sort key of the last row returned, `"<updated_at>:<task_id>"`.
 #[must_use]
-pub fn cursor_of(task: &crate::TaskRow) -> String {
+pub(crate) fn cursor_of(task: &Task) -> String {
     format!("{}:{}", task.updated_at, task.task_id)
 }
 
@@ -530,7 +530,7 @@ impl std::fmt::Debug for PushConfig {
 
 /// The config as `dialect` spells it; never with `authentication`.
 #[must_use]
-pub fn config_json(dialect: Dialect, task_id: &str, cfg: &PushConfig) -> Value {
+pub(crate) fn config_json(dialect: Dialect, task_id: &str, cfg: &PushConfig) -> Value {
     match dialect {
         Dialect::V10 => json!({ "taskId": task_id, "id": cfg.id, "url": cfg.url }),
         Dialect::V03 => json!({
@@ -542,14 +542,14 @@ pub fn config_json(dialect: Dialect, task_id: &str, cfg: &PushConfig) -> Value {
 
 /// The config members of a request, nested (v0.3) or flat (v1.0).
 #[must_use]
-pub fn config_params(params: &Value) -> &Value {
+pub(crate) fn config_params(params: &Value) -> &Value {
     params.get("pushNotificationConfig").unwrap_or(params)
 }
 
 /// THE CONFIG ID a get/delete names: `id` on v1.0, `pushNotificationConfigId` on v0.3 (where `id`
 /// is the TASK); empty when absent.
 #[must_use]
-pub fn config_id_wanted(dialect: Dialect, params: &Value) -> &str {
+pub(crate) fn config_id_wanted(dialect: Dialect, params: &Value) -> &str {
     config_id_value(dialect, params)
         .and_then(Value::as_str)
         .unwrap_or_default()

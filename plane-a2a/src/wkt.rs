@@ -86,7 +86,7 @@ pub struct ListValue {
 /// `google.protobuf.NullValue`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
 #[repr(i32)]
-pub enum NullValue {
+pub(crate) enum NullValue {
     /// `null`.
     NullValue = 0,
 }

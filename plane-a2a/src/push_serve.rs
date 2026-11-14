@@ -33,14 +33,14 @@ use crate::plane_door::A2aDoor;
 use crate::tasks::{self, Halt, Stamp, Write};
 
 /// The ceiling on a pushed body: one task document.
-pub const MAX_PUSH_BODY: usize = 64 * 1024;
+pub(crate) const MAX_PUSH_BODY: usize = 64 * 1024;
 
 /// The one sentence every authorisation refusal answers with.
-pub const UNAUTHORISED: &str =
+pub(crate) const UNAUTHORISED: &str =
     "this endpoint is addressed by the push token busbar registered with the agent";
 
 /// The sentence a spent push-volume budget answers with.
-pub const RATE_LIMITED: &str = "this task's push volume has exceeded its window budget";
+pub(crate) const RATE_LIMITED: &str = "this task's push volume has exceeded its window budget";
 
 const JSON_FIELD: (&str, &str) = ("content-type", crate::agent_arrival::JSON_MEDIA_TYPE);
 

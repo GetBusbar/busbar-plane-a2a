@@ -20,10 +20,10 @@ use crate::a2a::task::Task;
 pub const MAX_ATTEMPTS: u32 = 3;
 
 /// The wait before the 2nd and the 3rd attempt, before jitter, milliseconds.
-pub const RETRY_DELAYS_MS: [u64; (MAX_ATTEMPTS - 1) as usize] = [250, 500];
+pub(crate) const RETRY_DELAYS_MS: [u64; (MAX_ATTEMPTS - 1) as usize] = [250, 500];
 
 /// The jitter on each wait, in percent either way.
-pub const JITTER_PERCENT: u64 = 20;
+pub(crate) const JITTER_PERCENT: u64 = 20;
 
 /// The most notifications one task's queue holds; past it, the oldest waiting one is dropped.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -34,7 +34,7 @@ pub const MAX_TOKENS: usize = 4096;
 
 /// The domain a callback token's signature is made in: what the host signs is this, then the task
 /// id, so no other signature the instance asks for verifies as a token.
-pub const TOKEN_DOMAIN: &[u8] = b"busbar-a2a-push-token\0";
+pub(crate) const TOKEN_DOMAIN: &[u8] = b"busbar-a2a-push-token\0";
 
 /// The fixed push-rate window, seconds.
 pub const PUSH_RATE_WINDOW_SECS: u64 = 60;
@@ -853,7 +853,7 @@ pub fn token_input(task_id: &str) -> Vec<u8> {
 
 /// The signature bytes a token carries: its first [`TOKEN_MAC_BYTES`], so the token keeps
 /// the wire shape (`<task-id>.` and 64 lower-case hex digits).
-pub const TOKEN_MAC_BYTES: usize = 32;
+pub(crate) const TOKEN_MAC_BYTES: usize = 32;
 
 /// A signature, as the lower-case hex a token carries it in (its first [`TOKEN_MAC_BYTES`]).
 #[must_use]

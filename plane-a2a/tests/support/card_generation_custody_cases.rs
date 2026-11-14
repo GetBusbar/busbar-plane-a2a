@@ -87,7 +87,6 @@ fn refresh(door: &Door, generation: u64, section: &[u8]) {
     output.head = out_head::<PlaneRefreshOut>();
     let call = lifecycle().refresh.expect("refresh");
     // SAFETY: the real door receives the ABI's live input/output regions.
-    #[allow(unused_unsafe)]
     let result = unsafe {
         call(
             door.instance,

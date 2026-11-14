@@ -315,7 +315,7 @@ impl Task {
 }
 
 /// Map an A2A state transition to its provenance event kind.
-pub fn event_kind_for_transition(from: TaskState, to: TaskState) -> &'static str {
+pub(crate) fn event_kind_for_transition(from: TaskState, to: TaskState) -> &'static str {
     use busbar_contract::vocab::{EV_INTERRUPTED, EV_RESUMED, EV_TERMINAL, EV_WORKING};
     match to {
         TaskState::Working if from.is_interrupted() => EV_RESUMED,

@@ -14,7 +14,7 @@ use busbar_contract::abi::sdk::publish::Keyed;
 use serde_json::Value;
 
 /// The most cards held at once; past it, the smallest agent ids are dropped first.
-pub const MAX_CARDS: usize = 4096;
+pub(crate) const MAX_CARDS: usize = 4096;
 
 /// The held cards, by agent and live generation. Only retirement removes a generation's card;
 /// a slow admitted unit may outlive any number of later refreshes.
