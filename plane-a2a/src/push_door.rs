@@ -198,11 +198,7 @@ pub(crate) fn file_owed_committed(
             ..Default::default()
         });
         let o = &receipt.outcome;
-        let at = Stamp {
-            caller,
-            request_id: "",
-            now: now_s,
-        };
+        let at = Stamp { caller, now: now_s };
         tasks::record_push_delivery(via, &at, &o.task_id, o.kind, &mut Vec::new())?;
         match journal.owed_decision(receipt) {
             Some(true) => {

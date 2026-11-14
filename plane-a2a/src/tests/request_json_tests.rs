@@ -92,3 +92,134 @@ fn wire_decoder_only_delegates_string_free_inputs_to_serde_scratch() {
     assert_eq!(source.matches("serde_json::from_slice").count(), 3);
     assert!(source.contains("String::with_capacity(raw.len())"));
 }
+
+/// Documents whose numbers, strings and members cover what the request readers must agree on:
+/// arbitrary-precision lexemes that are and are not exact machine numbers, escapes of every kind,
+/// nesting, and members in insertion order.
+const DIFFERENTIAL: &[&[u8]] = &[
+    br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"hi"}]}}}"#,
+    br#"{"id":1.50,"a":-0,"b":1E3,"c":1e400,"d":-1e999,"e":18446744073709551617,"f":-9223372036854775809}"#,
+    br#"{"id":340282366920938463463374607431768211457,"g":0.1,"h":1.0,"i":1e10,"j":2.5e-3,"k":-0.0}"#,
+    br#"[0,-1,1,18446744073709551615,-9223372036854775808,170141183460469231731687303715884105727]"#,
+    br#"{"$serde_json::private::Number":"1","n":{"$serde_json::private::Number":2}}"#,
+    br#"{"s":"a\"b\\c\/d\be\ff\ng\rh\t\u00e9\ud83d\ude00","z":"","u":"\u0000"}"#,
+    br#"{"nested":[[[{"deep":[1,{"x":[true,false,null]}]}]]],"z":"tail"}"#,
+    b"  {\"ws\" : [ 1 , 2 ] , \"t\" :\t\"x\" }  ",
+];
+
+#[test]
+fn the_request_reader_reads_what_the_typed_copy_read() {
+    for bytes in DIFFERENTIAL {
+        let copied = super::from_slice::<RequestJson>(bytes).map(RequestJson::into_value);
+        let read = super::from_slice_request(bytes).map(RequestJson::into_value);
+        match (copied, read) {
+            (Ok(copied), Ok(read)) => {
+                assert_eq!(read, copied, "{}", String::from_utf8_lossy(bytes));
+                assert_eq!(
+                    serde_json::to_vec(&read).unwrap(),
+                    serde_json::to_vec(&copied).unwrap(),
+                    "{}",
+                    String::from_utf8_lossy(bytes)
+                );
+            }
+            (Err(_), Err(_)) => {}
+            (copied, read) => panic!(
+                "{}: {copied:?} against {read:?}",
+                String::from_utf8_lossy(bytes)
+            ),
+        }
+    }
+    for bytes in [
+        br#"{"credential":"first","credential":"last"}"#.as_slice(),
+        br#"{"a":1,}"#,
+        br#"[1e]"#,
+        b"\"\xff\"",
+        br#""\ud800""#,
+        br#"{"a":"unterminated}"#,
+        br#""trailing\"#,
+    ] {
+        assert!(super::from_slice::<RequestJson>(bytes).is_err());
+        assert!(super::from_slice_request(bytes).is_err(), "{bytes:?}");
+    }
+}
+
+#[test]
+fn validation_judges_every_string_as_the_reader_does() {
+    let mut strings: Vec<Vec<u8>> = Vec::new();
+    let atoms: [&[u8]; 14] = [
+        b"a",
+        b"\\\"",
+        b"\\\\",
+        b"\\/",
+        b"\\b",
+        b"\\u0041",
+        b"\\ud83d\\ude00",
+        b"\\ud800",
+        b"\\udc00",
+        b"\\ud800\\u0041",
+        b"\\x",
+        b"\xc3\xa9",
+        b"\xff",
+        b"\\u12",
+    ];
+    for a in atoms {
+        for b in atoms {
+            for c in [&b""[..], b"z", b"\\"] {
+                strings.push([&b"\""[..], a, b, c, b"\""].concat());
+            }
+        }
+    }
+    for string in &strings {
+        let member = [&b"{"[..], string, b":", string, b"}"].concat();
+        for document in [string.as_slice(), member.as_slice()] {
+            assert_eq!(
+                super::valid(document),
+                super::parse(document).is_ok(),
+                "{}",
+                String::from_utf8_lossy(document)
+            );
+            if let Ok(read) = super::parse(document) {
+                let reference: serde_json::Value = serde_json::from_slice(document).unwrap();
+                assert_eq!(*read, reference, "{}", String::from_utf8_lossy(document));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_borrowed_pointer_walks_as_serde_json_walks() {
+    let document: serde_json::Value = serde_json::from_slice(
+        br#"{"params":{"message":{"contextId":"c","parts":[{"t":1},{"t":2}]},"a/b":1,"m~n":2,"":{"":3}},"0":[9],"list":[[1,2],[3]]}"#,
+    )
+    .unwrap();
+    for pointer in [
+        "",
+        "/",
+        "//",
+        "/params",
+        "/params/message/contextId",
+        "/params/message/parts/1/t",
+        "/params/message/parts/01/t",
+        "/params/message/parts/+1/t",
+        "/params/message/parts/2",
+        "/params/message/parts/-1",
+        "/params/a~1b",
+        "/params/m~0n",
+        "/params/a/b",
+        "/params/~2",
+        "/params//",
+        "/0/0",
+        "/list/0/1",
+        "/list/1/0/x",
+        "params",
+        "/missing/deeper",
+        "/params/message/contextId/x",
+        "/list/18446744073709551616",
+    ] {
+        assert_eq!(
+            super::pointer(&document, pointer),
+            document.pointer(pointer),
+            "{pointer}"
+        );
+    }
+}

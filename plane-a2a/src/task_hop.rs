@@ -289,7 +289,6 @@ pub fn open(
         (None, Some(row)) => {
             let at = Stamp {
                 caller: req.caller,
-                request_id: &row.task_id.clone(),
                 now: req.now,
             };
             let mut plan = |held: &TaskRow| -> Planned {
@@ -343,7 +342,6 @@ pub fn open(
             };
             let at = Stamp {
                 caller: req.caller,
-                request_id: &task_id,
                 now: req.now,
             };
             let config =
@@ -448,7 +446,6 @@ fn put_config(
     let value = crate::relay::RawBytes::from(value);
     let at = Stamp {
         caller: req.caller,
-        request_id: task_id,
         now: req.now,
     };
     for _ in tasks::attempts() {
@@ -514,7 +511,7 @@ fn is_cancel(envelope: &Value) -> bool {
 /// a non-empty one, so the credential is read out of the same object as the URL.
 fn inline_config(envelope: &Value) -> Option<&Value> {
     CALLBACK_CONFIG_POINTERS.into_iter().find_map(|p| {
-        envelope.pointer(p).filter(|cfg| {
+        crate::request_json::pointer(envelope, p).filter(|cfg| {
             cfg.get("url")
                 .and_then(Value::as_str)
                 .is_some_and(|u| !u.is_empty())
@@ -705,11 +702,7 @@ pub fn settle_on_answer(
             *artifact,
         ),
     };
-    let at = Stamp {
-        caller,
-        request_id: &task.task_id,
-        now,
-    };
+    let at = Stamp { caller, now };
     let mut moved = None;
     if let Some(to) = to {
         let mut step = Vec::new();

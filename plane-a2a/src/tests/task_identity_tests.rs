@@ -437,3 +437,55 @@ fn a_messages_referenced_tasks_are_translated_both_ways() {
         json!(["a2a-p-1", "t"])
     );
 }
+
+/// The three facts a relayed answer is settled by, read off the pruned `result` the relay reads
+/// ([`super::RESULT_FACTS_DEPTH`]) and off the whole one, agree on every shape the readers know.
+#[test]
+fn the_pruned_result_answers_every_fact_the_whole_one_does() {
+    let results: &[&[u8]] = &[
+        br#"{"kind":"task","id":"far-1","contextId":"c","status":{"state":"completed","message":{"role":"agent","parts":[{"text":"x"}]}},"artifacts":[{"parts":[{"kind":"text","text":"big"}]}],"history":[{"role":"user"}]}"#,
+        br#"{"kind":"message","role":"agent","messageId":"m","parts":[{"kind":"text","text":"hi"}]}"#,
+        br#"{"kind":"message","taskId":"far-2","parts":[{"text":"hi"}]}"#,
+        br#"{"kind":"message","taskId":"","parts":[]}"#,
+        br#"{"task":{"id":"far-3","status":{"state":"TASK_STATE_INPUT_REQUIRED","update":{"deep":[1]}}}}"#,
+        br#"{"message":{"taskId":"far-4","parts":[{"text":"x"}]}}"#,
+        br#"{"message":{"parts":[{"text":"x"}]}}"#,
+        br#"{"statusUpdate":{"taskId":"far-5","status":{"state":"working"}}}"#,
+        br#"{"artifactUpdate":{"taskId":"far-6","artifact":{"parts":[{"text":"x"}]}}}"#,
+        br#"{"kind":"status-update","taskId":"far-7","status":{"state":"failed"},"final":true}"#,
+        br#"{"kind":"artifact-update","taskId":"far-8","artifact":{"parts":[]}}"#,
+        br#"{"task":[1,2],"kind":"task","id":"far-9","status":{"state":"canceled"}}"#,
+        br#"{"task":{"id":1},"message":{"taskId":"far-10"}}"#,
+        br#"{"kind":"task","id":"a","id":"far-11","status":{"state":"submitted"},"status":{"state":"rejected"}}"#,
+        br#"{"kind":"task","id":{"nested":"far-12"},"status":"completed"}"#,
+        br#"{"kind":"task","status":{"state":["completed"]}}"#,
+        br#"[{"kind":"task","id":"far-13"}]"#,
+        br#""a string result""#,
+        br#"{}"#,
+    ];
+    for bytes in results {
+        let whole = crate::request_json::parse(bytes).unwrap();
+        let pruned = crate::request_json::parse_to(bytes, super::RESULT_FACTS_DEPTH).unwrap();
+        assert_eq!(
+            (
+                super::names_no_task(&pruned),
+                super::reported_task_state(&pruned),
+                super::backend_task_id(&pruned),
+            ),
+            (
+                super::names_no_task(&whole),
+                super::reported_task_state(&whole),
+                super::backend_task_id(&whole),
+            ),
+            "{}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+    for bytes in [
+        br#"{"kind":"task","x":[1,}"#.as_slice(),
+        br#"{"a":{"b":{"c":{"d":"\ud800"}}}}"#,
+    ] {
+        assert!(crate::request_json::parse(bytes).is_err());
+        assert!(crate::request_json::parse_to(bytes, super::RESULT_FACTS_DEPTH).is_err());
+    }
+}

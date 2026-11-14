@@ -63,7 +63,9 @@ pub use plane_door::{door, MACRO_DOOR};
 pub const DECLARES: &str = include_str!("../declares.json");
 
 /// The task and task-event row structs at the crate root, where the task type names them.
-use record::{TaskEventRow, TaskRow};
+#[cfg(test)]
+use record::TaskEventRow;
+use record::TaskRow;
 
 /// THE REGISTRY KEY A2A IS KNOWN BY, in the plane registry and in the plugin contract alike.
 const PLANE_KEY: &str = "a2a";
