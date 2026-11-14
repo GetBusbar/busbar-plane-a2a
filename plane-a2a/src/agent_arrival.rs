@@ -489,6 +489,16 @@ pub(crate) fn decide_read(body: &[u8], version: &'static str) -> (AgentDispositi
         let refusal = AgentRefusal::unnamed(STATUS_BAD_REQUEST, CODE_PARSE, NOT_JSON);
         return (AgentDisposition::Refused(refusal), None);
     };
+    decide_value(value, version)
+}
+
+/// [`decide_read`] over a request already held as JSON: the envelope a composed line built
+/// ([`crate::request_json::Composed`]), decided as the value it was built as, never read back from
+/// its bytes (SINGLE-PATH SP-P7).
+pub(crate) fn decide_value(
+    value: crate::request_json::RequestJson,
+    version: &'static str,
+) -> (AgentDisposition, Option<Value>) {
     let disposition = match busbar_contract::jsonrpc::read(&value) {
         Err(invalid) => {
             // TODO(cold): an invalid envelope is refused with the reader's sentence

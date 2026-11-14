@@ -337,7 +337,7 @@ fn a_send_with_no_message_is_invalid_argument() {
     }
 }
 
-/// A supplied message keeps its identity; the legacy mint helper is not selected for it.
+/// A supplied message keeps its identity.
 #[test]
 fn a_supplied_send_message_keeps_the_callers_identity() {
     let some = crate::proto::custody::initialized::<pb::SendMessageRequest>(|__custody_message| {
@@ -349,24 +349,12 @@ fn a_supplied_send_message_keeps_the_callers_identity() {
         ));
     })
     .encode_to_vec();
-    assert!(!mints_message_id(Rpc::SendMessage, &some));
     for rpc in [Rpc::SendMessage, Rpc::SendStreamingMessage] {
         let composed: Value =
             serde_json::from_slice(&compose(rpc, &some).expect("composes")).unwrap();
         assert_eq!(composed["params"]["message"]["messageId"], "caller-message");
         assert_eq!(composed["params"]["message"]["role"], "ROLE_USER");
     }
-}
-
-#[test]
-fn the_legacy_message_id_helper_uses_a_v7_uuid() {
-    let id = message_id_v7(0x0190_1234_5678, &[0xff; 10]);
-    assert_eq!(id, "01901234-5678-7fff-bfff-ffffffffffff");
-    let composed = serde_json::json!({"params":{"message":{"role":"ROLE_USER"}}});
-    let minted = with_message_id(&composed, &id);
-    assert_eq!(minted["params"]["message"]["messageId"], id);
-    assert_eq!(minted["params"]["message"]["role"], "ROLE_USER");
-    assert!(minted["params"]["message"].get("parts").is_none());
 }
 
 /// The next complete frame of `buf`, consumed from it using the shared SSE parser.

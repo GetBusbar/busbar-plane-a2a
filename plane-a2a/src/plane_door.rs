@@ -242,9 +242,6 @@ pub struct Hop {
     /// reads (the task it opens, the callback it carries, the admission) reads the caller's own
     /// envelope, the params its gate had already screened.
     rewritten: Option<crate::request_json::RequestJson>,
-    /// A gRPC send whose request carried no message: its first ATTEMPT mints the message's id
-    /// ([`crate::framed::mints_message_id`]) before the task is opened.
-    mint_message_id: bool,
     /// The agent the latest ATTEMPT reached (its route entry): the unit's ledger lane and the
     /// resource its audit row names.
     member: String,
@@ -1705,8 +1702,8 @@ slot!(
                     Ok(version) => version,
                     Err(refusal) => return refused(&mut out, &refusal),
                 };
-                match crate::rest::compose(route, target, body) {
-                    Ok(Some(envelope)) => (statement::DIALECT_TARGET, Some(envelope), None, Some(version)),
+                match crate::rest::composed(route, target, body) {
+                    Ok(Some(composed)) => (statement::DIALECT_TARGET, Some(composed), None, Some(version)),
                     Ok(None) => return unserved(&mut out),
                     Err(refusal) => return refused(&mut out, &refusal),
                 }
@@ -1720,14 +1717,18 @@ slot!(
                 let Some(rpc) = crate::framed::Rpc::of_target(target) else {
                     return refused(&mut out, &framed_refusal(&crate::framed::unimplemented()));
                 };
-                match crate::framed::compose(rpc, body) {
-                    Ok(envelope) => (statement::DIALECT_FRAMED, Some(envelope), Some(rpc), None),
+                match crate::framed::composed(rpc, body) {
+                    Ok(composed) => (statement::DIALECT_FRAMED, Some(composed), Some(rpc), None),
                     Err(status) => return refused(&mut out, &framed_refusal(&status)),
                 }
             }
         };
-        // A composed request may contain callback credentials even when its head is refused.
-        let envelope = envelope.map(zeroize::Zeroizing::new);
+        // A composed request may contain callback credentials even when its head is refused. Its
+        // bytes are what the hop relays; its value, built with them, is what the arrival decides.
+        let (envelope, composed) = match envelope {
+            Some(composed) => (Some(zeroize::Zeroizing::new(composed.bytes)), Some(composed.value)),
+            None => (None, None),
+        };
         let fields = input.fields();
         if dialect != statement::DIALECT_TARGET {
             for name in [
@@ -1778,7 +1779,10 @@ slot!(
                 return refused(&mut out, &refusal);
             }
         }
-        let (disposition, request) = agent_arrival::decide_read(read, version);
+        let (disposition, request) = match composed {
+            Some(value) => agent_arrival::decide_value(value, version),
+            None => agent_arrival::decide_read(read, version),
+        };
         let mut request = crate::request_json::OptionalRequest::new(request);
         if let AgentDisposition::Refused(refusal) = &disposition {
             return refused(&mut out, refusal);
@@ -1795,9 +1799,6 @@ slot!(
         let generation = plane.newest();
         let section = plane.generations.at(generation);
         let mut hop = hop_of(&disposition, agent.is_some(), &mut request);
-        if let (Some(hop), Some(rpc)) = (hop.as_mut(), framed) {
-            hop.mint_message_id = crate::framed::mints_message_id(rpc, body);
-        }
         // The HTTP+JSON line relays the envelope its request spelled, never the caller's body.
         if let (Some(hop), Some(composed)) = (hop.as_mut(), envelope.as_ref()) {
             hop.relay.send_instead(composed.to_vec());
@@ -2182,9 +2183,9 @@ fn open_task(
     writes: &mut Vec<Write>,
 ) -> Result<Option<relay::RelayReply>, Outcome> {
     let (caller, member, addressed) = request;
-    let Some(envelope) = hop.request.as_ref().filter(|_| hop.opening) else {
+    if !hop.opening || hop.request.is_none() {
         return Ok(None);
-    };
+    }
     let now = match hop.now {
         Some(now) => now,
         None => *hop.now.insert(reach.now().ok_or(Outcome::Failed)?),
@@ -2194,23 +2195,6 @@ fn open_task(
         .ok_or(Outcome::Failed)?
         .publishing(&pass.publication);
 
-    if hop.mint_message_id {
-        let mut random = [0_u8; 10];
-        if via.random(&mut random).is_err() {
-            return Err(Outcome::Failed);
-        }
-        let ms = reach.now_ms().ok_or(Outcome::Failed)?;
-        let id = crate::framed::message_id_v7(ms, &random);
-        let minted =
-            crate::request_json::RequestJson::new(crate::framed::with_message_id(envelope, &id));
-        if let Ok(bytes) = crate::relay::json_bytes(&minted) {
-            hop.relay.send_instead(bytes);
-        }
-        hop.request = Some(minted);
-        hop.mint_message_id = false;
-
-        pass.issued = via.issued();
-    }
     let Some(envelope) = hop.request.as_ref() else {
         return Ok(None);
     };

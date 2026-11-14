@@ -12,37 +12,23 @@ use crate::proto::custody::{Decode, Guard, Seed, Wipe};
 #[path = "request_json_decode.rs"]
 mod decode;
 
-/// [`Value::pointer`] without its per-token allocations: serde_json unescapes every reference
-/// token with two `str::replace` calls (two `String`s per token) even when the token holds no
-/// `~`. A pointer with no `~` walks the same objects and array indices borrowed; one with a `~`
-/// is serde_json's own walk.
-pub(crate) fn pointer<'v>(value: &'v Value, pointer: &str) -> Option<&'v Value> {
-    if pointer.is_empty() {
-        return Some(value);
-    }
-    if !pointer.starts_with('/') {
-        return None;
-    }
-    if pointer.contains('~') {
-        return value.pointer(pointer);
-    }
-    pointer
-        .split('/')
-        .skip(1)
-        .try_fold(value, |target, token| match target {
-            Value::Object(map) => map.get(token),
-            Value::Array(list) => array_index(token).and_then(|at| list.get(at)),
-            _ => None,
-        })
+#[cfg(test)]
+thread_local! {
+    /// What a parse reports to under test: [`crate::stage_probe`]'s count once its `reset`
+    /// installs it. Unset it does nothing, so this file still compiles where it is borrowed
+    /// without the probe (`tests/typed_custody.rs`).
+    pub(crate) static ON_PARSE: std::cell::Cell<fn()> =
+        const { std::cell::Cell::new(unwatched as fn()) };
 }
 
-/// An array reference token's index, read as serde_json's pointer reads it: no sign and no
-/// leading zero.
-fn array_index(token: &str) -> Option<usize> {
-    if token.starts_with('+') || (token.starts_with('0') && token.len() != 1) {
-        return None;
-    }
-    token.parse().ok()
+/// The parse hook before anything watches it.
+#[cfg(test)]
+fn unwatched() {}
+
+/// Report one parse to [`ON_PARSE`].
+#[cfg(test)]
+fn parsed() {
+    ON_PARSE.with(|hook| hook.get()());
 }
 
 pub(crate) fn valid(bytes: &[u8]) -> bool {
@@ -51,6 +37,8 @@ pub(crate) fn valid(bytes: &[u8]) -> bool {
 
 /// Read a JSON document with the established last-member-wins object semantics.
 pub(crate) fn parse(bytes: &[u8]) -> Result<RequestJson, serde_json::Error> {
+    #[cfg(test)]
+    parsed();
     decode::parse(bytes, true)
 }
 
@@ -69,6 +57,8 @@ pub(crate) fn parse_str(text: &str) -> Result<RequestJson, serde_json::Error> {
 pub(crate) fn from_slice<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
 ) -> Result<T, serde_json::Error> {
+    #[cfg(test)]
+    parsed();
     let document = decode::parse(bytes, false)?;
     T::deserialize(&*document)
 }
@@ -210,6 +200,34 @@ impl RequestJson {
     /// Transfer into another guarded owner or the SDK invocation's final owner.
     pub(crate) fn into_value(mut self) -> Value {
         std::mem::take(&mut self.0)
+    }
+}
+
+/// A JSON-RPC request another line's call composed (the HTTP+JSON line's, the gRPC line's): the
+/// envelope's bytes, what the hop relays in place of the caller's body, and the value those bytes
+/// spell, what the arrival decides. Built together, so the arrival never reads its own composition
+/// back (SINGLE-PATH SP-P7).
+pub(crate) struct Composed {
+    /// The envelope, as `busbar_contract::jsonrpc::request_bytes` wrote it.
+    pub(crate) bytes: Vec<u8>,
+    /// The value `bytes` spell.
+    pub(crate) value: RequestJson,
+}
+
+impl Composed {
+    /// `bytes`, the envelope `busbar_contract::jsonrpc::request_bytes` wrote for `id`, `method`
+    /// and `params`, with the value they spell: its members in the order they are written
+    /// (`id`, `jsonrpc`, `method`, `params`).
+    pub(crate) fn request(bytes: Vec<u8>, id: Value, method: &str, params: RequestJson) -> Self {
+        let mut envelope = serde_json::Map::new();
+        envelope.insert("id".to_string(), id);
+        envelope.insert("jsonrpc".to_string(), Value::from("2.0"));
+        envelope.insert("method".to_string(), Value::from(method));
+        envelope.insert("params".to_string(), params.into_value());
+        Self {
+            bytes,
+            value: RequestJson::new(Value::Object(envelope)),
+        }
     }
 }
 

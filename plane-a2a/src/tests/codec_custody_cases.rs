@@ -163,16 +163,6 @@ fn framed_answer_dom_is_wiped_when_typed_conversion_refuses_the_answer() {
 }
 
 #[test]
-fn framed_message_id_replacement_wipes_the_old_owned_string_and_preserves_the_borrowed_request() {
-    let original = json!({"params":{"message":{"messageId":SECRET, "role":"ROLE_USER"}}});
-    assert_wiped(|| {
-        let replaced = crate::framed::with_message_id(&original, "new-message");
-        assert_eq!(replaced["params"]["message"]["messageId"], "new-message");
-        assert_eq!(original["params"]["message"]["messageId"], SECRET);
-    });
-}
-
-#[test]
 fn borrowing_protojson_params_preserves_aliases_errors_and_the_callers_owner() {
     for task_name in ["taskId", "task_id"] {
         let mut params = json!({"id":"config", "url":"https://callback.example",

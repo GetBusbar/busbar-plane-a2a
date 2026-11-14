@@ -27,10 +27,14 @@ pub(crate) enum Derive {
     BodySize,
     /// The host's clock read across the seam (`clock.now`).
     HostClock,
+    /// Request JSON parsed from bytes ([`crate::request_json`]).
+    RequestParse,
+    /// A gRPC request message decoded from its protobuf bytes.
+    ProtoDecode,
 }
 
 /// How many [`Derive`] variants there are.
-const DERIVES: usize = Derive::HostClock as usize + 1;
+const DERIVES: usize = Derive::ProtoDecode as usize + 1;
 
 thread_local! {
     static COUNTS: Cell<[u32; DERIVES]> = const { Cell::new([0; DERIVES]) };
@@ -50,7 +54,14 @@ pub(crate) fn count(derive: Derive) -> u32 {
     COUNTS.with(|counts| counts.get()[derive as usize])
 }
 
-/// Start this thread's counts again from zero.
+/// Start this thread's counts again from zero, with request JSON parses
+/// ([`crate::request_json::ON_PARSE`]) counted as [`Derive::RequestParse`].
 pub(crate) fn reset() {
     COUNTS.with(|counts| counts.set([0; DERIVES]));
+    crate::request_json::ON_PARSE.with(|hook| hook.set(request_parsed));
+}
+
+/// Count one request JSON parse.
+fn request_parsed() {
+    tick(Derive::RequestParse);
 }

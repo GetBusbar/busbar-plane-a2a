@@ -313,7 +313,23 @@ pub fn unimplemented() -> CallStatus {
 ///
 /// The status the call is answered with instead: `INTERNAL` for a message that does not decode,
 /// `INVALID_ARGUMENT` for one whose ProtoJSON cannot be written.
+#[cfg(test)]
 pub fn compose(rpc: Rpc, message: &[u8]) -> Result<Vec<u8>, CallStatus> {
+    composed(rpc, message).map(|composed| composed.bytes)
+}
+
+/// The gRPC call's request composed as the v1.0 JSON-RPC request it is, its value kept with its
+/// bytes ([`crate::request_json::Composed`]): what the arrival decides without reading the bytes
+/// back.
+///
+/// # Errors
+///
+/// As `compose`: `INTERNAL` for a message that does not decode, `INVALID_ARGUMENT` for one whose
+/// ProtoJSON cannot be written.
+pub(crate) fn composed(
+    rpc: Rpc,
+    message: &[u8],
+) -> Result<crate::request_json::Composed, CallStatus> {
     let params = RequestJson::new(match rpc {
         Rpc::SendMessage | Rpc::SendStreamingMessage => {
             to_params::<pb::SendMessageRequest>(message)?
@@ -338,63 +354,17 @@ pub fn compose(rpc: Rpc, message: &[u8]) -> Result<Vec<u8>, CallStatus> {
     });
     let mut bytes = crate::relay::RawBytes::default();
     serde_json::to_writer(&mut bytes, &params).expect("JSON Value serialization succeeds");
-    Ok(busbar_contract::jsonrpc::request_bytes(
-        COMPOSED_ID_JSON,
+    let envelope = busbar_contract::jsonrpc::request_bytes(
+        COMPOSED_ID.to_string().as_bytes(),
         rpc.name(),
         Some(bytes.as_slice()),
+    );
+    Ok(crate::request_json::Composed::request(
+        envelope,
+        Value::from(COMPOSED_ID),
+        rpc.name(),
+        params,
     ))
-}
-
-/// Legacy marker for a send with no message. [`compose`] now refuses that request before the
-/// door creates a unit, so this marker cannot authorize synthesising a missing required message.
-#[must_use]
-pub fn mints_message_id(rpc: Rpc, message: &[u8]) -> bool {
-    matches!(rpc, Rpc::SendMessage | Rpc::SendStreamingMessage)
-        && pb::SendMessageRequest::decode(message).is_ok_and(|m| m.message.is_none())
-}
-
-/// A version-7 UUID (RFC 9562) over `unix_ms` and ten random bytes, as the SDK's model minted a
-/// message id, written lower-case and hyphenated.
-#[must_use]
-pub fn message_id_v7(unix_ms: u64, random: &[u8; 10]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut b = [0_u8; 16];
-    b[..6].copy_from_slice(&unix_ms.to_be_bytes()[2..]);
-    b[6..].copy_from_slice(random);
-    b[6] = 0x70 | (b[6] & 0x0f);
-    b[8] = 0x80 | (b[8] & 0x3f);
-    let mut digits = [0_u8; 32];
-    for (pair, byte) in digits.as_chunks_mut::<2>().0.iter_mut().zip(b) {
-        pair[0] = HEX[usize::from(byte >> 4)];
-        pair[1] = HEX[usize::from(byte & 0x0f)];
-    }
-    let hex = std::str::from_utf8(&digits).expect("hex digits are ASCII");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
-/// Legacy splice helper: `envelope` with `id` as its message's `messageId`. The door validates
-/// the required message through [`compose`] before constructing the unit that can call this.
-#[must_use]
-pub fn with_message_id(envelope: &Value, id: &str) -> Value {
-    let mut envelope = RequestJson::new(envelope.clone());
-    if let Some(params) = envelope.get_mut("params").and_then(Value::as_object_mut) {
-        let message = params
-            .entry("message")
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(m) = message.as_object_mut() {
-            if let Some(previous) = m.insert("messageId".into(), Value::String(id.to_string())) {
-                drop(RequestJson::new(previous));
-            }
-        }
-    }
-    envelope.into_value()
 }
 
 /// PROTOBUF IN, CANONICAL JSON OUT: `message` decoded as `M` (a parse error is `INTERNAL` with the
@@ -403,19 +373,11 @@ fn to_params<M>(message: &[u8]) -> Result<Value, CallStatus>
 where
     M: prost::Message + Default + Normal + serde::Serialize,
 {
-    let mut m = match M::decode(message) {
-        Ok(m) => m,
-        Err(e) => {
-            // TODO(cold): an undecodable request is refused with the decoder's words
-            let words = e.to_string();
-            return Err(CallStatus::internal(words));
-        }
-    };
-    if let Err(e) = m.normal() {
-        // TODO(cold): a request the model refuses is refused with the model's words
-        let words = format!("the request could not be read: {e}");
-        return Err(CallStatus::invalid_argument(words));
-    }
+    #[cfg(test)]
+    crate::stage_probe::tick(crate::stage_probe::Derive::ProtoDecode);
+    let mut m = M::decode(message).map_err(|e| CallStatus::internal(e.to_string()))?;
+    m.normal()
+        .map_err(|e| CallStatus::invalid_argument(format!("the request could not be read: {e}")))?;
     serde_json::to_value(&m).map_err(|e| {
         // TODO(cold): a request with no ProtoJSON reading is refused with the mapper's words
         let words = format!("the request could not be read: ProtoJSON error: {e}");
