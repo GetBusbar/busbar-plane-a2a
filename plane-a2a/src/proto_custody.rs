@@ -136,12 +136,6 @@ pub(crate) fn encode_base64(value: impl AsRef<[u8]>) -> Guard<String> {
 }
 
 #[cfg(test)]
-#[path = "tests/proto_custody_support.rs"]
-mod support;
-#[cfg(test)]
-pub(crate) use support::initialized;
-
-#[cfg(test)]
 #[path = "tests/proto_custody_tests.rs"]
 mod tests;
 

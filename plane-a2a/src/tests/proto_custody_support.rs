@@ -3,7 +3,7 @@
 
 //! Test-only builders for custody-owned generated messages.
 
-use super::{Guard, Wipe};
+use crate::proto::custody::{Guard, Wipe};
 
 /// Build test messages without moving unnamed fields out of a Drop-bearing default value.
 pub(crate) fn initialized<T: Wipe + Default>(initialize: impl FnOnce(&mut T)) -> T {

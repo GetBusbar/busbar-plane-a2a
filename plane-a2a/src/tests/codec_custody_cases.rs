@@ -102,19 +102,18 @@ fn rest_replaced_params_wipe_before_the_replacement_is_retained() {
 
 #[test]
 fn framed_composed_json_wipes_its_initialized_credentials_after_serialization() {
-    let message =
-        crate::proto::custody::initialized::<crate::proto::pb::TaskPushNotificationConfig>(
-            |__custody_message| {
-                __custody_message.task_id = "task".into();
-                __custody_message.id = "config".into();
-                __custody_message.url = "https://callback.example".into();
-                __custody_message.authentication = Some(crate::proto::pb::AuthenticationInfo {
-                    scheme: "Bearer".into(),
-                    credentials: SECRET.into(),
-                });
-            },
-        )
-        .encode_to_vec();
+    let message = crate::tests::proto_custody_support::initialized::<
+        crate::proto::pb::TaskPushNotificationConfig,
+    >(|__custody_message| {
+        __custody_message.task_id = "task".into();
+        __custody_message.id = "config".into();
+        __custody_message.url = "https://callback.example".into();
+        __custody_message.authentication = Some(crate::proto::pb::AuthenticationInfo {
+            scheme: "Bearer".into(),
+            credentials: SECRET.into(),
+        });
+    })
+    .encode_to_vec();
     assert_wiped(|| {
         let composed = crate::framed::compose(
             crate::framed::Rpc::CreateTaskPushNotificationConfig,

@@ -442,7 +442,7 @@ pub(crate) fn run() {
     // The host's state is reset after every unit, outside the measured crossings, so a unit
     // never pays for the ones before it.
     let reset = || {
-        *store() = held.clone();
+        (*store()).clone_from(&held);
         script(|s| s.conditional = Default::default());
     };
     let mut unit = 0_u64;

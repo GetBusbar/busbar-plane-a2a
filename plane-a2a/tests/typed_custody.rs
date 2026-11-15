@@ -23,7 +23,7 @@ pub(crate) mod string_custody_probe;
 mod tests {
     pub(crate) use crate::string_custody_probe as request_custody_probe;
 }
-#[path = "../src/request_json.rs"]
+#[path = "../src/request_json_wipe.rs"]
 mod request_json;
 #[path = "../src/wkt.rs"]
 mod wkt;
@@ -131,6 +131,32 @@ fn prost_merge_wipes_replaced_credential_before_reallocation() {
     watch(message.credentials.as_bytes());
     message.merge(bytes.as_slice()).unwrap();
     assert_eq!(message.credentials, replacement);
+    assert_eq!(WIPED.with(Cell::get), Some(true));
+}
+
+/// A string map kept ordered, as the framed line's `google.rpc.ErrorInfo` metadata is: its decode
+/// goes through the custody `btree_map` merge.
+#[derive(Clone, PartialEq, prost::Message)]
+#[prost(prost_path = "crate::proto::custody::prost")]
+struct OrderedMetadata {
+    #[prost(btree_map = "string, string", tag = "1")]
+    metadata: std::collections::BTreeMap<String, String>,
+}
+
+#[test]
+fn ordered_map_merge_wipes_the_value_an_equal_key_replaces() {
+    let mut message = OrderedMetadata::default();
+    message
+        .metadata
+        .insert("scope".to_owned(), "old-private-credential".to_owned());
+    let mut incoming = OrderedMetadata::default();
+    incoming
+        .metadata
+        .insert("scope".to_owned(), "new-private-credential".to_owned());
+    let bytes = incoming.encode_to_vec();
+    watch(message.metadata["scope"].as_bytes());
+    message.merge(bytes.as_slice()).unwrap();
+    assert_eq!(message.metadata["scope"], "new-private-credential");
     assert_eq!(WIPED.with(Cell::get), Some(true));
 }
 
