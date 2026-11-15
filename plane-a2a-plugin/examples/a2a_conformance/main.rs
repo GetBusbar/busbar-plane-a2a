@@ -562,14 +562,21 @@ struct Ports {
     vendor: u16,
 }
 
-fn config(p: &Ports, plugins: &Path, pin: &str, key: &Path, issuer_key: &str) -> String {
+/// The two packs in `plugins.dir`, each by its complete-archive pin: this plane and the `file`
+/// secret source the signing key is read through.
+struct Pins {
+    plane: String,
+    secret_file: String,
+}
+
+fn config(p: &Ports, plugins: &Path, pins: &Pins, key: &Path, issuer_key: &str) -> String {
     format!(
         "listen: \"127.0.0.1:{data}\"\n\
          admin_listen: \"127.0.0.1:{admin}\"\n\
          admin_require_mtls: false\n\
          public_url: \"http://127.0.0.1:{public}\"\n\
          store: {{ module: memory }}\n\
-         plugins:\n  enabled: true\n  dir: \"{plugins}\"\n  fetch:\n    - url: \"https://plugins.example/busbar-plane-a2a.tar.gz\"\n      sha256: \"{pin}\"\n  trust:\n    allow_unsigned: true\n\
+         plugins:\n  enabled: true\n  dir: \"{plugins}\"\n  fetch:\n    - url: \"https://plugins.example/busbar-plane-a2a.tar.gz\"\n      sha256: \"{plane}\"\n    - url: \"https://plugins.example/busbar-secret-file.tar.gz\"\n      sha256: \"{secret_file}\"\n  trust:\n    allow_unsigned: true\n\
          providers: {{}}\n\
          models: {{}}\n\
          auth:\n  chain: [keys]\n  admin_auth: []\n  signing_key: {{ file: \"{key}\" }}\n\
@@ -580,6 +587,8 @@ fn config(p: &Ports, plugins: &Path, pin: &str, key: &Path, issuer_key: &str) ->
         public = p.public,
         vendor = p.vendor,
         plugins = plugins.display(),
+        plane = pins.plane,
+        secret_file = pins.secret_file,
         key = key.display(),
     )
 }
@@ -682,9 +691,22 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     std::fs::create_dir_all(&plugins).map_err(|e| e.to_string())?;
     let archive = plugins.join("busbar-plane-a2a.tar.gz");
     pack(&packer, &lib, &archive)?;
-    let pin = busbar_contract::redacted::sha256_hex(
-        &std::fs::read(archive).map_err(|e| format!("the packed archive: {e}"))?,
-    );
+    // Core declares no secret source of its own, so the signing key's `{ file: … }` reference is
+    // served by busbar-secret-file: the conformance job provides its pack
+    // (`testing/conformance/plugins`), and it is dropped in beside this plane under its own pin.
+    let provided = named("BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE")?;
+    let secret_file = plugins.join("busbar-secret-file.tar.gz");
+    std::fs::copy(&provided, &secret_file)
+        .map_err(|e| format!("the busbar-secret-file pack {}: {e}", provided.display()))?;
+    let pins = Pins {
+        plane: busbar_contract::redacted::sha256_hex(
+            &std::fs::read(archive).map_err(|e| format!("the packed archive: {e}"))?,
+        ),
+        secret_file: busbar_contract::redacted::sha256_hex(
+            &std::fs::read(&secret_file)
+                .map_err(|e| format!("the busbar-secret-file pack: {e}"))?,
+        ),
+    };
 
     // The backend: the TCK's own SUT agent, behind the vendor that signs its card.
     let (_sut, sut) = start_sut(i, &dir)?;
@@ -722,7 +744,7 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     std::fs::write(dir.join("providers.yaml"), "{}\n").map_err(|e| e.to_string())?;
     std::fs::write(
         dir.join("config.yaml"),
-        config(&p, &plugins, &pin, &key_file, &issuer_key),
+        config(&p, &plugins, &pins, &key_file, &issuer_key),
     )
     .map_err(|e| e.to_string())?;
     let mut cmd = Command::new(bin);

@@ -1,0 +1,3 @@
+# Other plugins the conformance job provides (ci/conformance.yml): one repository per line.
+# busbar-secret-file: the `file` secret source for auth.signing_key (core declares none of its own).
+busbar-secret-file
