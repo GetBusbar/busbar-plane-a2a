@@ -9,7 +9,7 @@ pub(crate) mod capture;
 mod codec_custody_cases;
 mod conformance;
 mod door_facts;
-mod proto_custody_support;
+pub(crate) mod proto_custody_support;
 mod purity;
 pub(crate) mod raw_custody_probe;
 mod request_borrow_cases;
