@@ -654,16 +654,17 @@ fn a2a_framed_message_decoded_once_and_never_parsed_as_json() {
     use prost::Message as _;
     let door = Fixture::open();
     use crate::proto::pb;
-    let message =
-        crate::proto::custody::initialized::<pb::SendMessageRequest>(|__custody_message| {
-            __custody_message.message = Some(crate::proto::custody::initialized::<pb::Message>(
-                |__custody_message| {
-                    __custody_message.message_id = "m-2".into();
-                    __custody_message.role = pb::Role::User as i32;
-                },
-            ));
-        })
-        .encode_to_vec();
+    let message = crate::tests::proto_custody_support::initialized::<pb::SendMessageRequest>(
+        |__custody_message| {
+            __custody_message.message = Some(crate::tests::proto_custody_support::initialized::<
+                pb::Message,
+            >(|__custody_message| {
+                __custody_message.message_id = "m-2".into();
+                __custody_message.role = pb::Role::User as i32;
+            }));
+        },
+    )
+    .encode_to_vec();
     stage_probe::reset();
     let route = ("POST", "/lf.a2a.v1.A2AService/{method}");
     let target = "/lf.a2a.v1.A2AService/SendMessage";

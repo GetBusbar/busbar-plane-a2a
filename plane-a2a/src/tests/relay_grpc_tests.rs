@@ -31,14 +31,14 @@ fn framed<M: prost::Message>(message: &M) -> Vec<u8> {
 }
 
 fn task(state: pb::TaskState) -> pb::Task {
-    crate::proto::custody::initialized::<pb::Task>(|__custody_message| {
+    crate::tests::proto_custody_support::initialized::<pb::Task>(|__custody_message| {
         __custody_message.id = BACKEND.into();
         __custody_message.context_id = "BACKEND-OWN-CONTEXT".into();
-        __custody_message.status = Some(crate::proto::custody::initialized::<pb::TaskStatus>(
-            |__custody_message| {
-                __custody_message.state = state as i32;
-            },
-        ));
+        __custody_message.status = Some(crate::tests::proto_custody_support::initialized::<
+            pb::TaskStatus,
+        >(|__custody_message| {
+            __custody_message.state = state as i32;
+        }));
     })
 }
 
@@ -291,11 +291,11 @@ fn grpc_client_issues_get_extended_agent_card() {
     let (mut r, attempt, message) = dialled(&asked, None, false);
     assert_eq!(attempt.target, "/lf.a2a.v1.A2AService/GetExtendedAgentCard");
     let _ = pb::GetExtendedAgentCardRequest::decode(message.as_slice()).expect("the request");
-    let card = framed(&crate::proto::custody::initialized::<pb::AgentCard>(
-        |__custody_message| {
-            __custody_message.name = "planner-extended".into();
-        },
-    ));
+    let card = framed(&crate::tests::proto_custody_support::initialized::<
+        pb::AgentCard,
+    >(|__custody_message| {
+        __custody_message.name = "planner-extended".into();
+    }));
     let reply = whole(answer(&mut r, &[card], Some(0)));
     assert_eq!(body(&reply)["result"]["name"], "planner-extended");
 }
@@ -502,11 +502,11 @@ fn a_grpc_hop_bills_its_framed_request_and_answer_and_never_its_trailers() {
         "the prefixed request message plus the prefixed answer, and not one trailer byte"
     );
 
-    let card = framed(&crate::proto::custody::initialized::<pb::AgentCard>(
-        |__custody_message| {
-            __custody_message.name = "planner-extended".into();
-        },
-    ));
+    let card = framed(&crate::tests::proto_custody_support::initialized::<
+        pb::AgentCard,
+    >(|__custody_message| {
+        __custody_message.name = "planner-extended".into();
+    }));
     let asked =
         json!({ "jsonrpc": "2.0", "id": 7, "method": "GetExtendedAgentCard", "params": {} });
     let (moved, message) = billed(&asked, &card);

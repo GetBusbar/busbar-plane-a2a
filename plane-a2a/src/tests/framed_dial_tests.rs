@@ -114,14 +114,14 @@ fn the_params_are_written_as_the_rpcs_request_message() {
 /// delete's `Empty` is `null`; a message that is not the rpc's response is refused.
 #[test]
 fn an_answered_message_is_read_as_the_rpcs_result() {
-    let task = crate::proto::custody::initialized::<pb::Task>(|__custody_message| {
+    let task = crate::tests::proto_custody_support::initialized::<pb::Task>(|__custody_message| {
         __custody_message.id = "BACKEND-OWN-TASK-ID".into();
         __custody_message.context_id = "BACKEND-OWN-CONTEXT".into();
-        __custody_message.status = Some(crate::proto::custody::initialized::<pb::TaskStatus>(
-            |__custody_message| {
-                __custody_message.state = pb::TaskState::Completed as i32;
-            },
-        ));
+        __custody_message.status = Some(crate::tests::proto_custody_support::initialized::<
+            pb::TaskStatus,
+        >(|__custody_message| {
+            __custody_message.state = pb::TaskState::Completed as i32;
+        }));
     });
     let answer = pb::SendMessageResponse {
         payload: Some(pb::send_message_response::Payload::Task(task.clone())),

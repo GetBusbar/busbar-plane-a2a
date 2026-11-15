@@ -65,10 +65,12 @@ fn an_rpc_is_named_by_its_target_alone() {
 /// ProtoJSON as the params.
 #[test]
 fn a_request_message_composes_the_json_rpc_request_it_is() {
-    let message = crate::proto::custody::initialized::<pb::GetTaskRequest>(|__custody_message| {
-        __custody_message.id = "t-1".into();
-        __custody_message.history_length = Some(2);
-    })
+    let message = crate::tests::proto_custody_support::initialized::<pb::GetTaskRequest>(
+        |__custody_message| {
+            __custody_message.id = "t-1".into();
+            __custody_message.history_length = Some(2);
+        },
+    )
     .encode_to_vec();
     let composed: Value =
         serde_json::from_slice(&compose(Rpc::GetTask, &message).expect("composes")).unwrap();
@@ -340,14 +342,16 @@ fn a_send_with_no_message_is_invalid_argument() {
 /// A supplied message keeps its identity.
 #[test]
 fn a_supplied_send_message_keeps_the_callers_identity() {
-    let some = crate::proto::custody::initialized::<pb::SendMessageRequest>(|__custody_message| {
-        __custody_message.message = Some(crate::proto::custody::initialized::<pb::Message>(
-            |__custody_message| {
+    let some = crate::tests::proto_custody_support::initialized::<pb::SendMessageRequest>(
+        |__custody_message| {
+            __custody_message.message = Some(crate::tests::proto_custody_support::initialized::<
+                pb::Message,
+            >(|__custody_message| {
                 __custody_message.message_id = "caller-message".into();
                 __custody_message.role = pb::Role::User as i32;
-            },
-        ));
-    })
+            }));
+        },
+    )
     .encode_to_vec();
     for rpc in [Rpc::SendMessage, Rpc::SendStreamingMessage] {
         let composed: Value =

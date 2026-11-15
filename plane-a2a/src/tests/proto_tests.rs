@@ -17,19 +17,22 @@ fn the_service_name_is_the_descriptors() {
 /// An enum value the model does not know is its unspecified one; a known one stands.
 #[test]
 fn an_unknown_enum_value_is_clamped() {
-    let mut m = crate::proto::custody::initialized::<pb::Message>(|__custody_message| {
-        __custody_message.role = 99;
-    });
+    let mut m =
+        crate::tests::proto_custody_support::initialized::<pb::Message>(|__custody_message| {
+            __custody_message.role = 99;
+        });
     m.normal().unwrap();
     assert_eq!(m.role, pb::Role::Unspecified as i32);
-    let mut m = crate::proto::custody::initialized::<pb::Message>(|__custody_message| {
-        __custody_message.role = pb::Role::Agent as i32;
-    });
+    let mut m =
+        crate::tests::proto_custody_support::initialized::<pb::Message>(|__custody_message| {
+            __custody_message.role = pb::Role::Agent as i32;
+        });
     m.normal().unwrap();
     assert_eq!(m.role, pb::Role::Agent as i32);
-    let mut s = crate::proto::custody::initialized::<pb::TaskStatus>(|__custody_message| {
-        __custody_message.state = 77;
-    });
+    let mut s =
+        crate::tests::proto_custody_support::initialized::<pb::TaskStatus>(|__custody_message| {
+            __custody_message.state = 77;
+        });
     s.normal().unwrap();
     assert_eq!(s.state, pb::TaskState::Unspecified as i32);
 }
@@ -40,7 +43,7 @@ fn a_contentless_part_is_empty_text_and_a_non_finite_number_is_null() {
     let mut p = pb::Part::default();
     p.normal().unwrap();
     assert_eq!(p.content, Some(pb::part::Content::Text(String::new())));
-    let mut p = crate::proto::custody::initialized::<pb::Part>(|__custody_message| {
+    let mut p = crate::tests::proto_custody_support::initialized::<pb::Part>(|__custody_message| {
         __custody_message.content = Some(pb::part::Content::Data(Value {
             kind: Some(Kind::Number(f64::NAN)),
         }));
@@ -60,20 +63,22 @@ fn a_statusless_task_and_an_unrepresentable_timestamp() {
     let mut t = pb::Task::default();
     t.normal().unwrap();
     assert_eq!(t.status, Some(pb::TaskStatus::default()));
-    let mut s = crate::proto::custody::initialized::<pb::TaskStatus>(|__custody_message| {
-        __custody_message.timestamp = Some(Timestamp {
-            seconds: 0,
-            nanos: -1,
+    let mut s =
+        crate::tests::proto_custody_support::initialized::<pb::TaskStatus>(|__custody_message| {
+            __custody_message.timestamp = Some(Timestamp {
+                seconds: 0,
+                nanos: -1,
+            });
         });
-    });
     s.normal().unwrap();
     assert_eq!(s.timestamp, None);
-    let mut s = crate::proto::custody::initialized::<pb::TaskStatus>(|__custody_message| {
-        __custody_message.timestamp = Some(Timestamp {
-            seconds: 1_700_000_000,
-            nanos: 5,
+    let mut s =
+        crate::tests::proto_custody_support::initialized::<pb::TaskStatus>(|__custody_message| {
+            __custody_message.timestamp = Some(Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 5,
+            });
         });
-    });
     s.normal().unwrap();
     assert!(s.timestamp.is_some());
 }
@@ -81,14 +86,18 @@ fn a_statusless_task_and_an_unrepresentable_timestamp() {
 /// A non-positive page size is none.
 #[test]
 fn a_non_positive_page_size_is_none() {
-    let mut r = crate::proto::custody::initialized::<pb::ListTasksRequest>(|__custody_message| {
-        __custody_message.page_size = Some(0);
-    });
+    let mut r = crate::tests::proto_custody_support::initialized::<pb::ListTasksRequest>(
+        |__custody_message| {
+            __custody_message.page_size = Some(0);
+        },
+    );
     r.normal().unwrap();
     assert_eq!(r.page_size, None);
-    let mut r = crate::proto::custody::initialized::<pb::ListTasksRequest>(|__custody_message| {
-        __custody_message.page_size = Some(5);
-    });
+    let mut r = crate::tests::proto_custody_support::initialized::<pb::ListTasksRequest>(
+        |__custody_message| {
+            __custody_message.page_size = Some(5);
+        },
+    );
     r.normal().unwrap();
     assert_eq!(r.page_size, Some(5));
 }
@@ -112,31 +121,36 @@ fn an_answer_with_no_payload_is_refused() {
 /// The card: a gRPC interface's URL loses `http://`; a scheme-less security scheme is dropped; an OAuth2 scheme with no flow gets the empty client-credentials one; no capabilities is empty ones.
 #[test]
 fn the_card_follows_the_models_rules() {
-    let mut card = crate::proto::custody::initialized::<pb::AgentCard>(|__custody_message| {
-        __custody_message.supported_interfaces = vec![
-            crate::proto::custody::initialized::<pb::AgentInterface>(|interface| {
-                interface.url = "http://h:1".into();
-                interface.protocol_binding = "grpc".into();
-            }),
-            crate::proto::custody::initialized::<pb::AgentInterface>(|interface| {
-                interface.url = "http://h:2".into();
-                interface.protocol_binding = "JSONRPC".into();
-            }),
-        ];
-        __custody_message.security_schemes = [
-            ("none".to_string(), pb::SecurityScheme { scheme: None }),
-            (
-                "oauth".to_string(),
-                pb::SecurityScheme {
-                    scheme: Some(pb::security_scheme::Scheme::Oauth2SecurityScheme(
-                        pb::OAuth2SecurityScheme::default(),
-                    )),
-                },
-            ),
-        ]
-        .into_iter()
-        .collect();
-    });
+    let mut card =
+        crate::tests::proto_custody_support::initialized::<pb::AgentCard>(|__custody_message| {
+            __custody_message.supported_interfaces = vec![
+                crate::tests::proto_custody_support::initialized::<pb::AgentInterface>(
+                    |interface| {
+                        interface.url = "http://h:1".into();
+                        interface.protocol_binding = "grpc".into();
+                    },
+                ),
+                crate::tests::proto_custody_support::initialized::<pb::AgentInterface>(
+                    |interface| {
+                        interface.url = "http://h:2".into();
+                        interface.protocol_binding = "JSONRPC".into();
+                    },
+                ),
+            ];
+            __custody_message.security_schemes = [
+                ("none".to_string(), pb::SecurityScheme { scheme: None }),
+                (
+                    "oauth".to_string(),
+                    pb::SecurityScheme {
+                        scheme: Some(pb::security_scheme::Scheme::Oauth2SecurityScheme(
+                            pb::OAuth2SecurityScheme::default(),
+                        )),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect();
+        });
     card.normal().unwrap();
     assert_eq!(card.supported_interfaces[0].url, "h:1");
     assert_eq!(card.supported_interfaces[1].url, "http://h:2");

@@ -46,11 +46,13 @@ fn framed<M: prost::Message>(message: &M) -> Vec<u8> {
 }
 
 fn config() -> pb::TaskPushNotificationConfig {
-    crate::proto::custody::initialized::<pb::TaskPushNotificationConfig>(|__custody_message| {
-        __custody_message.id = config_id(BACKEND_TASK);
-        __custody_message.task_id = BACKEND_TASK.into();
-        __custody_message.url = OURS.into();
-    })
+    crate::tests::proto_custody_support::initialized::<pb::TaskPushNotificationConfig>(
+        |__custody_message| {
+            __custody_message.id = config_id(BACKEND_TASK);
+            __custody_message.task_id = BACKEND_TASK.into();
+            __custody_message.url = OURS.into();
+        },
+    )
 }
 
 /// `grpc_client_issues_create_task_push_notification_config`: busbar's own registration, as the
@@ -169,19 +171,20 @@ fn grpc_client_issues_list_tasks() {
         "the zero-field protobuf message is framed by the transport"
     );
     let _ = pb::ListTasksRequest::decode(r.body.as_slice()).expect("a ListTasksRequest");
-    let listing = framed(
-        &crate::proto::custody::initialized::<pb::ListTasksResponse>(|__custody_message| {
-            __custody_message.tasks =
-                vec![crate::proto::custody::initialized::<pb::Task>(|task| {
-                    task.id = BACKEND_TASK.into();
-                    task.status = Some(crate::proto::custody::initialized::<pb::TaskStatus>(
-                        |status| {
-                            status.state = pb::TaskState::Completed as i32;
-                        },
-                    ));
-                })];
-        }),
-    );
+    let listing = framed(&crate::tests::proto_custody_support::initialized::<
+        pb::ListTasksResponse,
+    >(|__custody_message| {
+        __custody_message.tasks = vec![
+            crate::tests::proto_custody_support::initialized::<pb::Task>(|task| {
+                task.id = BACKEND_TASK.into();
+                task.status = Some(crate::tests::proto_custody_support::initialized::<
+                    pb::TaskStatus,
+                >(|status| {
+                    status.state = pb::TaskState::Completed as i32;
+                }));
+            }),
+        ];
+    }));
     let answer = answered(Binding::Grpc, LIST_TASKS, 0, listing);
     let ours = [(BACKEND_TASK.to_string(), "busbar-t".to_string())]
         .into_iter()
