@@ -13,11 +13,15 @@
 //!                     cdylib packed by core's published packer and dropped into `plugins.dir`,
 //!                     booted on loopback, fronting the TCK's own SUT agent as a registered agent
 //!                     (its card JWS-signed by a vendor front, the registration connected and
-//!                     approved through the admin API the way an operator does it). The audience
-//!                     boundary is proven intact before any verdict is believed, the extended card
-//!                     is read in both spellings, and then the TCK runs over all three bindings
+//!                     approved through the admin API the way an operator does it). The extended
+//!                     card is read in both spellings, and then the TCK runs over all three bindings
 //!                     (JSON-RPC, HTTP+JSON, gRPC) through a front that holds the caller's key. The
 //!                     TCK's own exit status is the verdict: no waiver turns a failed MUST green.
+//!
+//!                     The audience boundary of the caller's key (no credential, a plain key, a key
+//!                     for another audience and a flipped signature refused; the bound key
+//!                     admitted) is core's key verifier, not this plane, so it is judged in the qa
+//!                     pipeline (owner ruling Q2, 2026-11-15), not here.
 //!
 //! THE INSTRUMENT is upstream's, used as a tool and never vendored here: the CI image provides it
 //! under [`INSTRUMENT_HOME`] (`tck-ref`, `tck/`, `venv/`, `sut-venv/`; see the image's own notes).
@@ -627,45 +631,6 @@ fn promote(admin: u16, dir: &Path) -> Res<String> {
     }
 }
 
-/// Four credentials refused and one admitted, on one endpoint of one process, past any front.
-fn prove_the_boundary(data: u16, path: &str, plain: &str, bound: &str, wrong: &str) -> Res<u16> {
-    let sig_at = bound.rfind('.').map_or(bound.len(), |i| i + 1);
-    let flipped = if bound[sig_at..].starts_with('A') {
-        "B"
-    } else {
-        "A"
-    };
-    let tampered = format!(
-        "{}{flipped}{}",
-        &bound[..sig_at],
-        &bound[(sig_at + 1).min(bound.len())..]
-    );
-    let mut bad = Vec::new();
-    for (what, credential) in [
-        ("no credential", None),
-        ("a key with no audience", Some(plain)),
-        ("a key for another audience", Some(wrong)),
-        ("a flipped signature", Some(tampered.as_str())),
-    ] {
-        let got = status(data, path, credential);
-        if got != 401 {
-            bad.push(format!("{what} -> {got} (want 401)"));
-        }
-    }
-    let admitted = status(data, path, Some(bound));
-    if matches!(admitted, 0 | 401 | 403) {
-        bad.push(format!("the right audience -> {admitted} (want admitted)"));
-    }
-    if bad.is_empty() {
-        Ok(admitted)
-    } else {
-        Err(format!(
-            "the audience boundary did not hold, so no verdict from this leg means anything: {}",
-            bad.join("; ")
-        ))
-    }
-}
-
 /// The extended card in both live spellings of its name: it states the capability, names the
 /// caller's agents, and never the backend's authority.
 fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
@@ -792,7 +757,6 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
 
     let plain = mint(p.admin, "a2a-conformance-subject")?;
     let bound = sign::audience_key(&key_hex, &plain, &canonical)?;
-    let wrong = sign::audience_key(&key_hex, &plain, &format!("{canonical}-not-this-resource"))?;
 
     let fingerprint = promote(p.admin, &dir)?;
     let direct = format!("/a2a/agents/{AGENT_ID}");
@@ -809,7 +773,8 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         },
     )?;
 
-    let admitted = prove_the_boundary(p.data, &direct, &plain, &bound, &wrong)?;
+    // What busbar answers the bound key directly; the credential front must reproduce it.
+    let admitted = status(p.data, &direct, Some(&bound));
     read_the_extended_card(p.data, &bound, &[vendor, sut])?;
 
     http::serve(
