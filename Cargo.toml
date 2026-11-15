@@ -55,9 +55,6 @@ large_futures = "deny"
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2" }
 busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2" }
 "busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2" }
-"busbar-transport-grpc" = { "git" = "https://github.com/GetBusbar/busbar-transport-grpc", "rev" = "36dae8de27348e254ff7e76e242914b15aff28f0" }
-"busbar-transport-http" = { "git" = "https://github.com/GetBusbar/busbar-transport-http", "rev" = "32dbffeee3889a553c82a4bc111e58a1b39c0f46" }
-"busbar-transport-tcp" = { "git" = "https://github.com/GetBusbar/busbar-transport-tcp", "rev" = "08de8a33b08d3030a2db3c6e16f210224d75c059" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"

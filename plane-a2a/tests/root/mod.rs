@@ -30,8 +30,7 @@ mod conditional_quota_negotiation;
 mod reported_observations;
 
 use crate::root::loader::dispatch::{
-    kinds::plane::Plane, load_dropped, load_linked, rendering_of_library, Bind, ConnTable,
-    DispatchConfig, Dispatcher, LinkedRow, NoSink,
+    kinds::plane::Plane, load_linked, rendering_of_library, Bind, ConnTable, LinkedRow, NoSink,
 };
 use crate::root::plane_node::{Node, NodeEndPost};
 use crate::root::PUBLISHING;
@@ -787,33 +786,33 @@ fn served_core_on(
     let judge: Arc<dyn busbar_kernel::host_services::DestJudge> = observed_destinations.clone();
     let rules = Arc::new(crate::root::door_steps::Rules::hearing(judge.clone()));
 
-    // The Store and optional hook are freshly built external products. Their signed archives go
-    // through normal registry admission; the retained archive digest also authorizes Store boot.
-    // A signed dropped Store must have its own product identity, even when the surrounding
-    // test binary uses its compiled-in memory Store for unrelated cases.
+    // The Store is a freshly built durable product image (see CORE-ASKS: no kind-level durable
+    // Store double reaches this boot path yet). The hook is core's own kind-level HTTP hook double
+    // (`test_plugins::http_hook_library`), never another plugin: it POSTs the SDK's projection of
+    // each op to the policy peer below and lowers the peer's reply through the SDK's shared
+    // lowering. Their signed archives go through normal registry admission; the retained archive
+    // digest also authorizes Store boot. A signed dropped Store must have its own product
+    // identity, even when the surrounding test binary uses its compiled-in memory Store for
+    // unrelated cases.
     let sqlite_image = std::env::var_os("BUSBAR_TEST_SQLITE_CDYLIB");
+    let store_image = std::path::PathBuf::from(
+        sqlite_image
+            .clone()
+            .or_else(|| std::env::var_os("BUSBAR_GOVERNANCE_TEST_STORE_PLUGIN"))
+            .expect("BUSBAR_GOVERNANCE_TEST_STORE_PLUGIN"),
+    );
+    let hook_image = hooks
+        .is_some()
+        .then(crate::root::test_plugins::http_hook_library);
     let mut store_module = None;
     let mut hook_module = None;
     let mut fetch = Vec::new();
-    for (kind, variable) in [
-        ("store", "BUSBAR_GOVERNANCE_TEST_STORE_PLUGIN"),
-        ("hook", "BUSBAR_TEST_WEBREQUEST_CDYLIB"),
-    ] {
-        if kind == "hook" && hooks.is_none() {
-            continue;
-        }
-        let path = std::path::PathBuf::from(
-            if kind == "store" {
-                sqlite_image.clone()
-            } else {
-                None
-            }
-            .or_else(|| std::env::var_os(variable))
-            .expect(variable),
-        );
+    for (kind, path) in
+        std::iter::once(("store", store_image)).chain(hook_image.map(|path| ("hook", path)))
+    {
         assert!(
             path.is_absolute() && path.is_file(),
-            "{variable} is an actual image"
+            "the {kind} is an actual image"
         );
         let statement = rendering_of_library(&path)
             .expect("the actual product statement reads")
@@ -8128,51 +8127,35 @@ async fn the_signature_is_taken_over_the_document_that_is_actually_served() {
     );
 }
 
-/// Exposition from the freshly built Prometheus product over the real kernel recorder.
-fn render_metrics(s: &Served) -> String {
-    use crate::root::loader::dispatch::kinds::export::Export;
-    use busbar_contract::export_calls::ExportCalls as _;
-    let path = std::path::PathBuf::from(
-        std::env::var_os("BUSBAR_TEST_PROMETHEUS_CDYLIB")
-            .expect("BUSBAR_TEST_PROMETHEUS_CDYLIB names the actual built exporter"),
-    );
-    let statement = rendering_of_library(&path)
-        .expect("the actual exporter statement reads")
-        .expect("the actual exporter states itself");
-    let dispatcher = Arc::new(Dispatcher::new(
-        DispatchConfig::default(),
-        busbar_contract::services::test_caller_binding(),
-    ));
-    let plugin = load_dropped::<Export>(
-        &path,
-        &statement,
-        Bind {
-            instance: "a2a-root-metrics".into(),
-            max_inflight_cap: 64,
-            sink: Arc::new(NoSink),
-            dispatcher: dispatcher.adopter(),
-            conns: ConnTable::Host(crate::root::connector::admit(s.riding.inner.clone())),
-        },
-    )
-    .expect("the actual exporter binds");
-    let exporter = crate::root::loader::export_door::ExportInstance::open(
-        plugin,
-        dispatcher,
-        br#"{"buffer_seconds":60}"#,
-    )
-    .expect("the actual exporter opens");
+/// THE EXPORTER FAKE: the kernel recorder's families written as exposition text by this test, no
+/// exporter plugin loaded (a plugin is tested alone). Each sample is one line, `name value` or
+/// `name{key="value",...} value`, its name, labels and value as the recorder holds them. What the
+/// cells read is the plane's own series: the family it records under, its labels and its counts.
+fn render_metrics() -> String {
     let families = busbar_kernel::snapshot::snapshot().expect("the product recorder is installed");
-    String::from_utf8(
-        exporter
-            .scrape(&families)
-            .expect("the actual exporter scrapes"),
-    )
-    .expect("the actual exporter emits UTF-8")
+    let mut out = String::new();
+    for sample in families.iter().flat_map(|family| family.samples.iter()) {
+        out.push_str(&sample.name);
+        if !sample.labels.is_empty() {
+            let labels: Vec<String> = sample
+                .labels
+                .iter()
+                .map(|(key, value)| format!("{key}=\"{value}\""))
+                .collect();
+            out.push('{');
+            out.push_str(&labels.join(","));
+            out.push('}');
+        }
+        out.push(' ');
+        out.push_str(&sample.value);
+        out.push('\n');
+    }
+    out
 }
 
 /// The exposition lines of `family` whose `pool` label is `pool` and `lane` label is `lane`.
-fn series_of(s: &Served, family: &str, pool: &str, lane: &str) -> Vec<String> {
-    render_metrics(s)
+fn series_of(family: &str, pool: &str, lane: &str) -> Vec<String> {
+    render_metrics()
         .lines()
         .filter(|l| l.starts_with(&format!("{family}{{")))
         .filter(|l| l.contains(&format!("pool=\"{pool}\"")))
@@ -8200,7 +8183,7 @@ async fn a_relayed_task_counts_an_upstream_attempt_naming_the_agent_it_was_issue
     approve(&s, "metered").await;
     let family = busbar_kernel::telemetry::UPSTREAM_ATTEMPTS_TOTAL;
     let jsonrpc = surface("binding_document");
-    let before = total(&series_of(&s, family, "metered", jsonrpc));
+    let before = total(&series_of(family, "metered", jsonrpc));
     let (status, body) = answered(
         &s.router,
         rpc("metered", "message/send", SEND, Some(&s.token)),
@@ -8208,12 +8191,12 @@ async fn a_relayed_task_counts_an_upstream_attempt_naming_the_agent_it_was_issue
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(agent.relayed(), "the unit reached the agent");
-    let lines = series_of(&s, family, "metered", jsonrpc);
+    let lines = series_of(family, "metered", jsonrpc);
     assert!(
         !lines.is_empty(),
         "a relayed unit left no `{family}` series naming the agent it was issued to and its \
          binding: {}",
-        render_metrics(&s)
+        render_metrics()
     );
     assert!(
         total(&lines) > before,
@@ -8247,7 +8230,7 @@ async fn a_backend_that_cannot_be_reached_is_counted_as_a_transient_upstream_fai
     agent.go_down();
     let family = busbar_kernel::telemetry::UPSTREAM_FAILURES_TOTAL;
     let jsonrpc = surface("binding_document");
-    let before = total(&series_of(&s, family, "unreached", jsonrpc));
+    let before = total(&series_of(family, "unreached", jsonrpc));
     let (status, body) = answered(
         &s.router,
         rpc("unreached", "message/send", SEND, Some(&s.token)),
@@ -8258,7 +8241,7 @@ async fn a_backend_that_cannot_be_reached_is_counted_as_a_transient_upstream_fai
         StatusCode::OK,
         "a hop that never reached the agent: {body}"
     );
-    let lines = series_of(&s, family, "unreached", jsonrpc);
+    let lines = series_of(family, "unreached", jsonrpc);
     assert!(
         total(&lines) > before,
         "the backend was unreachable and left no `{family}` count for its lane: {lines:?}"
