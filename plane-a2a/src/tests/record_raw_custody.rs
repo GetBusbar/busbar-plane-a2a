@@ -85,11 +85,10 @@ fn config_publication_keeps_old_and_new_raw_credentials_wiping_across_every_outc
                 End::Unwind => unreachable!(),
             }
         }
-        assert_eq!(
-            probe.retirements(),
-            if matches!(end, End::Conflict) { 5 } else { 4 },
-            "both input owners, guarded transaction copies and conflict reread retire wiped"
-        );
+        // A config write changes no quota counter, so it takes no lane and no gate predicate
+        // and publishes once (a2a-plane-panic r6 §3.A): the two input owners are the only
+        // raw copies, on every outcome.
+        assert_eq!(probe.retirements(), 2, "both input owners retire wiped");
         probe.checkpoint();
     }
 }
