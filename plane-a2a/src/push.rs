@@ -928,7 +928,7 @@ impl Tokens {
 /// constant time.
 #[must_use]
 pub fn verified(signature: &[u8], presented: &str) -> bool {
-    let expected = zeroize::Zeroizing::new(hex(signature));
+    let expected = busbar_contract::secure::SecureString::from(hex(signature));
     busbar_contract::constant_time_eq(expected.as_str(), presented)
 }
 

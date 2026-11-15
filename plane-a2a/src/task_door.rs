@@ -1131,10 +1131,7 @@ fn local_piece(
         .publishing(journal)
         .laned(&plane.lane, &plane.owed);
 
-    let raw = composed
-        .as_deref()
-        .map(Vec::as_slice)
-        .unwrap_or_else(|| input.bytes().bytes());
+    let raw = composed.as_deref().unwrap_or_else(|| input.bytes().bytes());
     let envelope = crate::request_json::parse(raw).unwrap_or_default();
     let caller = input.caller_ref().as_str().unwrap_or_default();
     let mut writes = Vec::new();
@@ -1365,7 +1362,7 @@ fn refresh_listed<'h>(
         None => {
             let card = plane.cards.at(member, generation);
             let selected = crate::binding::select(card.as_deref(), &def.url);
-            let Some(binding) = crate::binding::speakable(&selected.word) else {
+            let Some(binding) = crate::binding::speakable(selected.word) else {
                 return Ok(());
             };
             let mut hop = listing.unwrap_or_else(|| {
@@ -1559,7 +1556,7 @@ fn mirror_flight_inner(
     };
     let card = plane.cards.at(member, generation);
     let selected = crate::binding::select(card.as_deref(), &def.url);
-    let Some(binding) = crate::binding::speakable(&selected.word) else {
+    let Some(binding) = crate::binding::speakable(selected.word) else {
         return Ok(None);
     };
     let mut signer = HostSigner {
@@ -1577,7 +1574,7 @@ fn mirror_flight_inner(
             "A2A push-config mirror could not obtain a callback capability; the local answer is unchanged");
         return Ok(None);
     };
-    let token = zeroize::Zeroizing::new(token);
+    let token = busbar_contract::secure::SecureString::from(token);
     let create = crate::mirror::create_params(&backend_task, &our_url, &token);
     Ok(Some(Box::new(crate::mirror::Flight {
         stage: crate::mirror::Stage::Mirror,

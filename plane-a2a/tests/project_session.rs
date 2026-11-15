@@ -3,7 +3,7 @@
 
 //! Exercises session projection through the door path.
 
-#[path = "support/door_facts.rs"]
+#[path = "support/door_routes.rs"]
 mod door_facts;
 
 use busbar_contract::abi::mechanism::call::{InHead, OutHead, Outcome};

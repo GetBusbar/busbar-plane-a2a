@@ -182,7 +182,18 @@ fn kind(kind: &str) -> Result<u32, Halt> {
 }
 
 fn expected(value: &Option<Vec<u8>>) -> Expected {
-    value.clone().map_or(Expected::Absent, Expected::Bytes)
+    value
+        .as_deref()
+        .map_or(Expected::Absent, |bytes| Expected::Bytes(bytes.to_vec()))
+}
+
+/// Whether the host's observed state `seen` is exactly `value`, compared in place.
+fn is_expected(seen: &Expected, value: &Option<Vec<u8>>) -> bool {
+    match (seen, value) {
+        (Expected::Absent, None) => true,
+        (Expected::Bytes(seen), Some(value)) => seen == value,
+        _ => false,
+    }
 }
 
 impl Step {
@@ -548,7 +559,7 @@ impl Journal {
                         _ => None,
                     }
                 });
-                if original != Some(&Some(Ok(expected(&life.expected)))) {
+                if !matches!(original, Some(Some(Ok(seen))) if is_expected(seen, &life.expected)) {
                     s.broken = true;
                     return Err(failed());
                 }

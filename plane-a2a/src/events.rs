@@ -127,7 +127,7 @@ pub fn read_event(
     let Some(data) = sse_data(frame_text) else {
         return verbatim();
     };
-    let data = zeroize::Zeroizing::new(data);
+    let data = busbar_contract::secure::SecureString::from(data);
     let readable = crate::answer_bytes::readable(data.as_bytes());
     let readable = match readable {
         Cow::Owned(bytes) => Some(RawBytes::from(bytes)),
@@ -209,7 +209,7 @@ pub fn read_event(
 #[must_use]
 pub fn rewrap<'f>(frame_text: &'f str, rpc_id: &Value) -> Cow<'f, str> {
     sse_data(frame_text)
-        .map(zeroize::Zeroizing::new)
+        .map(busbar_contract::secure::SecureString::from)
         .filter(|d| !d.trim().is_empty())
         .and_then(|d| crate::answer_bytes::rewrap(d.as_bytes(), rpc_id).ok())
         .and_then(|envelope| {
@@ -259,15 +259,16 @@ fn reframe_event(event: &str, out: &mut RawBytes) {
     // joined into a buffer of its own.
     let (first, second) = (data.next(), data.next());
     let owned = second.map(|_| {
-        zeroize::Zeroizing::new(
-            lines()
-                .filter_map(data_field)
-                .enumerate()
-                .flat_map(|(n, line)| [if n == 0 { "" } else { "\n" }, line])
-                .collect::<String>(),
-        )
+        let mut joined = busbar_contract::secure::SecureString::new();
+        for (n, line) in lines().filter_map(data_field).enumerate() {
+            if n != 0 {
+                joined.push_str("\n");
+            }
+            joined.push_str(line);
+        }
+        joined
     });
-    let joined = owned.as_deref().map(String::as_str).or(first);
+    let joined = owned.as_deref().or(first);
     let result = joined.and_then(|joined| {
         crate::answer_bytes::result_span(joined.as_bytes()).map(|span| &joined[span])
     });

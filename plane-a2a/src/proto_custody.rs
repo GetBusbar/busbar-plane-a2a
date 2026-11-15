@@ -328,15 +328,16 @@ impl<'de> Decode<'de> for BytesDeserialize<Vec<u8>> {
                     GeneralPurpose::new(&base64::alphabet::STANDARD, PADDING);
                 const URL_SAFE: GeneralPurpose =
                     GeneralPurpose::new(&base64::alphabet::URL_SAFE, PADDING);
-                let mut bytes =
-                    zeroize::Zeroizing::new(vec![0; base64::decoded_len_estimate(value.len())]);
+                let mut bytes = busbar_contract::secure::SecureVec::zeroed(
+                    base64::decoded_len_estimate(value.len()),
+                );
                 let decoded = STANDARD
                     .decode_slice(value, &mut bytes)
                     .or_else(|error| match error {
                         base64::DecodeSliceError::DecodeError(
                             base64::DecodeError::InvalidByte(_, b'-' | b'_'),
                         ) => {
-                            bytes.as_mut_slice().zeroize();
+                            bytes[..].zeroize();
                             URL_SAFE.decode_slice(value, &mut bytes)
                         }
                         _ => Err(error),
@@ -345,7 +346,7 @@ impl<'de> Decode<'de> for BytesDeserialize<Vec<u8>> {
 
                 bytes[decoded..].zeroize();
                 bytes.truncate(decoded);
-                Ok(std::mem::take(&mut *bytes))
+                Ok(bytes.into_vec())
             }
             fn visit_string<E: de::Error>(self, value: String) -> Result<Vec<u8>, E> {
                 self.visit_str(&Guard::new(value))

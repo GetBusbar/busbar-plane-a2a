@@ -81,7 +81,7 @@ fn initialized_prefix_witness_distinguishes_cleartext_and_wiped_owners() {
     watch(plain.as_bytes());
     drop(plain);
     assert_eq!(WIPED.with(Cell::get), Some(false));
-    let wiped = zeroize::Zeroizing::new("typed-private-control".to_string());
+    let wiped = busbar_contract::secure::SecureString::from("typed-private-control".to_string());
     watch(wiped.as_bytes());
     drop(wiped);
     assert_eq!(WIPED.with(Cell::get), Some(true));

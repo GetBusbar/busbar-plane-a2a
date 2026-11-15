@@ -175,11 +175,11 @@ fn signature(
     plane: &A2aDoor,
     ticket: busbar_contract::abi::mechanism::ticket::Ticket,
     task_id: &str,
-) -> Result<zeroize::Zeroizing<Vec<u8>>, ServiceError> {
+) -> Result<busbar_contract::secure::SecureVec, ServiceError> {
     let services = plane.services.as_ref().ok_or(ServiceError::Unserved)?;
     let handle = crate::task_door::handle(ticket, 0);
     let data = crate::push::token_input(task_id);
-    let mut bytes = zeroize::Zeroizing::new(vec![0u8; 1024]);
+    let mut bytes = busbar_contract::secure::SecureVec::zeroed(1024);
     let mut spans = vec![crate::task_door::ABSENT_SPAN; 2];
     match services.sign(handle, &data, &mut bytes, &mut spans) {
         Ok(_) => return Ok(signature_alone(bytes, &spans)),
@@ -189,7 +189,7 @@ fn signature(
         }) => {
             let size = |n| usize::try_from(n).unwrap_or(usize::MAX);
             // A fresh zeroed buffer of the asked size; the old one is wiped as it drops (LR-117).
-            bytes = zeroize::Zeroizing::new(vec![0u8; size(needed)]);
+            bytes = busbar_contract::secure::SecureVec::zeroed(size(needed));
             spans.resize(size(items), crate::task_door::ABSENT_SPAN);
         }
         Err(error) => return Err(error),
@@ -201,9 +201,9 @@ fn signature(
 /// The signature a successful sign wrote into `bytes` (where its first item's value span names),
 /// moved to the front of that same wiping buffer: the scratch is the answer, nothing copied out.
 fn signature_alone(
-    mut bytes: zeroize::Zeroizing<Vec<u8>>,
+    mut bytes: busbar_contract::secure::SecureVec,
     spans: &[busbar_contract::abi::host::service::ItemSpan],
-) -> zeroize::Zeroizing<Vec<u8>> {
+) -> busbar_contract::secure::SecureVec {
     let value = spans[0].value;
     let (at, len) = (value.offset as usize, value.len as usize);
     bytes.copy_within(at..at + len, 0);

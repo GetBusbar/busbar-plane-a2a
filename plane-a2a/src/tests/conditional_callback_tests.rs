@@ -43,7 +43,7 @@ fn observed(j: &Journal) -> ChainLife {
     assert_eq!(j.observe(3, KIND_TASK_EVENT, KEY), Ok(Some(life.clone())));
     ChainLife {
         kind: KIND_TASK_EVENT,
-        scope: KEY.into(),
+        scope: KEY.to_owned(),
         expected: Some(life),
     }
 }
@@ -393,7 +393,7 @@ fn non_applied_settlement_never_fabricates_effects_and_unknown_stays_retained() 
 fn detached_applied_acknowledges_only_the_original_owed_receipt() {
     let deliveries = crate::push::Deliveries::default();
     let delivery = crate::push::Delivery {
-        task_id: "t1".into(),
+        task_id: "t1".to_owned(),
         caller: "aa".into(),
         url: "https://hook.example".into(),
         body: Vec::new(),

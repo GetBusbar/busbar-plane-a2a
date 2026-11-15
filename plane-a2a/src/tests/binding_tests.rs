@@ -450,7 +450,7 @@ fn binding_of(card: Option<&Value>) -> String {
 
 #[test]
 fn advertised_empty_interfaces_do_not_silently_select_jsonrpc() {
-    assert!(speakable(&select(Some(&card(&[])), "https://example.test").word).is_none());
+    assert!(speakable(select(Some(&card(&[])), "https://example.test").word).is_none());
 }
 
 #[test]

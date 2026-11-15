@@ -120,7 +120,7 @@ pub struct AgentUnit {
     /// The JSON-RPC envelope an HTTP+JSON arrival's request spells ([`crate::rest::compose`]):
     /// what its unit answers and relays in place of the caller's body, its answers re-framed for
     /// the line ([`crate::rest::reframe`]). `None` on the JSON-RPC line.
-    pub envelope: Option<zeroize::Zeroizing<Vec<u8>>>,
+    pub envelope: Option<busbar_contract::secure::SecureVec>,
     /// The rpc a gRPC-line arrival called ([`crate::framed`]): its `envelope` is the JSON-RPC request
     /// the call's message composed, and its answers are transcoded back to the rpc's messages and
     /// status. `None` on every other line.
@@ -453,13 +453,13 @@ impl Outbox {
     fn framed(answer: PieceAnswer, rpc: crate::framed::Rpc) -> Option<Self> {
         match answer {
             PieceAnswer::ToCaller(mut r) => {
-                let body = zeroize::Zeroizing::new(std::mem::take(&mut r.body));
+                let body = busbar_contract::secure::SecureVec::from(std::mem::take(&mut r.body));
                 Some(Self::framed_whole(crate::framed::framed_reply(
                     rpc, r.status, &body,
                 )))
             }
             PieceAnswer::Part(mut part) => {
-                let body = zeroize::Zeroizing::new(std::mem::take(&mut part.body));
+                let body = busbar_contract::secure::SecureVec::from(std::mem::take(&mut part.body));
                 let (messages, terminal) = crate::framed::event_messages(rpc, &body);
                 if let Some(status) = terminal.clone() {
                     if part.head && messages.is_empty() {
@@ -1726,7 +1726,7 @@ slot!(
         // A composed request may contain callback credentials even when its head is refused. Its
         // bytes are what the hop relays; its value, built with them, is what the arrival decides.
         let (envelope, composed) = match envelope {
-            Some(composed) => (Some(zeroize::Zeroizing::new(composed.bytes)), Some(composed.value)),
+            Some(composed) => (Some(busbar_contract::secure::SecureVec::from(composed.bytes)), Some(composed.value)),
             None => (None, None),
         };
         let fields = input.fields();
@@ -1773,7 +1773,7 @@ slot!(
         // The arrival is decided over the body it read once, and that read is the unit's request.
         // The caller's own body was measured before anything read it; an envelope composed from it
         // is a different body, measured here.
-        let read = envelope.as_deref().map(Vec::as_slice).unwrap_or(body);
+        let read = envelope.as_deref().unwrap_or(body);
         if envelope.is_some() {
             if let Some(refusal) = agent_arrival::request_body_refusal(read) {
                 return refused(&mut out, &refusal);
@@ -2458,7 +2458,7 @@ fn hop_refused(
     }
     let (mut reply, failed) = refuse(&mut hop.relay);
     if target_line {
-        let original = zeroize::Zeroizing::new(std::mem::take(&mut reply.body));
+        let original = busbar_contract::secure::SecureVec::from(std::mem::take(&mut reply.body));
         reply.body = crate::rest::reframe(reply.status, &original);
     }
     hop.refused = Some(reply);
@@ -2889,7 +2889,7 @@ fn bind(
 ) -> Option<PieceAnswer> {
     let card = reach.plane.cards.at(member, generation);
     let word = crate::binding::select(card.as_deref(), configured_url).word;
-    match crate::binding::speakable(&word) {
+    match crate::binding::speakable(word) {
         Some(binding) => {
             let null = serde_json::Value::Null;
             let envelope = hop
@@ -2900,7 +2900,7 @@ fn bind(
             hop.relay.bind(binding, envelope);
             None
         }
-        None => Some(hop.relay.refuse_unspeakable(&word)),
+        None => Some(hop.relay.refuse_unspeakable(word)),
     }
 }
 
@@ -2912,12 +2912,13 @@ fn bind(
 pub fn for_line(answer: PieceAnswer, target_line: bool) -> PieceAnswer {
     match answer {
         PieceAnswer::ToCaller(mut reply) if target_line => {
-            let original = zeroize::Zeroizing::new(std::mem::take(&mut reply.body));
+            let original =
+                busbar_contract::secure::SecureVec::from(std::mem::take(&mut reply.body));
             reply.body = crate::rest::reframe(reply.status, &original);
             PieceAnswer::ToCaller(reply)
         }
         PieceAnswer::Part(mut part) if target_line => {
-            let original = zeroize::Zeroizing::new(std::mem::take(&mut part.body));
+            let original = busbar_contract::secure::SecureVec::from(std::mem::take(&mut part.body));
             part.body = crate::events::reframe_events(&original);
             PieceAnswer::Part(part)
         }
@@ -5360,7 +5361,7 @@ slot!(
             Line::Framed => {
                 let composed = of_unit(&instance, input.unit(), |u| u.envelope.clone());
                 match composed {
-                    Some(mut envelope) => std::mem::take(&mut *envelope),
+                    Some(envelope) => envelope.into_vec(),
                     None => return Outcome::Refused,
                 }
             }
@@ -5380,7 +5381,7 @@ slot!(
                 return Outcome::Ready;
             }
         };
-        let envelope = zeroize::Zeroizing::new(envelope);
+        let envelope = busbar_contract::secure::SecureVec::from(envelope);
         let rewrite = input.rewrite().bytes();
         let read = if rewrite.is_empty() {
             Ok(None)
@@ -5439,19 +5440,19 @@ slot!(
                     Line::Document => Some(bytes.clone()),
                     _ => kept,
                 };
-                (zeroize::Zeroizing::new(bytes), kept)
+                (busbar_contract::secure::SecureVec::from(bytes), kept)
             }
             None => (envelope, None),
         };
-        let rewritten = rewritten.map(zeroize::Zeroizing::new);
+        let rewritten = rewritten.map(busbar_contract::secure::SecureVec::from);
         let Some((projected, invocation, session)) = hook_view(&envelope) else {
             return Outcome::Refused;
         };
-        let projected = zeroize::Zeroizing::new(projected);
+        let projected = busbar_contract::secure::SecureVec::from(projected);
         let shape = busbar_contract::ir::facts::IrFacts::shape(&invocation);
-        let turns: Vec<(&str, zeroize::Zeroizing<String>)> = busbar_contract::ir::facts::IrFacts::content(&invocation)
+        let turns: Vec<(&str, busbar_contract::secure::SecureString)> = busbar_contract::ir::facts::IrFacts::content(&invocation)
             .iter()
-            .map(|item| (item.author(), zeroize::Zeroizing::new(item.screenable_text().into_owned())))
+            .map(|item| (item.author(), busbar_contract::secure::SecureString::from(item.screenable_text().into_owned())))
             .collect();
         let pool = agent_named(target).unwrap_or_default();
         let (signals, mut arena, mut messages) =

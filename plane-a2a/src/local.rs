@@ -13,7 +13,7 @@ use crate::push::DeliveryAuth;
 use crate::records::KIND_PUSH_CONFIG;
 use crate::tasks::{self, task_key, Halt, Records, Write};
 use busbar_contract::abi::sdk::cred::Cred;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// WHICH SPELLING OF THE PUSH-CONFIG VERBS A CALLER USED: v0.3 nests the config under
 /// `pushNotificationConfig`, v1.0 flattens it, so the dialect decides the envelope.
@@ -128,8 +128,10 @@ pub const NO_SUCH_TASK: &str = "no task with that id is open for this caller";
 /// A JSON-RPC success under the caller's id.
 fn ok(rpc_id: &Value, result: Value) -> LocalAnswer {
     let result = crate::request_json::RequestJson::new(result);
-    let id_bytes = Zeroizing::new(serde_json::to_vec(rpc_id).unwrap_or_default());
-    let result_bytes = Zeroizing::new(serde_json::to_vec(&*result).unwrap_or_default());
+    let id_bytes =
+        busbar_contract::secure::SecureVec::from(serde_json::to_vec(rpc_id).unwrap_or_default());
+    let result_bytes =
+        busbar_contract::secure::SecureVec::from(serde_json::to_vec(&*result).unwrap_or_default());
     LocalAnswer {
         status: 200,
         body: busbar_contract::jsonrpc::result_bytes(&id_bytes, &result_bytes),
@@ -738,7 +740,7 @@ pub(crate) fn held_config(
     task_id: &str,
 ) -> Result<Option<PushConfig>, Halt> {
     rec.get(KIND_PUSH_CONFIG, &task_key(caller, task_id))?
-        .map(|b| decode_config(&Zeroizing::new(b)))
+        .map(|b| decode_config(&busbar_contract::secure::SecureVec::from(b)))
         .transpose()
 }
 

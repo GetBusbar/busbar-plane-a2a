@@ -106,6 +106,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         generated = patched;
     }
+    // pbjson writes its visitors' expectation as `write!(.., "{:?}", &FIELDS)`: the borrow is
+    // redundant (`FIELDS` is already a reference), and clippy says so over the included file.
+    generated = generated.replace("&FIELDS)", "FIELDS)");
     std::fs::write(serde_path, custody::serde(&generated)?)?;
     let messages_path = out_dir.join("lf.a2a.v1.rs");
     let messages = std::fs::read_to_string(&messages_path)?;

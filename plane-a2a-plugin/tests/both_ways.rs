@@ -13,8 +13,8 @@ fn loaded_door() -> busbar_plugin_loader::dispatch::LoadedDoor {
 }
 
 /// The door's private facts this script names, restated as data in the logic crate's
-/// `tests/support/door_facts.rs`.
-#[path = "../../plane-a2a/tests/support/door_facts.rs"]
+/// `tests/support/door_facts_both_ways.rs`.
+#[path = "../../plane-a2a/tests/support/door_facts_both_ways.rs"]
 mod door_facts;
 
 #[path = "support/ready_store.rs"]

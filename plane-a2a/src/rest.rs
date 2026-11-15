@@ -412,7 +412,9 @@ fn composed_from(
         return Ok(None);
     };
     let params = RequestJson::new(params);
-    let bytes = zeroize::Zeroizing::new(crate::relay::json_bytes(&params).unwrap_or_default());
+    let bytes = busbar_contract::secure::SecureVec::from(
+        crate::relay::json_bytes(&params).unwrap_or_default(),
+    );
     let envelope = busbar_contract::jsonrpc::request_bytes(
         &crate::relay::json_bytes(&REST_RPC_ID).unwrap_or_default(),
         name,

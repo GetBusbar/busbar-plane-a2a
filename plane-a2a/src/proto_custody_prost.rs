@@ -96,18 +96,6 @@ pub(crate) mod encoding {
             *value = incoming.take();
             Ok(())
         }
-
-        pub(crate) fn merge_repeated(
-            wire: WireType,
-            values: &mut Vec<Vec<u8>>,
-            buf: &mut impl ::prost::bytes::Buf,
-            ctx: DecodeContext,
-        ) -> Result<(), ::prost::DecodeError> {
-            let mut value = Guard::new(Vec::new());
-            merge(wire, &mut value, buf, ctx)?;
-            values.push(value.take());
-            Ok(())
-        }
     }
 
     pub(crate) mod string {

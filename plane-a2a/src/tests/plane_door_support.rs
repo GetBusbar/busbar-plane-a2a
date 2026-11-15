@@ -70,7 +70,7 @@ fn ended_units_release_payloads_and_retain_refusal_shape() {
     hop.outbox = Outbox::of(PieceAnswer::ToFarEnd(b"secret".to_vec().into())).unwrap();
     unit.hop = Some(hop);
     unit.shape = shape.clone();
-    unit.envelope = Some(zeroize::Zeroizing::new(b"secret".to_vec()));
+    unit.envelope = Some(busbar_contract::secure::SecureVec::from(b"secret".to_vec()));
     unit.end();
     assert!(unit.over);
     assert_eq!(unit.shape, shape);

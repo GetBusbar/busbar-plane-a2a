@@ -183,8 +183,9 @@ fn grpc_client_issues_list_tasks() {
         }),
     );
     let answer = answered(Binding::Grpc, LIST_TASKS, 0, listing);
-    let ours =
-        std::collections::BTreeMap::from([(BACKEND_TASK.to_string(), "busbar-t".to_string())]);
+    let ours = [(BACKEND_TASK.to_string(), "busbar-t".to_string())]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(
         listed_states(
             Binding::Grpc,

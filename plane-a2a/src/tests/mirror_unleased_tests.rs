@@ -105,10 +105,10 @@ fn read_flight() -> Flight {
     Flight {
         stage: Stage::Mirror,
         method: method::GET_PUSH_CONFIG,
-        backend_task: "b-1".into(),
+        backend_task: "b-1".to_owned(),
         create: Value::Null,
         hop: Originated {
-            agent: "planner".into(),
+            agent: "planner".to_owned(),
             url: "https://agent.example".into(),
             binding: Binding::JsonRpc,
             version: "1.0",

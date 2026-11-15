@@ -31,7 +31,7 @@ struct Script {
     capture_mirror: bool,
     mirror_stream: Option<u64>,
     mirror_captures: usize,
-    mirror_auth: Option<zeroize::Zeroizing<String>>,
+    mirror_auth: Option<busbar_contract::secure::SecureString>,
 }
 static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
 fn script<T>(f: impl FnOnce(&mut Script) -> T) -> T {
@@ -355,9 +355,9 @@ extern "C" fn notification_request(
                 && config.authentication.schemes == ["Bearer"],
             "the current mirror registers busbar's exact callback destination and scheme"
         );
-        let mut auth = zeroize::Zeroizing::new(String::with_capacity(
+        let mut auth = busbar_contract::secure::SecureString::with_capacity(
             "Bearer ".len() + config.authentication.credentials.len(),
-        ));
+        );
         auth.push_str("Bearer ");
         auth.push_str(config.authentication.credentials);
         script(|s| {
@@ -491,7 +491,7 @@ fn seed_task(task_id: &str, state: &str) {
         ));
     }
 }
-fn registered(door: &Door) -> zeroize::Zeroizing<String> {
+fn registered(door: &Door) -> busbar_contract::secure::SecureString {
     assert_eq!(door.connect("vendor").1, 200);
     seed();
     let get = br#"{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"t1"}}"#;
@@ -788,21 +788,21 @@ pub(super) struct ServeGiven<'a> {
     pub(super) body: &'a [u8],
 }
 struct ServeField {
-    name: zeroize::Zeroizing<Vec<u8>>,
-    value: zeroize::Zeroizing<Vec<u8>>,
+    name: busbar_contract::secure::SecureVec,
+    value: busbar_contract::secure::SecureVec,
 }
 pub(super) struct ServeFrame {
     pub(super) input: Box<ServeIn>,
     pub(super) output: Box<ServeOut>,
-    target: zeroize::Zeroizing<Vec<u8>>,
+    target: busbar_contract::secure::SecureVec,
     field_bytes: Vec<ServeField>,
-    body: zeroize::Zeroizing<Vec<u8>>,
+    body: busbar_contract::secure::SecureVec,
     fields: Vec<Field>,
-    pub(super) reply: zeroize::Zeroizing<Vec<u8>>,
+    pub(super) reply: busbar_contract::secure::SecureVec,
     out_fields: Vec<OutField>,
-    pub(super) arena: zeroize::Zeroizing<Vec<u8>>,
+    pub(super) arena: busbar_contract::secure::SecureVec,
     pub(super) records: Vec<RecordWrite>,
-    extensions: zeroize::Zeroizing<Vec<u8>>,
+    extensions: busbar_contract::secure::SecureVec,
 }
 impl ServeFrame {
     pub(super) fn new(
@@ -819,12 +819,12 @@ impl ServeFrame {
                 // before crossing; no caller-owned field storage is borrowed across Pending.
                 unsafe { std::slice::from_raw_parts(s.ptr(), s.len()) }.to_vec()
             };
-            zeroize::Zeroizing::new(bytes)
+            busbar_contract::secure::SecureVec::from(bytes)
         };
         let mut frame = Box::new(Self {
             input: Box::new(z()),
             output: Box::new(z()),
-            target: zeroize::Zeroizing::new(given.target.to_vec()),
+            target: busbar_contract::secure::SecureVec::from(given.target.to_vec()),
             field_bytes: given
                 .fields
                 .iter()
@@ -833,13 +833,13 @@ impl ServeFrame {
                     value: copy(f.value),
                 })
                 .collect(),
-            body: zeroize::Zeroizing::new(given.body.to_vec()),
+            body: busbar_contract::secure::SecureVec::from(given.body.to_vec()),
             fields: vec![z(); given.fields.len()],
-            reply: zeroize::Zeroizing::new(vec![0; caps.0]),
+            reply: busbar_contract::secure::SecureVec::zeroed(caps.0),
             out_fields: vec![z(); 8],
-            arena: zeroize::Zeroizing::new(vec![0; caps.1]),
+            arena: busbar_contract::secure::SecureVec::zeroed(caps.1),
             records: vec![z(); 64],
-            extensions: zeroize::Zeroizing::new(Vec::new()),
+            extensions: busbar_contract::secure::SecureVec::new(),
         });
         for (field, bytes) in frame.fields.iter_mut().zip(&frame.field_bytes) {
             *field = Field {
@@ -900,7 +900,7 @@ impl ServeFrame {
     }
     fn extensions(&mut self, bytes: Vec<u8>) {
         // The actual loader's conditional::prepare lends receipt extensions per crossing.
-        self.extensions = zeroize::Zeroizing::new(bytes);
+        self.extensions = busbar_contract::secure::SecureVec::from(bytes);
         self.input.head.extensions = octets(&self.extensions);
     }
 }

@@ -3,8 +3,22 @@
 
 //! THE DOOR-DRIVEN TESTS' FACTS ARE THE DOOR'S.
 
-#[path = "../../tests/support/door_facts.rs"]
-mod stated;
+#[path = "../../tests/support/door_line_facts.rs"]
+mod stated_line;
+#[path = "../../tests/support/door_routes.rs"]
+mod stated_routes;
+#[path = "../../tests/support/door_unit_facts.rs"]
+mod stated_unit;
+#[path = "../../tests/support/door_wire_facts.rs"]
+mod stated_wire;
+
+/// Every restated fact, under the one name the assertions read them by.
+mod stated {
+    pub(super) use super::stated_line::*;
+    pub(super) use super::stated_routes::*;
+    pub(super) use super::stated_unit::*;
+    pub(super) use super::stated_wire::*;
+}
 
 #[test]
 fn the_door_driven_tests_restate_the_doors_own_constants() {
@@ -41,6 +55,9 @@ fn the_door_driven_tests_restate_the_doors_own_constants() {
         .map(|r| (r.verb, r.target))
         .collect();
     assert_eq!(stated::ROUTES, &routes[..]);
+    for (index, (verb, target)) in routes.iter().enumerate() {
+        assert_eq!(stated::claim(verb, target) as usize, index);
+    }
 }
 
 #[path = "../../tests/support/root_facts.rs"]

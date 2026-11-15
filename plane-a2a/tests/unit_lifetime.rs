@@ -312,6 +312,13 @@ static HOST_SLOTS: HostSlots = HostSlots {
     ticket_take: None,
     outbound_authorize: None,
     hook_child: None,
+    directory_get: None,
+    directory_lookup: None,
+    directory_scan: None,
+    directory_count: None,
+    directory_create: None,
+    directory_apply: None,
+    directory_delete: None,
 };
 
 /// The agent's card: unsigned (its registration is `unpinned`), one skill.
@@ -588,14 +595,14 @@ struct Door {
 struct PieceFrame {
     input: Box<OnPieceIn>,
     output: Box<OnPieceOut>,
-    member: zeroize::Zeroizing<Vec<u8>>,
-    bytes: zeroize::Zeroizing<Vec<u8>>,
-    reply: zeroize::Zeroizing<Vec<u8>>,
+    member: busbar_contract::secure::SecureVec,
+    bytes: busbar_contract::secure::SecureVec,
+    reply: busbar_contract::secure::SecureVec,
     fields: Vec<OutField>,
-    arena: zeroize::Zeroizing<Vec<u8>>,
+    arena: busbar_contract::secure::SecureVec,
     records: Vec<RecordWrite>,
     units: Vec<UnitCount>,
-    extensions: zeroize::Zeroizing<Vec<u8>>,
+    extensions: busbar_contract::secure::SecureVec,
 }
 
 impl PieceFrame {
@@ -609,14 +616,14 @@ impl PieceFrame {
         let mut frame = Box::new(Self {
             input: Box::new(z()),
             output: Box::new(z()),
-            member: zeroize::Zeroizing::new(given.member.to_vec()),
-            bytes: zeroize::Zeroizing::new(given.bytes.to_vec()),
-            reply: zeroize::Zeroizing::new(vec![0; reply_cap]),
+            member: busbar_contract::secure::SecureVec::from(given.member.to_vec()),
+            bytes: busbar_contract::secure::SecureVec::from(given.bytes.to_vec()),
+            reply: busbar_contract::secure::SecureVec::zeroed(reply_cap),
             fields: vec![z(); fields_cap],
-            arena: zeroize::Zeroizing::new(vec![0; arena_cap]),
+            arena: busbar_contract::secure::SecureVec::zeroed(arena_cap),
             records: vec![z(); 16],
             units: vec![z(); 8],
-            extensions: zeroize::Zeroizing::new(Vec::new()),
+            extensions: busbar_contract::secure::SecureVec::new(),
         });
         let i = &mut frame.input;
         i.head = head::<OnPieceIn>(slot::ON_PIECE, ticket(unit));
@@ -663,7 +670,7 @@ impl PieceFrame {
     }
 
     fn extensions(&mut self, bytes: Vec<u8>) {
-        self.extensions = zeroize::Zeroizing::new(bytes);
+        self.extensions = busbar_contract::secure::SecureVec::from(bytes);
         self.input.head.extensions = octets(&self.extensions);
     }
 
@@ -742,7 +749,7 @@ struct DriveFrame {
     input: Box<PlaneDriveIn>,
     output: Box<PlaneDriveOut>,
     sessions: Box<[u64; 4]>,
-    extensions: zeroize::Zeroizing<Vec<u8>>,
+    extensions: busbar_contract::secure::SecureVec,
     pending: bool,
 }
 
@@ -752,7 +759,7 @@ impl DriveFrame {
             input: Box::new(z()),
             output: Box::new(z()),
             sessions: Box::new([0; 4]),
-            extensions: zeroize::Zeroizing::new(Vec::new()),
+            extensions: busbar_contract::secure::SecureVec::new(),
             pending: false,
         });
         frame.input.drive.head = head::<PlaneDriveIn>(life::DRIVE, ticket(1 << 29));
@@ -1303,7 +1310,7 @@ impl Door {
         };
         // Like the real loader's conditional::prepare, receipt extensions are lent per crossing;
         // the original frame and its sessions allocation stay fixed across a pending DRIVE.
-        frame.extensions = zeroize::Zeroizing::new(extensions);
+        frame.extensions = busbar_contract::secure::SecureVec::from(extensions);
         frame.input.drive.head.extensions = octets(&frame.extensions);
         *frame.output = z();
         frame.output.head = out_head::<PlaneDriveOut>();

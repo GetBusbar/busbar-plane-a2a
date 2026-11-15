@@ -437,7 +437,7 @@ pub fn answer_message(rpc: Rpc, status: u32, body: &[u8]) -> Result<Vec<u8>, Cal
 /// `StreamResponse` message it carries: `None` for a frame that carries no JSON-RPC `result`.
 #[must_use]
 pub fn event(frame: &str) -> Option<Result<Vec<u8>, CallStatus>> {
-    let data = zeroize::Zeroizing::new(crate::sse::sse_data(frame)?);
+    let data = busbar_contract::secure::SecureString::from(crate::sse::sse_data(frame)?);
     let envelope = match crate::request_json::parse_str(&data) {
         Ok(envelope) => envelope,
         Err(_) => return Some(Err(CallStatus::new(Code::Internal, "invalid event data"))),
@@ -582,7 +582,9 @@ pub fn event_messages(rpc: Rpc, buf: &[u8]) -> (Vec<Vec<u8>>, Option<CallStatus>
         let frame_bytes = &frames.buffer()[span];
         let decoded = String::from_utf8_lossy(frame_bytes);
         let owned = match decoded {
-            std::borrow::Cow::Owned(text) => Some(zeroize::Zeroizing::new(text)),
+            std::borrow::Cow::Owned(text) => {
+                Some(busbar_contract::secure::SecureString::from(text))
+            }
             std::borrow::Cow::Borrowed(_) => None,
         };
         let frame = owned.as_ref().map_or_else(

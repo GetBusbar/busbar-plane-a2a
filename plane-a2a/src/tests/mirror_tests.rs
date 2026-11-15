@@ -133,7 +133,7 @@ fn a_read_that_does_not_find_busbars_registration_re_arms() {
     let mut flight = Flight {
         stage: Stage::Mirror,
         method: method::GET_PUSH_CONFIG,
-        backend_task: "b-1".into(),
+        backend_task: "b-1".to_owned(),
         create: Value::Null,
         hop: hop(),
     };
@@ -150,7 +150,7 @@ fn a_read_that_does_not_find_busbars_registration_re_arms() {
     let mut create = Flight {
         stage: Stage::Mirror,
         method: method::CREATE_PUSH_CONFIG,
-        backend_task: "b-1".into(),
+        backend_task: "b-1".to_owned(),
         create: Value::Null,
         hop: hop(),
     };
@@ -160,7 +160,7 @@ fn a_read_that_does_not_find_busbars_registration_re_arms() {
 
 fn hop() -> Originated {
     Originated {
-        agent: "planner".into(),
+        agent: "planner".to_owned(),
         url: "https://agent.example".into(),
         binding: Binding::JsonRpc,
         version: "1.0",
@@ -173,8 +173,9 @@ fn hop() -> Originated {
 #[test]
 fn a_listing_moves_only_what_busbar_can_match() {
     use crate::a2a::task::TaskState;
-    let ours: std::collections::BTreeMap<String, String> =
-        [("b-1".to_string(), "t-1".to_string())].into();
+    let ours: std::collections::BTreeMap<String, String> = [("b-1".to_string(), "t-1".to_string())]
+        .into_iter()
+        .collect();
     let answer = serde_json::json!({ "jsonrpc": "2.0", "id": ORIGINATED_RPC_ID, "result": {
         "tasks": [
             { "id": "b-1", "status": { "state": "TASK_STATE_COMPLETED" } },
@@ -259,7 +260,7 @@ fn a_failed_v03_mirror_read_rearms_in_the_same_declared_dialect() {
     let mut flight = Flight {
         stage: Stage::Mirror,
         method: method::GET_PUSH_CONFIG,
-        backend_task: "b-1".into(),
+        backend_task: "b-1".to_owned(),
         create: create_params("b-1", "https://gw.example/a2a/push", "t.ab"),
         hop: hop(),
     };
@@ -303,7 +304,7 @@ fn mirror_debug_omits_the_callback_capability() {
     let flight = Flight {
         stage: Stage::Mirror,
         method: method::CREATE_PUSH_CONFIG,
-        backend_task: "b-1".into(),
+        backend_task: "b-1".to_owned(),
         create: create_params("b-1", "https://gw.example/a2a/push", "secret-capability"),
         hop: hop(),
     };
@@ -320,7 +321,7 @@ fn cancelling_a_mirror_wipes_the_retained_rearm_capability() {
         drop(Flight {
             stage: Stage::Rearm,
             method: method::GET_PUSH_CONFIG,
-            backend_task: "mirror-custody-task".into(),
+            backend_task: "mirror-custody-task".to_owned(),
             create: create_params(
                 "mirror-custody-task",
                 "https://callback.example",

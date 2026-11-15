@@ -289,6 +289,7 @@ pub fn landed(
 
 /// Whether a read's answer leaves busbar's registration drifted (gone at the agent): an answer that
 /// is not a JSON-RPC `result` holding a config whose `id` is exactly `config_id` has drifted.
+#[cfg(test)]
 #[must_use]
 pub fn drifted(binding: Binding, answered: Option<(u16, &[u8])>, config_id: &str) -> bool {
     drifted_from(binding, answered, &|id: &str| id == config_id)

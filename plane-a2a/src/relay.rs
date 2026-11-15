@@ -1274,14 +1274,15 @@ impl HopRelay {
             let frame = match rest.then(|| events::rewrap(frame, id)) {
                 None => frame,
                 Some(std::borrow::Cow::Borrowed(view)) => view,
-                Some(std::borrow::Cow::Owned(text)) => {
-                    wrapped.insert(zeroize::Zeroizing::new(text)).as_str()
-                }
+                Some(std::borrow::Cow::Owned(text)) => wrapped
+                    .insert(busbar_contract::secure::SecureString::from(text))
+                    .as_str(),
             };
             let read = events::read_event(frame, id, task_id, context_id, skill, references);
             match read {
                 Ok(mut event) => {
-                    let sse = zeroize::Zeroizing::new(std::mem::take(&mut event.sse));
+                    let sse =
+                        busbar_contract::secure::SecureVec::from(std::mem::take(&mut event.sse));
                     body.extend_from_slice(&sse);
 
                     let state = if opened && event.names_no_task {
@@ -1457,8 +1458,9 @@ impl HopRelay {
             out.extend_from_slice(b"data: ");
             let id = serialized_json(&self.id);
             let result = serialized_json(&result);
-            let answer =
-                zeroize::Zeroizing::new(busbar_contract::jsonrpc::result_bytes(&id, &result));
+            let answer = busbar_contract::secure::SecureVec::from(
+                busbar_contract::jsonrpc::result_bytes(&id, &result),
+            );
             out.extend_from_slice(&answer);
             out.extend_from_slice(b"\n\n");
         };
@@ -1524,7 +1526,7 @@ impl HopRelay {
             {
                 crate::answer_bytes::rewrap(&self.far, &self.id)
                     .ok()
-                    .map(zeroize::Zeroizing::new)
+                    .map(busbar_contract::secure::SecureVec::from)
             }
             _ => None,
         };

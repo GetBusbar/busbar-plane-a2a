@@ -11,7 +11,6 @@
 //! the rpc's message ([`crate::framed::request_message`]).
 
 use serde_json::Value;
-use zeroize::Zeroizing;
 
 use crate::request_json::RequestJson;
 use crate::task_identity::TASK_ID_MEMBERS;
@@ -404,7 +403,9 @@ fn cannot_carry(why: std::fmt::Arguments<'_>) -> String {
 fn with_scalar<R>(value: &Value, read: impl FnOnce(&str) -> R) -> R {
     match value.as_str() {
         Some(text) => read(text),
-        None => read(&Zeroizing::new(value.to_string())),
+        None => read(&busbar_contract::secure::SecureString::from(
+            value.to_string(),
+        )),
     }
 }
 
