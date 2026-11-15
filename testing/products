@@ -1,5 +1,5 @@
 # Sibling plugins these tests load; CI builds each at the pinned commit. Re-pin with the fleet.
-busbar-store-sqlite ae4822d4e31526dfcbc84ae863b9e97fbba207e5 busbar-store-sqlite-plugin
-busbar-hook-webrequest 06e67d3069c9896c5398aafae6024a283ce5c9ff busbar-hook-webrequest-plugin
-busbar-export-prometheus d85ac957a07f65803ad291e7fe3336a3db1ea1cf busbar-export-prometheus-plugin
-busbar-store-memory 2813b905b336c2dd6e53173b7f1ec8f40d055e89 busbar-store-memory-plugin
+busbar-store-sqlite 63f49eae54380a3cb8cd8969d606d10212101476 busbar-store-sqlite-plugin
+busbar-hook-webrequest 9a929036863a4d3f5c65f3489e0ccf815f4d111d busbar-hook-webrequest-plugin
+busbar-export-prometheus 309d7ff96f3a0e394826f1c03cf461dbfd3921ef busbar-export-prometheus-plugin
+busbar-store-memory 58b444ecca2f53dee0ea6fb3aebc713dfc5847ca busbar-store-memory-plugin
