@@ -5,6 +5,23 @@
 //! kernel's walk picked, in the order the pump pushes its pieces, and what the plane answers each
 //! with.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use busbar_contract::jsonrpc::{read_response, NotAnAnswerKind, Reply as RpcReply};
 use serde_json::Value;
 
