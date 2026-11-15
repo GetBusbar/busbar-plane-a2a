@@ -138,7 +138,7 @@ impl Unfit {
                 Cow::Owned(words)
             }
             Unfit::ModesIncompatible => Cow::Borrowed(
-                "this agent's card produces none of the output modes 
+                "this agent's card produces none of the output modes \
                  this request accepts in `acceptedOutputModes`",
             ),
             Unfit::Unreadable(Unreadable::NotAnObject) => {
@@ -148,7 +148,7 @@ impl Unfit {
                 "this agent's held card cannot be read: a member it declares has the wrong type",
             ),
             Unfit::NoCachedCard => Cow::Borrowed(
-                "busbar holds no card for this agent yet, so the request 
+                "busbar holds no card for this agent yet, so the request \
                  cannot be judged against what the agent declares",
             ),
         }
