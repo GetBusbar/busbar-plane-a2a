@@ -3,13 +3,13 @@
 use crate::agent_arrival::{self, AgentDisposition};
 use crate::ops;
 
-/// The rig's own vocabulary table, read out of the file the rig imports it from.
+/// The conformance clients' vocabulary table, read out of the data file that states it.
 fn rig_vocabulary(table: &str) -> Vec<(String, String)> {
-    let rig =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testing/a2a-supplement");
-    let source = std::fs::read_to_string(rig.join("a2asup/transport.py")).expect(
-        "the rig's vocabulary table is readable (testing/a2a-supplement/a2asup/transport.py)",
-    );
+    let source = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/method-vocabulary.txt"),
+    )
+    .expect("the vocabulary table is readable (plane-a2a/tests/data/method-vocabulary.txt)");
     let start = source
         .find(&format!("{table} = {{"))
         .unwrap_or_else(|| panic!("the rig no longer declares {table}"));

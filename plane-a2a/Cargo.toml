@@ -15,6 +15,9 @@ description = "The A2A plane for busbar: the plugin contract's plane kind over t
 # without naming this crate or resolving its checkout. Links no native library.
 links = "busbar-door-cells-busbar-plane-a2a"
 
+[package.metadata.busbar]
+build-script = "generates the gRPC line's prost and ProtoJSON messages from the vendored a2a.proto and publishes the root cells through the links metadata"
+
 [lints]
 workspace = true
 

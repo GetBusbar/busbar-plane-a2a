@@ -468,11 +468,13 @@ dependencies = [
 name = "busbar-plane-a2a-plugin"
 version = "1.6.0"
 dependencies = [
+ "base64 0.22.1",
  "busbar-contract",
  "busbar-kernel",
  "busbar-plane-a2a",
  "busbar-plugin-loader",
  "futures",
+ "ring",
  "serde_json",
 ]
 

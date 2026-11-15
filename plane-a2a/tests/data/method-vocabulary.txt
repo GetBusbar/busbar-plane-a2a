@@ -1,0 +1,27 @@
+# The two A2A JSON-RPC method vocabularies a conformance client sends, slot by slot: the v1.0
+# PascalCase rpc names and the v0.3 slashed names (moved from the retired Python rig's
+# a2asup/transport.py; read by plane-a2a/src/tests/conformance.rs).
+METHODS_1_0 = {
+    "send_message": "SendMessage",
+    "get_task": "GetTask",
+    "list_tasks": "ListTasks",
+    "cancel_task": "CancelTask",
+    "subscribe_to_task": "SubscribeToTask",
+    "create_push_config": "CreateTaskPushNotificationConfig",
+    "get_push_config": "GetTaskPushNotificationConfig",
+    "list_push_configs": "ListTaskPushNotificationConfigs",
+    "delete_push_config": "DeleteTaskPushNotificationConfig",
+    "get_extended_card": "GetExtendedAgentCard",
+}
+METHODS_0_3 = {
+    "send_message": "message/send",
+    "get_task": "tasks/get",
+    "list_tasks": "tasks/list",
+    "cancel_task": "tasks/cancel",
+    "subscribe_to_task": "tasks/resubscribe",
+    "create_push_config": "tasks/pushNotificationConfig/set",
+    "get_push_config": "tasks/pushNotificationConfig/get",
+    "list_push_configs": "tasks/pushNotificationConfig/list",
+    "delete_push_config": "tasks/pushNotificationConfig/delete",
+    "get_extended_card": "agent/getAuthenticatedExtendedCard",
+}
