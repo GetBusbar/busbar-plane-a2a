@@ -1307,6 +1307,12 @@ macro_rules! slot {
     };
 }
 
+/// READY's reason when its callback journal refused this entry (a broken, cancelled or mismatched
+/// replay), named in the answer's error text for the host's log.
+const READY_JOURNAL_REFUSED: &str = "READY callback journal refused this entry";
+/// READY's reason when the instance was opened without host services to reach its records.
+const READY_NO_HOST: &str = "READY has no host services to reach its records";
+
 slot!(
     /// Initialize/validate the instance's durable quota before warming cards or serving units.
     /// Every pending observation and publication stays on READY's real ticket and replay journal.
@@ -1318,22 +1324,35 @@ slot!(
         let key = (ticket.slot, ticket.generation);
         let ready = plane.ready_quota.with_all(|states| states.entry(key).or_default().clone());
         let journal = &ready.publication.0;
-        if journal.enter(ticket, input.head().extensions().bytes()).is_err() {
+        if let Err(halt) = journal.enter(ticket, input.head().extensions().bytes()) {
             crate::push_door::apply_publication(plane, journal);
+            out.reason(match halt {
+                Halt::Failed(why) => why,
+                Halt::Pending => READY_JOURNAL_REFUSED.to_owned(),
+            });
             return Outcome::Failed;
         }
         if let Some(outcome) = journal.pending(&plane.publication_leases, &mut out) {
+            if outcome == Outcome::Failed {
+                out.reason(READY_JOURNAL_REFUSED);
+            }
             return outcome;
         }
         let issued = match ready.issued {
             Some(issued) => issued,
             None => {
-                let Some(host) = plane.host.as_ref() else { return Outcome::Failed; };
+                let Some(host) = plane.host.as_ref() else {
+                    out.reason(READY_NO_HOST);
+                    return Outcome::Failed;
+                };
                 let mut via = Via::new(host, plane.services, ticket, 0, &plane.grown)
                     .pooled(&plane.scratch)
                     .publishing(journal);
                 let initialized = crate::task_quota::initialize(&mut via);
                 if let Some(outcome) = journal.pending(&plane.publication_leases, &mut out) {
+                    if outcome == Outcome::Failed {
+                        out.reason(READY_JOURNAL_REFUSED);
+                    }
                     return outcome;
                 }
                 match initialized {
@@ -1341,6 +1360,7 @@ slot!(
                     Err(Halt::Failed(why)) => {
                         tracing::warn!(reason = %why, "A2A READY quota initialization refused");
                         crate::push_door::apply_publication(plane, journal);
+                        out.reason(why);
                         return Outcome::Failed;
                     }
                     Ok(()) => {

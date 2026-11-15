@@ -977,8 +977,14 @@ mod both_ways {
         (o.input.open.generation, o.input.open.settings) = (1, octets(GOOD));
         o.input.public_url = text(PUBLIC);
         assert_eq!(p.open(&mut o).0.outcome, Outcome::Ready);
-        p.ready(d, std::time::Duration::from_secs(30))
-            .expect("the instance is ready");
+        if let Err(why) = p.ready(d, std::time::Duration::from_secs(30)) {
+            let lines = log
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            panic!("the instance is ready: {why:?}; host log: {lines:?}");
+        }
         let lines = log
             .0
             .lock()
