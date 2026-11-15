@@ -232,11 +232,13 @@ fn refresh_during_admission_does_not_replace_the_units_captured_section() {
         .0,
         Outcome::Ready
     );
+    // A fitting card's arrival asks the trust book nothing (SP-AP4, 5b10be9): the plane's own
+    // admission verdict, where the refresh lands, is the attempt's.
+    let answer = door.piece(705, Given::attempt(b"vendor"), 4096);
     assert!(REFRESH_AT_ADMISSION
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .is_none());
-    let answer = door.piece(705, Given::attempt(b"vendor"), 4096);
     assert_ne!(answer.flags & EMIT_TO_FAR_END, 0, "{answer:?}");
     assert_eq!(
         answer.target, "/agent",
