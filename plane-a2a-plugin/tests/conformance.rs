@@ -361,21 +361,18 @@ mod actual_admission {
         let stated = busbar_contract::abi::mechanism::rendering::read(&row.statement).unwrap();
         let declared: serde_json::Value =
             serde_json::from_str(include_str!("../../plane-a2a/declares.json")).unwrap();
-        let mut needs: Vec<_> = stated
+        // The two as sets: each need named once, in one order, on both sides.
+        let needs: std::collections::BTreeSet<_> = stated
             .needs
             .iter()
             .map(|need| need.transport.as_str())
             .collect();
-        needs.sort();
-        needs.dedup();
-        let mut declarations: Vec<_> = declared["needs"]
+        let declarations: std::collections::BTreeSet<_> = declared["needs"]
             .as_array()
             .unwrap()
             .iter()
             .map(|need| need.as_str().unwrap())
             .collect();
-        declarations.sort();
-        declarations.dedup();
         assert_eq!(needs, declarations);
         #[cfg(debug_assertions)]
         assert!(
