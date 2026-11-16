@@ -33,6 +33,9 @@ mod session;
 mod wire;
 
 #[cfg(test)]
+#[path = "tests/adversarial_tests.rs"]
+mod adversarial_tests;
+#[cfg(test)]
 #[path = "tests/attempt_tests.rs"]
 mod attempt_tests;
 #[cfg(test)]
