@@ -211,7 +211,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2#787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2"
+source = "git+https://github.com/GetBusbar/busbar?rev=f374205e6d3c58cfcccfaa0450c6424433ff881e#f374205e6d3c58cfcccfaa0450c6424433ff881e"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -246,7 +246,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2#787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2"
+source = "git+https://github.com/GetBusbar/busbar?rev=f374205e6d3c58cfcccfaa0450c6424433ff881e#f374205e6d3c58cfcccfaa0450c6424433ff881e"
 dependencies = [
  "busbar-crypto-backend",
  "dimpl",
@@ -273,7 +273,7 @@ dependencies = [
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2#787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2"
+source = "git+https://github.com/GetBusbar/busbar?rev=f374205e6d3c58cfcccfaa0450c6424433ff881e#f374205e6d3c58cfcccfaa0450c6424433ff881e"
 dependencies = [
  "libloading",
  "loom",
@@ -308,13 +308,14 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-abi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2#787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2"
+source = "git+https://github.com/GetBusbar/busbar?rev=f374205e6d3c58cfcccfaa0450c6424433ff881e#f374205e6d3c58cfcccfaa0450c6424433ff881e"
 dependencies = [
  "aho-corasick",
  "arc-swap",
  "base64 0.22.1",
  "busbar-crypto",
  "busbar-ffi",
+ "crossbeam-queue",
  "hex",
  "percent-encoding",
  "zerocopy",
@@ -324,10 +325,11 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2#787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2"
+source = "git+https://github.com/GetBusbar/busbar?rev=f374205e6d3c58cfcccfaa0450c6424433ff881e#f374205e6d3c58cfcccfaa0450c6424433ff881e"
 dependencies = [
  "arc-swap",
  "busbar-contract",
+ "busbar-ffi",
  "busbar-plugin-abi",
  "flate2",
  "foldhash",
@@ -350,7 +352,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-test"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2#787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2"
+source = "git+https://github.com/GetBusbar/busbar?rev=f374205e6d3c58cfcccfaa0450c6424433ff881e#f374205e6d3c58cfcccfaa0450c6424433ff881e"
 dependencies = [
  "busbar-contract",
  "busbar-plugin-abi",
@@ -448,6 +450,21 @@ checksum = "01a7799fd6b852db0e61728dde9a204c423b44d689dbd432522543614b490e78"
 dependencies = [
  "cfg-if",
 ]
+
+[[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crunchy"
@@ -1590,7 +1607,7 @@ version = "2.1.1"
 source = "git+https://github.com/MattJackson/serde-saphyr?rev=a94d2da01a448d348b5d14945e29192e511b8452#a94d2da01a448d348b5d14945e29192e511b8452"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -1686,17 +1703,15 @@ checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
 [[package]]
 name = "sonic-number"
 version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7c350a05f295f922fc153a3af8b443c10db70904a9291a624ddb6058c6110d0"
+source = "git+https://github.com/MattJackson/sonic-rs?rev=10b80cdcbfb07c0edc6535df28f7b248dc4f5223#10b80cdcbfb07c0edc6535df28f7b248dc4f5223"
 dependencies = [
  "cfg-if",
 ]
 
 [[package]]
 name = "sonic-rs"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "756586caeeb21126a57c17d1ef2b9386e2613ba784aae0f27104f5e9982335ec"
+version = "0.5.11"
+source = "git+https://github.com/MattJackson/sonic-rs?rev=10b80cdcbfb07c0edc6535df28f7b248dc4f5223#10b80cdcbfb07c0edc6535df28f7b248dc4f5223"
 dependencies = [
  "ahash",
  "bumpalo",
@@ -1716,8 +1731,7 @@ dependencies = [
 [[package]]
 name = "sonic-simd"
 version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f99e664ecd2d85a68c87e3c7a3cfe691f647ea9e835de984aba4d54a41f817d4"
+source = "git+https://github.com/MattJackson/sonic-rs?rev=10b80cdcbfb07c0edc6535df28f7b248dc4f5223#10b80cdcbfb07c0edc6535df28f7b248dc4f5223"
 dependencies = [
  "cfg-if",
 ]
@@ -2314,11 +2328,6 @@ checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
 name = "h2"
 version = "0.4.18"
 source = "git+https://github.com/MattJackson/h2?rev=d6146a5c425e55653cdfebc5660e52d87430c588#d6146a5c425e55653cdfebc5660e52d87430c588"
-
-[[patch.unused]]
-name = "sonic-rs"
-version = "0.5.11"
-source = "git+https://github.com/MattJackson/sonic-rs?rev=10b80cdcbfb07c0edc6535df28f7b248dc4f5223#10b80cdcbfb07c0edc6535df28f7b248dc4f5223"
 
 [[patch.unused]]
 name = "tungstenite"
