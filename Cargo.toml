@@ -54,8 +54,8 @@ large_futures = "deny"
 [workspace.dependencies]
 # Core's pin: min3/w1-l8 (the newest core branch carrying W1-A4 kind!/plugin!, W1-A10 plane kind, W1-A12 MemIo, W1-L8 plane
 # adapter, W1-T1 safe test facade, W1-X1); the integrator re-pins to dev.
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "b85349f07cc2b9bcbd16f5484f1be5983fa968a1" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "b85349f07cc2b9bcbd16f5484f1be5983fa968a1" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -159,7 +159,7 @@ ulid = "1"
 
 # The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend replaces it (as core's root patch does).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "b85349f07cc2b9bcbd16f5484f1be5983fa968a1" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
 
 [patch.crates-io]
 aws-lc-sys = { git = "https://github.com/MattJackson/aws-lc-sys", rev = "3469edb189e0cc2fab40e88f551713a828a5d867" }
