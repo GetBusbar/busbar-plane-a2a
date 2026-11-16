@@ -26,7 +26,7 @@ const OLD_FLAT: &str = r#"{
   "signed": {
     "url": "https://signed.example.com/",
     "pin": {"mechanism": "jws_issuer_key", "key": "ISSUERKEY", "fingerprint": "fp1"},
-    "client_identity": {"cert": {"$secret": 4}, "key": {"$secret": 5}}
+    "client_identity": {"module": "file", "settings": {"path": "/identity"}}
   }
 }"#;
 
@@ -39,34 +39,23 @@ fn an_older_bag_converts_to_canonical_settings_and_core_config() {
     for bag in [OLD_FLAT.to_owned(), old_wrapped()] {
         let s = settle(bag.as_bytes()).expect("settles");
         let config = parse(&s.config.expect("an older shape is written back"));
-        assert_eq!(
-            config,
-            json!({
-                "format": 2,
-                "hooks": ["audit"],
-                "agents": {
-                    "vendor": {"pin": "cert_spki", "reverify_ttl": "30s"},
-                    "signed": {"pin": "jws_issuer_key"}
-                }
-            })
-        );
-        let ups: Vec<(String, Value)> = s
-            .upstreams
-            .iter()
-            .map(|(n, v)| (n.clone(), parse(v)))
-            .collect();
-        assert_eq!(ups.len(), 2);
-        let vendor = &ups.iter().find(|(n, _)| n == "vendor").expect("vendor").1;
+        assert_eq!(config["format"], 2);
+        assert_eq!(config["hooks"], json!(["audit"]));
+        assert!(s.upstreams.is_empty(), "no retired UPSTREAM fragments");
+        let vendor = &config["agents"]["vendor"];
+        assert_eq!(vendor["pin"], "cert_spki");
+        assert_eq!(vendor["reverify_ttl"], "30s");
         assert_eq!(vendor["url"], "https://agent.example.com/a2a");
         assert_eq!(vendor["tls"]["pin_spki"], json!(["sha256:AAAA"]));
         assert_eq!(
             vendor["auth"],
             json!({"api_key": {"header": "x-key", "secret": {"$secret": 3}}, "cache_max_s": 3})
         );
-        let signed = &ups.iter().find(|(n, _)| n == "signed").expect("signed").1;
+        let signed = &config["agents"]["signed"];
+        assert_eq!(signed["pin"], "jws_issuer_key");
         assert_eq!(
             signed["tls"]["client_identity"],
-            json!({"cert": {"$secret": 4}, "key": {"$secret": 5}})
+            json!({"module": "file", "settings": {"path": "/identity"}})
         );
         assert_eq!(s.approvals.len(), 1);
         assert_eq!(s.approvals[0].0, "signed");
@@ -84,7 +73,9 @@ fn a_bearer_credential_maps_to_the_bearer_auth_form() {
     let bag = r#"{"a": {"url": "https://a.example/", "pin": {"mechanism": "unpinned"},
         "upstream_credential": {"secret": {"$secret": 1}, "placement": "bearer", "lease_ttl_ms": 1000}}}"#;
     let s = settle(bag.as_bytes()).expect("settles");
-    let up = parse(&s.upstreams[0].1);
+    assert!(s.upstreams.is_empty());
+    let config = parse(&s.config.expect("CONFIG"));
+    let up = &config["agents"]["a"];
     assert_eq!(
         up["auth"],
         json!({"bearer": {"$secret": 1}, "cache_max_s": 1})
@@ -93,11 +84,33 @@ fn a_bearer_credential_maps_to_the_bearer_auth_form() {
 }
 
 #[test]
-fn a_current_bag_is_a_fixed_point_and_writes_nothing() {
+fn a_current_visible_bag_is_a_fixed_point_and_always_returns_config() {
     let first = settle(OLD_FLAT.as_bytes()).expect("settles");
-    let canonical = first.config.expect("converted");
+    let mut canonical = parse(&first.config.expect("converted"));
+    for registration in canonical["agents"]
+        .as_object_mut()
+        .expect("map")
+        .values_mut()
+    {
+        let registration = registration.as_object_mut().expect("registration");
+        for core in [
+            "url",
+            "command",
+            "tls",
+            "auth",
+            "upstream_credentials",
+            "allow_private",
+        ] {
+            registration.remove(core);
+        }
+    }
+    let canonical = serde_json::to_vec(&canonical).expect("JSON");
+
     let again = settle(&canonical).expect("canonical settles");
-    assert!(again.config.is_none());
+    assert_eq!(
+        parse(&again.config.expect("normalized CONFIG")),
+        parse(&canonical)
+    );
     assert!(again.upstreams.is_empty());
     assert!(again.approvals.is_empty());
     assert_eq!(again.agents.len(), 2);
@@ -157,7 +170,10 @@ fn an_agent_name_is_a_path_segment() {
 fn conversion_keeps_core_fields_in_the_registration_without_fragments() {
     let settled = settle(br#"{"vendor":{"url":"https://agent.example/a2a","pin":{"mechanism":"unpinned"},"allow_private":true}}"#).expect("legacy");
     let config = parse(&settled.config.expect("CONFIG"));
-    assert_eq!(config["agents"]["vendor"]["url"], "https://agent.example/a2a");
+    assert_eq!(
+        config["agents"]["vendor"]["url"],
+        "https://agent.example/a2a"
+    );
     assert_eq!(config["agents"]["vendor"]["allow_private"], true);
     assert!(settled.upstreams.is_empty());
 }
@@ -167,4 +183,15 @@ fn split_identity_refuses_with_single_reference_guidance() {
     let error = settle(br#"{"vendor":{"url":"https://agent.example/a2a","pin":{"mechanism":"unpinned"},"client_identity":{"cert":{"$secret":1},"key":{"$secret":2}}}}"#).expect_err("split identity");
     assert!(error.text().contains("agents.vendor.client_identity"));
     assert!(error.text().contains("one secret reference"));
+}
+
+#[test]
+fn legacy_private_reach_is_boolean_and_names_the_registration() {
+    for value in ["null", "0", "\"true\"", "[]", "{}"] {
+        let bag = format!(
+            r#"{{"vendor":{{"url":"https://agent.example/a2a","pin":{{"mechanism":"unpinned"}},"allow_private":{value}}}}}"#
+        );
+        let error = settle(bag.as_bytes()).expect_err("private reach type");
+        assert!(error.text().contains("agents.vendor.allow_private"));
+    }
 }

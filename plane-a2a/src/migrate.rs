@@ -6,7 +6,7 @@
 //! the core config the older shape held back through `Open::settled`:
 //!
 //! - an agent's `url`, its `cert_spki`/`mtls` pin, its client identity and its leased `upstream_credential` become
-//!   `CORE_CFG(UPSTREAM, <agent>, UpstreamDef)` (the connector enforces the pin, core leases the credential);
+//!   core-owned fields inside `agents.<agent>` (the connector enforces the pin, core leases the credential);
 //! - a `jws_issuer_key` root (and any approved fingerprint) becomes `CORE_CFG(TRUST_APPROVAL, <agent>, ...)`, which
 //!   core uses only to answer the plane's `TRUST(TRUST_VERIFY)` intent;
 //! - the plane keeps member names, the pin mechanism word, the two cadence strings and attached hooks.
@@ -67,9 +67,9 @@ impl Mechanism {
 /// What judging a bag produced.
 #[derive(Debug)]
 pub(crate) struct Settled {
-    /// The canonical bag, only when the bag given was an older shape (None = already canonical, write nothing).
+    /// Normalized CONFIG, including an unchanged canonical bag.
     pub config: Option<Vec<u8>>,
-    /// `(agent, UpstreamDef JSON)` for `CORE_CFG(UPSTREAM)`.
+    /// Always empty: registration dial facts are returned inside CONFIG.
     pub upstreams: Vec<(String, Vec<u8>)>,
     /// `(agent, approval JSON)` for `CORE_CFG(TRUST_APPROVAL)`.
     pub approvals: Vec<(String, Vec<u8>)>,
@@ -103,6 +103,8 @@ struct OldAgent {
     pin: OldPin,
     #[serde(default)]
     client_identity: Option<Value>,
+    #[serde(default)]
+    allow_private: Option<bool>,
     #[serde(default)]
     reverify_ttl: Option<String>,
     #[serde(default)]
@@ -167,14 +169,14 @@ fn check_name(name: &str) -> Result<(), Fail> {
         && name != "."
         && name != ".."
         && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'));
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
     if ok {
         Ok(())
     } else {
         Err(config_error(format!(
-            "agents: the name '{}' is not a path segment (letters, digits, '.', '_', '~', '-'; 1-64 bytes; not '.' or '..')",
+            "agents: the name '{}' is not a path segment (lowercase letters, digits, '.', '_', '-'; 1-64 bytes; not '.' or '..')",
             name.escape_debug()
         )))
     }
@@ -227,7 +229,7 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
     }
     debug_assert_eq!(current.format, FORMAT);
     Ok(Settled {
-        config: None,
+        config: Some(bag.to_vec()),
         upstreams: Vec::new(),
         approvals: Vec::new(),
         agents: current.agents,
@@ -256,50 +258,50 @@ fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
     };
     let mut hooks: Vec<String> = Vec::new();
     let mut agents = BTreeMap::new();
-    let mut upstreams = Vec::new();
+    let upstreams = Vec::new();
+    let mut definitions = BTreeMap::new();
     let mut approvals = Vec::new();
-    let mut had_entry = false;
+
     for (name, value) in &section {
         match name.as_str() {
             "hooks" => {
-                had_entry = true;
                 hooks = sonic_rs::from_value(value).map_err(|e| {
                     config_error(format!("agents.hooks must be a list of names: {e}"))
                 })?;
             }
-            "upstream_credentials" => {
-                had_entry = true;
-                match value.as_str() {
-                    Some("own") => {}
-                    Some("passthrough") => return Err(config_error(REFUSE_PASSTHROUGH.to_owned())),
-                    _ => {
-                        return Err(config_error(
-                            "agents.upstream_credentials must be `own`".to_owned(),
-                        ));
+            "upstream_credentials" => match value.as_str() {
+                Some("own") => {}
+                Some("passthrough") => return Err(config_error(REFUSE_PASSTHROUGH.to_owned())),
+                _ => {
+                    return Err(config_error(
+                        "agents.upstream_credentials must be `own`".to_owned(),
+                    ));
+                }
+            },
+            // Pools are core's top-level `pools:`; the host used to inject them here.
+            "pools" => {}
+            _ => {
+                check_name(name)?;
+                if let Some(private) = value.get("allow_private") {
+                    if !private.is_boolean() {
+                        return Err(config_error(format!(
+                            "agents.{name}.allow_private must be a boolean"
+                        )));
                     }
                 }
-            }
-            // Pools are core's top-level `pools:`; the host used to inject them here.
-            "pools" => had_entry = true,
-            _ => {
-                had_entry = true;
-                check_name(name)?;
                 let old: OldAgent = sonic_rs::from_value(value)
                     .map_err(|e| config_error(format!("agents.{name}: {e}")))?;
                 let (agent, upstream, approval) = convert(name, old)?;
                 agents.insert(name.clone(), agent);
-                upstreams.push((name.clone(), upstream));
+                definitions.insert(name.clone(), upstream);
+
                 if let Some(approval) = approval {
                     approvals.push((name.clone(), approval));
                 }
             }
         }
     }
-    let config = if had_entry {
-        Some(canonical(&hooks, &agents)?)
-    } else {
-        None
-    };
+    let config = { Some(canonical(&hooks, &agents, &definitions)?) };
     Ok(Settled {
         config,
         upstreams,
@@ -311,7 +313,11 @@ fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
 }
 
 /// The canonical bag for these registrations.
-fn canonical(hooks: &[String], agents: &BTreeMap<String, AgentCfg>) -> Result<Vec<u8>, Fail> {
+fn canonical(
+    hooks: &[String],
+    agents: &BTreeMap<String, AgentCfg>,
+    definitions: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, Fail> {
     let mut members = BTreeMap::new();
     for (name, agent) in agents {
         let mut one = BTreeMap::new();
@@ -324,6 +330,11 @@ fn canonical(hooks: &[String], agents: &BTreeMap<String, AgentCfg>) -> Result<Ve
         }
         if !agent.hooks.is_empty() {
             one.insert("hooks".to_owned(), json!(&agent.hooks));
+        }
+        if let Some(definition) = definitions.get(name) {
+            let definition: BTreeMap<String, Value> = sonic_rs::from_slice(definition)
+                .map_err(|_| config_error(format!("agents.{name}: invalid converted upstream")))?;
+            one.extend(definition);
         }
         members.insert(name.clone(), one);
     }
@@ -394,7 +405,21 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
              and a registration with nothing to present cannot complete the handshake"
         )));
     }
+    if old
+        .client_identity
+        .as_ref()
+        .is_some_and(|identity| identity.get("cert").is_some() || identity.get("key").is_some())
+    {
+        return Err(config_error(format!("agents.{name}.client_identity: combine the certificate and private key PEM into one secret reference for canonical tls.client_identity")));
+    }
     let mut def = BTreeMap::new();
+    if let Some(private) = old.allow_private {
+        def.insert("allow_private".to_owned(), json!(private));
+    }
+    if let Some(credentials) = &old.upstream_credentials {
+        def.insert("upstream_credentials".to_owned(), json!(credentials));
+    }
+
     def.insert("url".to_owned(), json!(old.url));
     let mut tls = BTreeMap::new();
     if let (Mechanism::CertSpki | Mechanism::Mtls, Some(key)) = (mechanism, key) {
