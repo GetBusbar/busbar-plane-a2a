@@ -123,7 +123,7 @@ pub(crate) fn refuse<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fail>
     )?;
     out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
     trailers(out, fail)?;
-    out.put(tag::END, &[])
+    out.put(tag::END, &[]).map_err(Fail::from)
 }
 
 pub(crate) fn trailers<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
@@ -149,6 +149,7 @@ pub(crate) fn trailers<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fai
         "grpc-status-details-bin",
         base64(&status).as_bytes(),
     )
+    .map_err(Fail::from)
 }
 
 const SERVICE: &str = "/lf.a2a.v1.A2AService/";
