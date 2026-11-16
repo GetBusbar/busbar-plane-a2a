@@ -10,11 +10,12 @@
 //! 2. `piece(FROM_CORE)` carries core's answers: the lookup hit becomes the deferred `FORWARD` pinned to that
 //!    agent (`W_UPSTREAM`), a miss is `TASK_NOT_FOUND`; a grant becomes `FORWARD`, a refusal a 403.
 //! 3. `upstream` encodes exchange 0 for core's chosen attempt; `piece(FROM_UPSTREAM)` classifies the agent's
-//!    answer (`ATTEMPT`), relays it, records the task a create produced (`STORE`) and reports the bytes (`USAGE`).
+//!    answer (`ATTEMPT`), relays it, records the task it names (`STORE`: ttl 0 while active, the terminal TTL
+//!    once ended) with one `STORE(LK_CHAIN)` event per state seen, and reports the bytes (`USAGE`).
 //! 4. `render` states a core refusal in A2A's error shape; `end` has nothing left to say.
 
 use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::Host;
+use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
     self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, StoreRec, Target,
 };
@@ -25,14 +26,14 @@ use sonic_rs::Value;
 
 use crate::attempt::{classify, Verdict};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
+use crate::task::{self, Seen};
 use crate::wire;
 use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
-/// How long a task's agent record is kept. IF 8.6 keeps an active task with ttl 0 and re-stores it with a
-/// terminal TTL; the plane does not yet see task states, so every record carries this finite one.
-const TASK_TTL_S: u64 = 7 * 24 * 3600;
-/// The most of a response the plane holds to find the task a create produced.
+/// The most of a response's head the plane holds to find the task it names.
 const CAPTURE_MAX: usize = 256 * 1024;
+/// The most of a long (streamed) response's tail the plane holds to find the task's last state.
+const TAIL_MAX: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -66,7 +67,12 @@ pub struct Call {
     /// The attempt in progress was classified RETRY or HARD: no client record may follow it.
     failed: bool,
     responded: bool,
+    /// The head of the answer (up to CAPTURE_MAX), read for the task it names.
     captured: Vec<u8>,
+    /// The latest TAIL_MAX bytes past the head, read for the task's last state in a long stream.
+    tail: Vec<u8>,
+    /// The state the caller's record held for the task this request names (None = none recorded, or a create).
+    held_state: Option<&'static str>,
     sent_bytes: u64,
     received_bytes: u64,
 }
@@ -181,6 +187,8 @@ impl Plane for A2a {
             failed: false,
             responded: false,
             captured: Vec::new(),
+            tail: Vec::new(),
+            held_state: None,
             sent_bytes: 0,
             received_bytes: 0,
             http_method,
@@ -237,7 +245,7 @@ impl Plane for A2a {
                     flags: plane::LK_CALLER,
                     limit: 1,
                 },
-                task_key(&task).as_bytes(),
+                task::record_key(&task).as_bytes(),
             )?;
             call.stage = Stage::Looking;
             return Ok(call);
@@ -320,7 +328,7 @@ impl Plane for A2a {
 
     fn piece(
         &self,
-        _h: &Host,
+        h: &Host,
         s: &mut Call,
         from: u32,
         _exchange: u32,
@@ -330,7 +338,7 @@ impl Plane for A2a {
     ) -> Result<(), Fail> {
         let bytes = bytes.get();
         match from {
-            plane::FROM_UPSTREAM => from_upstream(s, flags, bytes, out),
+            plane::FROM_UPSTREAM => from_upstream(h, s, flags, bytes, out),
             plane::FROM_CORE => self.from_core(s, flags, bytes, out),
             _ => Ok(()),
         }
@@ -368,11 +376,6 @@ fn grant(agent: &str) -> String {
     format!("a2a_agent:{agent}")
 }
 
-/// The record key of one task's agent.
-fn task_key(task: &str) -> String {
-    format!("task/{task}")
-}
-
 /// A REFUSAL record's status and text (a core decision, IF 8.6); 503 when the bytes are not one.
 fn refusal_of(bytes: &[u8]) -> (u16, String) {
     for rec in Records::new(bytes).flatten() {
@@ -387,7 +390,13 @@ fn refusal_of(bytes: &[u8]) -> (u16, String) {
 }
 
 /// The agent's answer, piece by piece (IF 8.6 attempt rule).
-fn from_upstream(s: &mut Call, flags: u32, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+fn from_upstream(
+    h: &Host,
+    s: &mut Call,
+    flags: u32,
+    bytes: &[u8],
+    out: &mut Out<'_>,
+) -> Result<(), Fail> {
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
             s.failed = true;
@@ -433,38 +442,126 @@ fn from_upstream(s: &mut Call, flags: u32, bytes: &[u8], out: &mut Out<'_>) -> R
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
         out.put(tag::BODY, bytes)?;
         s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
-        if s.op.creates_task() && s.captured.len() < CAPTURE_MAX {
-            let room = CAPTURE_MAX - s.captured.len();
-            s.captured
-                .extend_from_slice(&bytes[..bytes.len().min(room)]);
+        if tracks(s.op) {
+            let room = CAPTURE_MAX.saturating_sub(s.captured.len());
+            let (head, rest) = bytes.split_at(bytes.len().min(room));
+            s.captured.extend_from_slice(head);
+            s.tail.extend_from_slice(rest);
+            if s.tail.len() > TAIL_MAX {
+                let over = s.tail.len() - TAIL_MAX;
+                s.tail.drain(..over);
+            }
         }
     }
     if flags & plane::P_END != 0 {
         out.put(tag::END, &[])?;
         wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
         wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
-        if let (true, Some(agent)) = (s.op.creates_task(), s.agent.as_deref()) {
-            if let Some(task) = proto::task_id_of(&s.captured) {
-                store_task(out, &task, agent)?;
-                out.put_fact_text(plane::F_TASK_ID, &task)?;
-            }
+        if let Some(agent) = s.agent.clone() {
+            record_task(h, s, &agent, out)?;
         }
     }
     Ok(())
 }
 
-/// Record, in the caller's scope, which agent holds `task`.
-fn store_task(out: &mut Out<'_>, task: &str, agent: &str) -> Result<(), Fail> {
-    let key = task_key(task);
-    let mut tail = Vec::with_capacity(key.len() + agent.len());
+/// The operations whose answer names a task the plane keeps a record of: a create (or a message continuing a
+/// task) and the relayed verbs on one task.
+const fn tracks(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Send | Op::Stream | Op::GetTask | Op::CancelTask | Op::Subscribe
+    )
+}
+
+/// WBS P r12 (d): what the relayed answer said about its task. A fresh task's record names its agent; the record
+/// keeps the last state seen, with ttl 0 while the task is active and the terminal TTL once it has ended; each
+/// state seen that the record did not hold is one entry of the task's event chain.
+fn record_task(h: &Host, s: &Call, agent: &str, out: &mut Out<'_>) -> Result<(), Fail> {
+    if !tracks(s.op) {
+        return Ok(());
+    }
+    let mut seen: Seen = task::seen_in(&s.captured);
+    if !s.tail.is_empty() {
+        // The tail starts mid-line: read it from its first line break.
+        let from = s
+            .tail
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(s.tail.len(), |i| i + 1);
+        seen.absorb(task::seen_in(&s.tail[from..]));
+    }
+    // A create names its task in the answer; a verb on a task (or a message continuing one) names it in the request.
+    let fresh = s.op.creates_task() && s.task.is_none();
+    let id = if fresh {
+        seen.id.clone().or_else(|| proto::task_id_of(&s.captured))
+    } else {
+        s.task.clone()
+    };
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let moved = seen.state.filter(|state| Some(*state) != s.held_state);
+    if fresh || moved.is_some() {
+        let state = seen.state.or(s.held_state);
+        store_task(out, &id, agent, state, task::ttl_for(state))?;
+    }
+    if fresh {
+        out.put_fact_text(plane::F_TASK_ID, &id)?;
+    }
+    if let Some(state) = moved {
+        let entry = task::event_entry(
+            h.now_s(),
+            task::event_kind(s.held_state, state),
+            seen.context.as_deref().unwrap_or_default(),
+            agent,
+            state,
+        );
+        store_chain(out, &id, &entry)?;
+    }
+    Ok(())
+}
+
+/// Record, in the caller's scope, which agent holds `task` and the last state seen (`<agent>` or
+/// `<agent>\n<state>`), with `ttl_s` 0 while it is active and the terminal TTL once it has ended.
+fn store_task(
+    out: &mut Out<'_>,
+    task: &str,
+    agent: &str,
+    state: Option<&str>,
+    ttl_s: u64,
+) -> Result<(), Fail> {
+    let key = task::record_key(task);
+    let mut tail = Vec::with_capacity(key.len() + agent.len() + 16);
     tail.extend_from_slice(key.as_bytes());
     tail.extend_from_slice(agent.as_bytes());
+    if let Some(state) = state {
+        tail.push(b'\n');
+        tail.extend_from_slice(state.as_bytes());
+    }
     out.put_pod_tail(
         tag::STORE,
         &StoreRec {
             flags: plane::LK_CALLER,
             key_len: u32::try_from(key.len()).map_err(|_| Fail::unsupported())?,
-            ttl_s: TASK_TTL_S,
+            ttl_s,
+        },
+        &tail,
+    )?;
+    Ok(())
+}
+
+/// Append one entry to the caller's event chain of `task` (STORE `LK_CHAIN`: ttl 0, core frames and seals it).
+fn store_chain(out: &mut Out<'_>, task: &str, entry: &[u8]) -> Result<(), Fail> {
+    let key = task::chain_key(task);
+    let mut tail = Vec::with_capacity(key.len() + entry.len());
+    tail.extend_from_slice(key.as_bytes());
+    tail.extend_from_slice(entry);
+    out.put_pod_tail(
+        tag::STORE,
+        &StoreRec {
+            flags: plane::LK_CALLER | plane::LK_CHAIN,
+            key_len: u32::try_from(key.len()).map_err(|_| Fail::unsupported())?,
+            ttl_s: 0,
         },
         &tail,
     )?;
@@ -494,7 +591,14 @@ impl A2a {
                         let value = usize::try_from(head.key_len)
                             .ok()
                             .and_then(|n| tail.get(n..));
-                        hit = value.map(|v| String::from_utf8_lossy(v).into_owned());
+                        // `<agent>`, or `<agent>\n<state>` once a state was seen.
+                        if let Some(v) = value {
+                            let text = String::from_utf8_lossy(v);
+                            let (agent, state) =
+                                text.split_once('\n').unwrap_or((text.as_ref(), ""));
+                            s.held_state = task::state_word(state);
+                            hit = Some(agent.to_owned());
+                        }
                     }
                 }
                 tag::ENTITLE_ANS => {
