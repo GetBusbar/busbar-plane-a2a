@@ -41,6 +41,12 @@ mod migrate_tests;
 #[cfg(test)]
 #[path = "tests/proto_tests.rs"]
 mod proto_tests;
+#[cfg(test)]
+#[path = "tests/public_url_tests.rs"]
+mod public_url_tests;
+#[cfg(test)]
+#[path = "tests/task_tests.rs"]
+mod task_tests;
 
 /// D_SCHEMA: the settings, current shape (`format` 2) and every older shape `open` converts (flat `agents:`
 /// section or wrapped in `agents:`), so core validates a returned CONFIG against it too.
