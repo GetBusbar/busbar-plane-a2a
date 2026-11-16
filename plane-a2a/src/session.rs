@@ -708,3 +708,7 @@ fn go<W: Writer>(s: &mut Call, agent: &str, out: &mut W) -> Result<(), Fail> {
 #[cfg(test)]
 #[path = "tests/push_tests.rs"]
 mod push_tests;
+
+#[cfg(test)]
+#[path = "tests/health_tests.rs"]
+mod health_tests;
