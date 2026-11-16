@@ -4,7 +4,8 @@
 //! The A2A protocol layer, pure: which operation a request is (v0.3 and v1.0 spellings, over JSON-RPC and
 //! HTTP+JSON), which agent and task it names, and what an A2A error looks like on the wire. No host, no records.
 
-use sonic_rs::{json, JsonValueTrait, Value};
+use serde::Serialize;
+use sonic_rs::{JsonValueTrait, Value};
 
 /// The `@type` of the detail entry an A2A error carries: `google.rpc.ErrorInfo`.
 const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
@@ -398,33 +399,81 @@ fn task_in(root: &Value) -> Option<String> {
 }
 
 /// The body of an error in the binding's own shape.
+///
+/// Rendered from typed structs, never from a `sonic_rs::json!` object: an owned `sonic_rs::Value` object is
+/// a hash map, so its member order changes from one render to the next, and two refusals that must read the
+/// same (a foreign task and an absent one, `AUTH-SCOPE-003`) would differ on the wire in member order alone.
+/// A struct serializes its fields in declaration order, every time.
 pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -> Vec<u8> {
-    let detail = json!([{
-        "@type": ERROR_INFO_TYPE,
-        "reason": fail.reason,
-        "domain": ERROR_INFO_DOMAIN,
-    }]);
-    let id = id.cloned().unwrap_or_default();
-    let code = fail.code;
-    let http = fail.http;
-    let status = status_word(http);
-    let message = &fail.message;
-    let value = match binding {
-        Binding::JsonRpc => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": code, "message": message, "data": detail},
-        }),
-        Binding::Rest => json!({
-            "error": {
-                "code": http,
-                "status": status,
-                "message": message,
-                "details": detail,
+    let detail = [ErrorInfo {
+        kind: ERROR_INFO_TYPE,
+        reason: fail.reason,
+        domain: ERROR_INFO_DOMAIN,
+    }];
+    let message = fail.message.as_str();
+    let rendered = match binding {
+        Binding::JsonRpc => {
+            let null = Value::default();
+            sonic_rs::to_vec(&RpcErrorBody {
+                jsonrpc: "2.0",
+                id: id.unwrap_or(&null),
+                error: RpcError {
+                    code: fail.code,
+                    message,
+                    data: detail,
+                },
+            })
+        }
+        Binding::Rest => sonic_rs::to_vec(&RestErrorBody {
+            error: RestError {
+                code: fail.http,
+                status: status_word(fail.http),
+                message,
+                details: detail,
             },
         }),
     };
-    sonic_rs::to_vec(&value).unwrap_or_default()
+    rendered.unwrap_or_default()
+}
+
+/// The `google.rpc.ErrorInfo` detail entry an A2A error carries.
+#[derive(Serialize)]
+struct ErrorInfo {
+    #[serde(rename = "@type")]
+    kind: &'static str,
+    reason: &'static str,
+    domain: &'static str,
+}
+
+/// A JSON-RPC 2.0 error response.
+#[derive(Serialize)]
+struct RpcErrorBody<'a> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    error: RpcError<'a>,
+}
+
+/// The `error` member of a JSON-RPC 2.0 error response.
+#[derive(Serialize)]
+struct RpcError<'a> {
+    code: i64,
+    message: &'a str,
+    data: [ErrorInfo; 1],
+}
+
+/// An HTTP+JSON error body (`google.rpc.Status` in its JSON form).
+#[derive(Serialize)]
+struct RestErrorBody<'a> {
+    error: RestError<'a>,
+}
+
+/// The `error` member of an HTTP+JSON error body.
+#[derive(Serialize)]
+struct RestError<'a> {
+    code: u16,
+    status: &'static str,
+    message: &'a str,
+    details: [ErrorInfo; 1],
 }
 
 /// The `google.rpc.Code` word for an HTTP status.
