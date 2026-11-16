@@ -47,6 +47,14 @@ impl Op {
         )
     }
 
+    /// A push-notification config verb (its task may be named `taskId`, beside the config's own `id`).
+    pub(crate) const fn is_push_config(self) -> bool {
+        matches!(
+            self,
+            Op::PushSet | Op::PushGet | Op::PushList | Op::PushDelete
+        )
+    }
+
     /// The answer is a stream of events.
     pub(crate) const fn streams(self) -> bool {
         matches!(self, Op::Stream | Op::Subscribe)
@@ -159,7 +167,9 @@ fn op_of(method: &str) -> Option<Op> {
         "tasks/resubscribe" | "SubscribeToTask" => Op::Subscribe,
         "tasks/pushNotificationConfig/set" | "CreateTaskPushNotificationConfig" => Op::PushSet,
         "tasks/pushNotificationConfig/get" | "GetTaskPushNotificationConfig" => Op::PushGet,
-        "tasks/pushNotificationConfig/list" | "ListTaskPushNotificationConfig" => Op::PushList,
+        "tasks/pushNotificationConfig/list"
+        | "ListTaskPushNotificationConfigs"
+        | "ListTaskPushNotificationConfig" => Op::PushList,
         "tasks/pushNotificationConfig/delete" | "DeleteTaskPushNotificationConfig" => {
             Op::PushDelete
         }
@@ -202,15 +212,20 @@ pub(crate) fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
         return Err(RpcFail::method_not_found(method).with_id(id));
     };
     let params = root.get("params");
+    // A push-config verb names its task as `taskId` (v1.0, and v0.3's `set`), where `id` is the config's own id;
+    // v0.3's `get`/`list`/`delete` name it as `id`. Every other task verb names it as `id` or a resource name.
+    // A present `taskId` is the only answer: an empty one names no task (never the config's `id`).
     let named = params.and_then(|p| {
-        p.get("id")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
+        let task_id = p.get("taskId").filter(|_| op.is_push_config());
+        let task = match task_id {
+            Some(v) => v.as_str().filter(|s| !s.is_empty()),
+            None => p.get("id").and_then(|v| v.as_str()).or_else(|| {
                 p.get("name")
                     .and_then(|v| v.as_str())
                     .and_then(task_of_name)
-            })
-            .map(str::to_owned)
+            }),
+        };
+        task.map(str::to_owned)
     });
     let task = if op.needs_task() {
         named
@@ -221,7 +236,7 @@ pub(crate) fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
     };
     if op.needs_task() && task.is_none() {
         return Err(RpcFail::invalid_params(
-            "the request names no task (params.id or params.name)",
+            "the request names no task (params.id, params.name, or params.taskId on a push-config verb)",
         )
         .with_id(id));
     }
