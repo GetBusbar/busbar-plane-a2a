@@ -152,3 +152,19 @@ fn an_agent_name_is_a_path_segment() {
         .expect_err("dots");
     assert_eq!(f.code(), refused::R_CONFIG);
 }
+
+#[test]
+fn conversion_keeps_core_fields_in_the_registration_without_fragments() {
+    let settled = settle(br#"{"vendor":{"url":"https://agent.example/a2a","pin":{"mechanism":"unpinned"},"allow_private":true}}"#).expect("legacy");
+    let config = parse(&settled.config.expect("CONFIG"));
+    assert_eq!(config["agents"]["vendor"]["url"], "https://agent.example/a2a");
+    assert_eq!(config["agents"]["vendor"]["allow_private"], true);
+    assert!(settled.upstreams.is_empty());
+}
+
+#[test]
+fn split_identity_refuses_with_single_reference_guidance() {
+    let error = settle(br#"{"vendor":{"url":"https://agent.example/a2a","pin":{"mechanism":"unpinned"},"client_identity":{"cert":{"$secret":1},"key":{"$secret":2}}}}"#).expect_err("split identity");
+    assert!(error.text().contains("agents.vendor.client_identity"));
+    assert!(error.text().contains("one secret reference"));
+}
