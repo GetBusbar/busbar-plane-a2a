@@ -168,8 +168,8 @@ fn a_planted_break_is_reported_from_chain_state() {
         report["chain_breaks"],
         serde_json::json!([{"task": "t1", "len": 1000, "broken_at": 500, "missing_tail": false}])
     );
-    // The read stopped at the break: five pages, not ten.
-    assert_eq!(core.afters, vec![0, 100, 200, 300, 400]);
+    // CHAIN_STATE describes the whole chain, so the first page already reports the break.
+    assert_eq!(core.afters, vec![0]);
 }
 
 /// The tail entry deleted: `broken_at == len`, reported as a missing tail.
