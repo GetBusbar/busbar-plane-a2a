@@ -8,7 +8,7 @@
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
-use busbar_plugin_test::suites::{self, MigrateExpect};
+use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
 
 /// The canonical bag: one registration, in the current shape. Core writes `public_url` at D_PUBLIC_URL_PATH.
 const CANONICAL: &[u8] =
@@ -73,4 +73,101 @@ fn the_declared_error_numbers_are_the_diagnostics_file() {
     )
     .expect("docs/diagnostics.json is well formed");
     assert_eq!(file, busbar_plane_a2a::ERRORS);
+}
+
+// ------------------------------------------------------------------------------------------------
+// The hostile-client cases of the former Python battery (#17) that the plane answers itself, end to end through
+// the port on the safe test host: the status the client sees. Route ids are the plane's route table
+// (`busbar_plane_a2a` lib.rs `route`).
+// ------------------------------------------------------------------------------------------------
+
+/// `route::AGENT_REST`: `/agents/{agent_id}/{*rest}`.
+const AGENT_REST: u32 = 4;
+/// `route::ROOT_RPC`: `/a2a`.
+const ROOT_RPC: u32 = 5;
+/// `route::ROOT_REST`: `/a2a/{*rest}`.
+const ROOT_REST: u32 = 6;
+
+/// The verified subject of a request, as core's auth answer states it: one `ID_SUBJECT` record.
+const SUBJECT: &[u8] = &[
+    0x50, 0, 0, 0, 5, 0, 0, 0, b'a', b'l', b'i', b'c', b'e', 0, 0, 0,
+];
+
+fn case<'a>(
+    route: u32,
+    method: &'a str,
+    path: &'a str,
+    body: &'a [u8],
+    expect_status: u16,
+) -> PlaneCase<'a> {
+    PlaneCase {
+        req: PlaneIn {
+            route,
+            flags: 0,
+            auth: 1,
+            method,
+            path,
+            query: "",
+            headers: &[],
+            identity: SUBJECT,
+            request_id: 1,
+            carrier: 0,
+            work: "",
+            ticket_record: &[],
+        },
+        body,
+        upstream: &[],
+        lookups: &[],
+        expect_status,
+    }
+}
+
+/// What the plane answers on its own, before any agent is dialled:
+/// - `adv.malformed_json`, `adv.empty_body`, `adv.wrong_jsonrpc_envelope`: JSON-RPC carries its protocol errors
+///   (-32700, -32600, -32601) in a 200 body, never a 5xx;
+/// - `BIND-EQUIV-001`: a route the HTTP+JSON binding does not have is 404;
+/// - an agent the deployment does not register is 404 on HTTP+JSON;
+/// - `h2-verify-refusal`: a caller without the agent's grant is refused 403 on HTTP+JSON, before any FORWARD.
+#[test]
+fn the_plane_answers_hostile_requests_itself() {
+    suites::plane(
+        &busbar_plane_a2a::PLUGIN,
+        CANONICAL,
+        FakeNeeds::new(),
+        &[
+            case(ROOT_RPC, "POST", "/a2a", b"{not json", 200),
+            case(ROOT_RPC, "POST", "/a2a", b"", 200),
+            case(ROOT_RPC, "POST", "/a2a", b"[]", 200),
+            case(
+                ROOT_RPC,
+                "POST",
+                "/a2a",
+                br#"{"jsonrpc":"2.0","id":1,"method":"tasks/launch","params":{}}"#,
+                200,
+            ),
+            case(
+                ROOT_RPC,
+                "POST",
+                "/a2a",
+                br#"{"jsonrpc":"2.0","id":1,"method":"sendMessage","params":{}}"#,
+                200,
+            ),
+            case(ROOT_REST, "GET", "/a2a/nothing", b"", 404),
+            case(ROOT_REST, "DELETE", "/a2a/tasks/t1", b"", 404),
+            case(
+                AGENT_REST,
+                "POST",
+                "/agents/nobody/message:send",
+                br#"{"message":{"messageId":"m1","parts":[]}}"#,
+                404,
+            ),
+            case(
+                ROOT_REST,
+                "POST",
+                "/a2a/message:send",
+                br#"{"message":{"messageId":"m1","parts":[]}}"#,
+                403,
+            ),
+        ],
+    );
 }
