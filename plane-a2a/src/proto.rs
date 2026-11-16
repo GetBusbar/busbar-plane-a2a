@@ -74,6 +74,7 @@ pub(crate) enum Binding {
     #[default]
     JsonRpc,
     Rest,
+    Grpc,
 }
 
 /// A request, understood.
@@ -168,7 +169,7 @@ impl RpcFail {
 }
 
 /// `method` (either spelling) to its operation.
-fn op_of(method: &str) -> Option<Op> {
+pub(crate) fn op_of(method: &str) -> Option<Op> {
     Some(match method {
         "message/send" | "SendMessage" => Op::Send,
         "message/stream" | "SendStreamingMessage" => Op::Stream,
@@ -424,6 +425,7 @@ pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -
                 },
             })
         }
+        Binding::Grpc => return Vec::new(),
         Binding::Rest => sonic_rs::to_vec(&RestErrorBody {
             error: RestError {
                 code: fail.http,

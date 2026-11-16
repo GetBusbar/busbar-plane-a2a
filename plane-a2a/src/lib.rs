@@ -27,7 +27,11 @@ use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 mod attempt;
+mod grpc;
+mod grpc_model;
 mod health;
+mod wkt;
+
 mod migrate;
 mod proto;
 mod push;
@@ -94,6 +98,7 @@ pub(crate) mod route {
     pub(crate) const ROOT_REST: u32 = 6;
     /// The admin verb `health` (ROUTE_ADMIN; id apart from the data routes and from the `connect` verb's).
     pub(crate) const ADMIN_HEALTH: u32 = 8;
+    pub(crate) const GRPC: u32 = 10;
 
     /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with auth exactly AUTH_OPERATOR, the pattern
     /// relative to the instance's admin ops mount.
@@ -101,6 +106,12 @@ pub(crate) mod route {
 
     /// `(id, methods, auth, pattern)`.
     pub(crate) const TABLE: &[(u32, u32, u32, &str)] = &[
+        (
+            GRPC,
+            POST,
+            super::plane::AUTH_PRINCIPAL,
+            "/lf.a2a.v1.A2AService/{*method}",
+        ),
         (
             CARD_ROOT,
             GET,

@@ -29,6 +29,7 @@ use busbar_plugin_abi::Plane;
 use sonic_rs::Value;
 
 use crate::attempt::{classify, Verdict};
+use crate::grpc;
 use crate::health::{self, Health};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
@@ -90,6 +91,8 @@ pub struct Call {
     health: Option<Health>,
     sent_bytes: u64,
     received_bytes: u64,
+    grpc_pending: Vec<u8>,
+    grpc_ended: bool,
 }
 
 impl Call {
@@ -103,6 +106,9 @@ impl Call {
     fn refuse<W: Writer>(&mut self, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
         self.stage = Stage::Answered;
         self.responded = true;
+        if self.binding == Binding::Grpc {
+            return grpc::refuse(out, fail);
+        }
         let id = fail.id.clone().or_else(|| self.rpc_id_value());
         let body = proto::error_body(self.binding, id.as_ref(), fail);
         // JSON-RPC carries its errors in a 200 body; HTTP+JSON states the status.
@@ -177,7 +183,9 @@ impl Plane for A2a {
         let body = body.get();
         let rpc_route = matches!(req.route, route::AGENT_RPC | route::ROOT_RPC);
         let mut call = Call {
-            binding: if rpc_route {
+            binding: if grpc::method(req.path.get()).is_some() {
+                Binding::Grpc
+            } else if rpc_route {
                 Binding::JsonRpc
             } else {
                 Binding::Rest
@@ -208,6 +216,8 @@ impl Plane for A2a {
             health: None,
             sent_bytes: 0,
             received_bytes: 0,
+            grpc_pending: Vec::new(),
+            grpc_ended: false,
             http_method,
         };
         for pair in req.headers.get() {
@@ -225,22 +235,36 @@ impl Plane for A2a {
             return Ok(call);
         }
 
-        let parsed: Result<Parsed, RpcFail> = match req.route {
-            route::CARD | route::CARD_ROOT => Ok(Parsed {
-                binding: Binding::Rest,
-                op: Op::Card,
-                task: None,
-                rpc_id: None,
-            }),
-            route::AGENT_RPC | route::ROOT_RPC => proto::parse_rpc(body),
-            route::AGENT_REST | route::ROOT_REST => proto::parse_rest(&call.http_method, loc.rest)
-                .map(|mut p| {
-                    if p.op.creates_task() {
-                        p.task = proto::rest_message_task(body);
-                    }
-                    p
+        if call.binding == Binding::Grpc {
+            match grpc::compose(req.path.get(), body) {
+                Ok(json) => call.body = json,
+                Err(fail) => {
+                    call.refuse(out, &fail)?;
+                    return Ok(call);
+                }
+            }
+        }
+        let parsed: Result<Parsed, RpcFail> = if call.binding == Binding::Grpc {
+            proto::parse_rpc(&call.body)
+        } else {
+            match req.route {
+                route::CARD | route::CARD_ROOT => Ok(Parsed {
+                    binding: Binding::Rest,
+                    op: Op::Card,
+                    task: None,
+                    rpc_id: None,
                 }),
-            _ => Err(RpcFail::method_not_found(req.path.get())),
+                route::AGENT_RPC | route::ROOT_RPC => proto::parse_rpc(body),
+                route::AGENT_REST | route::ROOT_REST => {
+                    proto::parse_rest(&call.http_method, loc.rest).map(|mut p| {
+                        if p.op.creates_task() {
+                            p.task = proto::rest_message_task(body);
+                        }
+                        p
+                    })
+                }
+                _ => Err(RpcFail::method_not_found(req.path.get())),
+            }
         };
         let parsed = match parsed {
             Ok(parsed) => parsed,
@@ -264,7 +288,7 @@ impl Plane for A2a {
             call.refuse(out, &fail)?;
             return Ok(call);
         }
-        match push::callback(call.op, call.binding, body) {
+        match push::callback(call.op, call.binding, &call.body) {
             None => {}
             Some(Ok(url)) => match Callback::read(&url) {
                 Ok(callback) => call.callback = Some(callback),
@@ -330,7 +354,7 @@ impl Plane for A2a {
         }
         let base = target.base_path.get();
         let (method, path) = match (s.op, s.binding) {
-            (_, Binding::JsonRpc) => (
+            (_, Binding::JsonRpc | Binding::Grpc) => (
                 "POST",
                 if base.is_empty() {
                     "/".to_owned()
@@ -396,6 +420,9 @@ impl Plane for A2a {
             return Err(Fail::unsupported());
         }
         let (status, text) = refusal_of(arg.get());
+        if grpc::method(req.path.get()).is_some() {
+            return grpc::refuse(out, &RpcFail::refused(status, &text));
+        }
         let binding = if matches!(req.route, route::AGENT_RPC | route::ROOT_RPC) {
             Binding::JsonRpc
         } else {
@@ -459,9 +486,19 @@ fn from_upstream(
                 flags: 0,
             },
         )?;
-        let content_type = content_type.unwrap_or_else(|| "application/json".to_owned());
+        let content_type = if s.binding == Binding::Grpc {
+            "application/grpc".to_owned()
+        } else {
+            content_type.unwrap_or_else(|| "application/json".to_owned())
+        };
         out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
         return Ok(());
+    }
+    if s.binding == Binding::Grpc && flags & plane::P_ERROR != 0 && s.responded {
+        let (status, text) = refusal_of(bytes);
+        grpc::trailers(out, &RpcFail::refused(status, &text))?;
+        s.grpc_ended = true;
+        return out.put(tag::END, &[]);
     }
     if flags & plane::P_ERROR != 0 && !s.responded {
         s.failed = true;
@@ -472,11 +509,18 @@ fn from_upstream(
         };
         return wire::attempt(out, v, "the exchange with the agent failed");
     }
-    if s.failed {
+    if s.failed || s.grpc_ended {
         return Ok(());
     }
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
-        out.put(tag::BODY, bytes)?;
+        if s.binding == Binding::Grpc {
+            s.grpc_pending.extend_from_slice(bytes);
+            if s.op.streams() {
+                grpc_events(s, out)?;
+            }
+        } else {
+            out.put(tag::BODY, bytes)?;
+        }
         s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
         if tracks(s.op) {
             let room = CAPTURE_MAX.saturating_sub(s.captured.len());
@@ -490,7 +534,33 @@ fn from_upstream(
         }
     }
     if flags & plane::P_END != 0 {
-        out.put(tag::END, &[])?;
+        if s.binding == Binding::Grpc && !s.grpc_ended {
+            if !s.op.streams() {
+                match grpc::answer(s.op, &s.grpc_pending) {
+                    Ok(message) => grpc_message(out, &message)?,
+                    Err(fail) => {
+                        grpc::trailers(out, &fail)?;
+                        out.put(tag::END, &[])?;
+                        s.grpc_ended = true;
+                    }
+                }
+            } else if !s.grpc_pending.is_empty() {
+                grpc::trailers(
+                    out,
+                    &RpcFail::refused(500, "the agent ended an incomplete event"),
+                )?;
+                out.put(tag::END, &[])?;
+                s.grpc_ended = true;
+            }
+            if !s.grpc_ended {
+                out.put(tag::TRAILERS, &[])?;
+                out.put_pair(generic::PAIR, "grpc-status", b"0")?;
+            }
+        }
+        if !s.grpc_ended {
+            out.put(tag::END, &[])?;
+        }
+
         wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
         wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
         if let Some(agent) = s.agent.clone() {
@@ -741,3 +811,119 @@ mod push_tests;
 #[cfg(test)]
 #[path = "tests/health_tests.rs"]
 mod health_tests;
+
+fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::MSG,
+        &plane::MsgRec {
+            flags: plane::MSG_BINARY | plane::MSG_FIN,
+            _r: 0,
+        },
+        bytes,
+    )
+}
+
+fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    while let Some((at, size)) = s
+        .grpc_pending
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|at| (at, 2))
+        .or_else(|| {
+            s.grpc_pending
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|at| (at, 4))
+        })
+    {
+        let event: Vec<_> = s.grpc_pending.drain(..at + size).collect();
+        let text = String::from_utf8_lossy(&event);
+        let data = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if data.is_empty() {
+            continue;
+        }
+        match grpc::answer(s.op, data.as_bytes()) {
+            Ok(message) => grpc_message(out, &message)?,
+            Err(fail) => {
+                grpc::trailers(out, &fail)?;
+                out.put(tag::END, &[])?;
+                s.grpc_ended = true;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod grpc_conformance {
+    use super::*;
+    use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn c_plane_trailers_two_messages_then_refusal() {
+        let mut call = Call {
+            binding: Binding::Grpc,
+            op: Op::Stream,
+            ..Call::default()
+        };
+        let event = b"data: {\"result\":{\"task\":{\"id\":\"t\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
+        call.grpc_pending.extend_from_slice(event);
+        call.grpc_pending.extend_from_slice(event);
+        call.grpc_pending.extend_from_slice(
+            b"data: {\"error\":{\"code\":-32001,\"message\":\"task missing\"}}\n\n",
+        );
+        let mut out = Reply::new();
+        grpc_events(&mut call, &mut out).expect("stream");
+        let records: Vec<_> = Records::new(out.as_bytes())
+            .map(|r| r.expect("record"))
+            .collect();
+        assert_eq!(records.iter().filter(|r| r.tag == tag::MSG).count(), 2);
+        assert_eq!(records.iter().filter(|r| r.tag == tag::TRAILERS).count(), 1);
+        assert_eq!(records.last().expect("end").tag, tag::END);
+        let fields: Vec<_> = records
+            .iter()
+            .filter(|r| r.tag == generic::PAIR)
+            .map(|r| r.pair().expect("pair"))
+            .collect();
+        assert!(fields
+            .iter()
+            .any(|(name, value)| *name == "grpc-status" && *value == b"5"));
+        assert!(fields
+            .iter()
+            .any(|(name, value)| *name == "grpc-message" && *value == b"task%20missing"));
+        assert!(fields
+            .iter()
+            .any(|(name, value)| *name == "grpc-status-details-bin" && !value.is_empty()));
+        assert!(call.grpc_ended);
+    }
+
+    #[test]
+    fn grpc_stream_preserves_split_event_boundaries() {
+        let mut call = Call {
+            binding: Binding::Grpc,
+            op: Op::Stream,
+            ..Call::default()
+        };
+        let mut out = Reply::new();
+        call.grpc_pending
+            .extend_from_slice(b"data: {\"result\":{\"task\":{\"id\":\"t\"}}}");
+        grpc_events(&mut call, &mut out).expect("partial");
+        assert!(out.as_bytes().is_empty());
+        call.grpc_pending.extend_from_slice(b"\r\n\r\n");
+        grpc_events(&mut call, &mut out).expect("complete");
+        assert_eq!(
+            Records::new(out.as_bytes())
+                .next()
+                .expect("message")
+                .expect("record")
+                .tag,
+            tag::MSG
+        );
+    }
+}

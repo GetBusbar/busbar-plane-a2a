@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! A2A gRPC final status and protobuf wire custody.
+
+#[cfg(test)]
+mod tests {
+    use busbar_plugin_abi::plane::tag;
+    use busbar_plugin_abi::records::{Records, Reply};
+
+    #[test]
+    fn c_plane_trailers_refusal_has_no_body() {
+        let mut out = Reply::new();
+        super::refuse(&mut out, &crate::proto::RpcFail::refused(403, "denied")).expect("refusal");
+        let details = Records::new(out.as_bytes())
+            .flatten()
+            .find_map(|r| {
+                r.pair()
+                    .ok()
+                    .filter(|(name, _)| *name == "grpc-status-details-bin")
+                    .map(|(_, value)| value)
+            })
+            .expect("status details");
+        // google.rpc.Status(3, "denied", Any(ErrorInfo(PERMISSION_DENIED, a2a-protocol.org))).
+        assert_eq!(details, b"CAMSBmRlbmllZBpRCih0eXBlLmdvb2dsZWFwaXMuY29tL2dvb2dsZS5ycGMuRXJyb3JJbmZvEiUKEVBFUk1JU1NJT05fREVOSUVEEhBhMmEtcHJvdG9jb2wub3Jn");
+        let tags: Vec<_> = Records::new(out.as_bytes())
+            .map(|r| r.expect("record").tag)
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                tag::RESPOND,
+                busbar_plugin_abi::records::tag::PAIR,
+                tag::TRAILERS,
+                busbar_plugin_abi::records::tag::PAIR,
+                busbar_plugin_abi::records::tag::PAIR,
+                busbar_plugin_abi::records::tag::PAIR,
+                tag::END
+            ]
+        );
+    }
+
+    #[test]
+    fn c_plane_trailers_status_matches_frozen_mapping() {
+        for (http, code) in [(401, 3), (403, 3), (404, 12), (429, 13), (503, 13)] {
+            assert_eq!(
+                super::code(&crate::proto::RpcFail::refused(http, "denied")),
+                code
+            );
+        }
+        assert_eq!(super::message("a b%é"), "a%20b%25%C3%A9");
+    }
+}
+
+use crate::proto::RpcFail;
+use busbar_plugin_abi::{
+    fail::Fail,
+    plane::{tag, Respond},
+    records::{tag as generic, Writer},
+};
+
+fn code(fail: &RpcFail) -> u32 {
+    match fail.code {
+        -32001 => 5,
+        -32002 | -32003 | -32004 | -32007 | -32008 => 9,
+        -32009 | -32601 => 12,
+        -32005 | -32600 | -32602 | -32700 => 3,
+        _ => 13,
+    }
+}
+
+fn message(text: &str) -> String {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut out = String::new();
+    for b in text.bytes() {
+        if (0x21..=0x7e).contains(&b) && !b"\"#%<>`?{}".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 15)]));
+        }
+    }
+    out
+}
+
+fn varint(out: &mut Vec<u8>, mut n: usize) {
+    while n >= 128 {
+        out.push((n as u8 & 127) | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn field(out: &mut Vec<u8>, number: u8, bytes: &[u8]) {
+    out.push(number << 3 | 2);
+    varint(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let bits = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for shift in [18, 12, 6, 0].into_iter().take(chunk.len() + 1) {
+            out.push(char::from(ALPHABET[((bits >> shift) & 63) as usize]));
+        }
+    }
+    out
+}
+
+/// The historical google.rpc.Status / Any / ErrorInfo bytes, without a body message.
+pub(crate) fn refuse<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+    out.put_pod(
+        tag::RESPOND,
+        &Respond {
+            status: 200,
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
+    trailers(out, fail)?;
+    out.put(tag::END, &[])
+}
+
+pub(crate) fn trailers<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+    let code = code(fail);
+    let mut info = Vec::new();
+    field(&mut info, 1, fail.reason.as_bytes());
+    field(&mut info, 2, b"a2a-protocol.org");
+    let mut any = Vec::new();
+    field(&mut any, 1, b"type.googleapis.com/google.rpc.ErrorInfo");
+    field(&mut any, 2, &info);
+    let mut status = vec![8, code as u8];
+    field(&mut status, 2, fail.message.as_bytes());
+    field(&mut status, 3, &any);
+    out.put(tag::TRAILERS, &[])?;
+    out.put_pair(generic::PAIR, "grpc-status", code.to_string().as_bytes())?;
+    out.put_pair(
+        generic::PAIR,
+        "grpc-message",
+        message(&fail.message).as_bytes(),
+    )?;
+    out.put_pair(
+        generic::PAIR,
+        "grpc-status-details-bin",
+        base64(&status).as_bytes(),
+    )
+}
+
+const SERVICE: &str = "/lf.a2a.v1.A2AService/";
+
+pub(crate) fn method(path: &str) -> Option<&str> {
+    path.rsplit_once(SERVICE).map(|(_, name)| name)
+}
+
+pub(crate) fn compose(path: &str, bytes: &[u8]) -> Result<Vec<u8>, RpcFail> {
+    use crate::grpc_model::pb;
+    let method = method(path).ok_or_else(|| RpcFail::method_not_found(path))?;
+    let op = crate::proto::op_of(method).ok_or_else(|| RpcFail::method_not_found(method))?;
+    let params = match op {
+        crate::proto::Op::Send | crate::proto::Op::Stream => {
+            decode::<pb::SendMessageRequest>(bytes)
+        }
+        crate::proto::Op::GetTask => decode::<pb::GetTaskRequest>(bytes),
+        crate::proto::Op::ListTasks => decode::<pb::ListTasksRequest>(bytes),
+        crate::proto::Op::CancelTask => decode::<pb::CancelTaskRequest>(bytes),
+        crate::proto::Op::Subscribe => decode::<pb::SubscribeToTaskRequest>(bytes),
+        crate::proto::Op::PushSet => decode::<pb::TaskPushNotificationConfig>(bytes),
+        crate::proto::Op::PushGet => decode::<pb::GetTaskPushNotificationConfigRequest>(bytes),
+        crate::proto::Op::PushList => decode::<pb::ListTaskPushNotificationConfigsRequest>(bytes),
+        crate::proto::Op::PushDelete => {
+            decode::<pb::DeleteTaskPushNotificationConfigRequest>(bytes)
+        }
+        crate::proto::Op::ExtendedCard => decode::<pb::GetExtendedAgentCardRequest>(bytes),
+        crate::proto::Op::Card => unreachable!(),
+    }?;
+    #[derive(serde::Serialize)]
+    struct Request<'a> {
+        jsonrpc: &'static str,
+        id: u32,
+        method: &'a str,
+        params: sonic_rs::Value,
+    }
+    sonic_rs::to_vec(&Request {
+        jsonrpc: "2.0",
+        id: 1,
+        method,
+        params,
+    })
+    .map_err(|e| RpcFail::invalid_params(&e.to_string()))
+}
+
+fn decode<M>(bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail>
+where
+    M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
+{
+    let mut message = M::decode(bytes).map_err(|e| RpcFail::refused(500, &e.to_string()))?;
+    message
+        .normal()
+        .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
+    let json = sonic_rs::to_vec(&message).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
+    sonic_rs::from_slice(&json).map_err(|e| RpcFail::invalid_params(&e.to_string()))
+}
+
+fn encode<M>(value: &sonic_rs::Value) -> Result<Vec<u8>, RpcFail>
+where
+    M: prost::Message + crate::grpc_model::Normal + serde::de::DeserializeOwned,
+{
+    let bytes = sonic_rs::to_vec(value).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
+    let mut message: M = sonic_rs::from_slice(&bytes)
+        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
+    message
+        .normal()
+        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
+    Ok(message.encode_to_vec())
+}
+
+pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcFail> {
+    use crate::{grpc_model::pb, proto::Op};
+    use sonic_rs::JsonValueTrait;
+    let root: sonic_rs::Value = sonic_rs::from_slice(bytes)
+        .map_err(|_| RpcFail::refused(500, "the agent answered invalid JSON"))?;
+    if let Some(error) = root.get("error").filter(|v| !v.is_null()) {
+        let mut fail = RpcFail::refused(
+            500,
+            error
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("the request was refused"),
+        );
+        fail.code = error.get("code").and_then(|v| v.as_i64()).unwrap_or(-32603);
+        // The reason token is protocol-defined; never accept backend-provided free text as a reason.
+        fail.reason = match fail.code {
+            -32001 => "TASK_NOT_FOUND",
+            -32003 => "PUSH_NOTIFICATION_NOT_SUPPORTED",
+            -32004 => "UNSUPPORTED_OPERATION",
+            -32600 => "INVALID_REQUEST",
+            -32601 => "METHOD_NOT_FOUND",
+            -32602 => "INVALID_PARAMS",
+            -32700 => "PARSE_ERROR",
+            _ => "INTERNAL",
+        };
+        return Err(fail);
+    }
+    let value = root.get("result").unwrap_or(&root);
+    match op {
+        Op::Send => encode::<pb::SendMessageResponse>(value),
+        Op::Stream | Op::Subscribe => encode::<pb::StreamResponse>(value),
+        Op::GetTask | Op::CancelTask => encode::<pb::Task>(value),
+        Op::ListTasks => encode::<pb::ListTasksResponse>(value),
+        Op::PushSet | Op::PushGet => encode::<pb::TaskPushNotificationConfig>(value),
+        Op::PushList => encode::<pb::ListTaskPushNotificationConfigsResponse>(value),
+        Op::ExtendedCard | Op::Card => encode::<pb::AgentCard>(value),
+        Op::PushDelete => Ok(Vec::new()),
+    }
+}
