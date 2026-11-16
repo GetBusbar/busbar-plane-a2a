@@ -1,6 +1,5 @@
-# busbar-plane-a2a: the A2A plane. Its door (`plane_door::door`) over the A2A codec it carries (the
-# `a2a` module: the JSON-RPC, HTTP+JSON and gRPC lines); the cdylib twin `busbar-plane-a2a-plugin`
-# exports the same door.
+# busbar-plane-a2a: the A2A plane on the MIN-3 plugin interface (`busbar_plugin_abi`, IF section 8.6). The thin
+# cdylib twin `busbar-plane-a2a-plugin` exports the same `PLUGIN` header as the image's one symbol.
 [package]
 name = "busbar-plane-a2a"
 version = "1.6.0"
@@ -8,12 +7,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The A2A plane for busbar: the plugin contract's plane kind over the A2A protocol's JSON-RPC, HTTP+JSON and gRPC lines."
-# THE ROOT CELLS' ADDRESS: `build.rs` states `cells=<this crate>/tests/root/mod.rs` under this
-# `links` name, and the composition root's `build.rs` reads it as `DEP_BUSBAR_DOOR_CELLS_<CRATE>_CELLS`
-# (the same for a path dependency and a pinned one), so the root compiles this plane's own root cells
-# without naming this crate or resolving its checkout. Links no native library.
-links = "busbar-door-cells-busbar-plane-a2a"
+description = "The A2A plane for busbar on the MIN-3 plugin interface: it maps A2A JSON-RPC and HTTP+JSON requests to facts, wants and intents; core routes, authenticates, stores and delivers."
 
 [lints]
 workspace = true
@@ -21,68 +15,16 @@ workspace = true
 [lib]
 name = "busbar_plane_a2a"
 path = "src/lib.rs"
-
-# NO FEATURES, ON PURPOSE. A plane compiled two ways is two planes, and the kernel would have no way
-# to tell which one it registered. The contract crate holds itself to the same rule and asserts it.
+# rlib only: the logic and its `PLUGIN` header (the dropped-in cdylib is `busbar-plane-a2a-plugin`).
+crate-type = ["rlib"]
 
 [dependencies]
-# THE CONTRACT. The one busbar crate a plugin manifest may name without argument.
-busbar-contract = { workspace = true }
-# Serialization and deserialization of the plane's config, records and wire values.
+# The ONE busbar crate a plugin names at runtime (IF section 15 rule 1), pinned by git rev to `.busbar-ref`.
+busbar-plugin-abi = { workspace = true }
+# The bag and every wire value (AGREED 223: the plugin parses with its own JSON stack).
+sonic-rs = { workspace = true }
 serde = { workspace = true }
-# The object notation the codec speaks. The adapter hands values across the seam and never invents
-# a second parser. `preserve_order`: a parsed object keeps its members in the order written, so the
-# `agents:` section and its `pools` reach their IndexMaps in the operator's order (the section is
-# read through a `serde_json::Value`).
-serde_json = { workspace = true, features = ["preserve_order"] }
-# The wiped buffers a push_config record's value passes through (it carries the caller's webhook
-# credential).
-zeroize = { workspace = true }
-# The `agents:` section keeps its registrations in the order an operator wrote them.
-indexmap = { workspace = true, features = ["serde"] }
-# The hash the plane's per-request maps key by (the query an HTTP+JSON arrival decodes).
-foldhash = { workspace = true }
-# The deployment's `public_url`, read once into the absolute URLs the plane publishes.
-url = { workspace = true }
-# The frame reader's one diagnostic goes out through the contract's `diag_warn!`, which expands to
-# `tracing`.
-tracing = { workspace = true }
-# THE gRPC LINE (ARCHITECT rulings on FOLD-A2A, 2026-10-04, Q1 (C)): the a2aproject's service
-# messages, generated at build time from the vendored `proto/a2a.proto` (`build.rs`), decoded and
-# encoded with `prost`, which also writes the error model's `google.rpc.Status` details; their
-# ProtoJSON mapping is pbjson's (`pbjson`; the well-known types are the plane's own, `src/wkt.rs`).
-prost = { workspace = true, features = ["derive"] }
-pbjson = { workspace = true }
-# The served card's Last-Modified (IMF-fixdate).
-httpdate = { workspace = true }
-# REST path captures and query components, and the outbound path segments (RFC 3986 percent codec).
-percent-encoding = { workspace = true }
-# The gRPC line's status details, written as gRPC writes a binary field (unpadded base64), and the
-# served card's JWS segments (base64url).
-base64 = { workspace = true }
-# The request reader's string scan: the next quote or backslash, and the next escape, found a
-# word at a time.
-memchr = { workspace = true }
-
-[build-dependencies]
-# The message and ProtoJSON code generators `build.rs` runs, and the protoc they drive.
-prost-build = { workspace = true }
-pbjson-build = { workspace = true }
-protoc-bin-vendored = { workspace = true }
-# Inspect generated Rust as syntax before adding scoped ownership guards.
-syn = { workspace = true, features = ["visit-mut"] }
-proc-macro2 = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
-# The TEST-ONLY seal (#65). `busbar_contract::plugin::TestKernelSeal` is the one blessed
-# fixture implementor of the SEALED `KernelSeal` trait; this crate's test harnesses used to
-# forge their own. Dev-only and feature-gated, so it is absent from every release build.
-busbar-contract = { workspace = true, features = ["test-seal"] }
-
-# The relayed hop's cost through the door's own table: allocations, bytes and thread CPU per
-# unit (the `relay` bench target), over the bench's own scripted host in `benches/support/`. No
-# harness: it prints its own table.
-[[bench]]
-name = "relay"
-harness = false
+serde_json = { workspace = true }

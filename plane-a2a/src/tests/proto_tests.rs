@@ -1,185 +1,201 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The generated messages and the SDK model's rules over them (`pbconv`'s round trip, ported).
+//! The protocol layer: which operation a request is (both spellings, both bindings), which task and agent it
+//! names, and what an A2A error looks like on the wire. Pure functions, no host.
 
-use super::*;
+use crate::proto::{error_body, locate, parse_rest, parse_rpc, task_id_of, Binding, Op, RpcFail};
 
-/// The service name is the vendored descriptor's own.
-#[test]
-fn the_service_name_is_the_descriptors() {
-    let proto = include_str!("../../proto/a2a.proto");
-    let (package, service) = SERVICE_NAME.rsplit_once('.').expect("package.Service");
-    assert!(proto.contains(&format!("package {package};")));
-    assert!(proto.contains(&format!("service {service} {{")));
+fn rpc(method: &str, params: &str) -> Vec<u8> {
+    format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{params}}}"#).into_bytes()
 }
 
-/// An enum value the model does not know is its unspecified one; a known one stands.
 #[test]
-fn an_unknown_enum_value_is_clamped() {
-    let mut m =
-        crate::tests::proto_custody_support::initialized::<pb::Message>(|__custody_message| {
-            __custody_message.role = 99;
-        });
-    m.normal().unwrap();
-    assert_eq!(m.role, pb::Role::Unspecified as i32);
-    let mut m =
-        crate::tests::proto_custody_support::initialized::<pb::Message>(|__custody_message| {
-            __custody_message.role = pb::Role::Agent as i32;
-        });
-    m.normal().unwrap();
-    assert_eq!(m.role, pb::Role::Agent as i32);
-    let mut s =
-        crate::tests::proto_custody_support::initialized::<pb::TaskStatus>(|__custody_message| {
-            __custody_message.state = 77;
-        });
-    s.normal().unwrap();
-    assert_eq!(s.state, pb::TaskState::Unspecified as i32);
+fn both_spellings_of_a_method_are_one_operation() {
+    let pairs = [
+        ("message/send", "SendMessage", Op::Send),
+        ("message/stream", "SendStreamingMessage", Op::Stream),
+        ("tasks/get", "GetTask", Op::GetTask),
+        ("tasks/cancel", "CancelTask", Op::CancelTask),
+        ("tasks/resubscribe", "SubscribeToTask", Op::Subscribe),
+        (
+            "tasks/pushNotificationConfig/set",
+            "CreateTaskPushNotificationConfig",
+            Op::PushSet,
+        ),
+        (
+            "tasks/pushNotificationConfig/get",
+            "GetTaskPushNotificationConfig",
+            Op::PushGet,
+        ),
+        (
+            "tasks/pushNotificationConfig/list",
+            "ListTaskPushNotificationConfig",
+            Op::PushList,
+        ),
+        (
+            "tasks/pushNotificationConfig/delete",
+            "DeleteTaskPushNotificationConfig",
+            Op::PushDelete,
+        ),
+        (
+            "agent/getAuthenticatedExtendedCard",
+            "GetExtendedAgentCard",
+            Op::ExtendedCard,
+        ),
+    ];
+    for (old, new, op) in pairs {
+        let a = parse_rpc(&rpc(old, r#"{"id":"t1"}"#)).expect(old);
+        let b = parse_rpc(&rpc(new, r#"{"id":"t1"}"#)).expect(new);
+        assert_eq!(a.op, op, "{old}");
+        assert_eq!(b.op, op, "{new}");
+        assert_eq!(a.binding, Binding::JsonRpc);
+    }
+    let list = parse_rpc(&rpc("ListTasks", "{}")).expect("ListTasks");
+    assert_eq!(list.op, Op::ListTasks);
 }
 
-/// A part with no content is an empty text; a value that is not finite is `null`.
 #[test]
-fn a_contentless_part_is_empty_text_and_a_non_finite_number_is_null() {
-    let mut p = pb::Part::default();
-    p.normal().unwrap();
-    assert_eq!(p.content, Some(pb::part::Content::Text(String::new())));
-    let mut p = crate::tests::proto_custody_support::initialized::<pb::Part>(|__custody_message| {
-        __custody_message.content = Some(pb::part::Content::Data(Value {
-            kind: Some(Kind::Number(f64::NAN)),
-        }));
-    });
-    p.normal().unwrap();
+fn a_task_is_named_by_id_or_by_a_tasks_resource_name() {
+    let by_id = parse_rpc(&rpc("tasks/get", r#"{"id":"abc"}"#)).expect("id");
+    assert_eq!(by_id.task.as_deref(), Some("abc"));
+    let by_name = parse_rpc(&rpc("GetTask", r#"{"name":"tasks/xyz"}"#)).expect("name");
+    assert_eq!(by_name.task.as_deref(), Some("xyz"));
+    let nested = parse_rpc(&rpc(
+        "GetTaskPushNotificationConfig",
+        r#"{"name":"tasks/xyz/pushNotificationConfigs/c1"}"#,
+    ))
+    .expect("nested");
+    assert_eq!(nested.task.as_deref(), Some("xyz"));
+}
+
+#[test]
+fn a_task_verb_without_a_task_is_invalid_params() {
+    let f = parse_rpc(&rpc("tasks/cancel", "{}")).expect_err("no task");
+    assert_eq!(f.code, -32602);
     assert_eq!(
-        p.content,
-        Some(pb::part::Content::Data(Value {
-            kind: Some(Kind::Null(0))
-        }))
+        f.id.as_ref().map(|v| sonic_rs::to_string(v).unwrap()),
+        Some("7".into())
     );
 }
 
-/// A task with no status has the unspecified one; an unrepresentable timestamp is dropped.
 #[test]
-fn a_statusless_task_and_an_unrepresentable_timestamp() {
-    let mut t = pb::Task::default();
-    t.normal().unwrap();
-    assert_eq!(t.status, Some(pb::TaskStatus::default()));
-    let mut s =
-        crate::tests::proto_custody_support::initialized::<pb::TaskStatus>(|__custody_message| {
-            __custody_message.timestamp = Some(Timestamp {
-                seconds: 0,
-                nanos: -1,
-            });
-        });
-    s.normal().unwrap();
-    assert_eq!(s.timestamp, None);
-    let mut s =
-        crate::tests::proto_custody_support::initialized::<pb::TaskStatus>(|__custody_message| {
-            __custody_message.timestamp = Some(Timestamp {
-                seconds: 1_700_000_000,
-                nanos: 5,
-            });
-        });
-    s.normal().unwrap();
-    assert!(s.timestamp.is_some());
-}
-
-/// A non-positive page size is none.
-#[test]
-fn a_non_positive_page_size_is_none() {
-    let mut r = crate::tests::proto_custody_support::initialized::<pb::ListTasksRequest>(
-        |__custody_message| {
-            __custody_message.page_size = Some(0);
-        },
-    );
-    r.normal().unwrap();
-    assert_eq!(r.page_size, None);
-    let mut r = crate::tests::proto_custody_support::initialized::<pb::ListTasksRequest>(
-        |__custody_message| {
-            __custody_message.page_size = Some(5);
-        },
-    );
-    r.normal().unwrap();
-    assert_eq!(r.page_size, Some(5));
-}
-
-/// An answer with no payload is refused, in the SDK's words.
-#[test]
-fn an_answer_with_no_payload_is_refused() {
+fn an_unknown_method_is_32601_and_echoes_the_id() {
+    let f = parse_rpc(&rpc("tasks/launch", "{}")).expect_err("unknown");
+    assert_eq!(f.code, -32601);
+    assert_eq!(f.http, 404);
     assert_eq!(
-        pb::SendMessageResponse::default()
-            .normal()
-            .unwrap_err()
-            .to_string(),
-        "ProtoJSON payload missing required data for SendMessageResponse"
+        f.id.as_ref().map(|v| sonic_rs::to_string(v).unwrap()),
+        Some("7".into())
     );
+}
+
+#[test]
+fn malformed_json_is_32700_with_a_null_id() {
+    let f = parse_rpc(b"{not json").expect_err("malformed");
+    assert_eq!(f.code, -32700);
+    assert!(f.id.is_none());
+    let body = error_body(Binding::JsonRpc, f.id.as_ref(), &f);
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(v["jsonrpc"], "2.0");
+    assert!(v["id"].is_null());
+    assert_eq!(v["error"]["code"], -32700);
+}
+
+#[test]
+fn a_protocol_error_carries_its_error_info_detail() {
+    let f = RpcFail::task_not_found("t9");
+    let body = error_body(Binding::JsonRpc, None, &f);
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(v["error"]["code"], -32001);
+    let d = &v["error"]["data"][0];
+    assert_eq!(d["@type"], "type.googleapis.com/google.rpc.ErrorInfo");
+    assert_eq!(d["reason"], "TASK_NOT_FOUND");
+    assert_eq!(d["domain"], "a2a-protocol.org");
+    let rest = error_body(Binding::Rest, None, &f);
+    let r: serde_json::Value = serde_json::from_slice(&rest).expect("json");
+    assert_eq!(r["error"]["code"], 404);
+    assert_eq!(r["error"]["details"][0]["reason"], "TASK_NOT_FOUND");
+}
+
+#[test]
+fn the_http_json_routes_map_to_operations() {
+    let cases = [
+        ("POST", "/message:send", Op::Send, None),
+        ("POST", "/message:stream", Op::Stream, None),
+        ("GET", "/tasks", Op::ListTasks, None),
+        ("GET", "/tasks/abc", Op::GetTask, Some("abc")),
+        ("POST", "/tasks/abc:cancel", Op::CancelTask, Some("abc")),
+        ("POST", "/tasks/abc:subscribe", Op::Subscribe, Some("abc")),
+        ("GET", "/tasks/abc:subscribe", Op::Subscribe, Some("abc")),
+        (
+            "POST",
+            "/tasks/abc/pushNotificationConfigs",
+            Op::PushSet,
+            Some("abc"),
+        ),
+        (
+            "GET",
+            "/tasks/abc/pushNotificationConfigs",
+            Op::PushList,
+            Some("abc"),
+        ),
+        (
+            "GET",
+            "/tasks/abc/pushNotificationConfigs/c1",
+            Op::PushGet,
+            Some("abc"),
+        ),
+        (
+            "DELETE",
+            "/tasks/abc/pushNotificationConfigs/c1",
+            Op::PushDelete,
+            Some("abc"),
+        ),
+        ("GET", "/extendedAgentCard", Op::ExtendedCard, None),
+    ];
+    for (method, path, op, task) in cases {
+        let p = parse_rest(method, path).unwrap_or_else(|_| panic!("{method} {path}"));
+        assert_eq!(p.op, op, "{method} {path}");
+        assert_eq!(p.task.as_deref(), task, "{method} {path}");
+        assert_eq!(p.binding, Binding::Rest);
+    }
+    assert!(parse_rest("GET", "/nothing").is_err());
+    assert!(parse_rest("GET", "/message:send").is_err());
+}
+
+#[test]
+fn a_path_names_its_agent_and_the_rest_after_the_mount() {
+    let l = locate("/agents/foo/.well-known/agent-card.json");
+    assert_eq!(l.agent, Some("foo"));
+    assert!(l.card);
+    let l = locate("/agents/foo");
+    assert_eq!((l.agent, l.rest, l.card), (Some("foo"), "", false));
+    let l = locate("/agents/foo/message:send");
+    assert_eq!((l.agent, l.rest), (Some("foo"), "/message:send"));
+    let l = locate("/a2a/tasks/1");
+    assert_eq!((l.agent, l.rest), (None, "/tasks/1"));
+    let l = locate("/a2a");
+    assert_eq!((l.agent, l.rest, l.card), (None, "", false));
+    let l = locate("/.well-known/agent-card.json");
+    assert_eq!((l.agent, l.card), (None, true));
+}
+
+#[test]
+fn the_task_a_response_created_is_found_in_every_shape() {
+    let shapes: [&[u8]; 5] = [
+        br#"{"jsonrpc":"2.0","id":1,"result":{"kind":"task","id":"t-1","status":{"state":"submitted"}}}"#,
+        br#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"t-2"}}}"#,
+        br#"{"id":"t-3","status":{"state":"TASK_STATE_SUBMITTED"}}"#,
+        br#"{"task":{"id":"t-4"}}"#,
+        b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"task\",\"id\":\"t-5\"}}\n\n",
+    ];
+    let want = ["t-1", "t-2", "t-3", "t-4", "t-5"];
+    for (shape, id) in shapes.iter().zip(want) {
+        assert_eq!(task_id_of(shape).as_deref(), Some(id));
+    }
     assert_eq!(
-        pb::StreamResponse::default().normal(),
-        Err(MissingPayload("StreamResponse"))
+        task_id_of(br#"{"jsonrpc":"2.0","id":1,"result":{"kind":"message","messageId":"m"}}"#),
+        None
     );
-}
-
-/// The card: a gRPC interface's URL loses `http://`; a scheme-less security scheme is dropped; an OAuth2 scheme with no flow gets the empty client-credentials one; no capabilities is empty ones.
-#[test]
-fn the_card_follows_the_models_rules() {
-    let mut card =
-        crate::tests::proto_custody_support::initialized::<pb::AgentCard>(|__custody_message| {
-            __custody_message.supported_interfaces = vec![
-                crate::tests::proto_custody_support::initialized::<pb::AgentInterface>(
-                    |interface| {
-                        interface.url = "http://h:1".into();
-                        interface.protocol_binding = "grpc".into();
-                    },
-                ),
-                crate::tests::proto_custody_support::initialized::<pb::AgentInterface>(
-                    |interface| {
-                        interface.url = "http://h:2".into();
-                        interface.protocol_binding = "JSONRPC".into();
-                    },
-                ),
-            ];
-            __custody_message.security_schemes = [
-                ("none".to_string(), pb::SecurityScheme { scheme: None }),
-                (
-                    "oauth".to_string(),
-                    pb::SecurityScheme {
-                        scheme: Some(pb::security_scheme::Scheme::Oauth2SecurityScheme(
-                            pb::OAuth2SecurityScheme::default(),
-                        )),
-                    },
-                ),
-            ]
-            .into_iter()
-            .collect();
-        });
-    card.normal().unwrap();
-    assert_eq!(card.supported_interfaces[0].url, "h:1");
-    assert_eq!(card.supported_interfaces[1].url, "http://h:2");
-    assert!(!card.security_schemes.contains_key("none"));
-    let Some(pb::security_scheme::Scheme::Oauth2SecurityScheme(oa)) =
-        &card.security_schemes["oauth"].scheme
-    else {
-        panic!("the oauth scheme stays");
-    };
-    assert!(matches!(
-        oa.flows.as_ref().and_then(|f| f.flow.as_ref()),
-        Some(pb::o_auth_flows::Flow::ClientCredentials(_))
-    ));
-    assert_eq!(card.capabilities, Some(pb::AgentCapabilities::default()));
-}
-
-/// A JSON `null` for a repeated member reads as empty (the generated serde's patch).
-#[test]
-fn a_null_repeated_member_reads_as_empty() {
-    let task: pb::Task =
-        serde_json::from_value(serde_json::json!({ "id": "t", "contextId": "c", "history": null }))
-            .expect("null history reads");
-    assert!(task.history.is_empty());
-}
-
-/// A JSON `null` for a map member reads as empty (the generated serde's null-map patch): with no test of its own, a pbjson change that stops the patch matching would refuse a null map unseen.
-#[test]
-fn a_null_map_member_reads_as_empty() {
-    let req: pb::SecurityRequirement =
-        serde_json::from_value(serde_json::json!({ "schemes": null })).expect("null schemes reads");
-    assert!(req.schemes.is_empty());
 }

@@ -1,339 +1,416 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE gRPC LINE'S MESSAGES and the SDK's conversion rules over them.
+//! The A2A protocol layer, pure: which operation a request is (v0.3 and v1.0 spellings, over JSON-RPC and
+//! HTTP+JSON), which agent and task it names, and what an A2A error looks like on the wire. No host, no records.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+use sonic_rs::{json, JsonValueTrait, Value};
 
-use crate::wkt::{value::Kind, Struct, Timestamp, Value};
+/// The `@type` of the detail entry an A2A error carries: `google.rpc.ErrorInfo`.
+const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+/// The `ErrorInfo.domain` every A2A error is reported under.
+const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
 
-#[path = "proto_custody.rs"]
-pub(crate) mod custody;
+/// The path suffix of an agent's card under its endpoint.
+pub(crate) const CARD_PATH: &str = "/.well-known/agent-card.json";
 
-/// The `lf.a2a.v1` package (generated; `proto` is crate-private, so its items are not exported and
-/// need no docs).
-pub mod pb {
-    include!(concat!(env!("OUT_DIR"), "/lf.a2a.v1.rs"));
-    include!(concat!(env!("OUT_DIR"), "/lf.a2a.v1.serde.rs"));
-}
-
-#[cfg(test)]
-#[path = "tests/proto_support.rs"]
-mod support;
-#[cfg(test)]
-pub use support::SERVICE_NAME;
-
-/// The interface binding whose URL the model writes without an `http://` scheme.
-use crate::binding::BINDING_GRPC as GRPC_BINDING;
-
-/// A message missing required data (the SDK's `MissingPayload`, named by the model type it was for).
+/// One A2A operation, spelling-independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MissingPayload(pub &'static str);
+pub(crate) enum Op {
+    Send,
+    Stream,
+    GetTask,
+    ListTasks,
+    CancelTask,
+    Subscribe,
+    PushSet,
+    PushGet,
+    PushList,
+    PushDelete,
+    ExtendedCard,
+    /// The public card (not a protocol method: a GET of the discovery path).
+    Card,
+}
 
-impl std::fmt::Display for MissingPayload {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ProtoJSON payload missing required data for {}", self.0)
+impl Op {
+    /// The operation names one existing task (its record says which agent holds it).
+    pub(crate) const fn needs_task(self) -> bool {
+        matches!(
+            self,
+            Op::GetTask
+                | Op::CancelTask
+                | Op::Subscribe
+                | Op::PushSet
+                | Op::PushGet
+                | Op::PushList
+                | Op::PushDelete
+        )
+    }
+
+    /// The answer is a stream of events.
+    pub(crate) const fn streams(self) -> bool {
+        matches!(self, Op::Stream | Op::Subscribe)
+    }
+
+    /// The response may create a task whose id the plane records (Send, Stream).
+    pub(crate) const fn creates_task(self) -> bool {
+        matches!(self, Op::Send | Op::Stream)
     }
 }
 
-/// THE MODEL'S ROUND TRIP over one message, in place.
-pub trait Normal {
-    /// Apply it.
-    fn normal(&mut self) -> Result<(), MissingPayload>;
+/// Which wire the request came in on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Binding {
+    JsonRpc,
+    Rest,
 }
 
-fn value(v: &mut Value) {
-    match &mut v.kind {
-        None | Some(Kind::Null(_)) => v.kind = Some(Kind::Null(0)),
-        Some(Kind::Number(n)) if !n.is_finite() => v.kind = Some(Kind::Null(0)),
-        Some(Kind::List(list)) => list.values.iter_mut().for_each(value),
-        Some(Kind::Struct(s)) => strukt(s),
-        Some(Kind::Number(_) | Kind::String(_) | Kind::Bool(_)) => {}
-    }
+/// A request, understood.
+#[derive(Debug, Clone)]
+pub(crate) struct Parsed {
+    pub binding: Binding,
+    pub op: Op,
+    /// The task the request names (by id, resource name, or a message continuing one).
+    pub task: Option<String>,
+    /// The JSON-RPC `id` to echo (None on HTTP+JSON).
+    pub rpc_id: Option<Value>,
 }
 
-fn strukt(s: &mut Struct) {
-    s.fields.values_mut().for_each(value);
+/// A refusal in A2A's own vocabulary: JSON-RPC code, `ErrorInfo.reason`, HTTP status, text.
+#[derive(Debug, Clone)]
+pub(crate) struct RpcFail {
+    pub code: i64,
+    pub reason: &'static str,
+    pub message: String,
+    pub http: u16,
+    pub id: Option<Value>,
 }
 
-fn metadata(s: &mut Option<Struct>) {
-    if let Some(s) = s.as_mut() {
-        strukt(s);
-    }
-}
-
-/// A timestamp the model cannot represent is dropped.
-fn timestamp(ts: &mut Option<Timestamp>) {
-    let representable = ts
-        .as_ref()
-        .is_none_or(|t| crate::wkt::representable(t.seconds, t.nanos));
-    if !representable {
-        *ts = None;
-    }
-}
-
-fn role(r: &mut i32) {
-    if !matches!(pb::Role::try_from(*r), Ok(pb::Role::User | pb::Role::Agent)) {
-        *r = pb::Role::Unspecified as i32;
-    }
-}
-
-fn task_state(s: &mut i32) {
-    if pb::TaskState::try_from(*s).is_err() {
-        *s = pb::TaskState::Unspecified as i32;
-    }
-}
-
-impl Normal for pb::Part {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        match &mut self.content {
-            None => self.content = Some(pb::part::Content::Text(String::new())),
-            Some(pb::part::Content::Data(d)) => value(d),
-            Some(_) => {}
+impl RpcFail {
+    fn new(code: i64, reason: &'static str, http: u16, message: impl Into<String>) -> Self {
+        RpcFail {
+            code,
+            reason,
+            message: message.into(),
+            http,
+            id: None,
         }
-        metadata(&mut self.metadata);
-        Ok(())
+    }
+    pub(crate) fn with_id(mut self, id: Option<Value>) -> Self {
+        self.id = id;
+        self
+    }
+    pub(crate) fn parse_error(detail: &str) -> Self {
+        Self::new(
+            -32700,
+            "PARSE_ERROR",
+            400,
+            format!("the request is not valid JSON: {detail}"),
+        )
+    }
+    pub(crate) fn invalid_request(detail: &str) -> Self {
+        Self::new(-32600, "INVALID_REQUEST", 400, detail)
+    }
+    pub(crate) fn method_not_found(method: &str) -> Self {
+        Self::new(
+            -32601,
+            "METHOD_NOT_FOUND",
+            404,
+            format!("no such method: {method}"),
+        )
+    }
+    pub(crate) fn invalid_params(detail: &str) -> Self {
+        Self::new(-32602, "INVALID_PARAMS", 400, detail)
+    }
+    pub(crate) fn task_not_found(task: &str) -> Self {
+        Self::new(
+            -32001,
+            "TASK_NOT_FOUND",
+            404,
+            format!("task not found: {task}"),
+        )
+    }
+    pub(crate) fn unsupported(detail: &str) -> Self {
+        Self::new(-32004, "UNSUPPORTED_OPERATION", 400, detail)
+    }
+    /// A core refusal rendered in this plane's dialect (status core chose, text core wrote).
+    pub(crate) fn refused(status: u16, text: &str) -> Self {
+        let (code, reason) = match status {
+            401 => (-32600, "UNAUTHENTICATED"),
+            403 => (-32600, "PERMISSION_DENIED"),
+            404 => (-32601, "NOT_FOUND"),
+            429 => (-32603, "RESOURCE_EXHAUSTED"),
+            400..=499 => (-32600, "INVALID_REQUEST"),
+            503 => (-32603, "UNAVAILABLE"),
+            _ => (-32603, "INTERNAL"),
+        };
+        Self::new(code, reason, status, text)
     }
 }
 
-impl Normal for pb::Message {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        role(&mut self.role);
-        for p in &mut self.parts {
-            p.normal()?;
+/// `method` (either spelling) to its operation.
+fn op_of(method: &str) -> Option<Op> {
+    Some(match method {
+        "message/send" | "SendMessage" => Op::Send,
+        "message/stream" | "SendStreamingMessage" => Op::Stream,
+        "tasks/get" | "GetTask" => Op::GetTask,
+        "tasks/list" | "ListTasks" => Op::ListTasks,
+        "tasks/cancel" | "CancelTask" => Op::CancelTask,
+        "tasks/resubscribe" | "SubscribeToTask" => Op::Subscribe,
+        "tasks/pushNotificationConfig/set" | "CreateTaskPushNotificationConfig" => Op::PushSet,
+        "tasks/pushNotificationConfig/get" | "GetTaskPushNotificationConfig" => Op::PushGet,
+        "tasks/pushNotificationConfig/list" | "ListTaskPushNotificationConfig" => Op::PushList,
+        "tasks/pushNotificationConfig/delete" | "DeleteTaskPushNotificationConfig" => {
+            Op::PushDelete
         }
-        metadata(&mut self.metadata);
-        Ok(())
+        "agent/getAuthenticatedExtendedCard" | "GetExtendedAgentCard" => Op::ExtendedCard,
+        _ => return None,
+    })
+}
+
+/// The task a resource name (`tasks/<id>` or `tasks/<id>/pushNotificationConfigs/<c>`) names.
+fn task_of_name(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("tasks/")?;
+    let id = rest.split('/').next().unwrap_or("");
+    (!id.is_empty()).then_some(id)
+}
+
+/// The task a message continues (`message.taskId`).
+fn message_task(root: &Value) -> Option<String> {
+    root.get("message")?
+        .get("taskId")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Parse one JSON-RPC request body.
+///
+/// # Errors
+/// -32700 for bad JSON, -32600 for a body that is not a request, -32601 for an unknown method, -32602 for a task
+/// verb with no task. Every refusal after the body parsed echoes the request's `id`.
+pub(crate) fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
+    let root: Value =
+        sonic_rs::from_slice(body).map_err(|e| RpcFail::parse_error(&e.to_string()))?;
+    if !root.is_object() {
+        return Err(RpcFail::invalid_request("a JSON-RPC request is one object"));
     }
-}
-
-impl Normal for pb::TaskStatus {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        task_state(&mut self.state);
-        if let Some(m) = self.message.as_mut() {
-            m.normal()?;
-        }
-        timestamp(&mut self.timestamp);
-        Ok(())
-    }
-}
-
-impl Normal for pb::Artifact {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        for p in &mut self.parts {
-            p.normal()?;
-        }
-        metadata(&mut self.metadata);
-        Ok(())
-    }
-}
-
-fn status(s: &mut Option<pb::TaskStatus>) -> Result<(), MissingPayload> {
-    s.get_or_insert_with(pb::TaskStatus::default).normal()
-}
-
-impl Normal for pb::Task {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        status(&mut self.status)?;
-        for a in &mut self.artifacts {
-            a.normal()?;
-        }
-        for m in &mut self.history {
-            m.normal()?;
-        }
-        metadata(&mut self.metadata);
-        Ok(())
-    }
-}
-
-/// The messages the model carries field for field.
-macro_rules! identity {
-    ($($t:ty),* $(,)?) => {
-        $(impl Normal for $t {
-            fn normal(&mut self) -> Result<(), MissingPayload> {
-                Ok(())
-            }
-        })*
+    let id = root.get("id").cloned();
+    let Some(method) = root.get("method").and_then(|m| m.as_str()) else {
+        return Err(RpcFail::invalid_request("the request names no method").with_id(id));
     };
-}
-
-identity!(
-    pb::TaskPushNotificationConfig,
-    pb::GetTaskRequest,
-    pb::SubscribeToTaskRequest,
-    pb::GetExtendedAgentCardRequest,
-    pb::GetTaskPushNotificationConfigRequest,
-    pb::DeleteTaskPushNotificationConfigRequest,
-    pb::ListTaskPushNotificationConfigsRequest,
-    pb::ListTaskPushNotificationConfigsResponse,
-);
-
-impl Normal for pb::SendMessageRequest {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        self.message
-            .as_mut()
-            .ok_or(MissingPayload("SendMessageRequest.message"))?
-            .normal()?;
-        metadata(&mut self.metadata);
-        Ok(())
+    let Some(op) = op_of(method) else {
+        return Err(RpcFail::method_not_found(method).with_id(id));
+    };
+    let params = root.get("params");
+    let named = params.and_then(|p| {
+        p.get("id")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                p.get("name")
+                    .and_then(|v| v.as_str())
+                    .and_then(task_of_name)
+            })
+            .map(str::to_owned)
+    });
+    let task = if op.needs_task() {
+        named
+    } else if op.creates_task() {
+        params.and_then(message_task)
+    } else {
+        None
+    };
+    if op.needs_task() && task.is_none() {
+        return Err(RpcFail::invalid_params(
+            "the request names no task (params.id or params.name)",
+        )
+        .with_id(id));
     }
+    Ok(Parsed {
+        binding: Binding::JsonRpc,
+        op,
+        task,
+        rpc_id: id,
+    })
 }
 
-impl Normal for pb::ListTasksRequest {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        task_state(&mut self.status);
-        self.page_size = self.page_size.filter(|n| *n > 0);
-        timestamp(&mut self.status_timestamp_after);
-        Ok(())
+/// Parse one HTTP+JSON request: `rest` is the path after the mount (and agent), without its query.
+///
+/// # Errors
+/// 404 `METHOD_NOT_FOUND` for a route the binding does not have.
+pub(crate) fn parse_rest(method: &str, rest: &str) -> Result<Parsed, RpcFail> {
+    let no_route = || RpcFail::method_not_found(&format!("{method} {rest}"));
+    let done = |op: Op, task: Option<&str>| {
+        Ok(Parsed {
+            binding: Binding::Rest,
+            op,
+            task: task.map(str::to_owned),
+            rpc_id: None,
+        })
+    };
+    match (method, rest) {
+        ("POST", "/message:send") => return done(Op::Send, None),
+        ("POST", "/message:stream") => return done(Op::Stream, None),
+        ("GET", "/tasks") => return done(Op::ListTasks, None),
+        ("GET", "/extendedAgentCard") => return done(Op::ExtendedCard, None),
+        _ => {}
     }
-}
-
-impl Normal for pb::ListTasksResponse {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        for t in &mut self.tasks {
-            t.normal()?;
+    let Some(under) = rest.strip_prefix("/tasks/") else {
+        return Err(no_route());
+    };
+    let (segment, sub) = under.split_once('/').unwrap_or((under, ""));
+    if sub.is_empty() {
+        if let Some(id) = segment.strip_suffix(":cancel").filter(|_| method == "POST") {
+            return nonempty(id)
+                .map_or_else(|| Err(no_route()), |id| done(Op::CancelTask, Some(id)));
         }
-        Ok(())
-    }
-}
-
-impl Normal for pb::CancelTaskRequest {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        metadata(&mut self.metadata);
-        Ok(())
-    }
-}
-
-impl Normal for pb::SendMessageResponse {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        use pb::send_message_response::Payload;
-        match &mut self.payload {
-            Some(Payload::Task(t)) => t.normal(),
-            Some(Payload::Message(m)) => m.normal(),
-            None => Err(MissingPayload("SendMessageResponse")),
+        if let Some(id) = segment
+            .strip_suffix(":subscribe")
+            .filter(|_| matches!(method, "GET" | "POST"))
+        {
+            return nonempty(id)
+                .map_or_else(|| Err(no_route()), |id| done(Op::Subscribe, Some(id)));
         }
+        if method == "GET" && !segment.contains(':') {
+            return nonempty(segment)
+                .map_or_else(|| Err(no_route()), |id| done(Op::GetTask, Some(id)));
+        }
+        return Err(no_route());
+    }
+    let Some(id) = nonempty(segment) else {
+        return Err(no_route());
+    };
+    if sub == "pushNotificationConfigs" {
+        return match method {
+            "POST" => done(Op::PushSet, Some(id)),
+            "GET" => done(Op::PushList, Some(id)),
+            _ => Err(no_route()),
+        };
+    }
+    match sub.strip_prefix("pushNotificationConfigs/") {
+        Some(config) if nonempty(config).is_some() && !config.contains('/') => match method {
+            "GET" => done(Op::PushGet, Some(id)),
+            "DELETE" => done(Op::PushDelete, Some(id)),
+            _ => Err(no_route()),
+        },
+        _ => Err(no_route()),
     }
 }
 
-impl Normal for pb::TaskStatusUpdateEvent {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        status(&mut self.status)?;
-        metadata(&mut self.metadata);
-        Ok(())
+fn nonempty(s: &str) -> Option<&str> {
+    (!s.is_empty()).then_some(s)
+}
+
+/// The task a REST `message:send`/`message:stream` body continues.
+pub(crate) fn rest_message_task(body: &[u8]) -> Option<String> {
+    let root: Value = sonic_rs::from_slice(body).ok()?;
+    message_task(&root)
+}
+
+/// Where a request path points: the agent it names, what follows the mount, and whether it is a card fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Located<'a> {
+    pub agent: Option<&'a str>,
+    /// Starts with `/` or is empty.
+    pub rest: &'a str,
+    pub card: bool,
+}
+
+/// Locate `path` under the plane's mounts: `/agents/{agent}[/...]`, `/a2a[/...]` and the root card.
+pub(crate) fn locate(path: &str) -> Located<'_> {
+    let none = Located {
+        agent: None,
+        rest: "",
+        card: false,
+    };
+    if path == CARD_PATH {
+        return Located { card: true, ..none };
+    }
+    if let Some(under) = path.strip_prefix("/agents/") {
+        let id = under.split('/').next().unwrap_or("");
+        let after = &under[id.len()..];
+        if after == CARD_PATH {
+            return Located {
+                agent: Some(id),
+                rest: "",
+                card: true,
+            };
+        }
+        return Located {
+            agent: nonempty(id),
+            rest: after,
+            card: false,
+        };
+    }
+    match path.strip_prefix("/a2a") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => Located { rest, ..none },
+        _ => none,
     }
 }
 
-impl Normal for pb::TaskArtifactUpdateEvent {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        self.artifact
-            .get_or_insert_with(pb::Artifact::default)
-            .normal()?;
-        metadata(&mut self.metadata);
-        Ok(())
+/// The id of the task a response created, in every shape the protocol answers with: a JSON-RPC result (a task,
+/// or v1.0's `{task: ...}`), an HTTP+JSON body (the task, or `{task: ...}`), or the first event of an SSE stream
+/// that carries one.
+pub(crate) fn task_id_of(body: &[u8]) -> Option<String> {
+    if let Ok(root) = sonic_rs::from_slice::<Value>(body) {
+        return task_in(&root);
     }
+    let text = std::str::from_utf8(body).ok()?;
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| sonic_rs::from_str::<Value>(data.trim()).ok())
+        .find_map(|event| task_in(&event))
 }
 
-impl Normal for pb::StreamResponse {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        use pb::stream_response::Payload;
-        match &mut self.payload {
-            Some(Payload::Task(t)) => t.normal(),
-            Some(Payload::Message(m)) => m.normal(),
-            Some(Payload::StatusUpdate(s)) => s.normal(),
-            Some(Payload::ArtifactUpdate(a)) => a.normal(),
-            None => Err(MissingPayload("StreamResponse")),
-        }
-    }
+fn task_in(root: &Value) -> Option<String> {
+    let holder = if root.get("jsonrpc").is_some() {
+        root.get("result")?
+    } else {
+        root
+    };
+    let task = holder.get("task").unwrap_or(holder);
+    // A message result has `messageId`, never `id`.
+    task.get("id")?.as_str().map(str::to_owned)
 }
 
-impl Normal for pb::AgentInterface {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        if self.protocol_binding.eq_ignore_ascii_case(GRPC_BINDING) {
-            const SCHEME: &str = "http://";
-            if self.url.starts_with(SCHEME) {
-                // Shifted down in its own allocation; the bytes the shift leaves past the end are
-                // overwritten before the length drops, so no copy of the URL is left behind.
-                let len = self.url.len();
-                self.url.replace_range(..SCHEME.len(), "");
-                self.url.extend(std::iter::repeat_n('\0', SCHEME.len()));
-                self.url.truncate(len - SCHEME.len());
-            }
-        }
-        Ok(())
-    }
+/// The body of an error in the binding's own shape.
+pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -> Vec<u8> {
+    let detail = json!([{
+        "@type": ERROR_INFO_TYPE,
+        "reason": fail.reason,
+        "domain": ERROR_INFO_DOMAIN,
+    }]);
+    let id = id.cloned().unwrap_or_default();
+    let code = fail.code;
+    let http = fail.http;
+    let status = status_word(http);
+    let message = &fail.message;
+    let value = match binding {
+        Binding::JsonRpc => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": code, "message": message, "data": detail},
+        }),
+        Binding::Rest => json!({
+            "error": {
+                "code": http,
+                "status": status,
+                "message": message,
+                "details": detail,
+            },
+        }),
+    };
+    sonic_rs::to_vec(&value).unwrap_or_default()
 }
 
-impl Normal for pb::AgentCapabilities {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        for e in &mut self.extensions {
-            metadata(&mut e.params);
-        }
-        Ok(())
+/// The `google.rpc.Code` word for an HTTP status.
+const fn status_word(http: u16) -> &'static str {
+    match http {
+        400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RESOURCE_EXHAUSTED",
+        503 => "UNAVAILABLE",
+        _ => "INTERNAL",
     }
 }
-
-impl Normal for pb::SecurityScheme {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        if let Some(pb::security_scheme::Scheme::Oauth2SecurityScheme(oa)) = &mut self.scheme {
-            let flowless = oa.flows.as_ref().is_none_or(|f| f.flow.is_none());
-            if flowless {
-                oa.flows = Some(pb::OAuthFlows {
-                    flow: Some(pb::o_auth_flows::Flow::ClientCredentials(
-                        pb::ClientCredentialsOAuthFlow::default(),
-                    )),
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Normal for pb::AgentCard {
-    fn normal(&mut self) -> Result<(), MissingPayload> {
-        for i in &mut self.supported_interfaces {
-            i.normal()?;
-        }
-        self.capabilities
-            .get_or_insert_with(pb::AgentCapabilities::default)
-            .normal()?;
-
-        let removed: Vec<_> = self
-            .security_schemes
-            .iter()
-            .filter(|(_, scheme)| scheme.scheme.is_none())
-            .map(|(key, _)| custody::Guard::new(key.clone()))
-            .collect();
-        for key in removed {
-            if let Some((mut key, mut scheme)) = self.security_schemes.remove_entry(&*key) {
-                custody::Wipe::wipe(&mut key);
-                custody::Wipe::wipe(&mut scheme);
-            }
-        }
-        for s in self.security_schemes.values_mut() {
-            s.normal()?;
-        }
-        for s in &mut self.signatures {
-            metadata(&mut s.header);
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-#[path = "tests/proto_tests.rs"]
-mod tests;

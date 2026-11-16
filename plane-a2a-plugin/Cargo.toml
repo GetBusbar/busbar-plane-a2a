@@ -12,28 +12,39 @@ description = "First-party signed kind:plane plugin cdylib: the a2a plane, packa
 workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
-# rlib: what `cargo test` links, and what makes `cargo test` emit the cdylib the conformance test
-# loads (a cdylib-only package builds a trivial test harness and never produces the library).
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`). rlib: required so the test run emits the cdylib
+# artifact the suites open through admit (`BUSBAR_PLUGIN_CDYLIB`).
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# THE DROPPED-IN ENTRY: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (a busbar build that links this crate as a row must carry no entry symbol). OFF by default; CI's
+# release step builds the artifact with `--features dropped-in`.
+dropped-in = []
+
 [dependencies]
-# THE LOGIC, same repo: its `door` is the door this image exports. A busbar build that
-# LINKS the plane names the logic crate, which exports no symbol.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-plane-a2a = { path = "../plane-a2a" }
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-# Ordinary admission, privacy, and both-image tests use the production loader.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-# The ordinary host-log test uses production host services and a fixed read-only row adapter.
-busbar-kernel = { workspace = true }
-# The both-ways op-by-op script (`tests/both_ways.rs`, moved here with the crate from busbar's
-# crates/busbar-plane-a2a) reads the door's answers as JSON.
+# The suites open this crate's own cdylib WITH the entry on.
+busbar-plane-a2a-plugin = { path = ".", features = ["dropped-in"] }
+# The safe test host and the conformance suites; the only busbar dev-dependency (IF section 15.1b).
+busbar-plugin-test = { workspace = true }
+# The A2A conformance driver (`examples/a2a_conformance`) signs the fronted agent's card (Ed25519 JWS) and the
+# caller's audience-bound key the way the issuer and the operator do.
 serde_json = { workspace = true }
-# ABI fixtures use the contract's existing low-level input and seal primitives.
-busbar-contract = { workspace = true, features = ["test-seal", "test-support"] }
-futures = { workspace = true }
+ring = { workspace = true }
+base64 = { workspace = true }
+
+# THE A2A CONFORMANCE SUITE (testing/conformance/suites.tsv id `a2a`): a TEST-ONLY driver, never shipped. It boots
+# core's published binary with this crate's cdylib dropped in and points the official a2aproject/a2a-tck, from the
+# CI image, at it. Nothing here builds core.
+[[example]]
+name = "a2a_conformance"
+path = "examples/a2a_conformance/main.rs"
+test = false
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_A2A_CDYLIB"]
