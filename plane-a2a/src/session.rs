@@ -29,6 +29,7 @@ use busbar_plugin_abi::Plane;
 use sonic_rs::Value;
 
 use crate::attempt::{classify, Verdict};
+use crate::health::{self, Health};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
 use crate::task::{self, Seen};
@@ -53,6 +54,8 @@ enum Stage {
     Judging,
     /// FORWARD answered; core drives upstream attempts.
     Forwarded,
+    /// The `health` admin verb is paging task chains through core.
+    Healthing,
 }
 
 /// One A2A request in flight (the session type of IF 6.5).
@@ -83,6 +86,8 @@ pub struct Call {
     seen_tail: Vec<u8>,
     /// The state the caller's record held for the task this request names (None = none recorded, or a create).
     held_state: Option<&'static str>,
+    /// The `health` read in progress.
+    health: Option<Health>,
     sent_bytes: u64,
     received_bytes: u64,
 }
@@ -200,6 +205,7 @@ impl Plane for A2a {
             captured: Vec::new(),
             seen_tail: Vec::new(),
             held_state: None,
+            health: None,
             sent_bytes: 0,
             received_bytes: 0,
             http_method,
@@ -211,6 +217,12 @@ impl Plane for A2a {
             } else if name.eq_ignore_ascii_case("a2a-extensions") {
                 call.extensions = Some(pair.value.get().to_vec());
             }
+        }
+
+        if req.route == route::ADMIN_HEALTH {
+            call.health = Some(Health::start(out)?);
+            call.stage = Stage::Healthing;
+            return Ok(call);
         }
 
         let parsed: Result<Parsed, RpcFail> = match req.route {
@@ -659,6 +671,23 @@ impl A2a {
                     );
                     s.refuse(out, &fail)
                 }
+            }
+            Stage::Healthing if flags & plane::P_LOOKUP != 0 => {
+                let Some(read) = s.health.as_mut() else {
+                    return Ok(());
+                };
+                if let Some(report) = read.step(bytes, out)? {
+                    s.stage = Stage::Answered;
+                    s.responded = true;
+                    wire::respond(out, 200, "application/json", &report)?;
+                    wire::audit(
+                        out,
+                        plane::AUDIT_APPLIED,
+                        health::AUDIT_ACTION,
+                        "task_event",
+                    )?;
+                }
+                Ok(())
             }
             Stage::Judging if flags & plane::P_JUDGED != 0 => {
                 // Whatever the verdict, the callback is refused: busbar-side delivery is not in this build.

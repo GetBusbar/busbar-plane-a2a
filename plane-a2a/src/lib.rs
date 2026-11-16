@@ -27,6 +27,7 @@ use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 mod attempt;
+mod health;
 mod migrate;
 mod proto;
 mod push;
@@ -64,6 +65,9 @@ pub const ERRORS: &[u16] = &[
     7046, 7050, 7104,
 ];
 
+/// D_ADMIN_OPENAPI: the OpenAPI fragment of the admin verbs, keyed by their patterns.
+pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
+
 /// The billable class of the request body bytes an agent was sent.
 pub(crate) const CLASS_REQUEST_BYTES: &str = "a2a.request_bytes";
 /// The billable class of the response bytes an agent answered with.
@@ -88,6 +92,12 @@ pub(crate) mod route {
     pub(crate) const ROOT_RPC: u32 = 5;
     /// The mount's HTTP+JSON endpoint.
     pub(crate) const ROOT_REST: u32 = 6;
+    /// The admin verb `health` (ROUTE_ADMIN; id apart from the data routes and from the `connect` verb's).
+    pub(crate) const ADMIN_HEALTH: u32 = 8;
+
+    /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with auth exactly AUTH_OPERATOR, the pattern
+    /// relative to the instance's admin ops mount.
+    pub(crate) const ADMIN: &[(u32, u32, &str)] = &[(ADMIN_HEALTH, GET, "/health")];
 
     /// `(id, methods, auth, pattern)`.
     pub(crate) const TABLE: &[(u32, u32, u32, &str)] = &[
@@ -195,6 +205,19 @@ impl Open for A2a {
                 &wire::route_body(*id, *methods, 0, *auth, pattern),
             );
         }
+        for (id, methods, pattern) in route::ADMIN {
+            d.item(
+                plane::tag::D_ROUTE,
+                &wire::route_body(
+                    *id,
+                    *methods,
+                    plane::ROUTE_ADMIN,
+                    plane::AUTH_OPERATOR,
+                    pattern,
+                ),
+            );
+        }
+        d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
         for class in [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES] {
             d.item(
                 tag::D_USAGE_CLASS,
