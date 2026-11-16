@@ -253,7 +253,7 @@ impl Plane for A2a {
         call.task = parsed.task;
         call.rpc_id = parsed.rpc_id.and_then(|v| sonic_rs::to_string(&v).ok());
         if call.binding == Binding::Rest && !loc.rest.is_empty() {
-            call.tail = loc.rest.to_owned();
+            loc.rest.clone_into(&mut call.tail);
             if !query.is_empty() {
                 call.tail.push('?');
                 call.tail.push_str(query);
