@@ -39,8 +39,8 @@ ring = { workspace = true }
 base64 = { workspace = true }
 
 # THE A2A CONFORMANCE SUITE (testing/conformance/suites.tsv id `a2a`): a TEST-ONLY driver, never shipped. It boots
-# core's published binary with this crate's cdylib dropped in and points the official a2aproject/a2a-tck, from the
-# CI image, at it. Nothing here builds core.
+# core's published test-harness build (HARNESS-SIGN) with this plane's harness-signed pack dropped in and points the
+# official a2aproject/a2a-tck, from the CI image, at it. Nothing here builds core.
 [[example]]
 name = "a2a_conformance"
 path = "examples/a2a_conformance/main.rs"
