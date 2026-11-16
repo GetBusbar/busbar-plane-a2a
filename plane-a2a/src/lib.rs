@@ -28,6 +28,8 @@ use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 mod attempt;
 mod health;
+mod grpc;
+
 mod migrate;
 mod proto;
 mod push;
