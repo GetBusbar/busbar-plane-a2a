@@ -19,9 +19,16 @@ the protocol's JSON-RPC and HTTP+JSON bindings (both the v0.3 and v1.0 spellings
 A plane maps one protocol and nothing else. It reports facts, wants and intents; core routes, authenticates,
 stores, retries and delivers. So the plane names the agent a request is for (`FORWARD` + `W_UPSTREAM`), asks core
 whether the caller holds `a2a_agent:<name>` (`ENTITLE`), records which agent created a task in the caller's own
-scope (`STORE`) and finds it for `tasks/get`, `tasks/cancel`, a message continuing a task and the push-config
-verbs (`LOOKUP`), encodes one upstream request per attempt, says what each attempt's answer was (`ATTEMPT`),
+scope (`STORE`) and finds it for `tasks/get`, `tasks/cancel`, a message continuing a task and a push-config
+set (`LOOKUP`), encodes one upstream request per attempt, says what each attempt's answer was (`ATTEMPT`),
 relays the answer, and reports request and response bytes (`USAGE`).
+
+Two things are never relayed. An agent's own card (both card routes and the extended card) names the agent's
+addresses, not busbar's, so it is refused (404, or ExtendedAgentCardNotConfigured). A push callback a client sets
+(the set verb, or an inline `configuration.pushNotificationConfig`) is never forwarded, so the caller's URL and
+credential never reach the agent: core judges the URL (`JUDGE`, OPEN_WEB, resolve and refuse private), a refused
+verdict is answered in its own words, and an allowed one is PushNotificationNotSupported until busbar-side
+delivery lands. The push-config get, list and delete verbs are PushNotificationNotSupported.
 
 ## Settings
 

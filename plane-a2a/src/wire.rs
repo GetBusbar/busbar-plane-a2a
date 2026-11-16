@@ -34,8 +34,8 @@ pub(crate) fn usage_class_body(unit: u32, class: &str) -> Vec<u8> {
 }
 
 /// Answer the client locally: RESPOND, its content type, one BODY, END.
-pub(crate) fn respond(
-    out: &mut Out<'_>,
+pub(crate) fn respond<W: Writer>(
+    out: &mut W,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -56,7 +56,7 @@ pub(crate) fn respond(
 }
 
 /// FORWARD with the want that names the agent, and the audit row for the call.
-pub(crate) fn forward(out: &mut Out<'_>, agent: &str, stream: bool) -> Result<(), Fail> {
+pub(crate) fn forward<W: Writer>(out: &mut W, agent: &str, stream: bool) -> Result<(), Fail> {
     out.put_pod(
         tag::FORWARD,
         &Forward {
@@ -69,8 +69,8 @@ pub(crate) fn forward(out: &mut Out<'_>, agent: &str, stream: bool) -> Result<()
 }
 
 /// One AUDIT row: action, then the resource it was done to.
-pub(crate) fn audit(
-    out: &mut Out<'_>,
+pub(crate) fn audit<W: Writer>(
+    out: &mut W,
     verdict: u32,
     action: &str,
     resource: &str,
