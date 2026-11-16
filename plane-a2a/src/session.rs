@@ -498,7 +498,7 @@ fn from_upstream(
         let (status, text) = refusal_of(bytes);
         grpc::trailers(out, &RpcFail::refused(status, &text))?;
         s.grpc_ended = true;
-        return out.put(tag::END, &[]);
+        return out.put(tag::END, &[]).map_err(Fail::from);
     }
     if flags & plane::P_ERROR != 0 && !s.responded {
         s.failed = true;
@@ -821,6 +821,7 @@ fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
         },
         bytes,
     )
+    .map_err(Fail::from)
 }
 
 fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
