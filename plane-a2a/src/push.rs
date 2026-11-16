@@ -61,7 +61,7 @@ pub(crate) fn callback(op: Op, binding: Binding, body: &[u8]) -> Option<Result<S
         Err(e) => return Some(Err(RpcFail::parse_error(&e.to_string()))),
     };
     let scopes = match binding {
-        Binding::JsonRpc => at(&root, &["params"]),
+        Binding::JsonRpc | Binding::Grpc => at(&root, &["params"]),
         Binding::Rest => vec![&root],
     };
     let mut configs: Vec<&Value> = Vec::new();

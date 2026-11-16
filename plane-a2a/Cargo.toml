@@ -25,6 +25,14 @@ busbar-plugin-abi = { workspace = true }
 sonic-rs = { workspace = true }
 serde = { workspace = true }
 
+prost = { workspace = true, features = ["derive"] }
+pbjson = { workspace = true }
+
+[build-dependencies]
+prost-build = { workspace = true }
+pbjson-build = { workspace = true }
+protoc-bin-vendored = { workspace = true }
+
 [dev-dependencies]
 jsonschema = { workspace = true }
 serde_json = { workspace = true }
