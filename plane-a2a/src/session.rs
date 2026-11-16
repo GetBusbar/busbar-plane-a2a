@@ -80,7 +80,7 @@ pub struct Call {
     /// The head of the answer (up to CAPTURE_MAX), read for the task it names.
     captured: Vec<u8>,
     /// The latest TAIL_MAX bytes past the head, read for the task's last state in a long stream.
-    tail: Vec<u8>,
+    seen_tail: Vec<u8>,
     /// The state the caller's record held for the task this request names (None = none recorded, or a create).
     held_state: Option<&'static str>,
     sent_bytes: u64,
@@ -198,7 +198,7 @@ impl Plane for A2a {
             failed: false,
             responded: false,
             captured: Vec::new(),
-            tail: Vec::new(),
+            seen_tail: Vec::new(),
             held_state: None,
             sent_bytes: 0,
             received_bytes: 0,
@@ -470,10 +470,10 @@ fn from_upstream(
             let room = CAPTURE_MAX.saturating_sub(s.captured.len());
             let (head, rest) = bytes.split_at(bytes.len().min(room));
             s.captured.extend_from_slice(head);
-            s.tail.extend_from_slice(rest);
-            if s.tail.len() > TAIL_MAX {
-                let over = s.tail.len() - TAIL_MAX;
-                s.tail.drain(..over);
+            s.seen_tail.extend_from_slice(rest);
+            if s.seen_tail.len() > TAIL_MAX {
+                let over = s.seen_tail.len() - TAIL_MAX;
+                s.seen_tail.drain(..over);
             }
         }
     }
@@ -505,14 +505,14 @@ fn record_task(h: &Host, s: &Call, agent: &str, out: &mut Out<'_>) -> Result<(),
         return Ok(());
     }
     let mut seen: Seen = task::seen_in(&s.captured);
-    if !s.tail.is_empty() {
+    if !s.seen_tail.is_empty() {
         // The tail starts mid-line: read it from its first line break.
         let from = s
-            .tail
+            .seen_tail
             .iter()
             .position(|b| *b == b'\n')
-            .map_or(s.tail.len(), |i| i + 1);
-        seen.absorb(task::seen_in(&s.tail[from..]));
+            .map_or(s.seen_tail.len(), |i| i + 1);
+        seen.absorb(task::seen_in(&s.seen_tail[from..]));
     }
     // A create names its task in the answer; a verb on a task (or a message continuing one) names it in the request.
     let fresh = s.op.creates_task() && s.task.is_none();
