@@ -9,9 +9,15 @@
 //!                     grade it red, with a failed MUST that names the injected version: an
 //!                     instrument that cannot fail a broken peer would make the subject's green
 //!                     worthless.
-//!   SUBJECT           core's PUBLISHED binary (`BUSBAR_BIN` at `.busbar-ref`) with this crate's
-//!                     cdylib packed by core's published packer and dropped into `plugins.dir`,
-//!                     booted on loopback, fronting the TCK's own SUT agent as a registered agent
+//!   SUBJECT           core's PUBLISHED test-harness build (`BUSBAR_TEST_HARNESS_BIN`, the same
+//!                     commit as `.busbar-ref` built with the test-harness feature; HARNESS-SIGN)
+//!                     with this plane's harness-signed pack (`BUSBAR_CONFORMANCE_SELF_PACK`) dropped
+//!                     into `plugins.dir`. The plane relays to its agents, and core grants provider
+//!                     egress to first-party plugins only; an unsigned pack under `allow_unsigned` is
+//!                     never first-party. So the pack is signed with the job's throwaway key, which
+//!                     only the harness build trusts (`BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY`). Nothing
+//!                     is loosened: no `allow_unsigned`, and a missing variable is a FAILURE. Booted
+//!                     on loopback, fronting the TCK's own SUT agent as a registered agent
 //!                     (its card JWS-signed by a vendor front, the registration connected and
 //!                     approved through the admin API the way an operator does it). The extended
 //!                     card is read in both spellings, and then the TCK runs over all three bindings
@@ -235,7 +241,11 @@ fn show(v: &Value) -> String {
 /// An absolute file named by `var`: unset or missing is a failure, never a skip.
 fn named(var: &str) -> Res<PathBuf> {
     let path = std::env::var_os(var).map(PathBuf::from).ok_or_else(|| {
-        format!("{var} is unset: plugin CI exports the actual busbar binaries at .busbar-ref")
+        format!(
+            "{var} is unset: plugin CI exports it for core at .busbar-ref (HARNESS-SIGN: a core \
+             published without busbar-testharness-x86_64 leaves BUSBAR_TEST_HARNESS_BIN and \
+             BUSBAR_CONFORMANCE_SELF_PACK unset, and this suite cannot judge the plane)"
+        )
     })?;
     if path.is_absolute() && path.is_file() {
         Ok(path)
@@ -247,67 +257,19 @@ fn named(var: &str) -> Res<PathBuf> {
     }
 }
 
-/// This crate's cdylib: the one the test job built (`BUSBAR_TEST_A2A_CDYLIB`), else the one beside
-/// this example in the same profile directory.
-fn cdylib() -> Res<PathBuf> {
-    if let Ok(path) = named("BUSBAR_TEST_A2A_CDYLIB") {
-        return Ok(path);
-    }
-    let exe = std::env::current_exe().map_err(|e| format!("no current executable: {e}"))?;
-    let path = exe
-        .parent()
-        .and_then(Path::parent)
-        .map(|profile| profile.join("libbusbar_plane_a2a_plugin.so"))
-        .ok_or("the example has no profile directory")?;
-    if path.is_file() {
-        Ok(path)
-    } else {
-        Err(format!(
-            "this plane's cdylib is not built at {}",
-            path.display()
-        ))
-    }
-}
-
-fn pack(packer: &Path, cdylib: &Path, archive: &Path) -> Res<()> {
-    let out = Command::new(packer)
-        .args(["pack", "--lib"])
-        .arg(cdylib)
-        .args([
-            "--name",
-            "busbar-plane-a2a",
-            "--alias",
-            "a2a",
-            "--kind",
-            "plane",
-        ])
-        .args([
-            "--version",
-            env!("CARGO_PKG_VERSION"),
-            "--publisher",
-            "busbar",
-        ])
-        .args([
-            "--description",
-            "a2a plane conformance subject",
-            "--license",
-            "Apache-2.0",
-        ])
-        .arg("--out")
-        .arg(archive)
-        .arg("--allow-unsigned")
-        .env_remove("BUSBAR_SIGN_KEY")
-        .output()
-        .map_err(|e| format!("busbar-plugin-pack did not run: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "busbar-plugin-pack refused this plane's cdylib ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        ))
-    }
+/// The public half of the job's throwaway first-party key (`BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY`), which
+/// the harness build trusts and which signed every pack this suite drops in. Unset is a failure.
+fn first_party_key() -> Res<String> {
+    std::env::var("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY")
+        .ok()
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            "BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY is unset: plugin CI exports it beside \
+             BUSBAR_TEST_HARNESS_BIN (HARNESS-SIGN), and without it the harness build trusts no pack \
+             as first-party"
+                .to_owned()
+        })
 }
 
 /// Every string in `v` that is `from` or a path under it, rebased onto `to`.
@@ -563,7 +525,7 @@ struct Ports {
 }
 
 /// The two packs in `plugins.dir`, each by its complete-archive pin: this plane and the `file`
-/// secret source the signing key is read through.
+/// secret source the signing key is read through. Both are harness-signed (no `allow_unsigned`).
 struct Pins {
     plane: String,
     secret_file: String,
@@ -576,7 +538,7 @@ fn config(p: &Ports, plugins: &Path, pins: &Pins, key: &Path, issuer_key: &str) 
          admin_require_mtls: false\n\
          public_url: \"http://127.0.0.1:{public}\"\n\
          store: {{ module: memory }}\n\
-         plugins:\n  enabled: true\n  dir: \"{plugins}\"\n  fetch:\n    - url: \"https://plugins.example/busbar-plane-a2a.tar.gz\"\n      sha256: \"{plane}\"\n    - url: \"https://plugins.example/busbar-secret-file.tar.gz\"\n      sha256: \"{secret_file}\"\n  trust:\n    allow_unsigned: true\n\
+         plugins:\n  enabled: true\n  dir: \"{plugins}\"\n  fetch:\n    - url: \"https://plugins.example/busbar-plane-a2a.tar.gz\"\n      sha256: \"{plane}\"\n    - url: \"https://plugins.example/busbar-secret-file.tar.gz\"\n      sha256: \"{secret_file}\"\n\
          providers: {{}}\n\
          models: {{}}\n\
          auth:\n  chain: [keys]\n  admin_auth: []\n  signing_key: {{ file: \"{key}\" }}\n\
@@ -683,23 +645,27 @@ fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
 }
 
 fn subject(i: &Instrument, work: &Path) -> Res<String> {
-    let bin = named("BUSBAR_BIN")?;
-    let packer = named("BUSBAR_PLUGIN_PACK_BIN")?;
-    let lib = cdylib()?;
+    // HARNESS-SIGN: the harness build at .busbar-ref, the key it trusts as first-party, and this
+    // plane's own pack signed with it (made by the conformance job from this repo's release cdylib).
+    let bin = named("BUSBAR_TEST_HARNESS_BIN")?;
+    let first_party = first_party_key()?;
+    let self_pack = named("BUSBAR_CONFORMANCE_SELF_PACK")?;
     let dir = work.join("subject");
     let plugins = dir.join("plugins");
     std::fs::create_dir_all(&plugins).map_err(|e| e.to_string())?;
     let archive = plugins.join("busbar-plane-a2a.tar.gz");
-    pack(&packer, &lib, &archive)?;
+    std::fs::copy(&self_pack, &archive)
+        .map_err(|e| format!("this plane's signed pack {}: {e}", self_pack.display()))?;
     // Core declares no secret source of its own, so the signing key's `{ file: … }` reference is
     // served by busbar-secret-file: the conformance job provides its pack
-    // (`testing/conformance/plugins`), and it is dropped in beside this plane under its own pin.
+    // (`testing/conformance/plugins`, harness-signed beside this one), and it is dropped in beside
+    // this plane under its own pin.
     let provided = named("BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE")?;
     let secret_file = plugins.join("busbar-secret-file.tar.gz");
     std::fs::copy(&provided, &secret_file)
         .map_err(|e| format!("the busbar-secret-file pack {}: {e}", provided.display()))?;
     let pins = Pins {
-        plane: sha256_hex(&std::fs::read(archive).map_err(|e| format!("the packed archive: {e}"))?),
+        plane: sha256_hex(&std::fs::read(archive).map_err(|e| format!("the plane's pack: {e}"))?),
         secret_file: sha256_hex(
             &std::fs::read(&secret_file)
                 .map_err(|e| format!("the busbar-secret-file pack: {e}"))?,
@@ -748,6 +714,7 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     let mut cmd = Command::new(bin);
     cmd.env("BUSBAR_CONFIG", dir.join("config.yaml"))
         .env("BUSBAR_STATE_FILE", "")
+        .env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", &first_party)
         .current_dir(&dir);
     let mut busbar = Proc::spawn(cmd, "busbar", dir.join("busbar.log"))?;
     wait_until(
@@ -880,7 +847,7 @@ fn main() -> ExitCode {
     }
     let pass = failed.is_empty();
     let reason = if pass {
-        "the TCK graded the broken peer red with the injected violation named, and passed busbar's published core with this plane dropped in, fronting the TCK's own SUT agent, on every binding".to_owned()
+        "the TCK graded the broken peer red with the injected violation named, and passed core's published test-harness build with this plane's signed pack dropped in, fronting the TCK's own SUT agent, on every binding".to_owned()
     } else {
         failed.join("; ")
     };
@@ -889,7 +856,7 @@ fn main() -> ExitCode {
         "status": if pass { "pass" } else { "fail" },
         "armed": true,
         "standard": "Agent2Agent (A2A) protocol, specification v1.0",
-        "plan": "a2aproject/a2a-tck (upstream, from the CI image) against core's published binary at .busbar-ref with this plane's cdylib dropped in, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red",
+        "plan": "a2aproject/a2a-tck (upstream, from the CI image) against core's published test-harness build at .busbar-ref (HARNESS-SIGN) with this plane's harness-signed pack dropped in (no allow_unsigned), fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red",
         "spec_version": format!("a2a-tck@{TCK_REF}"),
         "reason": reason,
     });
