@@ -29,6 +29,7 @@ use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 mod attempt;
 mod migrate;
 mod proto;
+mod push;
 mod session;
 mod wire;
 

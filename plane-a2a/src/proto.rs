@@ -15,8 +15,9 @@ const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
 pub(crate) const CARD_PATH: &str = "/.well-known/agent-card.json";
 
 /// One A2A operation, spelling-independent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Op {
+    #[default]
     Send,
     Stream,
     GetTask,
@@ -67,8 +68,9 @@ impl Op {
 }
 
 /// Which wire the request came in on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Binding {
+    #[default]
     JsonRpc,
     Rest,
 }
@@ -140,6 +142,14 @@ impl RpcFail {
     }
     pub(crate) fn unsupported(detail: &str) -> Self {
         Self::new(-32004, "UNSUPPORTED_OPERATION", 400, detail)
+    }
+    /// PushNotificationNotSupported: busbar holds and relays no push notification config.
+    pub(crate) fn push_not_supported(detail: &str) -> Self {
+        Self::new(-32003, "PUSH_NOTIFICATION_NOT_SUPPORTED", 400, detail)
+    }
+    /// ExtendedAgentCardNotConfigured: no extended card is served.
+    pub(crate) fn extended_card_not_configured(detail: &str) -> Self {
+        Self::new(-32007, "EXTENDED_AGENT_CARD_NOT_CONFIGURED", 400, detail)
     }
     /// A core refusal rendered in this plane's dialect (status core chose, text core wrote).
     pub(crate) fn refused(status: u16, text: &str) -> Self {

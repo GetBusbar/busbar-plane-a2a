@@ -4,11 +4,15 @@
 //! The `Plane` impl: one A2A request is one [`Call`]. The flow, in IF 8.6's terms:
 //!
 //! 1. `request` classifies the request (route, path, body). A malformed one is answered here, in A2A's own error
-//!    shape. A request naming an existing task (`tasks/get`, `tasks/cancel`, a message continuing a task, the push
-//!    config verbs) asks core to `LOOKUP` the caller's record of which agent created it; any other asks core
-//!    whether the caller holds the agent's grant (`ENTITLE`); a card fetch goes straight to `FORWARD`.
+//!    shape. A card fetch, the extended card and the push-config reads are refused here and never relayed (#19,
+//!    #20): the agent's own card names its addresses, not busbar's. A request naming an existing task
+//!    (`tasks/get`, `tasks/cancel`, a message continuing a task, a push-config set) asks core to `LOOKUP` the
+//!    caller's record of which agent created it; any other asks core whether the caller holds the agent's grant
+//!    (`ENTITLE`).
 //! 2. `piece(FROM_CORE)` carries core's answers: the lookup hit becomes the deferred `FORWARD` pinned to that
-//!    agent (`W_UPSTREAM`), a miss is `TASK_NOT_FOUND`; a grant becomes `FORWARD`, a refusal a 403.
+//!    agent (`W_UPSTREAM`), a miss is `TASK_NOT_FOUND`; a grant becomes `FORWARD`, a refusal a 403. A request
+//!    that sets a push callback is never forwarded: the access answer becomes a `JUDGE` of the callback
+//!    ([`crate::push`]) and the verdict a refusal.
 //! 3. `upstream` encodes exchange 0 for core's chosen attempt; `piece(FROM_UPSTREAM)` classifies the agent's
 //!    answer (`ATTEMPT`), relays it, records the task a create produced (`STORE`) and reports the bytes (`USAGE`).
 //! 4. `render` states a core refusal in A2A's error shape; `end` has nothing left to say.
@@ -25,6 +29,7 @@ use sonic_rs::Value;
 
 use crate::attempt::{classify, Verdict};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
+use crate::push::{self, Callback};
 use crate::wire;
 use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
@@ -34,20 +39,23 @@ const TASK_TTL_S: u64 = 7 * 24 * 3600;
 /// The most of a response the plane holds to find the task a create produced.
 const CAPTURE_MAX: usize = 256 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Stage {
     /// The client has its answer (a protocol error, rendered locally).
+    #[default]
     Answered,
     /// Waiting on core's ENTITLE answer.
     Entitling,
     /// Waiting on core's LOOKUP answer.
     Looking,
+    /// Waiting on core's JUDGE answer for the push callback the request sets.
+    Judging,
     /// FORWARD answered; core drives upstream attempts.
     Forwarded,
 }
 
 /// One A2A request in flight (the session type of IF 6.5).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Call {
     binding: Binding,
     op: Op,
@@ -62,6 +70,8 @@ pub struct Call {
     body: Vec<u8>,
     version: Option<Vec<u8>>,
     extensions: Option<Vec<u8>>,
+    /// The push callback the request sets, read by the plane; judged by core and never relayed.
+    callback: Option<Callback>,
     stage: Stage,
     /// The attempt in progress was classified RETRY or HARD: no client record may follow it.
     failed: bool,
@@ -79,7 +89,7 @@ impl Call {
     }
 
     /// Write `fail` to the client in this call's binding.
-    fn refuse(&mut self, out: &mut Out<'_>, fail: &RpcFail) -> Result<(), Fail> {
+    fn refuse<W: Writer>(&mut self, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
         self.stage = Stage::Answered;
         self.responded = true;
         let id = fail.id.clone().or_else(|| self.rpc_id_value());
@@ -177,6 +187,7 @@ impl Plane for A2a {
             body: body.to_vec(),
             version: None,
             extensions: None,
+            callback: None,
             stage: Stage::Answered,
             failed: false,
             responded: false,
@@ -229,6 +240,25 @@ impl Plane for A2a {
             }
         }
 
+        if let Some(fail) = answered_here(call.op) {
+            call.refuse(out, &fail)?;
+            return Ok(call);
+        }
+        match push::callback(call.op, call.binding, body) {
+            None => {}
+            Some(Ok(url)) => match Callback::read(&url) {
+                Ok(callback) => call.callback = Some(callback),
+                Err(text) => {
+                    call.refuse(out, &RpcFail::invalid_params(&text))?;
+                    return Ok(call);
+                }
+            },
+            Some(Err(fail)) => {
+                call.refuse(out, &fail)?;
+                return Ok(call);
+            }
+        }
+
         if let Some(task) = call.task.clone() {
             // An existing task: only the caller's own record says which agent holds it.
             out.put_pod_tail(
@@ -250,11 +280,6 @@ impl Plane for A2a {
         if !self.agents.contains_key(&agent) {
             let fail = RpcFail::refused(404, &format!("no such agent: {agent}"));
             call.refuse(out, &fail)?;
-            return Ok(call);
-        }
-        if call.op == Op::Card {
-            wire::forward(out, &agent, false)?;
-            call.stage = Stage::Forwarded;
             return Ok(call);
         }
         out.put_pod_tail(
@@ -285,7 +310,6 @@ impl Plane for A2a {
         }
         let base = target.base_path.get();
         let (method, path) = match (s.op, s.binding) {
-            (Op::Card, _) => ("GET", join(base, proto::CARD_PATH)),
             (_, Binding::JsonRpc) => (
                 "POST",
                 if base.is_empty() {
@@ -473,12 +497,12 @@ fn store_task(out: &mut Out<'_>, task: &str, agent: &str) -> Result<(), Fail> {
 
 impl A2a {
     /// Core's answers: lookup hits, entitlement answers, or its refusal after the walk gave up.
-    fn from_core(
+    fn from_core<W: Writer>(
         &self,
         s: &mut Call,
         flags: u32,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut W,
     ) -> Result<(), Fail> {
         if flags & plane::P_EXHAUSTED != 0 {
             let (status, text) = refusal_of(bytes);
@@ -513,9 +537,8 @@ impl A2a {
                         if self.agents.contains_key(&agent)
                             && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
                     {
-                        wire::forward(out, &agent, s.op.streams())?;
+                        go(s, &agent, out)?;
                         s.agent = Some(agent);
-                        s.stage = Stage::Forwarded;
                         Ok(())
                     }
                     _ => s.refuse(out, &RpcFail::task_not_found(&task)),
@@ -524,9 +547,7 @@ impl A2a {
             Stage::Entitling if flags & plane::P_ENTITLE != 0 => {
                 let agent = s.agent.clone().unwrap_or_default();
                 if granted == Some(true) {
-                    wire::forward(out, &agent, s.op.streams())?;
-                    s.stage = Stage::Forwarded;
-                    Ok(())
+                    go(s, &agent, out)
                 } else {
                     let fail = RpcFail::refused(
                         403,
@@ -535,9 +556,49 @@ impl A2a {
                     s.refuse(out, &fail)
                 }
             }
+            Stage::Judging if flags & plane::P_JUDGED != 0 => {
+                // Whatever the verdict, the callback is refused: busbar-side delivery is not in this build.
+                let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
+                let fail = s
+                    .callback
+                    .as_ref()
+                    .map_or_else(push::not_served, |callback| callback.answer(verdict));
+                s.refuse(out, &fail)
+            }
             _ => Ok(()),
         }
     }
+}
+
+/// What the plane refuses before asking core or any agent anything (#19, #20): a card (the agent's own card names
+/// its addresses and security schemes, not busbar's; the card busbar serves itself is not in this build) and the
+/// push-config reads (busbar holds no push config, and relays none).
+fn answered_here(op: Op) -> Option<RpcFail> {
+    match op {
+        Op::Card => Some(RpcFail::refused(
+            404,
+            "no agent card is served here: busbar does not relay an agent's own card, which names the agent's \
+             addresses rather than this gateway's",
+        )),
+        Op::ExtendedCard => Some(RpcFail::extended_card_not_configured(
+            "no extended agent card is served here: busbar does not relay an agent's own card",
+        )),
+        Op::PushGet | Op::PushList | Op::PushDelete => Some(push::not_served()),
+        _ => None,
+    }
+}
+
+/// The caller may reach `agent`: FORWARD, unless the request sets a push callback, which core judges instead and
+/// which is never relayed, so the caller's URL and credential never reach the agent (C-A2A-PUSH-URL).
+fn go<W: Writer>(s: &mut Call, agent: &str, out: &mut W) -> Result<(), Fail> {
+    if let Some(callback) = &s.callback {
+        push::judge(out, callback)?;
+        s.stage = Stage::Judging;
+        return Ok(());
+    }
+    wire::forward(out, agent, s.op.streams())?;
+    s.stage = Stage::Forwarded;
+    Ok(())
 }
 
 #[cfg(test)]
