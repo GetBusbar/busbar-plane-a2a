@@ -12,6 +12,17 @@ mod tests {
     fn c_plane_trailers_refusal_has_no_body() {
         let mut out = Reply::new();
         super::refuse(&mut out, &crate::proto::RpcFail::refused(403, "denied")).expect("refusal");
+        let details = Records::new(out.as_bytes())
+            .flatten()
+            .find_map(|r| {
+                r.pair()
+                    .ok()
+                    .filter(|(name, _)| *name == "grpc-status-details-bin")
+                    .map(|(_, value)| value)
+            })
+            .expect("status details");
+        // google.rpc.Status(3, "denied", Any(ErrorInfo(PERMISSION_DENIED, a2a-protocol.org))).
+        assert_eq!(details, b"CAMSBmRlbmllZBpRCih0eXBlLmdvb2dsZWFwaXMuY29tL2dvb2dsZS5ycGMuRXJyb3JJbmZvEiUKEVBFUk1JU1NJT05fREVOSUVEEhBhMmEtcHJvdG9jb2wub3Jn");
         let tags: Vec<_> = Records::new(out.as_bytes())
             .map(|r| r.expect("record").tag)
             .collect();
