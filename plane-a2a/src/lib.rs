@@ -1,136 +1,196 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The A2A plane: the agent-to-agent protocol, spelled two ways (v0.3 and v1.0) over three bindings (JSON-RPC, HTTP+JSON and gRPC), as one plugin door ([`door`]).  ## What this crate is  The whole plane.
+//! THE A2A PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_abi`,
+//! IF section 8.6): the agent-to-agent protocol, spelled two ways (v0.3 and v1.0) over its JSON-RPC and HTTP+JSON
+//! bindings.
+//!
+//! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
+//! holds a credential, delivers a push, owns a socket or keeps state across replicas: core does. So this crate
+//! holds no door, no task store, no relay and no lease: it names the agent a request is for (`FORWARD` + the
+//! `W_UPSTREAM` want), asks core whether the caller holds the agent's grant (`ENTITLE`), records which agent
+//! created a task (`STORE`, scoped to the caller) and finds it again (`LOOKUP`), encodes the one upstream request
+//! per attempt, says what each attempt's answer was (`ATTEMPT`), and relays the answer. An agent's url, pin and
+//! credential are core config (`upstreams:`), handed over once by [`migrate`] as `CORE_CFG(UPSTREAM)`.
 
-#![cfg_attr(not(test), forbid(unsafe_code))]
-#![cfg_attr(test, deny(unsafe_code))]
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
-/// The wire dialect's own modules (the card, the config grammar, the credentials, the public URL and the task), under their own `a2a::` parent.
-mod a2a {
-    pub mod agent_card;
-    pub mod canonical;
-    pub mod card;
-    pub mod config;
-    pub mod creds;
-    pub mod public;
-    pub mod task;
-}
+use std::collections::BTreeMap;
 
-mod agent_arrival;
-mod answer_bytes;
-mod binding;
-mod card_trust;
-mod cards;
-mod claims;
-mod conditional_publication;
-mod diagnostics;
-mod events;
-mod framed;
-mod local;
-mod mirror;
-mod ops;
-/// THE DOOR's module: the plane door the root re-exports as [`door`].
-mod plane_door;
+use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::host::Host;
+use busbar_plugin_abi::need::ChainBytes;
+use busbar_plugin_abi::plane::{self, tag, REQUIRED};
+use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
+
+mod attempt;
+mod migrate;
 mod proto;
-mod push;
-mod push_door;
-mod push_serve;
-mod record;
-mod record_custody;
-mod records;
-mod relay;
-mod request_json;
-mod rest;
-mod served_card;
-mod served_card_cache;
-mod skill;
-mod split_record;
-mod sse;
+mod session;
+mod wire;
+
 #[cfg(test)]
-mod stage_probe;
-mod statement;
-mod task_door;
-mod task_hop;
-mod task_identity;
-mod task_quota;
-mod tasks;
-mod wkt;
-
-/// The door: this plugin's one public item.
-pub use plane_door::{door, MACRO_DOOR};
-
-/// This plane's embedded declarations, shared by linked and dynamic metadata.
-pub const DECLARES: &str = include_str!("../declares.json");
-
-/// The task and task-event row structs at the crate root, where the task type names them.
+#[path = "tests/attempt_tests.rs"]
+mod attempt_tests;
 #[cfg(test)]
-use record::TaskEventRow;
-use record::TaskRow;
+#[path = "tests/migrate_tests.rs"]
+mod migrate_tests;
+#[cfg(test)]
+#[path = "tests/proto_tests.rs"]
+mod proto_tests;
 
-/// THE REGISTRY KEY A2A IS KNOWN BY, in the plane registry and in the plugin contract alike.
-const PLANE_KEY: &str = "a2a";
+/// D_SCHEMA: the settings, current shape (`format` 2) and every older shape `open` converts (flat `agents:`
+/// section or wrapped in `agents:`), so core validates a returned CONFIG against it too.
+pub const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
-/// THE CONFIGURATION SECTION THIS PLANE OWNS, named once for the same reason [`PLANE_KEY`] is: the Statement declares it and the section's grammar reads under it.
-const CONFIG_SECTION: &str = "agents";
-
-/// THE PLANE'S MOUNT, the path prefix the A2A plane's HTTP bindings are served under.
-const MOUNT_PATH: &str = "/a2a";
-
-/// `POST` — the message-send operation.
-const ROUTE_MESSAGE_SEND: &str = "/message:send";
-/// `POST` — the same body, the streaming method, an SSE answer.
-const ROUTE_MESSAGE_STREAM: &str = "/message:stream";
-/// `GET` — the task list; its filters ride the query string.
-const ROUTE_TASKS: &str = "/tasks";
-/// `GET` one task, and `POST` the colon-suffixed verbs against it.
-const ROUTE_TASK: &str = "/tasks/{id}";
-/// `POST` a push-notification config, `GET` the list.
-const ROUTE_PUSH_CONFIGS: &str = "/tasks/{id}/pushNotificationConfigs";
-/// `GET` and `DELETE` one push-notification config.
-const ROUTE_PUSH_CONFIG: &str = "/tasks/{id}/pushNotificationConfigs/{config_id}";
-/// `GET` — the extended agent card.
-const ROUTE_EXTENDED_AGENT_CARD: &str = "/extendedAgentCard";
-/// One FRONTED agent's endpoint, derived from the agent id so a caller's endpoint is stable and says which agent it reaches.
-const ROUTE_AGENT: &str = "/agents/{agent_id}";
-/// One FRONTED agent's own card, at the protocol's well-known discovery path under the agent's endpoint (R-15): a client handed the agent's endpoint discovers its card there, and the card's `url` names that endpoint.
-const ROUTE_AGENT_CARD: &str = "/agents/{agent_id}/.well-known/agent-card.json";
-
-/// THE PROTOCOL'S CANONICAL CARD DISCOVERY PATH, from protocol v0.3 onward.
-const WELL_KNOWN_CARD_PATH: &str = "/.well-known/agent-card.json";
-
-/// THE RFC 9728 PROTECTED-RESOURCE METADATA PATH for this plane — the well-known prefix with the plane's mount appended, exactly as the sibling plane composes its own.
-const METADATA_PATH: &str = "/.well-known/oauth-protected-resource/a2a";
-
-/// THE SUFFIX OF BUSBAR'S OWN PUSH CALLBACK under [`MOUNT_PATH`]: `/a2a/push`, the URL a mirrored push config names at the agent.
-const PUSH_PATH_SUFFIX: &str = "/push";
-
-/// [`MOUNT_PATH`] joined to one of the route suffixes above.
-#[must_use]
-fn mounted_route(suffix: &str) -> String {
-    format!("{MOUNT_PATH}{suffix}")
-}
-
-/// THE A2A-SPECIFIC ERROR CODES, each with the `ErrorInfo.reason` it is reported under.
-const ERRORS: &[(i64, &str)] = &[
-    (-32001, "TASK_NOT_FOUND"),
-    (-32002, "TASK_NOT_CANCELABLE"),
-    (-32003, "PUSH_NOTIFICATION_NOT_SUPPORTED"),
-    (-32004, "UNSUPPORTED_OPERATION"),
-    (-32005, "CONTENT_TYPE_NOT_SUPPORTED"),
-    (-32006, "INVALID_AGENT_RESPONSE"),
-    (-32007, "EXTENDED_AGENT_CARD_NOT_CONFIGURED"),
-    (-32008, "EXTENSION_SUPPORT_REQUIRED"),
-    (-32009, "VERSION_NOT_SUPPORTED"),
+/// The error numbers this plugin's refusals and log lines may carry (D_ERRORS), strictly ascending. Their docs
+/// are `docs/diagnostics.json`.
+pub const ERRORS: &[u16] = &[
+    2030, 7003, 7013, 7018, 7020, 7021, 7023, 7024, 7025, 7031, 7032, 7040, 7041, 7042, 7044, 7045,
+    7046, 7050, 7104,
 ];
 
-/// The `@type` of the detail entry an A2A error carries in `error.data` — `google.rpc.ErrorInfo`, spelled as the protobuf type URL the specification names.
-const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+/// The billable class of the request body bytes an agent was sent.
+pub(crate) const CLASS_REQUEST_BYTES: &str = "a2a.request_bytes";
+/// The billable class of the response bytes an agent answered with.
+pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 
-/// The `ErrorInfo.domain` every A2A error is reported under.
-const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
+/// The routes this plane serves: id, method bits, auth mask, path pattern. Core owns the listener, the path
+/// claims and the authentication; the plane only names what it takes.
+pub(crate) mod route {
+    /// `RouteRec.methods`: the kept encoding of core's route table (the abi names no method bits).
+    pub(crate) const GET: u32 = 1;
+    pub(crate) const POST: u32 = 1 << 2;
 
-#[cfg(test)]
-#[path = "tests/mod.rs"]
-mod tests;
+    /// The root card, for a deployment with one agent.
+    pub(crate) const CARD_ROOT: u32 = 1;
+    /// One agent's card at the protocol's discovery path under its endpoint.
+    pub(crate) const CARD: u32 = 2;
+    /// One agent's JSON-RPC endpoint.
+    pub(crate) const AGENT_RPC: u32 = 3;
+    /// One agent's HTTP+JSON endpoint.
+    pub(crate) const AGENT_REST: u32 = 4;
+    /// The mount's JSON-RPC endpoint.
+    pub(crate) const ROOT_RPC: u32 = 5;
+    /// The mount's HTTP+JSON endpoint.
+    pub(crate) const ROOT_REST: u32 = 6;
+
+    /// `(id, methods, auth, pattern)`.
+    pub(crate) const TABLE: &[(u32, u32, u32, &str)] = &[
+        (
+            CARD_ROOT,
+            GET,
+            super::plane::AUTH_PUBLIC,
+            "/.well-known/agent-card.json",
+        ),
+        (
+            CARD,
+            GET,
+            super::plane::AUTH_PUBLIC,
+            "/agents/{agent_id}/.well-known/agent-card.json",
+        ),
+        (
+            AGENT_RPC,
+            POST,
+            super::plane::AUTH_PRINCIPAL,
+            "/agents/{agent_id}",
+        ),
+        (
+            AGENT_REST,
+            GET | POST,
+            super::plane::AUTH_PRINCIPAL,
+            "/agents/{agent_id}/{*rest}",
+        ),
+        (ROOT_RPC, POST, super::plane::AUTH_PRINCIPAL, "/a2a"),
+        (
+            ROOT_REST,
+            GET | POST,
+            super::plane::AUTH_PRINCIPAL,
+            "/a2a/{*rest}",
+        ),
+    ];
+}
+
+/// The A2A plane: the registrations it serves (names and pin words; urls, pins and credentials are core's).
+#[derive(Debug)]
+pub struct A2a {
+    pub(crate) agents: BTreeMap<String, migrate::AgentCfg>,
+    /// What an older bag converted to, written back by `settled` (None = the bag was canonical).
+    converted: Option<Converted>,
+}
+
+#[derive(Debug)]
+struct Converted {
+    config: Vec<u8>,
+    upstreams: Vec<(String, Vec<u8>)>,
+    approvals: Vec<(String, Vec<u8>)>,
+}
+
+impl Open for A2a {
+    /// The bag is judged and, if older, converted on every load path (boot, reload, admin install).
+    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        let s = config.with(migrate::settle)?;
+        let converted = s.config.map(|config| Converted {
+            config,
+            upstreams: s.upstreams,
+            approvals: s.approvals,
+        });
+        Ok(A2a {
+            agents: s.agents,
+            converted,
+        })
+    }
+
+    /// Core's canonical settings and the core config an older bag held (round 31).
+    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+        let Some(c) = &self.converted else {
+            return Ok(());
+        };
+        settled::config(w, &c.config)?;
+        for (name, def) in &c.upstreams {
+            settled::core_cfg(w, core_cfg::UPSTREAM, name, def)?;
+        }
+        for (name, approval) in &c.approvals {
+            settled::core_cfg(w, core_cfg::TRUST_APPROVAL, name, approval)?;
+        }
+        Ok(())
+    }
+
+    /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (an agent's url is core's
+    /// `upstreams:` entry and core's connector dials it).
+    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        migrate::settle(config).map(|_| ())
+    }
+
+    fn describe(d: &mut Describe<'_>) {
+        d.methods(REQUIRED | plane::M_RENDER)
+            .schema(SETTINGS_SCHEMA)
+            .public_url_path("/public_url")
+            .errors(ERRORS);
+        // Positions an older bag holds a secret reference at: the leased credential and the client identity.
+        for pointer in [
+            "/agents/*/upstream_credential/secret",
+            "/agents/*/client_identity/cert",
+            "/agents/*/client_identity/key",
+        ] {
+            d.secret_path(pointer);
+        }
+        for (id, methods, auth, pattern) in route::TABLE {
+            d.item(
+                plane::tag::D_ROUTE,
+                &wire::route_body(*id, *methods, 0, *auth, pattern),
+            );
+        }
+        for class in [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES] {
+            d.item(
+                tag::D_USAGE_CLASS,
+                &wire::usage_class_body(plane::UNIT_BYTES, class),
+            );
+        }
+    }
+}
+
+busbar_plugin_abi::plugin!(Plane, A2a, former_names: "a2a");

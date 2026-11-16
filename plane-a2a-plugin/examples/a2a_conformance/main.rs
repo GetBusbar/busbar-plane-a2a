@@ -699,10 +699,8 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     std::fs::copy(&provided, &secret_file)
         .map_err(|e| format!("the busbar-secret-file pack {}: {e}", provided.display()))?;
     let pins = Pins {
-        plane: busbar_contract::redacted::sha256_hex(
-            &std::fs::read(archive).map_err(|e| format!("the packed archive: {e}"))?,
-        ),
-        secret_file: busbar_contract::redacted::sha256_hex(
+        plane: sha256_hex(&std::fs::read(archive).map_err(|e| format!("the packed archive: {e}"))?),
+        secret_file: sha256_hex(
             &std::fs::read(&secret_file)
                 .map_err(|e| format!("the busbar-secret-file pack: {e}"))?,
         ),
@@ -906,4 +904,13 @@ fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Lowercase hex of the SHA-256 of `bytes`: the pin a signed pack is dropped in under.
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }

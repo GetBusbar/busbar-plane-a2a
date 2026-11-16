@@ -64,11 +64,17 @@ fn an_older_bag_converts_to_canonical_settings_and_core_config() {
             json!({"api_key": {"header": "x-key", "secret": {"$secret": 3}}, "cache_max_s": 3})
         );
         let signed = &ups.iter().find(|(n, _)| n == "signed").expect("signed").1;
-        assert_eq!(signed["tls"]["client_identity"], json!({"cert": {"$secret": 4}, "key": {"$secret": 5}}));
+        assert_eq!(
+            signed["tls"]["client_identity"],
+            json!({"cert": {"$secret": 4}, "key": {"$secret": 5}})
+        );
         assert_eq!(s.approvals.len(), 1);
         assert_eq!(s.approvals[0].0, "signed");
         let approval = parse(&s.approvals[0].1);
-        assert_eq!(approval["root"], json!({"mechanism": "jws_issuer_key", "key": "ISSUERKEY"}));
+        assert_eq!(
+            approval["root"],
+            json!({"mechanism": "jws_issuer_key", "key": "ISSUERKEY"})
+        );
         assert_eq!(approval["fingerprint"], "fp1");
     }
 }
@@ -79,7 +85,10 @@ fn a_bearer_credential_maps_to_the_bearer_auth_form() {
         "upstream_credential": {"secret": {"$secret": 1}, "placement": "bearer", "lease_ttl_ms": 1000}}}"#;
     let s = settle(bag.as_bytes()).expect("settles");
     let up = parse(&s.upstreams[0].1);
-    assert_eq!(up["auth"], json!({"bearer": {"$secret": 1}, "cache_max_s": 1}));
+    assert_eq!(
+        up["auth"],
+        json!({"bearer": {"$secret": 1}, "cache_max_s": 1})
+    );
     assert!(s.approvals.is_empty());
 }
 
@@ -120,15 +129,12 @@ fn a_registration_must_spell_its_pin_and_keep_it_consistent() {
     let keyless = settle(br#"{"a": {"url": "https://a/", "pin": {"mechanism": "cert_spki"}}}"#)
         .expect_err("keyless");
     assert!(keyless.text().contains("pin.key"));
-    let keyed = settle(
-        br#"{"a": {"url": "https://a/", "pin": {"mechanism": "unpinned", "key": "k"}}}"#,
-    )
-    .expect_err("unpinned with key");
+    let keyed =
+        settle(br#"{"a": {"url": "https://a/", "pin": {"mechanism": "unpinned", "key": "k"}}}"#)
+            .expect_err("unpinned with key");
     assert!(keyed.text().contains("unpinned"));
-    let mtls = settle(
-        br#"{"a": {"url": "https://a/", "pin": {"mechanism": "mtls", "key": "k"}}}"#,
-    )
-    .expect_err("mtls without identity");
+    let mtls = settle(br#"{"a": {"url": "https://a/", "pin": {"mechanism": "mtls", "key": "k"}}}"#)
+        .expect_err("mtls without identity");
     assert!(mtls.text().contains("client_identity"));
     let scopes = settle(
         br#"{"a": {"url": "https://a/", "pin": {"mechanism": "unpinned"}, "egress_scopes": ["x"]}}"#,

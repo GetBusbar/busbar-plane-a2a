@@ -4,9 +4,7 @@
 //! The protocol layer: which operation a request is (both spellings, both bindings), which task and agent it
 //! names, and what an A2A error looks like on the wire. Pure functions, no host.
 
-use crate::proto::{
-    error_body, locate, parse_rest, parse_rpc, task_id_of, Binding, Op, RpcFail,
-};
+use crate::proto::{error_body, locate, parse_rest, parse_rpc, task_id_of, Binding, Op, RpcFail};
 
 fn rpc(method: &str, params: &str) -> Vec<u8> {
     format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{params}}}"#).into_bytes()
@@ -75,7 +73,10 @@ fn a_task_is_named_by_id_or_by_a_tasks_resource_name() {
 fn a_task_verb_without_a_task_is_invalid_params() {
     let f = parse_rpc(&rpc("tasks/cancel", "{}")).expect_err("no task");
     assert_eq!(f.code, -32602);
-    assert_eq!(f.id.as_ref().map(|v| sonic_rs::to_string(v).unwrap()), Some("7".into()));
+    assert_eq!(
+        f.id.as_ref().map(|v| sonic_rs::to_string(v).unwrap()),
+        Some("7".into())
+    );
 }
 
 #[test]
@@ -83,7 +84,10 @@ fn an_unknown_method_is_32601_and_echoes_the_id() {
     let f = parse_rpc(&rpc("tasks/launch", "{}")).expect_err("unknown");
     assert_eq!(f.code, -32601);
     assert_eq!(f.http, 404);
-    assert_eq!(f.id.as_ref().map(|v| sonic_rs::to_string(v).unwrap()), Some("7".into()));
+    assert_eq!(
+        f.id.as_ref().map(|v| sonic_rs::to_string(v).unwrap()),
+        Some("7".into())
+    );
 }
 
 #[test]
@@ -124,10 +128,30 @@ fn the_http_json_routes_map_to_operations() {
         ("POST", "/tasks/abc:cancel", Op::CancelTask, Some("abc")),
         ("POST", "/tasks/abc:subscribe", Op::Subscribe, Some("abc")),
         ("GET", "/tasks/abc:subscribe", Op::Subscribe, Some("abc")),
-        ("POST", "/tasks/abc/pushNotificationConfigs", Op::PushSet, Some("abc")),
-        ("GET", "/tasks/abc/pushNotificationConfigs", Op::PushList, Some("abc")),
-        ("GET", "/tasks/abc/pushNotificationConfigs/c1", Op::PushGet, Some("abc")),
-        ("DELETE", "/tasks/abc/pushNotificationConfigs/c1", Op::PushDelete, Some("abc")),
+        (
+            "POST",
+            "/tasks/abc/pushNotificationConfigs",
+            Op::PushSet,
+            Some("abc"),
+        ),
+        (
+            "GET",
+            "/tasks/abc/pushNotificationConfigs",
+            Op::PushList,
+            Some("abc"),
+        ),
+        (
+            "GET",
+            "/tasks/abc/pushNotificationConfigs/c1",
+            Op::PushGet,
+            Some("abc"),
+        ),
+        (
+            "DELETE",
+            "/tasks/abc/pushNotificationConfigs/c1",
+            Op::PushDelete,
+            Some("abc"),
+        ),
         ("GET", "/extendedAgentCard", Op::ExtendedCard, None),
     ];
     for (method, path, op, task) in cases {

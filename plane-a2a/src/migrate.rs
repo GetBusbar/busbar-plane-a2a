@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! `open` is the plane's migration (IF 7.2, round 31; MIGRATE-ON-BOOT r41): every load path (boot, reload, admin
+//! install) judges the settings bag here, converts an older `agents:` section to the canonical settings, and hands
+//! the core config the older shape held back through `Open::settled`:
+//!
+//! - an agent's `url`, its `cert_spki`/`mtls` pin, its client identity and its leased `upstream_credential` become
+//!   `CORE_CFG(UPSTREAM, <agent>, UpstreamDef)` (the connector enforces the pin, core leases the credential);
+//! - a `jws_issuer_key` root (and any approved fingerprint) becomes `CORE_CFG(TRUST_APPROVAL, <agent>, ...)`, which
+//!   core uses only to answer the plane's `TRUST(TRUST_VERIFY)` intent;
+//! - the plane keeps member names, the pin mechanism word, the two cadence strings and attached hooks.
+//!
+//! The marker is `format`: absent = the 1.5.x shape (flat section, or wrapped in `agents:`); `2` = current (one
+//! read, nothing written); anything newer is refused R_VERSION, text starting NEWER, and nothing is written.
+
+use std::collections::BTreeMap;
+
+use busbar_plugin_abi::fail::{refused, Fail};
+use serde::Deserialize;
+use sonic_rs::{json, JsonValueTrait, Value};
+
+/// The settings format this plugin writes and reads as current.
+pub(crate) const FORMAT: u64 = 2;
+
+/// One registration as the plane itself keeps it (everything else lives in core's `upstreams:`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentCfg {
+    /// The pin mechanism word: `jws_issuer_key`, `cert_spki`, `mtls` or `unpinned`.
+    pub pin: Mechanism,
+    /// `<n><s|m|h|d>`: the longest a card verification is reused.
+    #[serde(default)]
+    pub reverify_ttl: Option<String>,
+    /// How long after a drift a clean answer is disbelieved.
+    #[serde(default)]
+    pub recovery_backoff: Option<String>,
+    /// Hooks attached to this agent.
+    #[serde(default)]
+    pub hooks: Vec<String>,
+}
+
+/// The authenticity root a registration names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mechanism {
+    JwsIssuerKey,
+    CertSpki,
+    Mtls,
+    Unpinned,
+}
+
+impl Mechanism {
+    fn token(self) -> &'static str {
+        match self {
+            Mechanism::JwsIssuerKey => "jws_issuer_key",
+            Mechanism::CertSpki => "cert_spki",
+            Mechanism::Mtls => "mtls",
+            Mechanism::Unpinned => "unpinned",
+        }
+    }
+}
+
+/// What judging a bag produced.
+#[derive(Debug)]
+pub(crate) struct Settled {
+    /// The canonical bag, only when the bag given was an older shape (None = already canonical, write nothing).
+    pub config: Option<Vec<u8>>,
+    /// `(agent, UpstreamDef JSON)` for `CORE_CFG(UPSTREAM)`.
+    pub upstreams: Vec<(String, Vec<u8>)>,
+    /// `(agent, approval JSON)` for `CORE_CFG(TRUST_APPROVAL)`.
+    pub approvals: Vec<(String, Vec<u8>)>,
+    /// The registrations the instance serves.
+    pub agents: BTreeMap<String, AgentCfg>,
+    /// The section-level hook names (attached by core; kept so the bag round-trips).
+    pub hooks: Vec<String>,
+    /// Core's `public_url`, as bound (None when the bag held none).
+    pub public_url: Option<String>,
+}
+
+/// The canonical shape (format 2).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Current {
+    format: u64,
+    /// Written by core at D_PUBLIC_URL_PATH.
+    #[serde(default)]
+    public_url: Option<String>,
+    #[serde(default)]
+    hooks: Vec<String>,
+    #[serde(default)]
+    agents: BTreeMap<String, AgentCfg>,
+}
+
+/// 1.5.x: one `agents.<name>` entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OldAgent {
+    url: String,
+    pin: OldPin,
+    #[serde(default)]
+    client_identity: Option<Value>,
+    #[serde(default)]
+    reverify_ttl: Option<String>,
+    #[serde(default)]
+    recovery_backoff: Option<String>,
+    #[serde(default)]
+    upstream_credentials: Option<String>,
+    #[serde(default)]
+    upstream_credential: Option<OldCredential>,
+    #[serde(default)]
+    egress_scopes: Vec<String>,
+    #[serde(default)]
+    hooks: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OldPin {
+    mechanism: Mechanism,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    fingerprint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OldCredential {
+    secret: Value,
+    #[serde(default)]
+    placement: Placement,
+    lease_ttl_ms: u64,
+}
+
+/// `bearer` or `{header: <name>}` (also the spelled-out `{bearer: ...}`).
+#[derive(Deserialize, Default)]
+#[serde(untagged)]
+enum Placement {
+    #[default]
+    Absent,
+    Word(String),
+    Header {
+        header: String,
+    },
+    Bearer {
+        bearer: Value,
+    },
+}
+
+/// The `upstream_credentials: passthrough` refusal, written once for the section and per-agent paths.
+const REFUSE_PASSTHROUGH: &str =
+    "`upstream_credentials: passthrough` is refused on the `agents:` plane. busbar delegates AS ITSELF: the caller's \
+     key authenticated them to busbar and means nothing to a third-party agent, so forwarding it would hand that \
+     agent a working busbar credential belonging to someone else. Use `own` with an `upstream_credential:` handle.";
+
+fn config_error(text: String) -> Fail {
+    Fail::refused_because(refused::R_CONFIG, text)
+}
+
+/// Whether `name` is usable as one path segment of `/agents/{name}` (and a core config key).
+fn check_name(name: &str) -> Result<(), Fail> {
+    let ok = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(config_error(format!(
+            "agents: the name '{}' is not a path segment (letters, digits, '.', '_', '~', '-'; 1-64 bytes; not '.' or '..')",
+            name.escape_debug()
+        )))
+    }
+}
+
+/// Judge `bag` (any shape this plugin supports) and convert it.
+///
+/// # Errors
+/// R_CONFIG naming the field; R_VERSION (NEWER...) for a `format` above [`FORMAT`], R_VERSION for a marker this
+/// plugin does not know.
+pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
+    let trimmed = bag.trim_ascii();
+    let top: BTreeMap<String, Value> = if trimmed.is_empty() || trimmed == b"null" {
+        BTreeMap::new()
+    } else {
+        sonic_rs::from_slice(trimmed).map_err(|e| {
+            config_error(format!(
+                "the a2a plane's settings must be one JSON object: {e}"
+            ))
+        })?
+    };
+    if let Some(format) = top.get("format") {
+        return current(trimmed, format.as_u64());
+    }
+    older(top)
+}
+
+fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
+    match format {
+        Some(FORMAT) => {}
+        Some(newer) if newer > FORMAT => {
+            return Err(Fail::refused_because(
+                refused::R_VERSION,
+                format!(
+                    "NEWER: the a2a plane's settings are format {newer}; this plugin reads up to format {FORMAT}"
+                ),
+            ));
+        }
+        _ => {
+            return Err(Fail::refused_because(
+                refused::R_VERSION,
+                "the a2a plane's settings carry a `format` this plugin does not know",
+            ));
+        }
+    }
+    let current: Current = sonic_rs::from_slice(bag)
+        .map_err(|e| config_error(format!("the a2a plane's settings: {e}")))?;
+    for name in current.agents.keys() {
+        check_name(name)?;
+    }
+    debug_assert_eq!(current.format, FORMAT);
+    Ok(Settled {
+        config: None,
+        upstreams: Vec::new(),
+        approvals: Vec::new(),
+        agents: current.agents,
+        hooks: current.hooks,
+        public_url: current.public_url,
+    })
+}
+
+fn older(top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
+    // The 1.5.x bag is the section itself; a host that wrapped it in `agents:` is read the same way. An agent
+    // named `agents` is told apart by its `url`.
+    let wrapped = top.len() == 1
+        && top
+            .get("agents")
+            .is_some_and(|inner| inner.is_object() && inner.get("url").is_none());
+    let section: BTreeMap<String, Value> = if wrapped {
+        sonic_rs::from_value(&top["agents"])
+            .map_err(|e| config_error(format!("agents: the section must be an object: {e}")))?
+    } else {
+        top
+    };
+    let mut hooks: Vec<String> = Vec::new();
+    let mut agents = BTreeMap::new();
+    let mut upstreams = Vec::new();
+    let mut approvals = Vec::new();
+    let mut had_entry = false;
+    for (name, value) in &section {
+        match name.as_str() {
+            "hooks" => {
+                had_entry = true;
+                hooks = sonic_rs::from_value(value).map_err(|e| {
+                    config_error(format!("agents.hooks must be a list of names: {e}"))
+                })?;
+            }
+            "upstream_credentials" => {
+                had_entry = true;
+                match value.as_str() {
+                    Some("own") => {}
+                    Some("passthrough") => return Err(config_error(REFUSE_PASSTHROUGH.to_owned())),
+                    _ => {
+                        return Err(config_error(
+                            "agents.upstream_credentials must be `own`".to_owned(),
+                        ));
+                    }
+                }
+            }
+            // Pools are core's top-level `pools:`; the host used to inject them here.
+            "pools" => had_entry = true,
+            _ => {
+                had_entry = true;
+                check_name(name)?;
+                let old: OldAgent = sonic_rs::from_value(value)
+                    .map_err(|e| config_error(format!("agents.{name}: {e}")))?;
+                let (agent, upstream, approval) = convert(name, old)?;
+                agents.insert(name.clone(), agent);
+                upstreams.push((name.clone(), upstream));
+                if let Some(approval) = approval {
+                    approvals.push((name.clone(), approval));
+                }
+            }
+        }
+    }
+    let config = if had_entry {
+        Some(canonical(&hooks, &agents)?)
+    } else {
+        None
+    };
+    Ok(Settled {
+        config,
+        upstreams,
+        approvals,
+        agents,
+        hooks,
+        public_url: None,
+    })
+}
+
+/// The canonical bag for these registrations.
+fn canonical(hooks: &[String], agents: &BTreeMap<String, AgentCfg>) -> Result<Vec<u8>, Fail> {
+    let mut members = BTreeMap::new();
+    for (name, agent) in agents {
+        let mut one = BTreeMap::new();
+        one.insert("pin".to_owned(), json!(agent.pin.token()));
+        if let Some(ttl) = &agent.reverify_ttl {
+            one.insert("reverify_ttl".to_owned(), json!(ttl));
+        }
+        if let Some(backoff) = &agent.recovery_backoff {
+            one.insert("recovery_backoff".to_owned(), json!(backoff));
+        }
+        if !agent.hooks.is_empty() {
+            one.insert("hooks".to_owned(), json!(&agent.hooks));
+        }
+        members.insert(name.clone(), one);
+    }
+    let mut bag = BTreeMap::new();
+    bag.insert("format".to_owned(), json!(FORMAT));
+    if !hooks.is_empty() {
+        bag.insert("hooks".to_owned(), json!(hooks));
+    }
+    bag.insert("agents".to_owned(), json!(&members));
+    to_bytes(&bag)
+}
+
+fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Fail> {
+    sonic_rs::to_vec(value).map_err(|e| {
+        Fail::failed_because(
+            busbar_plugin_abi::fail::failed::F_INTERNAL,
+            format!("the a2a plane could not write its settings: {e}"),
+        )
+    })
+}
+
+type Converted = (AgentCfg, Vec<u8>, Option<Vec<u8>>);
+
+/// One 1.5.x registration: the plane's part, core's UpstreamDef and, for a signed root, core's approval.
+fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
+    if !old.egress_scopes.is_empty() {
+        return Err(config_error(format!(
+            "agents.{name}.egress_scopes is not enforced by this build, so a non-empty list is refused rather than \
+             silently ignored"
+        )));
+    }
+    if old.upstream_credentials.as_deref() == Some("passthrough") {
+        return Err(config_error(format!("agents.{name}: {REFUSE_PASSTHROUGH}")));
+    }
+    let key = old
+        .pin
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+    let mechanism = old.pin.mechanism;
+    match (mechanism, key) {
+        (Mechanism::JwsIssuerKey, None) => {
+            return Err(config_error(format!(
+                "agents.{name}: `pin.mechanism: jws_issuer_key` carries no `pin.key:`; a registration that claims a \
+                 signed root and has nothing to verify with has no root"
+            )));
+        }
+        (Mechanism::CertSpki | Mechanism::Mtls, None) => {
+            return Err(config_error(format!(
+                "agents.{name}: `pin.mechanism: {}` carries no `pin.key:`; it binds the card endpoint's certificate \
+                 and there is no SubjectPublicKeyInfo hash to bind it to",
+                mechanism.token()
+            )));
+        }
+        (Mechanism::Unpinned, Some(_)) => {
+            return Err(config_error(format!(
+                "agents.{name}: `pin.mechanism: unpinned` carries `pin.key:`. `unpinned` means there is no \
+                 authenticity root; key material that is never verified against reads to an operator as protection \
+                 that does not exist"
+            )));
+        }
+        _ => {}
+    }
+    if mechanism == Mechanism::Mtls && old.client_identity.is_none() {
+        return Err(config_error(format!(
+            "agents.{name}: `pin.mechanism: mtls` needs `client_identity:`; the endpoint is served behind mutual TLS \
+             and a registration with nothing to present cannot complete the handshake"
+        )));
+    }
+    let mut def = BTreeMap::new();
+    def.insert("url".to_owned(), json!(old.url));
+    let mut tls = BTreeMap::new();
+    if let (Mechanism::CertSpki | Mechanism::Mtls, Some(key)) = (mechanism, key) {
+        tls.insert("pin_spki".to_owned(), json!([key]));
+    }
+    if let Some(identity) = &old.client_identity {
+        tls.insert("client_identity".to_owned(), identity.clone());
+    }
+    if !tls.is_empty() {
+        def.insert("tls".to_owned(), json!(&tls));
+    }
+    if let Some(credential) = &old.upstream_credential {
+        def.insert("auth".to_owned(), auth(credential));
+    }
+    let approval = match (mechanism, key) {
+        (Mechanism::JwsIssuerKey, Some(key)) => {
+            let mut a = BTreeMap::new();
+            a.insert(
+                "root".to_owned(),
+                json!({"mechanism": "jws_issuer_key", "key": key}),
+            );
+            if let Some(fp) = &old.pin.fingerprint {
+                a.insert("fingerprint".to_owned(), json!(fp));
+            }
+            Some(to_bytes(&a)?)
+        }
+        _ => old
+            .pin
+            .fingerprint
+            .as_ref()
+            .map(|fp| to_bytes(&json!({"fingerprint": fp})).unwrap_or_default()),
+    };
+    let agent = AgentCfg {
+        pin: mechanism,
+        reverify_ttl: old.reverify_ttl,
+        recovery_backoff: old.recovery_backoff,
+        hooks: old.hooks,
+    };
+    Ok((agent, to_bytes(&def)?, approval))
+}
+
+/// IF 12.18 round 21: `upstreams.<a>.auth` in core's vocabulary; `cache_max_s` = ceil(lease_ttl_ms / 1000).
+fn auth(credential: &OldCredential) -> Value {
+    let cache = credential.lease_ttl_ms.div_ceil(1000);
+    match &credential.placement {
+        Placement::Header { header } => {
+            json!({"api_key": {"header": header, "secret": &credential.secret}, "cache_max_s": cache})
+        }
+        Placement::Bearer { .. } | Placement::Word(_) | Placement::Absent => {
+            json!({"bearer": &credential.secret, "cache_max_s": cache})
+        }
+    }
+}

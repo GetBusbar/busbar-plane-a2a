@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Record writing the plane repeats: describe item bodies and the answers every flow ends in.
+
+use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::plane::{self, tag, AttemptRec, AuditRec, Forward, Respond, UsageRec};
+use busbar_plugin_abi::records::{tag as generic, Out, Writer};
+
+/// A D_ROUTE body: `RouteRec { route, methods, flags, auth }` (four little-endian u32) then the pattern text.
+pub(crate) fn route_body(
+    route: u32,
+    methods: u32,
+    flags: u32,
+    auth: u32,
+    pattern: &str,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(16 + pattern.len());
+    for word in [route, methods, flags, auth] {
+        body.extend_from_slice(&word.to_le_bytes());
+    }
+    body.extend_from_slice(pattern.as_bytes());
+    body
+}
+
+/// A D_USAGE_CLASS body: `UsageClassRec { unit, _r, expected_units }` then the class text. NaN = no default.
+pub(crate) fn usage_class_body(unit: u32, class: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(16 + class.len());
+    body.extend_from_slice(&unit.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&f64::NAN.to_le_bytes());
+    body.extend_from_slice(class.as_bytes());
+    body
+}
+
+/// Answer the client locally: RESPOND, its content type, one BODY, END.
+pub(crate) fn respond(
+    out: &mut Out<'_>,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), Fail> {
+    out.put_pod(
+        tag::RESPOND,
+        &Respond {
+            status: u32::from(status),
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
+    if !body.is_empty() {
+        out.put(tag::BODY, body)?;
+    }
+    out.put(tag::END, &[])?;
+    Ok(())
+}
+
+/// FORWARD with the want that names the agent, and the audit row for the call.
+pub(crate) fn forward(out: &mut Out<'_>, agent: &str, stream: bool) -> Result<(), Fail> {
+    out.put_pod(
+        tag::FORWARD,
+        &Forward {
+            flags: if stream { plane::FWD_STREAM } else { 0 },
+            _r: 0,
+        },
+    )?;
+    out.put_fact_text(plane::W_UPSTREAM, agent)?;
+    audit(out, plane::AUDIT_APPLIED, "agent.call", agent)
+}
+
+/// One AUDIT row: action, then the resource it was done to.
+pub(crate) fn audit(
+    out: &mut Out<'_>,
+    verdict: u32,
+    action: &str,
+    resource: &str,
+) -> Result<(), Fail> {
+    let mut tail = Vec::with_capacity(action.len() + resource.len());
+    tail.extend_from_slice(action.as_bytes());
+    tail.extend_from_slice(resource.as_bytes());
+    out.put_pod_tail(
+        tag::AUDIT,
+        &AuditRec {
+            verdict,
+            action_len: u32::try_from(action.len()).map_err(|_| Fail::unsupported())?,
+        },
+        &tail,
+    )?;
+    Ok(())
+}
+
+/// One ATTEMPT record: what the agent's answer was, for core to decide on.
+pub(crate) fn attempt(
+    out: &mut Out<'_>,
+    verdict: crate::attempt::Verdict,
+    reason: &str,
+) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::ATTEMPT,
+        &AttemptRec {
+            verdict: verdict.verdict,
+            class: verdict.class,
+            retry_after_s: verdict.retry_after_s,
+        },
+        reason.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// The running total of one billable class (cumulative: a later USAGE replaces an earlier one).
+pub(crate) fn usage(out: &mut Out<'_>, class: &str, amount: u64) -> Result<(), Fail> {
+    out.put_pod_tail(
+        tag::USAGE,
+        &UsageRec {
+            amount,
+            scale: 0,
+            source: plane::SRC_REPORTED,
+        },
+        class.as_bytes(),
+    )?;
+    Ok(())
+}
