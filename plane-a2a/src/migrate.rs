@@ -23,6 +23,9 @@ use sonic_rs::{json, JsonValueTrait, Value};
 /// The settings format this plugin writes and reads as current.
 pub(crate) const FORMAT: u64 = 2;
 
+/// Where core writes its top-level `public_url` in the bag (D_PUBLIC_URL_PATH `/public_url`).
+const PUBLIC_URL: &str = "public_url";
+
 /// One registration as the plane itself keeps it (everything else lives in core's `upstreams:`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,7 +236,12 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
     })
 }
 
-fn older(top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
+fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
+    // Core writes its `public_url` at D_PUBLIC_URL_PATH into every bag before `check` and `open` (IF round 14), a
+    // 1.5.x bag included: that member is core's value, never an agent, and the canonical settings never carry it.
+    let public_url = top
+        .remove(PUBLIC_URL)
+        .and_then(|v| v.as_str().map(str::to_owned));
     // The 1.5.x bag is the section itself; a host that wrapped it in `agents:` is read the same way. An agent
     // named `agents` is told apart by its `url`.
     let wrapped = top.len() == 1
@@ -298,7 +306,7 @@ fn older(top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
         approvals,
         agents,
         hooks,
-        public_url: None,
+        public_url,
     })
 }
 

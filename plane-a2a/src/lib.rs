@@ -30,6 +30,7 @@ mod attempt;
 mod migrate;
 mod proto;
 mod session;
+mod task;
 mod wire;
 
 #[cfg(test)]
