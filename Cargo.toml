@@ -54,8 +54,8 @@ large_futures = "deny"
 [workspace.dependencies]
 # Core's pin: min3/w1-l8 (the newest core branch carrying W1-A4 kind!/plugin!, W1-A10 plane kind, W1-A12 MemIo, W1-L8 plane
 # adapter, W1-T1 safe test facade, W1-X1); the integrator re-pins to dev.
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "f374205e6d3c58cfcccfaa0450c6424433ff881e" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "f374205e6d3c58cfcccfaa0450c6424433ff881e" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
