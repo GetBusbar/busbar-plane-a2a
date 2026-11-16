@@ -171,3 +171,61 @@ fn the_plane_answers_hostile_requests_itself() {
         ],
     );
 }
+
+/// `route::CARD_ROOT`: `/.well-known/agent-card.json`.
+const CARD_ROOT: u32 = 1;
+/// `route::CARD`: `/agents/{agent_id}/.well-known/agent-card.json`.
+const CARD: u32 = 2;
+
+/// A message whose inline push config carries the caller's callback URL and credential.
+const INLINE_PUSH: &[u8] = br#"{"message":{"messageId":"m1","role":"user","parts":[]},
+    "configuration":{"pushNotificationConfig":{"url":"https://hooks.example.com/a2a/cb",
+    "authentication":{"schemes":["Bearer"],"credentials":"caller-secret"}}}}"#;
+/// The same message with no push config.
+const PLAIN: &[u8] = br#"{"message":{"messageId":"m1","role":"user","parts":[]}}"#;
+
+/// What the plane never relays, end to end through the port, for a caller holding the agent's grant:
+/// - #20: both card routes are 404 and the extended card is refused (400), never the agent's own card;
+/// - #19: a message carrying a push callback is judged by core and refused (400), never forwarded with the
+///   caller's URL and credential; the same message without one is relayed (the agent's 200).
+#[test]
+fn the_plane_never_relays_a_card_or_a_client_set_push_callback() {
+    let mut needs = FakeNeeds::new();
+    needs.grant("alice", "a2a_agent:vendor");
+    suites::plane(
+        &busbar_plane_a2a::PLUGIN,
+        CANONICAL,
+        needs,
+        &[
+            case(CARD_ROOT, "GET", "/.well-known/agent-card.json", b"", 404),
+            case(
+                CARD,
+                "GET",
+                "/agents/vendor/.well-known/agent-card.json",
+                b"",
+                404,
+            ),
+            case(
+                AGENT_REST,
+                "GET",
+                "/agents/vendor/extendedAgentCard",
+                b"",
+                400,
+            ),
+            case(
+                AGENT_REST,
+                "POST",
+                "/agents/vendor/message:send",
+                INLINE_PUSH,
+                400,
+            ),
+            case(
+                AGENT_REST,
+                "POST",
+                "/agents/vendor/message:send",
+                PLAIN,
+                200,
+            ),
+        ],
+    );
+}

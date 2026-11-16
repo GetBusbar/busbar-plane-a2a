@@ -539,3 +539,7 @@ impl A2a {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/push_tests.rs"]
+mod push_tests;
