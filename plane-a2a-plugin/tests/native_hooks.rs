@@ -257,46 +257,163 @@ fn a_prompt_granted_gate_screens_message_parts() {
 
 #[test]
 fn a_gate_veto_is_answered_at_the_hooks_status() {
+    // DES-a2a-rq C4 (AGREED 2026-11-17): a core refusal is JSON-RPC -32000 at the refusal's status; gRPC's status
+    // is keyed on the refusal's HTTP status (401 -> 16, 403 and a policy 4xx -> 7, 429 -> 8, 503 -> 14), never on
+    // the REFUSAL code, which the plane cannot tell apart from an entitlement's.
     let host = harness();
     let port = host.open_plane("hooks-veto", CANONICAL).expect("open");
-    let mut refusal = Reply::new();
-    refusal
-        .put_pod_tail(
-            tag::REFUSAL,
-            &RefusalRec {
-                status: 451,
-                code: refused::R_POLICY,
-            },
-            b"pii-screen: a phone number is not sent to this agent",
-        )
-        .expect("refusal record");
-    for (route, path) in [
-        (AGENT_RPC, "/agents/vendor"),
-        (AGENT_REST, "/agents/vendor/message:send"),
-    ] {
-        let req = request(route, "POST", path);
-        let mut statuses = Vec::new();
-        let mut body = Vec::new();
-        port.render(
-            &req,
-            plane::RENDER_REFUSAL,
-            refusal.as_bytes(),
-            &mut |item| match item {
-                PlaneOut::Respond { status } => statuses.push(status),
-                PlaneOut::Body(bytes) => body.extend_from_slice(bytes),
-                PlaneOut::Header(..) | PlaneOut::End => {}
-                _ => panic!("a refusal is rendered and nothing else"),
-            },
-        )
-        .expect("render");
-        assert_eq!(statuses, [451], "the veto is answered at the hook's status");
-        assert!(
-            String::from_utf8_lossy(&body)
-                .contains("pii-screen: a phone number is not sent to this agent"),
-            "the hook's message is the refusal's"
-        );
+    let text = "pii-screen: a phone number is not sent to this agent";
+    for (status, grpc) in [(451, "7"), (403, "7"), (401, "16"), (429, "8"), (503, "14")] {
+        let mut refusal = Reply::new();
+        refusal
+            .put_pod_tail(
+                tag::REFUSAL,
+                &RefusalRec {
+                    status,
+                    code: refused::R_POLICY,
+                },
+                text.as_bytes(),
+            )
+            .expect("refusal record");
+        for (route, path) in [
+            (AGENT_RPC, "/agents/vendor"),
+            (AGENT_REST, "/agents/vendor/message:send"),
+            (AGENT_RPC, "/lf.a2a.v1.A2AService/SendMessage"),
+        ] {
+            let grpc_route = path.starts_with("/lf.");
+            let req = request(route, "POST", path);
+            let mut statuses = Vec::new();
+            let mut body = Vec::new();
+            let mut grpc_status = Vec::new();
+            port.render(
+                &req,
+                plane::RENDER_REFUSAL,
+                refusal.as_bytes(),
+                &mut |item| match item {
+                    PlaneOut::Respond { status } => statuses.push(status),
+                    PlaneOut::Body(bytes) => body.extend_from_slice(bytes),
+                    PlaneOut::Header("grpc-status", value) => grpc_status.push(value.to_vec()),
+                    PlaneOut::Header(..) | PlaneOut::Trailers | PlaneOut::End => {}
+                    _ => panic!("a refusal is rendered and nothing else"),
+                },
+            )
+            .expect("render");
+            let body = String::from_utf8_lossy(&body);
+            if grpc_route {
+                assert_eq!(statuses, [200], "gRPC states the refusal in its trailers");
+                assert_eq!(grpc_status, [grpc.as_bytes().to_vec()], "{status} on gRPC");
+                continue;
+            }
+            assert_eq!(
+                statuses,
+                [u16::try_from(status).unwrap()],
+                "the veto is answered at the hook's status"
+            );
+            assert!(body.contains(text), "the hook's message is the refusal's");
+            if route == AGENT_RPC {
+                assert!(body.contains(r#""code":-32000"#), "JSON-RPC -32000: {body}");
+            } else {
+                assert!(
+                    body.contains(&format!(r#""code":{status}"#)),
+                    "HTTP+JSON names the status: {body}"
+                );
+            }
+            assert!(
+                !body.contains("-32004"),
+                "a veto is not UnsupportedOperation"
+            );
+        }
     }
     host.assert_needs_declared("hooks-veto");
+}
+
+#[test]
+fn bodyless_task_reads_project_their_jsonrpc_params() {
+    // DES-a2a-rq C3: an HTTP+JSON request without a body is projected on the JSON-RPC-equivalent params from its
+    // path and query (canonical key order), so a hook sees the same thing on every binding.
+    let host = harness();
+    let port = host.open_plane("hooks-bodyless", CANONICAL).expect("open");
+    for (method, path, query, params) in [
+        (
+            "GET",
+            "/agents/vendor/tasks/t1",
+            "historyLength=2",
+            r#"{"historyLength":2,"id":"t1"}"#,
+        ),
+        (
+            "GET",
+            "/agents/vendor/tasks/t1:subscribe",
+            "",
+            r#"{"id":"t1"}"#,
+        ),
+        (
+            "POST",
+            "/agents/vendor/tasks/t1:cancel",
+            "",
+            r#"{"id":"t1"}"#,
+        ),
+    ] {
+        let mut req = request(AGENT_REST, method, path);
+        req.flags = plane::RQ_PROJECT;
+        req.query = query;
+        let mut answer = Answer::default();
+        let session = port
+            .request(&req, b"", &mut |item| answer.take(item))
+            .expect("request");
+        assert_eq!(answer.lookups, 1, "{path}");
+        answer.sized();
+        assert_eq!(answer.conversations, [conversation_of(params)], "{path}");
+        port.end(session, &mut |_| {}).expect("end");
+    }
+    host.assert_needs_declared("hooks-bodyless");
+}
+
+#[test]
+fn a_bodyless_rewrite_is_a_noop_when_unchanged_and_r_invalid_when_changed() {
+    // DES-a2a-rq C3: a bodyless request's params are its path and query, which a rewrite does not re-encode.
+    let host = harness();
+    let port = host
+        .open_plane("hooks-bodyless-rewrite", CANONICAL)
+        .expect("open");
+    for (conversation, refused_with) in [
+        // The same params in another key order: unchanged, an Ok no-op that re-answers the size facts.
+        (conversation_of(r#"{"id":"t1","historyLength":2}"#), None),
+        (
+            conversation_of(r#"{"historyLength":5,"id":"t1"}"#),
+            Some(7045),
+        ),
+        (
+            conversation_of(r#"{"historyLength":2,"id":"t9"}"#),
+            Some(7045),
+        ),
+    ] {
+        let mut req = request(AGENT_REST, "GET", "/agents/vendor/tasks/t1");
+        req.flags = plane::RQ_PROJECT;
+        req.query = "historyLength=2";
+        let mut session = port.request(&req, b"", &mut |_| {}).expect("request");
+        forward!(port, session, plane::P_LOOKUP, held_task());
+        let mut facts = Answer::default();
+        let result = port.rewrite(&mut session, &conversation, &mut |item| facts.take(item));
+        match refused_with {
+            None => {
+                result.expect("an unchanged rewrite is a no-op");
+                facts.sized();
+            }
+            Some(number) => {
+                let Err(PortError::Refused { code, error, .. }) = result else {
+                    panic!("a changed bodyless rewrite is REFUSED: {result:?}");
+                };
+                assert_eq!(code, refused::R_INVALID);
+                assert_eq!(error.map(|e| e.number), Some(number));
+            }
+        }
+        assert!(
+            sent!(port, session).is_empty(),
+            "the request stays bodyless"
+        );
+        port.end(session, &mut |_| {}).expect("end");
+    }
+    host.assert_needs_declared("hooks-bodyless-rewrite");
 }
 
 #[test]

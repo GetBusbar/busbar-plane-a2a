@@ -287,9 +287,9 @@ fn native_grpc_refusal_keeps_the_exact_trailers_only_wire_contract() {
     );
     assert_eq!(headers, [
         ("content-type".to_owned(), b"application/grpc".to_vec()),
-        ("grpc-status".to_owned(), b"3".to_vec()),
+        ("grpc-status".to_owned(), b"7".to_vec()),
         ("grpc-message".to_owned(), b"denied".to_vec()),
-        ("grpc-status-details-bin".to_owned(), b"CAMSBmRlbmllZBpRCih0eXBlLmdvb2dsZWFwaXMuY29tL2dvb2dsZS5ycGMuRXJyb3JJbmZvEiUKEVBFUk1JU1NJT05fREVOSUVEEhBhMmEtcHJvdG9jb2wub3Jn".to_vec()),
+        ("grpc-status-details-bin".to_owned(), b"CAcSBmRlbmllZBpRCih0eXBlLmdvb2dsZWFwaXMuY29tL2dvb2dsZS5ycGMuRXJyb3JJbmZvEiUKEVBFUk1JU1NJT05fREVOSUVEEhBhMmEtcHJvdG9jb2wub3Jn".to_vec()),
     ]);
     host.assert_needs_declared("native-grpc-refusal");
 }
@@ -305,11 +305,12 @@ fn native_grpc_refusal_keeps_frozen_status_mapping_and_message_escaping() {
         .expect("open");
     let req = request(ROOT_RPC, "POST", "/lf.a2a.v1.A2AService/SendMessage");
     for (http, expected) in [
-        (401, "3"),
-        (403, "3"),
+        (401, "16"),
+        (403, "7"),
         (404, "12"),
-        (429, "13"),
-        (503, "13"),
+        (429, "8"),
+        (451, "7"),
+        (503, "14"),
     ] {
         let mut refusal = Reply::new();
         refusal

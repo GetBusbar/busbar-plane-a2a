@@ -484,7 +484,7 @@ fn denied_agent_grants_never_forward_send_or_list_on_either_binding() {
         port.end(session, &mut |item| out.take(item)).expect("end");
         let rpc = route == ROOT_RPC;
         let answer = out.json(if rpc { 200 } else { 403 });
-        assert_eq!(answer["error"]["code"], if rpc { -32600 } else { 403 });
+        assert_eq!(answer["error"]["code"], if rpc { -32000 } else { 403 });
         assert_eq!(
             answer["error"][if rpc { "data" } else { "details" }][0]["reason"],
             "PERMISSION_DENIED"
