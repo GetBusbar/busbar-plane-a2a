@@ -56,9 +56,9 @@ pub(crate) fn callback(op: Op, binding: Binding, body: &[u8]) -> Option<Result<S
     if !matches!(op, Op::PushSet | Op::Send | Op::Stream) {
         return None;
     }
-    let root: Value = match sonic_rs::from_slice(body) {
+    let root = match crate::json::parse(body) {
         Ok(root) => root,
-        Err(e) => return Some(Err(RpcFail::parse_error(&e.to_string()))),
+        Err(e) => return Some(Err(RpcFail::unread(&e))),
     };
     let scopes = match binding {
         Binding::JsonRpc | Binding::Grpc => at(&root, &["params"]),
