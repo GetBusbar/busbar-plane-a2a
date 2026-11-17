@@ -21,8 +21,8 @@ mod tests {
                     .map(|(_, value)| value)
             })
             .expect("status details");
-        // google.rpc.Status(3, "denied", Any(ErrorInfo(PERMISSION_DENIED, a2a-protocol.org))).
-        assert_eq!(details, b"CAMSBmRlbmllZBpRCih0eXBlLmdvb2dsZWFwaXMuY29tL2dvb2dsZS5ycGMuRXJyb3JJbmZvEiUKEVBFUk1JU1NJT05fREVOSUVEEhBhMmEtcHJvdG9jb2wub3Jn");
+        // google.rpc.Status(7, "denied", Any(ErrorInfo(PERMISSION_DENIED, a2a-protocol.org))).
+        assert_eq!(details, b"CAcSBmRlbmllZBpRCih0eXBlLmdvb2dsZWFwaXMuY29tL2dvb2dsZS5ycGMuRXJyb3JJbmZvEiUKEVBFUk1JU1NJT05fREVOSUVEEhBhMmEtcHJvdG9jb2wub3Jn");
         let tags: Vec<_> = Records::new(out.as_bytes())
             .map(|r| r.expect("record").tag)
             .collect();
@@ -42,7 +42,14 @@ mod tests {
 
     #[test]
     fn c_plane_trailers_status_matches_frozen_mapping() {
-        for (http, code) in [(401, 3), (403, 3), (404, 12), (429, 13), (503, 13)] {
+        for (http, code) in [
+            (401, 16),
+            (403, 7),
+            (404, 12),
+            (429, 8),
+            (451, 7),
+            (503, 14),
+        ] {
             assert_eq!(
                 super::code(&crate::proto::RpcFail::refused(http, "denied")),
                 code
@@ -59,8 +66,20 @@ use busbar_plugin_abi::{
     records::{tag as generic, Writer},
 };
 
+/// The gRPC status of `fail`. A refusal ([`crate::proto::CODE_REFUSED`]) is keyed on its HTTP status (DES-a2a-rq C4):
+/// 401 UNAUTHENTICATED, 403 and any other policy 4xx PERMISSION_DENIED, 429 RESOURCE_EXHAUSTED, 503 UNAVAILABLE;
+/// 400 stays INVALID_ARGUMENT and 404 UNIMPLEMENTED, as before.
 fn code(fail: &RpcFail) -> u32 {
     match fail.code {
+        crate::proto::CODE_REFUSED => match fail.http {
+            400 => 3,
+            401 => 16,
+            404 => 12,
+            429 => 8,
+            402..=499 => 7,
+            503 => 14,
+            _ => 13,
+        },
         -32001 => 5,
         -32002 | -32003 | -32004 | -32007 | -32008 => 9,
         -32009 | -32601 => 12,

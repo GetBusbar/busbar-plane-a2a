@@ -5,9 +5,9 @@
 //! hook screens on, and a hook's rewrite read back as the params (core #460; the boundary is
 //! `plane-a2a-plugin/tests/native_hooks.rs`).
 
-use sonic_rs::{JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-use crate::projection::{project, rewritten, with_params, Unfit};
+use crate::projection::{params, project, rewritten, same_params, with_params, Projection, Unfit};
 use crate::proto::{Binding, Op};
 
 const PARAMS: &str =
@@ -15,6 +15,11 @@ const PARAMS: &str =
 
 fn rpc(params: &str) -> Vec<u8> {
     format!(r#"{{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{params}}}"#).into_bytes()
+}
+
+/// The projection of a request with `body` that names no task and has no query.
+fn projected(binding: Binding, op: Op, body: &[u8]) -> Option<Projection> {
+    params(binding, body, None, "").and_then(|p| project(&p, op))
 }
 
 fn content(conversation: &[u8]) -> String {
@@ -30,7 +35,7 @@ fn content(conversation: &[u8]) -> String {
 
 #[test]
 fn the_params_are_one_user_turn_and_the_size_facts_count_their_text() {
-    let p = project(Binding::JsonRpc, Op::Send, &rpc(PARAMS)).expect("projected");
+    let p = projected(Binding::JsonRpc, Op::Send, &rpc(PARAMS)).expect("projected");
     assert_eq!(content(&p.conversation), PARAMS);
     assert_eq!(
         p.total_chars,
@@ -38,11 +43,11 @@ fn the_params_are_one_user_turn_and_the_size_facts_count_their_text() {
     );
     assert!(!p.stream);
 
-    let p = project(Binding::Grpc, Op::Stream, &rpc(PARAMS)).expect("projected");
+    let p = projected(Binding::Grpc, Op::Stream, &rpc(PARAMS)).expect("projected");
     assert_eq!(content(&p.conversation), PARAMS);
     assert!(p.stream, "a streamed method says so");
 
-    let p = project(Binding::Rest, Op::Send, PARAMS.as_bytes()).expect("projected");
+    let p = projected(Binding::Rest, Op::Send, PARAMS.as_bytes()).expect("projected");
     assert_eq!(
         content(&p.conversation),
         PARAMS,
@@ -51,16 +56,16 @@ fn the_params_are_one_user_turn_and_the_size_facts_count_their_text() {
 }
 
 #[test]
-fn absent_params_are_the_empty_object_and_a_bodiless_request_is_not_projected() {
+fn absent_params_are_the_empty_object_and_a_bodyless_request_naming_no_task_is_not_projected() {
     let body = br#"{"jsonrpc":"2.0","id":7,"method":"GetExtendedAgentCard"}"#;
-    let p = project(Binding::JsonRpc, Op::ExtendedCard, body).expect("projected");
+    let p = projected(Binding::JsonRpc, Op::ExtendedCard, body).expect("projected");
     assert_eq!(content(&p.conversation), "{}");
     assert_eq!(p.total_chars, 2);
 
-    assert_eq!(project(Binding::Rest, Op::GetTask, b""), None);
-    assert_eq!(project(Binding::JsonRpc, Op::Send, b"[1]"), None);
+    assert_eq!(projected(Binding::Rest, Op::GetTask, b""), None);
+    assert_eq!(projected(Binding::JsonRpc, Op::Send, b"[1]"), None);
     assert_eq!(
-        project(Binding::JsonRpc, Op::Send, &rpc(r#""text""#)),
+        projected(Binding::JsonRpc, Op::Send, &rpc(r#""text""#)),
         None,
         "params that are not an object are not projected"
     );
@@ -107,4 +112,46 @@ fn a_rewrite_replaces_the_params_and_keeps_every_other_member() {
         None,
         "no params to replace"
     );
+}
+
+#[test]
+fn a_bodyless_request_projects_its_jsonrpc_equivalent_params() {
+    // DES-a2a-rq C3: the same params a JSON-RPC `tasks/get` carries, keys in canonical order.
+    let held = params(Binding::Rest, b"", Some("t1"), "historyLength=3").expect("params");
+    assert_eq!(
+        sonic_rs::to_string(&held).unwrap(),
+        r#"{"historyLength":3,"id":"t1"}"#
+    );
+    let rpc_params = params(
+        Binding::JsonRpc,
+        &rpc(r#"{"historyLength":3,"id":"t1"}"#),
+        Some("t1"),
+        "",
+    )
+    .expect("params");
+    assert_eq!(
+        project(&held, Op::GetTask).map(|p| p.conversation),
+        project(&rpc_params, Op::GetTask).map(|p| p.conversation),
+        "the binding does not change what a hook sees"
+    );
+
+    let text = params(Binding::Rest, b"", Some("t%2F1"), "a%20b=c%C3%A9").expect("params");
+    assert_eq!(
+        sonic_rs::to_string(&text).unwrap(),
+        r#"{"a b":"cé","id":"t%2F1"}"#,
+        "the query is decoded; the task is the path's"
+    );
+    assert_eq!(params(Binding::Rest, b"", Some("t1"), "x=%zz"), None);
+    assert_eq!(params(Binding::Rest, b"", None, ""), None);
+}
+
+#[test]
+fn same_params_ignore_member_order_only() {
+    let a: Value = sonic_rs::from_str(r#"{"id":"t1","historyLength":2}"#).unwrap();
+    let b: Value = sonic_rs::from_str(r#"{"historyLength":2,"id":"t1"}"#).unwrap();
+    let c: Value = sonic_rs::from_str(r#"{"historyLength":5,"id":"t1"}"#).unwrap();
+    let d: Value = sonic_rs::from_str(r#"{"id":"t1"}"#).unwrap();
+    assert!(same_params(&a, &b));
+    assert!(!same_params(&a, &c));
+    assert!(!same_params(&a, &d));
 }

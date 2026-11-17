@@ -170,8 +170,8 @@
     "plugin": "busbar-plane-a2a",
     "slug": "a2a-hook-rewrite-not-applied",
     "title": "A2A request hook rewrite yields no params this request can carry; rewrite not applied",
-    "summary": "A request-stage hook attached to an A2A agent returned a rewrite whose messages yield no JSON object to replace the request's params with (for example a content of plain text such as '[REDACTED]'), or whose params would change the task the request names or set a push callback. The plane refuses the rewrite (R_INVALID) and the request is sent with the params the caller sent, as on every plane whose rewrite does not fit. The `stage` field names the hook stage.",
-    "action": "Check the hook: an A2A rewrite replaces the request's `params` object, so the hook must return the rewritten params as a JSON object (an object content, or a JSON string that parses to one), naming the same task and setting no push callback. A hook meant to redact must return the redacted params, not a placeholder string; a hook that must stop a request rejects it.",
+    "summary": "A request-stage hook attached to an A2A agent returned a rewrite whose messages yield no JSON object to replace the request's params with (for example a content of plain text such as '[REDACTED]'), or whose params would change the task the request names, set a push callback, or change a request without a body (its params are its path and query). The plane refuses the rewrite (R_INVALID). Core applies the hook's `on_error`: `reject` refuses the request; otherwise the request is sent with the params the caller sent.",
+    "action": "Check the hook: an A2A rewrite replaces the request's `params` object, so the hook must return the rewritten params as a JSON object (an object content, or a JSON string that parses to one), naming the same task and setting no push callback. A hook meant to redact must return the redacted params, not a placeholder string, and must be configured `on_error: reject` so a rewrite that cannot be applied refuses the request instead of sending the unredacted params.",
     "since": "1.6.0",
     "retired": false
   },
@@ -181,8 +181,8 @@
     "plugin": "busbar-plane-a2a",
     "slug": "a2a-hook-rewrite-unreadable",
     "title": "A2A request hook rewrite could not be read back; rewrite not applied",
-    "summary": "A request-stage hook attached to an A2A agent committed a rewrite whose bytes the plane could not read back (they are not JSON, or not the hook stage's messages list). The plane refuses the rewrite (R_INVALID) and the request is sent with the params the caller sent. The `stage` field names the hook stage.",
-    "action": "Check the hook's output against the hook stage's rewrite contract (a JSON object with a `messages` list). Every rewrite the hook commits is dropped until it does.",
+    "summary": "A request-stage hook attached to an A2A agent committed a rewrite whose bytes the plane could not read back (they are not JSON, or not the hook stage's messages list). The plane refuses the rewrite (R_INVALID). Core applies the hook's `on_error`: `reject` refuses the request; otherwise the request is sent with the params the caller sent.",
+    "action": "Check the hook's output against the hook stage's rewrite contract (a JSON object with a `messages` list). Every rewrite the hook commits is dropped until it does. A redaction hook must be configured `on_error: reject`.",
     "since": "1.6.0",
     "retired": false
   },
