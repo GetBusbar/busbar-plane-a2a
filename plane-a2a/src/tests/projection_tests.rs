@@ -116,15 +116,15 @@ fn a_rewrite_replaces_the_params_and_keeps_every_other_member() {
 
 #[test]
 fn a_bodyless_request_projects_its_jsonrpc_equivalent_params() {
-    // DES-a2a-rq C3: the same params a JSON-RPC `tasks/get` carries, keys in canonical order.
+    // DES-a2a-rq C3: the same params a JSON-RPC `tasks/get` carries, `id` first, then the query in URL order (no sort, BLD-9).
     let held = params(Binding::Rest, b"", Some("t1"), "historyLength=3").expect("params");
     assert_eq!(
         sonic_rs::to_string(&held).unwrap(),
-        r#"{"historyLength":3,"id":"t1"}"#
+        r#"{"id":"t1","historyLength":3}"#
     );
     let rpc_params = params(
         Binding::JsonRpc,
-        &rpc(r#"{"historyLength":3,"id":"t1"}"#),
+        &rpc(r#"{"id":"t1","historyLength":3}"#),
         Some("t1"),
         "",
     )
@@ -138,10 +138,20 @@ fn a_bodyless_request_projects_its_jsonrpc_equivalent_params() {
     let text = params(Binding::Rest, b"", Some("t%2F1"), "a%20b=c%C3%A9").expect("params");
     assert_eq!(
         sonic_rs::to_string(&text).unwrap(),
-        r#"{"a b":"cé","id":"t%2F1"}"#,
+        r#"{"id":"t%2F1","a b":"cé"}"#,
         "the query is decoded; the task is the path's"
     );
     assert_eq!(params(Binding::Rest, b"", Some("t1"), "x=%zz"), None);
+    assert_eq!(
+        params(Binding::Rest, b"", Some("t1"), "a=1&a=2"),
+        None,
+        "a repeated name is ambiguous"
+    );
+    assert_eq!(
+        params(Binding::Rest, b"", Some("t1"), "id=t9"),
+        None,
+        "the query does not restate the path's id"
+    );
     assert_eq!(params(Binding::Rest, b"", None, ""), None);
 }
 
