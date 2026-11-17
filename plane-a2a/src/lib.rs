@@ -55,6 +55,9 @@ mod proto_tests;
 #[path = "tests/public_url_tests.rs"]
 mod public_url_tests;
 #[cfg(test)]
+#[path = "tests/settings_schema.rs"]
+mod settings_schema_tests;
+#[cfg(test)]
 #[path = "tests/task_tests.rs"]
 mod task_tests;
 
