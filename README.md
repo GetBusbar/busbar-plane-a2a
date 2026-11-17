@@ -45,6 +45,24 @@ Each authored registration carries its `url`, `tls`, `auth`, `upstream_credentia
 `allow_private` (absent = false) alongside the plane's `pin` word, cadence and hooks. Core consumes its
 fields before plane schema validation, check and open. No core `upstreams:` section is used.
 
+For the native image whose alias is `a2a`, canonical authored configuration is:
+
+```yaml
+a2a:
+  format: 2
+  agents:
+    vendor:
+      url: https://agent.example.com/a2a
+      pin: unpinned
+      resource: agent-requests
+```
+
+The raw schema entry point is `#/$defs/user_configuration`; its `a2a` property is the native
+settings bag, with registrations at `/agents/*` relative to that bag. `resource` is optional,
+nullable core policy metadata, limited by canonical host validation to 128 UTF-8 bytes without
+control characters. It does not reach the lifecycle parser. The older example above requires
+unstamped migration; its pin object is not the canonical format-2 pin string.
+
 `open` converts older input and always returns normalized CONFIG. Converted dial facts stay inside the
 registration; no UPSTREAM fragment is emitted. TRUST_APPROVAL fragments for signing roots are unchanged.
 A client identity is one secret reference containing the certificate chain and private key PEM;

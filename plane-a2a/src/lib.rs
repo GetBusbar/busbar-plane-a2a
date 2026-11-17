@@ -61,8 +61,8 @@ mod settings_schema_tests;
 #[path = "tests/task_tests.rs"]
 mod task_tests;
 
-/// D_SCHEMA: the settings, current shape (`format` 2) and every older shape `open` converts (flat `agents:`
-/// section or wrapped in `agents:`), so core validates a returned CONFIG against it too.
+/// D_SCHEMA: stripped lifecycle settings, older conversion inputs and an explicit raw authored
+/// entry point. Core splits converted CONFIG before validating its lifecycle shape.
 pub const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The error numbers this plugin's refusals and log lines may carry (D_ERRORS), strictly ascending. Their docs
