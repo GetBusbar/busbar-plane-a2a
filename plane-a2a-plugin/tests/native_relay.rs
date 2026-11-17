@@ -628,3 +628,33 @@ fn refused_upstream_credentials_are_hard_failures_without_client_bytes() {
         host.assert_needs_declared("native-peer-auth");
     }
 }
+
+#[test]
+fn malformed_and_future_state_peer_answers_leave_the_instance_usable() {
+    // client.handles_malformed_response / client.handles_unknown_task_state assert survival,
+    // not an invented HTTP relay error. Hostile-peer probes were characterizations, not new
+    // validation policy: REST keeps the original bytes, while only recognized states get events.
+    let host = harness();
+    let port = host
+        .open_plane("native-peer-survival", CANONICAL)
+        .expect("open");
+    for bytes in [
+        &br#"{"task":{"id":"t1","status":{"state":"# [..],
+        br#"{"task":{"id":"future-task","contextId":"future-context","status":{"state":"TASK_STATE_FROM_THE_FUTURE"},"metadata":{"id":"opaque-id","timestamp":"opaque-time"}}}"#,
+        br#"{"message":{"messageId":"reply-1","role":"ROLE_AGENT","parts":[{"text":"ordinary request after hostile responses"}]}}"#,
+    ] {
+        let mut out = Relay::default();
+        let mut session = port.request(&request(ROOT_REST, "POST", "/a2a/message:send"), MESSAGE, &mut |item| out.take(item)).expect("next request");
+        assert_eq!(out.grants, [(1, "a2a_agent:vendor".to_owned())]);
+        out.grants.clear();
+        port.piece(&mut session, plane::FROM_CORE, 0, plane::P_ENTITLE, entitlement(1).as_bytes(), &mut |item| out.take(item)).expect("grant");
+        out.forwarded(false);
+        port.piece(&mut session, plane::FROM_UPSTREAM, 0, plane::P_HEAD, head(200, "application/json").as_bytes(), &mut |item| out.take(item)).expect("peer head");
+        port.piece(&mut session, plane::FROM_UPSTREAM, 0, plane::P_BODY | plane::P_END, bytes, &mut |item| out.take(item)).expect("peer response does not fault the instance");
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        out.response(200, "application/json", bytes);
+        assert!(out.attempts.is_empty());
+        assert!(out.stores.iter().all(|(flags, _, _, _)| flags & plane::LK_CHAIN == 0), "unrecognized state never fabricates a state transition");
+    }
+    host.assert_needs_declared("native-peer-survival");
+}
