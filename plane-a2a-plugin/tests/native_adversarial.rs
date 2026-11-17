@@ -238,3 +238,118 @@ fn accepted_envelopes_and_task_continuations_keep_the_caller_lookup() {
         .expect("end REST");
     host.assert_needs_declared("native-envelope");
 }
+
+#[test]
+fn native_grpc_refusal_keeps_the_exact_trailers_only_wire_contract() {
+    use busbar_plugin_abi::records::{Reply, Writer};
+    use busbar_plugin_test::PlaneOut;
+
+    let host = harness();
+    let port = host
+        .open_plane("native-grpc-refusal", CANONICAL)
+        .expect("open");
+    let mut refusal = Reply::new();
+    refusal
+        .put_pod_tail(
+            plane::tag::REFUSAL,
+            &plane::RefusalRec {
+                status: 403,
+                code: busbar_plugin_abi::fail::refused::R_DENIED,
+            },
+            b"denied",
+        )
+        .expect("refusal record");
+    let req = request(ROOT_RPC, "POST", "/lf.a2a.v1.A2AService/SendMessage");
+    let mut order = Vec::new();
+    let mut headers = Vec::new();
+    port.render(
+        &req,
+        plane::RENDER_REFUSAL,
+        refusal.as_bytes(),
+        &mut |item| match item {
+            PlaneOut::Respond { status } => {
+                assert_eq!(status, 200);
+                order.push("respond");
+            }
+            PlaneOut::Header(name, value) => {
+                headers.push((name.to_owned(), value.to_vec()));
+                order.push("header");
+            }
+            PlaneOut::Trailers => order.push("trailers"),
+            PlaneOut::End => order.push("end"),
+            _ => panic!("a trailers-only refusal must not emit a body, message or side effect"),
+        },
+    )
+    .expect("native refusal renderer");
+    assert_eq!(
+        order,
+        ["respond", "header", "trailers", "header", "header", "header", "end"]
+    );
+    assert_eq!(headers, [
+        ("content-type".to_owned(), b"application/grpc".to_vec()),
+        ("grpc-status".to_owned(), b"3".to_vec()),
+        ("grpc-message".to_owned(), b"denied".to_vec()),
+        ("grpc-status-details-bin".to_owned(), b"CAMSBmRlbmllZBpRCih0eXBlLmdvb2dsZWFwaXMuY29tL2dvb2dsZS5ycGMuRXJyb3JJbmZvEiUKEVBFUk1JU1NJT05fREVOSUVEEhBhMmEtcHJvdG9jb2wub3Jn".to_vec()),
+    ]);
+    host.assert_needs_declared("native-grpc-refusal");
+}
+
+#[test]
+fn native_grpc_refusal_keeps_frozen_status_mapping_and_message_escaping() {
+    use busbar_plugin_abi::records::{Reply, Writer};
+    use busbar_plugin_test::PlaneOut;
+
+    let host = harness();
+    let port = host
+        .open_plane("native-grpc-mapping", CANONICAL)
+        .expect("open");
+    let req = request(ROOT_RPC, "POST", "/lf.a2a.v1.A2AService/SendMessage");
+    for (http, expected) in [
+        (401, "3"),
+        (403, "3"),
+        (404, "12"),
+        (429, "13"),
+        (503, "13"),
+    ] {
+        let mut refusal = Reply::new();
+        refusal
+            .put_pod_tail(
+                plane::tag::REFUSAL,
+                &plane::RefusalRec {
+                    status: http,
+                    code: busbar_plugin_abi::fail::refused::R_DENIED,
+                },
+                "a b%é".as_bytes(),
+            )
+            .expect("refusal record");
+        let mut status = None;
+        let mut message = None;
+        let mut ends = 0;
+        port.render(
+            &req,
+            plane::RENDER_REFUSAL,
+            refusal.as_bytes(),
+            &mut |item| match item {
+                PlaneOut::Respond { status } => assert_eq!(status, 200),
+                PlaneOut::Header("grpc-status", value) => {
+                    assert!(status.is_none());
+                    status = Some(value.to_vec());
+                }
+                PlaneOut::Header("grpc-message", value) => {
+                    assert!(message.is_none());
+                    message = Some(value.to_vec());
+                }
+                PlaneOut::Header("content-type", value) => assert_eq!(value, b"application/grpc"),
+                PlaneOut::Header("grpc-status-details-bin", value) => assert!(!value.is_empty()),
+                PlaneOut::Trailers => {}
+                PlaneOut::End => ends += 1,
+                _ => panic!("unexpected native gRPC refusal output"),
+            },
+        )
+        .expect("native renderer");
+        assert_eq!(status.as_deref(), Some(expected.as_bytes()));
+        assert_eq!(message.as_deref(), Some(&b"a%20b%25%C3%A9"[..]));
+        assert_eq!(ends, 1);
+    }
+    host.assert_needs_declared("native-grpc-mapping");
+}
