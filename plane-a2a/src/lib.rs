@@ -34,6 +34,7 @@ mod json;
 mod wkt;
 
 mod migrate;
+mod projection;
 mod proto;
 mod push;
 mod session;
@@ -49,6 +50,9 @@ mod attempt_tests;
 #[cfg(test)]
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
+#[cfg(test)]
+#[path = "tests/projection_tests.rs"]
+mod projection_tests;
 #[cfg(test)]
 #[path = "tests/proto_tests.rs"]
 mod proto_tests;
@@ -200,7 +204,7 @@ impl Open for A2a {
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.methods(REQUIRED | plane::M_RENDER)
+        d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER)
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url")
             .errors(ERRORS);

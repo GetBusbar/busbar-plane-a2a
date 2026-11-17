@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Request-stage hooks at the native plane boundary (core #460; docs/a2a.md "Hooks", docs/hooks.md "The other
+//! two planes"): on `RQ_PROJECT` the request answer carries the PJ_* size facts and one CONVERSATION, the method
+//! as the target and `params` (a message's `parts` included) as the arguments; a hook's veto is answered at the
+//! hook's own status; a hook's rewrite replaces the params the agent is sent, or is refused R_INVALID and core
+//! keeps the original (IF 8.6 `rewrite`). The facts' values are `projection_tests`'.
+
+mod support;
+
+use busbar_plugin_abi::fail::{fact, refused};
+use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
+use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_test::{PlaneOut, PortError, TargetIn};
+use support::{harness, request, CANONICAL};
+
+const AGENT_RPC: u32 = 3;
+const AGENT_REST: u32 = 4;
+
+/// The PJ_* keys a one-turn projection answers.
+const SIZE_FACTS: [u32; 6] = [
+    fact::PJ_TOTAL_CHARS,
+    fact::PJ_MESSAGE_COUNT,
+    fact::PJ_TOOL_COUNT,
+    fact::PJ_SYSTEM_CHARS,
+    fact::PJ_STREAM,
+    fact::PJ_TEXT_COMPLETE,
+];
+
+/// The params of the submission the tests send, as the caller wrote them (compact, so the projection's text is
+/// these exact bytes).
+const PARAMS: &str =
+    r#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"call 555-0100 ☃"}]}}"#;
+
+fn rpc_body(method: &str, params: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":"c1","method":"{method}","params":{params}}}"#)
+}
+
+/// The CONVERSATION a hook screens: one user turn whose content is `params` as JSON text.
+fn conversation_of(params: &str) -> Vec<u8> {
+    let mut quoted = String::new();
+    for c in params.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c => quoted.push(c),
+        }
+    }
+    format!(r#"{{"messages":[{{"role":"user","content":"{quoted}"}}]}}"#).into_bytes()
+}
+
+/// What a request (or rewrite) answer carried: its intents, the projection's fact keys and conversations.
+#[derive(Default)]
+struct Answer {
+    grants: Vec<String>,
+    lookups: usize,
+    facts: Vec<u32>,
+    conversations: Vec<Vec<u8>>,
+}
+
+impl Answer {
+    fn take(&mut self, out: PlaneOut<'_>) {
+        match out {
+            PlaneOut::Entitle { grant, .. } => self.grants.push(grant.to_owned()),
+            PlaneOut::Lookup { .. } => self.lookups += 1,
+            PlaneOut::Fact(key, _) => self.facts.push(key),
+            PlaneOut::Conversation(bytes) => self.conversations.push(bytes.to_vec()),
+            _ => panic!(
+                "a request answer carries its intent and, on RQ_PROJECT, the projection only"
+            ),
+        }
+    }
+
+    fn sized(&self) {
+        assert_eq!(self.facts, SIZE_FACTS, "the PJ_* size facts, once each");
+    }
+}
+
+fn granted() -> Reply {
+    let mut answer = Reply::new();
+    answer
+        .put_pod(
+            tag::ENTITLE_ANS,
+            &EntitleAns {
+                check: 1,
+                granted: 1,
+            },
+        )
+        .expect("grant");
+    answer
+}
+
+fn held_task() -> Reply {
+    let mut answer = Reply::new();
+    answer
+        .put_pod_tail(
+            tag::LOOKUP_HIT,
+            &LookupHit {
+                lookup: 0,
+                key_len: 7,
+            },
+            b"task/t1vendor",
+        )
+        .expect("caller task");
+    answer
+}
+
+fn target(upstream: &str) -> TargetIn<'_> {
+    TargetIn {
+        attempt: 0,
+        flags: 0,
+        dialect: "a2a",
+        model: "",
+        base_path: "/peer",
+        upstream,
+        provider: "",
+        params: &[],
+    }
+}
+
+/// Core's FROM_CORE `$answer` (with `$flags`) forwards `$session` (FORWARD + W_UPSTREAM + the applied audit).
+macro_rules! forward {
+    ($port:expr, $session:expr, $flags:expr, $answer:expr) => {{
+        let mut forwards = 0;
+        $port
+            .piece(
+                &mut $session,
+                plane::FROM_CORE,
+                0,
+                $flags,
+                $answer.as_bytes(),
+                &mut |item| match item {
+                    PlaneOut::Forward { .. } => forwards += 1,
+                    PlaneOut::Want(..) | PlaneOut::Audit { .. } => {}
+                    _ => panic!("core's answer forwards the request and does nothing else"),
+                },
+            )
+            .expect("forward");
+        assert_eq!(forwards, 1, "the request is forwarded");
+    }};
+}
+
+/// The body `$session` sends the agent on its next attempt.
+macro_rules! sent {
+    ($port:expr, $session:expr) => {{
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        $port
+            .upstream(&mut $session, &target("vendor"), &mut |item| {
+                if let PlaneOut::UpBody(body) = item {
+                    bodies.push(body.to_vec());
+                }
+            })
+            .expect("upstream");
+        assert_eq!(bodies.len(), 1);
+        bodies.remove(0)
+    }};
+}
+
+/// `$method` with `$body` on `$route`/`$path` and request flags `$flags`: evaluates to the session and what the
+/// request answer carried.
+macro_rules! asked {
+    ($port:expr, $route:expr, $path:expr, $flags:expr, $body:expr) => {{
+        let mut req = request($route, "POST", $path);
+        req.flags = $flags;
+        let mut answer = Answer::default();
+        let session = $port
+            .request(&req, $body, &mut |item| answer.take(item))
+            .expect("request");
+        (session, answer)
+    }};
+}
+
+/// A JSON-RPC submission to `vendor`, granted and forwarded: evaluates to the session and the request answer.
+macro_rules! forwarded_send {
+    ($port:expr, $flags:expr, $body:expr) => {{
+        let (mut session, answer) = asked!($port, AGENT_RPC, "/agents/vendor", $flags, $body);
+        assert_eq!(answer.grants, ["a2a_agent:vendor"]);
+        forward!($port, session, plane::P_ENTITLE, granted());
+        (session, answer)
+    }};
+}
+
+#[test]
+fn rq_project_answers_pj_facts_and_one_conversation() {
+    let host = harness();
+    let port = host.open_plane("hooks-project", CANONICAL).expect("open");
+    let body = rpc_body("SendMessage", PARAMS);
+
+    let (session, answer) = forwarded_send!(port, plane::RQ_PROJECT, body.as_bytes());
+    answer.sized();
+    assert_eq!(answer.conversations, [conversation_of(PARAMS)]);
+    port.end(session, &mut |_| {}).expect("end");
+
+    // Without RQ_PROJECT no hook needs the projection, and none is answered.
+    let (session, answer) = forwarded_send!(port, 0, body.as_bytes());
+    assert!(answer.facts.is_empty(), "no PJ_* fact without RQ_PROJECT");
+    assert!(
+        answer.conversations.is_empty(),
+        "no CONVERSATION without RQ_PROJECT"
+    );
+    port.end(session, &mut |_| {}).expect("end");
+
+    // A streamed submission and a task verb are projected on their params as well.
+    let stream = rpc_body("SendStreamingMessage", PARAMS);
+    let (session, answer) = forwarded_send!(port, plane::RQ_PROJECT, stream.as_bytes());
+    answer.sized();
+    assert_eq!(answer.conversations, [conversation_of(PARAMS)]);
+    port.end(session, &mut |_| {}).expect("end");
+
+    let get = rpc_body("GetTask", r#"{"id":"t1"}"#);
+    let (session, answer) = asked!(
+        port,
+        AGENT_RPC,
+        "/agents/vendor",
+        plane::RQ_PROJECT,
+        get.as_bytes()
+    );
+    assert_eq!(answer.lookups, 1);
+    answer.sized();
+    assert_eq!(answer.conversations, [conversation_of(r#"{"id":"t1"}"#)]);
+    port.end(session, &mut |_| {}).expect("end");
+    host.assert_needs_declared("hooks-project");
+}
+
+#[test]
+fn a_prompt_granted_gate_screens_message_parts() {
+    let host = harness();
+    let port = host.open_plane("hooks-parts", CANONICAL).expect("open");
+
+    // JSON-RPC: the arguments are `params`, the message's parts text inside them.
+    let body = rpc_body("SendMessage", PARAMS);
+    let (session, answer) = forwarded_send!(port, plane::RQ_PROJECT, body.as_bytes());
+    let [conversation] = answer.conversations.as_slice() else {
+        panic!("one CONVERSATION");
+    };
+    assert!(
+        String::from_utf8_lossy(conversation).contains("call 555-0100 ☃"),
+        "the gate screens the message's parts text"
+    );
+    port.end(session, &mut |_| {}).expect("end");
+
+    // HTTP+JSON: the body is the params.
+    let (session, answer) = asked!(
+        port,
+        AGENT_REST,
+        "/agents/vendor/message:send",
+        plane::RQ_PROJECT,
+        PARAMS.as_bytes()
+    );
+    assert_eq!(answer.grants, ["a2a_agent:vendor"]);
+    answer.sized();
+    assert_eq!(answer.conversations, [conversation_of(PARAMS)]);
+    port.end(session, &mut |_| {}).expect("end");
+    host.assert_needs_declared("hooks-parts");
+}
+
+#[test]
+fn a_gate_veto_is_answered_at_the_hooks_status() {
+    let host = harness();
+    let port = host.open_plane("hooks-veto", CANONICAL).expect("open");
+    let mut refusal = Reply::new();
+    refusal
+        .put_pod_tail(
+            tag::REFUSAL,
+            &RefusalRec {
+                status: 451,
+                code: refused::R_POLICY,
+            },
+            b"pii-screen: a phone number is not sent to this agent",
+        )
+        .expect("refusal record");
+    for (route, path) in [
+        (AGENT_RPC, "/agents/vendor"),
+        (AGENT_REST, "/agents/vendor/message:send"),
+    ] {
+        let req = request(route, "POST", path);
+        let mut statuses = Vec::new();
+        let mut body = Vec::new();
+        port.render(
+            &req,
+            plane::RENDER_REFUSAL,
+            refusal.as_bytes(),
+            &mut |item| match item {
+                PlaneOut::Respond { status } => statuses.push(status),
+                PlaneOut::Body(bytes) => body.extend_from_slice(bytes),
+                PlaneOut::Header(..) | PlaneOut::End => {}
+                _ => panic!("a refusal is rendered and nothing else"),
+            },
+        )
+        .expect("render");
+        assert_eq!(statuses, [451], "the veto is answered at the hook's status");
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains("pii-screen: a phone number is not sent to this agent"),
+            "the hook's message is the refusal's"
+        );
+    }
+    host.assert_needs_declared("hooks-veto");
+}
+
+#[test]
+fn rewrite_applies_or_refuses_r_invalid() {
+    let host = harness();
+    let port = host.open_plane("hooks-rewrite", CANONICAL).expect("open");
+    let body = rpc_body("SendMessage", PARAMS);
+    let redacted =
+        r#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"call [phone] ☃"}]}}"#;
+
+    // Applied: the agent is sent the hook's params and every other member of the request as the caller wrote
+    // it, and the answer re-projects the size facts.
+    let (mut session, _) = forwarded_send!(port, plane::RQ_PROJECT, body.as_bytes());
+    let mut facts = Answer::default();
+    port.rewrite(&mut session, &conversation_of(redacted), &mut |item| {
+        facts.take(item)
+    })
+    .expect("the rewrite applies");
+    facts.sized();
+    assert!(
+        facts.conversations.is_empty(),
+        "core holds the hook's conversation itself"
+    );
+    assert_eq!(
+        sent!(port, session),
+        rpc_body("SendMessage", redacted).into_bytes()
+    );
+    port.end(session, &mut |_| {}).expect("end");
+
+    // HTTP+JSON: the rewritten params are the body.
+    let (mut session, _) = asked!(
+        port,
+        AGENT_REST,
+        "/agents/vendor/message:send",
+        plane::RQ_PROJECT,
+        PARAMS.as_bytes()
+    );
+    forward!(port, session, plane::P_ENTITLE, granted());
+    port.rewrite(&mut session, &conversation_of(redacted), &mut |_| {})
+        .expect("the rewrite applies");
+    assert_eq!(sent!(port, session), redacted.as_bytes());
+    port.end(session, &mut |_| {}).expect("end");
+
+    // Refused R_INVALID, and the session keeps the original: what core keeps when a rewrite does not fit.
+    let moved_task = conversation_of(
+        r#"{"message":{"messageId":"m1","taskId":"t9","role":"ROLE_USER","parts":[]}}"#,
+    );
+    let set_callback = conversation_of(
+        r#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[]},"configuration":{"pushNotificationConfig":{"url":"https://hook.example/cb"}}}"#,
+    );
+    let refusals: [(&[u8], u16); 5] = [
+        // No params object: a placeholder string is not the params.
+        (
+            br#"{"messages":[{"role":"user","content":"[REDACTED]"}]}"#,
+            7045,
+        ),
+        // A rewrite does not move the request onto a task the caller's record never named.
+        (&moved_task, 7045),
+        // A rewrite does not set a push callback core never judged.
+        (&set_callback, 7045),
+        // Not JSON, or not the messages list.
+        (b"not json", 7046),
+        (br#"{"turns":[]}"#, 7046),
+    ];
+    for (conversation, number) in refusals {
+        let (mut session, _) = forwarded_send!(port, plane::RQ_PROJECT, body.as_bytes());
+        let err = port
+            .rewrite(&mut session, conversation, &mut |_| {
+                panic!("a refused rewrite answers nothing")
+            })
+            .expect_err("the rewrite does not fit");
+        let PortError::Refused { code, error, .. } = err else {
+            panic!("a rewrite that does not fit is REFUSED: {err:?}");
+        };
+        assert_eq!(code, refused::R_INVALID);
+        assert_eq!(error.map(|e| e.number), Some(number));
+        assert_eq!(
+            sent!(port, session),
+            body.as_bytes(),
+            "the original is kept"
+        );
+        port.end(session, &mut |_| {}).expect("end");
+    }
+
+    // A message continuing a held task is rewritten too, and keeps naming that task.
+    let continuing = r#"{"message":{"messageId":"m2","taskId":"t1","role":"ROLE_USER","parts":[{"text":"555-0100"}]}}"#;
+    let kept = r#"{"message":{"messageId":"m2","taskId":"t1","role":"ROLE_USER","parts":[{"text":"[phone]"}]}}"#;
+    let (mut session, answer) = asked!(
+        port,
+        AGENT_RPC,
+        "/agents/vendor",
+        plane::RQ_PROJECT,
+        rpc_body("SendMessage", continuing).as_bytes()
+    );
+    assert_eq!(answer.lookups, 1);
+    forward!(port, session, plane::P_LOOKUP, held_task());
+    port.rewrite(&mut session, &conversation_of(kept), &mut |_| {})
+        .expect("the rewrite applies");
+    assert_eq!(
+        sent!(port, session),
+        rpc_body("SendMessage", kept).into_bytes()
+    );
+    port.end(session, &mut |_| {}).expect("end");
+    host.assert_needs_declared("hooks-rewrite");
+}
