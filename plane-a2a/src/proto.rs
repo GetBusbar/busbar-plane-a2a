@@ -7,6 +7,8 @@
 use serde::Serialize;
 use sonic_rs::{JsonValueTrait, Value};
 
+use crate::json;
+
 /// The `@type` of the detail entry an A2A error carries: `google.rpc.ErrorInfo`.
 const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 /// The `ErrorInfo.domain` every A2A error is reported under.
@@ -120,6 +122,21 @@ impl RpcFail {
             format!("the request is not valid JSON: {detail}"),
         )
     }
+    /// A request body [`json::parse`] did not read: a parse error, naming the nesting bound when that is why.
+    pub(crate) fn unread(why: &json::Unread) -> Self {
+        match why {
+            json::Unread::TooDeep => Self::new(
+                -32700,
+                "PARSE_ERROR",
+                400,
+                format!(
+                    "the request nests JSON deeper than {} levels",
+                    json::MAX_JSON_DEPTH
+                ),
+            ),
+            json::Unread::Invalid(e) => Self::parse_error(&e.to_string()),
+        }
+    }
     pub(crate) fn invalid_request(detail: &str) -> Self {
         Self::new(-32600, "INVALID_REQUEST", 400, detail)
     }
@@ -211,8 +228,7 @@ fn message_task(root: &Value) -> Option<String> {
 /// -32700 for bad JSON, -32600 for a body that is not a request, -32601 for an unknown method, -32602 for a task
 /// verb with no task. Every refusal after the body parsed echoes the request's `id`.
 pub(crate) fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
-    let root: Value =
-        sonic_rs::from_slice(body).map_err(|e| RpcFail::parse_error(&e.to_string()))?;
+    let root = json::parse(body).map_err(|e| RpcFail::unread(&e))?;
     if !root.is_object() {
         return Err(RpcFail::invalid_request("a JSON-RPC request is one object"));
     }
@@ -329,7 +345,7 @@ fn nonempty(s: &str) -> Option<&str> {
 
 /// The task a REST `message:send`/`message:stream` body continues.
 pub(crate) fn rest_message_task(body: &[u8]) -> Option<String> {
-    let root: Value = sonic_rs::from_slice(body).ok()?;
+    let root = json::parse(body).ok()?;
     message_task(&root)
 }
 
@@ -378,13 +394,13 @@ pub(crate) fn locate(path: &str) -> Located<'_> {
 /// or v1.0's `{task: ...}`), an HTTP+JSON body (the task, or `{task: ...}`), or the first event of an SSE stream
 /// that carries one.
 pub(crate) fn task_id_of(body: &[u8]) -> Option<String> {
-    if let Ok(root) = sonic_rs::from_slice::<Value>(body) {
+    if let Ok(root) = json::parse(body) {
         return task_in(&root);
     }
     let text = std::str::from_utf8(body).ok()?;
     text.lines()
         .filter_map(|line| line.strip_prefix("data:"))
-        .filter_map(|data| sonic_rs::from_str::<Value>(data.trim()).ok())
+        .filter_map(|data| json::parse(data.trim().as_bytes()).ok())
         .find_map(|event| task_in(&event))
 }
 

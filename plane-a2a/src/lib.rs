@@ -30,6 +30,7 @@ mod attempt;
 mod grpc;
 mod grpc_model;
 mod health;
+mod json;
 mod wkt;
 
 mod migrate;
