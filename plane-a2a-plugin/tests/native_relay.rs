@@ -1014,3 +1014,59 @@ fn an_oversized_peer_answer_streams_through_without_being_buffered() {
     );
     host.assert_needs_declared("native-oversized");
 }
+
+/// #389 G2 (DES-breaker-refusal-rendering r3 §4): a fresh submission to a tripped agent. Core's walk refuses
+/// before any socket (no upstream piece), and the plane answers core's `503` with core's text in the binding's
+/// error shape. No task is created: nothing is stored (no task row, no task event) and no task id is stated.
+/// Core stamps `Retry-After` onto that head (core: `an_exhausted_walk_s_wait_rides_on_the_refusal_the_client_gets`).
+#[test]
+fn g2_a_tripped_agent_refuses_a_fresh_submission_with_core_s_503_and_creates_no_task() {
+    const TEXT: &str = "no upstream is available for this request";
+    for rpc in [true, false] {
+        let host = harness();
+        let port = host
+            .open_plane("native-tripped-agent", CANONICAL)
+            .expect("open");
+        let mut out = Relay::default();
+        let mut session = granted_send!(port, rpc, out);
+        let mut refusal = Reply::new();
+        refusal
+            .put_pod_tail(
+                tag::REFUSAL,
+                &RefusalRec {
+                    status: 503,
+                    code: busbar_plugin_abi::fail::refused::R_NO_ROUTE,
+                },
+                TEXT.as_bytes(),
+            )
+            .expect("exhausted");
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_EXHAUSTED,
+            refusal.as_bytes(),
+            &mut |item| out.take(item),
+        )
+        .expect("core exhaustion");
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(out.statuses, [503], "core's status is the client's");
+        assert_eq!(out.ends, 1);
+        let body: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(body["error"]["message"], TEXT);
+        if rpc {
+            assert_eq!(body["error"]["code"], -32603);
+            assert!(body.get("result").is_none(), "no result member: {body}");
+        } else {
+            assert_eq!(body["error"]["details"][0]["reason"], "UNAVAILABLE");
+        }
+        assert!(out.stores.is_empty(), "no task row and no task event");
+        assert!(out.facts.is_empty(), "no task id is stated");
+        assert!(out.attempts.is_empty(), "nothing was dispatched");
+        assert!(
+            !contains(&out.body, b"\"taskId\"") && !contains(&out.body, b"TASK_STATE_REJECTED"),
+            "no task in the refusal"
+        );
+        host.assert_needs_declared("native-tripped-agent");
+    }
+}
