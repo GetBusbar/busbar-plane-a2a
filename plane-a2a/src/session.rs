@@ -8,17 +8,19 @@
 //!    #20): the agent's own card names its addresses, not busbar's. A request naming an existing task
 //!    (`tasks/get`, `tasks/cancel`, a message continuing a task, a push-config set) asks core to `LOOKUP` the
 //!    caller's record of which agent created it; any other asks core whether the caller holds the agent's grant
-//!    (`ENTITLE`).
+//!    (`ENTITLE`). When a hook on the route screens it (`RQ_PROJECT`), the answer also carries its projection
+//!    ([`crate::projection`]): the PJ_* size facts and one CONVERSATION.
 //! 2. `piece(FROM_CORE)` carries core's answers: the lookup hit becomes the deferred `FORWARD` pinned to that
 //!    agent (`W_UPSTREAM`), a miss is `TASK_NOT_FOUND`; a grant becomes `FORWARD`, a refusal a 403. A request
 //!    that sets a push callback is never forwarded: the access answer becomes a `JUDGE` of the callback
-//!    ([`crate::push`]) and the verdict a refusal.
+//!    ([`crate::push`]) and the verdict a refusal. Core then runs the route's hooks; a hook's rewrite reaches
+//!    `rewrite`, which replaces the params the agent is sent.
 //! 3. `upstream` encodes exchange 0 for core's chosen attempt; `piece(FROM_UPSTREAM)` classifies the agent's
 //!    answer (`ATTEMPT`), relays it, records the task it names (`STORE`: ttl 0 while active, the terminal TTL
 //!    once ended) with one `STORE(LK_CHAIN)` event per state seen, and reports the bytes (`USAGE`).
 //! 4. `render` states a core refusal in A2A's error shape; `end` has nothing left to say.
 
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
     self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, StoreRec, Target,
@@ -31,6 +33,7 @@ use sonic_rs::Value;
 use crate::attempt::{classify, Verdict};
 use crate::grpc;
 use crate::health::{self, Health};
+use crate::projection::{self, Projection, Unfit};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
 use crate::task::{self, Seen};
@@ -41,6 +44,10 @@ use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 const CAPTURE_MAX: usize = 256 * 1024;
 /// The most of a long (streamed) response's tail the plane holds to find the task's last state.
 const TAIL_MAX: usize = 64 * 1024;
+/// `a2a-hook-rewrite-not-applied`: a hook's rewrite yields no params this request can carry.
+const ERR_REWRITE_NOT_APPLIED: u16 = 7045;
+/// `a2a-hook-rewrite-unreadable`: a hook's rewrite is not a conversation's messages list.
+const ERR_REWRITE_UNREADABLE: u16 = 7046;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Stage {
@@ -313,6 +320,7 @@ impl Plane for A2a {
                 },
                 task::record_key(&task).as_bytes(),
             )?;
+            project(req.flags, &call, out)?;
             call.stage = Stage::Looking;
             return Ok(call);
         }
@@ -331,6 +339,7 @@ impl Plane for A2a {
             &EntitleRec { check: 1, _r: 0 },
             grant(&agent).as_bytes(),
         )?;
+        project(req.flags, &call, out)?;
         call.stage = Stage::Entitling;
         Ok(call)
     }
@@ -408,6 +417,55 @@ impl Plane for A2a {
         Ok(())
     }
 
+    /// A hook's rewrite of the projected conversation, read back as the request's params (IF 8.6 `rewrite`).
+    /// The request was admitted and routed before core ran the hooks: by the caller's grant for the agent, or by
+    /// its record of the task the request names. So a rewrite edits what the agent is sent and never moves the
+    /// request: it keeps the method and the task it names, and sets no push callback (core judges a callback,
+    /// and a request setting one is never forwarded). A rewrite that does not fit is REFUSED R_INVALID and core
+    /// keeps the original. Applied, the answer re-projects the size facts; core holds the conversation itself.
+    fn rewrite(
+        &self,
+        _h: &Host,
+        s: &mut Call,
+        conversation: Bytes<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if s.stage != Stage::Forwarded {
+            return Err(not_applied("this request holds no submission to rewrite"));
+        }
+        let params = projection::rewritten(conversation.get()).map_err(|unfit| match unfit {
+            Unfit::Unreadable => Fail::refused_because(
+                refused::R_INVALID,
+                "the rewrite is not a conversation's messages list",
+            )
+            .with_error(ERR_REWRITE_UNREADABLE),
+            Unfit::NoParams => not_applied("the rewrite's messages yield no params object"),
+        })?;
+        let Some(body) = projection::with_params(s.binding, &s.body, params) else {
+            return Err(not_applied("this request carries no params to rewrite"));
+        };
+        let moved = match s.binding {
+            Binding::JsonRpc | Binding::Grpc => match proto::parse_rpc(&body) {
+                Ok(parsed) if parsed.op == s.op => parsed.task != s.task,
+                _ => return Err(not_applied("a rewrite keeps the method a request names")),
+            },
+            Binding::Rest => s.op.creates_task() && proto::rest_message_task(&body) != s.task,
+        };
+        if moved {
+            return Err(not_applied(
+                "a rewrite does not change the task a request names",
+            ));
+        }
+        if push::callback(s.op, s.binding, &body).is_some() {
+            return Err(not_applied("a rewrite does not set a push callback"));
+        }
+        s.body = body;
+        if let Some(p) = projection::project(s.binding, s.op, &s.body) {
+            put_facts(&p, out)?;
+        }
+        Ok(())
+    }
+
     fn render(
         &self,
         _h: &Host,
@@ -437,6 +495,38 @@ impl Plane for A2a {
 /// The grant name core's entitlements are written in.
 fn grant(agent: &str) -> String {
     format!("a2a_agent:{agent}")
+}
+
+/// On `RQ_PROJECT` (a hook on this route screens the request), the request answer's projection: the PJ_* size
+/// facts and one CONVERSATION. A request that sets a push callback is never forwarded, so no hook screens it; an
+/// HTTP+JSON request without a body carries no params and is not projected.
+fn project<W: Writer>(flags: u32, s: &Call, out: &mut W) -> Result<(), Fail> {
+    if flags & plane::RQ_PROJECT == 0 || s.callback.is_some() {
+        return Ok(());
+    }
+    let Some(p) = projection::project(s.binding, s.op, &s.body) else {
+        return Ok(());
+    };
+    put_facts(&p, out)?;
+    out.put(generic::CONVERSATION, &p.conversation)?;
+    Ok(())
+}
+
+/// The PJ_* size facts of `p`.
+fn put_facts<W: Writer>(p: &Projection, out: &mut W) -> Result<(), Fail> {
+    out.put_fact(fact::PJ_TOTAL_CHARS, p.total_chars)?;
+    out.put_fact(fact::PJ_MESSAGE_COUNT, Projection::MESSAGES)?;
+    out.put_fact(fact::PJ_TOOL_COUNT, Projection::TOOLS)?;
+    out.put_fact(fact::PJ_SYSTEM_CHARS, Projection::SYSTEM_CHARS)?;
+    out.put_fact(fact::PJ_STREAM, u64::from(p.stream))?;
+    // The params as JSON text, read back whole by `projection::rewritten`: the conversation is lossless.
+    out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
+    Ok(())
+}
+
+/// A rewrite that does not fit this request: REFUSED R_INVALID, and core keeps the original.
+fn not_applied(why: &'static str) -> Fail {
+    Fail::refused_because(refused::R_INVALID, why).with_error(ERR_REWRITE_NOT_APPLIED)
 }
 
 /// A REFUSAL record's status and text (a core decision, IF 8.6); 503 when the bytes are not one.
