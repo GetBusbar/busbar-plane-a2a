@@ -5,7 +5,7 @@
 //! hook screens on, and a hook's rewrite read back as the params (core #460; the boundary is
 //! `plane-a2a-plugin/tests/native_hooks.rs`).
 
-use sonic_rs::{JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::projection::{params, project, rewritten, same_params, with_params, Projection, Unfit};
 use crate::proto::{Binding, Op};
