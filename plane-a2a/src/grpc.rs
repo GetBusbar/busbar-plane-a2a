@@ -223,8 +223,16 @@ where
 pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcFail> {
     use crate::{grpc_model::pb, proto::Op};
     use sonic_rs::JsonValueTrait;
-    let root: sonic_rs::Value = sonic_rs::from_slice(bytes)
-        .map_err(|_| RpcFail::refused(500, "the agent answered invalid JSON"))?;
+    let root = crate::json::parse(bytes).map_err(|e| match e {
+        crate::json::Unread::TooDeep => RpcFail::refused(
+            500,
+            &format!(
+                "the agent's answer nests JSON deeper than {} levels",
+                crate::json::MAX_JSON_DEPTH
+            ),
+        ),
+        crate::json::Unread::Invalid(_) => RpcFail::refused(500, "the agent answered invalid JSON"),
+    })?;
     if let Some(error) = root.get("error").filter(|v| !v.is_null()) {
         let mut fail = RpcFail::refused(
             500,

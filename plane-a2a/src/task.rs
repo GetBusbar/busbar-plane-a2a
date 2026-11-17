@@ -122,8 +122,7 @@ impl Seen {
 /// or an HTTP+JSON body (a task, v1.0's `{task}` or `{statusUpdate}`, v0.3's `kind: status-update`), or the
 /// events of an SSE stream, folded in order (the last state wins). A message result names no task.
 pub(crate) fn seen_in(body: &[u8]) -> Seen {
-    use sonic_rs::Value;
-    if let Ok(root) = sonic_rs::from_slice::<Value>(body) {
+    if let Ok(root) = crate::json::parse(body) {
         return seen_in_value(&root);
     }
     let mut seen = Seen::default();
@@ -131,7 +130,7 @@ pub(crate) fn seen_in(body: &[u8]) -> Seen {
         return seen;
     };
     for data in text.lines().filter_map(|line| line.strip_prefix("data:")) {
-        if let Ok(event) = sonic_rs::from_str::<Value>(data.trim()) {
+        if let Ok(event) = crate::json::parse(data.trim().as_bytes()) {
             seen.absorb(seen_in_value(&event));
         }
     }
