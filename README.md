@@ -35,15 +35,38 @@ delivery lands. The push-config get, list and delete verbs are PushNotificationN
 ```yaml
 agents:
   vendor:
-    url: https://agent.example.com/a2a      # becomes upstreams.vendor.url (core's)
+    url: https://agent.example.com/a2a      # converted into agents.vendor.url (core-owned)
     pin: { mechanism: cert_spki, key: "sha256:..." }
     upstream_credential: { secret: { env: VENDOR_KEY }, placement: bearer, lease_ttl_ms: 5000 }
 ```
 
-`open` is the migration. An older `agents:` section converts on every load path to the canonical settings
-(`format: 2`, member names and pin words) and the core config it held is handed back through `settled`:
-`CORE_CFG(UPSTREAM)` (url, pin, client identity, `auth`) and `CORE_CFG(TRUST_APPROVAL)` (a `jws_issuer_key`
-root). Settings newer than the plugin are refused `R_VERSION` (NEWER).
+Canonical format 2 keeps registrations under `agents`. This image declares `/agents/*` to core.
+Each authored registration carries its `url`, `tls`, `auth`, `upstream_credentials`, and optional boolean
+`allow_private` (absent = false) alongside the plane's `pin` word, cadence and hooks. Core consumes its
+fields before plane schema validation, check and open. No core `upstreams:` section is used.
+
+For the native image whose alias is `a2a`, canonical authored configuration is:
+
+```yaml
+a2a:
+  format: 2
+  agents:
+    vendor:
+      url: https://agent.example.com/a2a
+      pin: unpinned
+      resource: agent-requests
+```
+
+The raw schema entry point is `#/$defs/user_configuration`; its `a2a` property is the native
+settings bag, with registrations at `/agents/*` relative to that bag. `resource` is optional,
+nullable core policy metadata, limited by canonical host validation to 128 UTF-8 bytes without
+control characters. It does not reach the lifecycle parser. The older example above requires
+unstamped migration; its pin object is not the canonical format-2 pin string.
+
+`open` converts older input and always returns normalized CONFIG. Converted dial facts stay inside the
+registration; no UPSTREAM fragment is emitted. TRUST_APPROVAL fragments for signing roots are unchanged.
+A client identity is one secret reference containing the certificate chain and private key PEM;
+separate certificate/key references refuse conversion with bundle guidance. Newer formats refuse R_VERSION.
 
 ## Errors
 
@@ -53,3 +76,5 @@ The numbers this plugin may raise are declared in `describe` and documented in `
 
 See the handoff for the exact list (gRPC binding, card serving and verification, push callbacks, the `connect`
 admin verb, per-agent client-identity probing). Those need SDK pieces that are not on the pinned core yet.
+
+Canonical TLS identity example: `tls: {client_identity: {module: file, settings: {path: /run/secrets/client.pem}}}`. The referenced file contains both certificate chain and private key PEM. Split-identity migration refusal leaves the authored source unchanged; combine the PEM material under operator custody and update the reference before retrying.

@@ -11,7 +11,7 @@
 //! `W_UPSTREAM` want), asks core whether the caller holds the agent's grant (`ENTITLE`), records which agent
 //! created a task (`STORE`, scoped to the caller) and finds it again (`LOOKUP`), encodes the one upstream request
 //! per attempt, says what each attempt's answer was (`ATTEMPT`), and relays the answer. An agent's url, pin and
-//! credential are core config (`upstreams:`), handed over once by [`migrate`] as `CORE_CFG(UPSTREAM)`.
+//! credential are core config inside declared registrations, consumed by core before plane check/open.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -56,11 +56,14 @@ mod proto_tests;
 #[path = "tests/public_url_tests.rs"]
 mod public_url_tests;
 #[cfg(test)]
+#[path = "tests/settings_schema.rs"]
+mod settings_schema_tests;
+#[cfg(test)]
 #[path = "tests/task_tests.rs"]
 mod task_tests;
 
-/// D_SCHEMA: the settings, current shape (`format` 2) and every older shape `open` converts (flat `agents:`
-/// section or wrapped in `agents:`), so core validates a returned CONFIG against it too.
+/// D_SCHEMA: stripped lifecycle settings, older conversion inputs and an explicit raw authored
+/// entry point. Core splits converted CONFIG before validating its lifecycle shape.
 pub const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The error numbers this plugin's refusals and log lines may carry (D_ERRORS), strictly ascending. Their docs
@@ -151,14 +154,14 @@ pub(crate) mod route {
 #[derive(Debug)]
 pub struct A2a {
     pub(crate) agents: BTreeMap<String, migrate::AgentCfg>,
-    /// What an older bag converted to, written back by `settled` (None = the bag was canonical).
+    /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
 }
 
 #[derive(Debug)]
 struct Converted {
     config: Vec<u8>,
-    upstreams: Vec<(String, Vec<u8>)>,
+
     approvals: Vec<(String, Vec<u8>)>,
 }
 
@@ -166,9 +169,10 @@ impl Open for A2a {
     /// The bag is judged and, if older, converted on every load path (boot, reload, admin install).
     async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let s = config.with(migrate::settle)?;
+        debug_assert!(s.upstreams.is_empty());
         let converted = s.config.map(|config| Converted {
             config,
-            upstreams: s.upstreams,
+
             approvals: s.approvals,
         });
         Ok(A2a {
@@ -183,9 +187,6 @@ impl Open for A2a {
             return Ok(());
         };
         settled::config(w, &c.config)?;
-        for (name, def) in &c.upstreams {
-            settled::core_cfg(w, core_cfg::UPSTREAM, name, def)?;
-        }
         for (name, approval) in &c.approvals {
             settled::core_cfg(w, core_cfg::TRUST_APPROVAL, name, approval)?;
         }
@@ -203,14 +204,7 @@ impl Open for A2a {
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url")
             .errors(ERRORS);
-        // Positions an older bag holds a secret reference at: the leased credential and the client identity.
-        for pointer in [
-            "/agents/*/upstream_credential/secret",
-            "/agents/*/client_identity/cert",
-            "/agents/*/client_identity/key",
-        ] {
-            d.secret_path(pointer);
-        }
+        d.upstream_path("/agents/*");
         for (id, methods, auth, pattern) in route::TABLE {
             d.item(
                 plane::tag::D_ROUTE,
