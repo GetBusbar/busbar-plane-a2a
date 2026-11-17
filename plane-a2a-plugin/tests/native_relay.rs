@@ -171,7 +171,13 @@ fn task_hit(id: &str, value: &str) -> Reply {
 fn head(status: u32, content_type: &str) -> Reply {
     let mut answer = Reply::new();
     answer
-        .put_pod(generic::H_STATUS, &U32Rec { value: status })
+        .put_pod(
+            generic::H_STATUS,
+            &U32Rec {
+                value: status,
+                _r: 0,
+            },
+        )
         .expect("status");
     answer
         .put_pair(generic::PAIR, "content-type", content_type.as_bytes())
