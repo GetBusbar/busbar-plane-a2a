@@ -156,6 +156,50 @@ fn deep_nesting_is_refused_without_overflowing() {
     );
 }
 
+/// `adv.deep_nesting`, the plane's other readers of an untrusted body (#23): 2000 levels of nesting are
+/// refused, never parsed into a stack overflow, by the push-callback scan of a request, the task scan of an
+/// agent's answer (the whole body and each SSE event) and the rendering of an agent's answer for a gRPC
+/// caller. A document nested within the bound is still read.
+#[test]
+fn deep_nesting_is_refused_on_every_other_body_the_plane_reads() {
+    use crate::task::{seen_in, Seen};
+
+    let depth = 2000;
+    let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let rest = format!(r#"{{"message":{{"taskId":"t1","parts":[{{"data":{nested}}}]}}}}"#);
+    match crate::push::callback(Op::Send, Binding::Rest, rest.as_bytes()) {
+        Some(Err(f)) => {
+            assert_eq!(f.code, -32700);
+            assert!(f.http < 500);
+        }
+        other => panic!(
+            "an over-deep body is a parse error, got {:?}",
+            other.map(|r| r.map_err(|f| f.code))
+        ),
+    }
+
+    let answer = |data: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"id":"t1","status":{{"state":"working"}},"metadata":{{"x":{data}}}}}}}"#
+        )
+    };
+    let deep = answer(&nested);
+    assert_eq!(seen_in(deep.as_bytes()), Seen::default());
+    let event = format!("data: {deep}\n\n");
+    assert_eq!(seen_in(event.as_bytes()), Seen::default());
+    assert_eq!(task_id_of(event.as_bytes()), None);
+    let f = crate::grpc::answer(Op::Send, deep.as_bytes()).expect_err("too deep");
+    assert_eq!(f.http, 500);
+
+    // 100 levels inside a three-level answer: within the bound, read as before.
+    let shallow = answer(&format!("{}{}", "[".repeat(100), "]".repeat(100)));
+    let seen = seen_in(shallow.as_bytes());
+    assert_eq!(seen.id.as_deref(), Some("t1"));
+    assert_eq!(seen.state, Some("working"));
+    let event = format!("data: {shallow}\n\n");
+    assert_eq!(task_id_of(event.as_bytes()).as_deref(), Some("t1"));
+}
+
 /// `adv.unknown_fields_ignored`: unknown members at every level are ignored by the plane (the body is forwarded
 /// as sent); the operation and task are still found.
 #[test]
