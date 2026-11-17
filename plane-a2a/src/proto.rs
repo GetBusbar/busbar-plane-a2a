@@ -14,6 +14,10 @@ const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 /// The `ErrorInfo.domain` every A2A error is reported under.
 const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
 
+/// The JSON-RPC code of a refusal (a core decision, or the plane's own refusal at an HTTP status): JSON-RPC's
+/// implementation-defined server error, as MCP's hook refusal.
+pub(crate) const CODE_REFUSED: i64 = -32000;
+
 /// The path suffix of an agent's card under its endpoint.
 pub(crate) const CARD_PATH: &str = "/.well-known/agent-card.json";
 
@@ -170,18 +174,21 @@ impl RpcFail {
     pub(crate) fn extended_card_not_configured(detail: &str) -> Self {
         Self::new(-32007, "EXTENDED_AGENT_CARD_NOT_CONFIGURED", 400, detail)
     }
-    /// A core refusal rendered in this plane's dialect (status core chose, text core wrote).
+    /// A core refusal rendered in this plane's dialect (status core chose, text core wrote). JSON-RPC states it
+    /// as the one implementation-defined server error [`CODE_REFUSED`] (A2A reserves -32001..-32009 for its own
+    /// errors, none of them a refusal); the reason and, on gRPC, the status follow the HTTP status, never the
+    /// REFUSAL's code (DES-a2a-rq C4).
     pub(crate) fn refused(status: u16, text: &str) -> Self {
-        let (code, reason) = match status {
-            401 => (-32600, "UNAUTHENTICATED"),
-            403 => (-32600, "PERMISSION_DENIED"),
-            404 => (-32601, "NOT_FOUND"),
-            429 => (-32603, "RESOURCE_EXHAUSTED"),
-            400..=499 => (-32600, "INVALID_REQUEST"),
-            503 => (-32603, "UNAVAILABLE"),
-            _ => (-32603, "INTERNAL"),
+        let reason = match status {
+            401 => "UNAUTHENTICATED",
+            403 => "PERMISSION_DENIED",
+            404 => "NOT_FOUND",
+            429 => "RESOURCE_EXHAUSTED",
+            400..=499 => "INVALID_REQUEST",
+            503 => "UNAVAILABLE",
+            _ => "INTERNAL",
         };
-        Self::new(code, reason, status, text)
+        Self::new(CODE_REFUSED, reason, status, text)
     }
 }
 

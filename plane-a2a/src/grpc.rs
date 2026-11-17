@@ -66,8 +66,20 @@ use busbar_plugin_abi::{
     records::{tag as generic, Writer},
 };
 
+/// The gRPC status of `fail`. A refusal ([`crate::proto::CODE_REFUSED`]) is keyed on its HTTP status (DES-a2a-rq C4):
+/// 401 UNAUTHENTICATED, 403 and any other policy 4xx PERMISSION_DENIED, 429 RESOURCE_EXHAUSTED, 503 UNAVAILABLE;
+/// 400 stays INVALID_ARGUMENT and 404 UNIMPLEMENTED, as before.
 fn code(fail: &RpcFail) -> u32 {
     match fail.code {
+        crate::proto::CODE_REFUSED => match fail.http {
+            400 => 3,
+            401 => 16,
+            404 => 12,
+            429 => 8,
+            402..=499 => 7,
+            503 => 14,
+            _ => 13,
+        },
         -32001 => 5,
         -32002 | -32003 | -32004 | -32007 | -32008 => 9,
         -32009 | -32601 => 12,

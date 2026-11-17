@@ -441,6 +441,15 @@ impl Plane for A2a {
             .with_error(ERR_REWRITE_UNREADABLE),
             Unfit::NoParams => not_applied("the rewrite's messages yield no params object"),
         })?;
+        if projection::bodyless(s.binding, &s.body) {
+            // Its params are its path and query, which a rewrite does not re-encode: unchanged is a no-op.
+            if !params_of(s).is_some_and(|held| projection::same_params(&held, &params)) {
+                return Err(not_applied(
+                    "a request without a body takes its params from its path, which a rewrite does not change",
+                ));
+            }
+            return put_projected_facts(s, out);
+        }
         let Some(body) = projection::with_params(s.binding, &s.body, params) else {
             return Err(not_applied("this request carries no params to rewrite"));
         };
@@ -460,10 +469,7 @@ impl Plane for A2a {
             return Err(not_applied("a rewrite does not set a push callback"));
         }
         s.body = body;
-        if let Some(p) = projection::project(s.binding, s.op, &s.body) {
-            put_facts(&p, out)?;
-        }
-        Ok(())
+        put_projected_facts(s, out)
     }
 
     fn render(
@@ -498,18 +504,31 @@ fn grant(agent: &str) -> String {
 }
 
 /// On `RQ_PROJECT` (a hook on this route screens the request), the request answer's projection: the PJ_* size
-/// facts and one CONVERSATION. A request that sets a push callback is never forwarded, so no hook screens it; an
-/// HTTP+JSON request without a body carries no params and is not projected.
+/// facts and one CONVERSATION. A request that sets a push callback is never forwarded, so no hook screens it.
 fn project<W: Writer>(flags: u32, s: &Call, out: &mut W) -> Result<(), Fail> {
     if flags & plane::RQ_PROJECT == 0 || s.callback.is_some() {
         return Ok(());
     }
-    let Some(p) = projection::project(s.binding, s.op, &s.body) else {
+    let Some(p) = params_of(s).and_then(|params| projection::project(&params, s.op)) else {
         return Ok(());
     };
     put_facts(&p, out)?;
     out.put(generic::CONVERSATION, &p.conversation)?;
     Ok(())
+}
+
+/// The params of the request `s` holds ([`projection::params`]); a bodyless request's query is in its tail.
+fn params_of(s: &Call) -> Option<Value> {
+    let query = s.tail.split_once('?').map_or("", |(_, query)| query);
+    projection::params(s.binding, &s.body, s.task.as_deref(), query)
+}
+
+/// After an applied (or unchanged) rewrite, the size facts of the params `s` now holds.
+fn put_projected_facts(s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    match params_of(s).and_then(|params| projection::project(&params, s.op)) {
+        Some(p) => put_facts(&p, out),
+        None => Ok(()),
+    }
 }
 
 /// The PJ_* size facts of `p`.

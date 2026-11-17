@@ -7,7 +7,10 @@
 //! that conversation is read back by [`rewritten`] as the request's params.
 //!
 //! The params are where the binding carries them: a JSON-RPC (and a gRPC call, composed to JSON-RPC) request's
-//! `params` member, absent read as `{}`; an HTTP+JSON request's body.
+//! `params` member, absent read as `{}`; an HTTP+JSON request's body or, without one, the JSON-RPC-equivalent params
+//! of its path and query.
+
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 use sonic_rs::{JsonValueMutTrait, JsonValueTrait, Value};
@@ -46,6 +49,76 @@ struct Turn<'a> {
     content: &'a str,
 }
 
+/// The params of a request: what `body` carries in `binding` or, for an HTTP+JSON request without a body, the
+/// JSON-RPC-equivalent params from its path and query (DES-a2a-rq C3): `id` the task the path names, beside each
+/// query parameter (an integer value as a number, any other as text), keys in canonical order. `None` when the
+/// body is not one readable request, or a bodyless request names no task or an undecodable query.
+pub(crate) fn params(
+    binding: Binding,
+    body: &[u8],
+    task: Option<&str>,
+    query: &str,
+) -> Option<Value> {
+    if bodyless(binding, body) {
+        return path_params(task?, query);
+    }
+    params_of(binding, body)
+}
+
+/// An HTTP+JSON request without a body: its params are its path and query, and a rewrite cannot re-encode them.
+pub(crate) fn bodyless(binding: Binding, body: &[u8]) -> bool {
+    binding == Binding::Rest && body.is_empty()
+}
+
+/// The JSON-RPC-equivalent params of a bodyless request for `task` with `query`.
+fn path_params(task: &str, query: &str) -> Option<Value> {
+    let mut members: BTreeMap<String, Value> = BTreeMap::new();
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = decoded(value)?;
+        let value = match value.parse::<i64>() {
+            Ok(number) => Value::from(number),
+            Err(_) => Value::from(value.as_str()),
+        };
+        members.insert(decoded(name)?, value);
+    }
+    members.insert("id".into(), Value::from(task));
+    let mut params = Value::new_object();
+    let object = params.as_object_mut()?;
+    for (name, value) in members {
+        object.insert(&name, value);
+    }
+    Some(params)
+}
+
+/// `text` with its `%XX` escapes decoded; `None` when an escape is malformed or the result is not UTF-8.
+fn decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&b) = bytes.get(at) {
+        if b == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(b);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The same params: the same members with equal values, in any order.
+pub(crate) fn same_params(a: &Value, b: &Value) -> bool {
+    match (a.as_object(), b.as_object()) {
+        (Some(a), Some(b)) => {
+            a.len() == b.len() && a.iter().all(|(name, value)| b.get(&name) == Some(value))
+        }
+        _ => false,
+    }
+}
+
 /// The params `body` carries in `binding`; `None` when the body is not one readable request.
 fn params_of(binding: Binding, body: &[u8]) -> Option<Value> {
     let root = json::parse(body).ok()?;
@@ -63,11 +136,9 @@ fn params_of(binding: Binding, body: &[u8]) -> Option<Value> {
     params.is_object().then_some(params)
 }
 
-/// The projection of `op`'s request `body`. `None` when the body carries no params object: an HTTP+JSON
-/// request without a body (its params are its path and query) is not projected.
-pub(crate) fn project(binding: Binding, op: Op, body: &[u8]) -> Option<Projection> {
-    let params = params_of(binding, body)?;
-    let text = sonic_rs::to_string(&params).ok()?;
+/// The projection of `op`'s request whose params are `params` (see [`params`]).
+pub(crate) fn project(params: &Value, op: Op) -> Option<Projection> {
+    let text = sonic_rs::to_string(params).ok()?;
     let conversation = sonic_rs::to_vec(&Conversation {
         messages: [Turn {
             role: "user",
