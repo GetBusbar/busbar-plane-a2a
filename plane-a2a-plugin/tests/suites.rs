@@ -8,7 +8,8 @@
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
-use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
+use busbar_plugin_test::suites::harness::{InstanceLimits, OpenPurpose};
+use busbar_plugin_test::suites::{self, MigrateCase, MigrateExpect, PlaneCase, PlaneIn};
 
 /// The canonical bag: one registration, in the current shape. Core writes `public_url` at D_PUBLIC_URL_PATH.
 const CANONICAL: &[u8] =
@@ -25,9 +26,13 @@ fn the_plane_suite() {
 
 #[test]
 fn a_canonical_bag_opens_with_nothing_to_write_back() {
-    suites::migrate(
+    suites::migrate_case(
         &busbar_plane_a2a::PLUGIN,
-        CANONICAL,
+        MigrateCase {
+            bag: CANONICAL,
+            purpose: OpenPurpose::Canonical,
+            limits: InstanceLimits::default(),
+        },
         FakeNeeds::new(),
         MigrateExpect::Settled {
             config: None,
