@@ -330,7 +330,7 @@ fn a_gate_veto_is_answered_at_the_hooks_status() {
 #[test]
 fn bodyless_task_reads_project_their_jsonrpc_params() {
     // DES-a2a-rq C3: an HTTP+JSON request without a body is projected on the JSON-RPC-equivalent params from its
-    // path and query (canonical key order), so a hook sees the same thing on every binding.
+    // path and query (`id` first, then the query in URL order: no sort, BLD-9), so a hook sees the same thing on every binding.
     let host = harness();
     let port = host.open_plane("hooks-bodyless", CANONICAL).expect("open");
     for (method, path, query, params) in [
@@ -338,7 +338,7 @@ fn bodyless_task_reads_project_their_jsonrpc_params() {
             "GET",
             "/agents/vendor/tasks/t1",
             "historyLength=2",
-            r#"{"historyLength":2,"id":"t1"}"#,
+            r#"{"id":"t1","historyLength":2}"#,
         ),
         (
             "GET",
@@ -377,7 +377,7 @@ fn a_bodyless_rewrite_is_a_noop_when_unchanged_and_r_invalid_when_changed() {
         .expect("open");
     for (conversation, refused_with) in [
         // The same params in another key order: unchanged, an Ok no-op that re-answers the size facts.
-        (conversation_of(r#"{"id":"t1","historyLength":2}"#), None),
+        (conversation_of(r#"{"historyLength":2,"id":"t1"}"#), None),
         (
             conversation_of(r#"{"historyLength":5,"id":"t1"}"#),
             Some(7045),

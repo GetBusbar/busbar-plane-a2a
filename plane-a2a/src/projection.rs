@@ -10,8 +10,6 @@
 //! `params` member, absent read as `{}`; an HTTP+JSON request's body or, without one, the JSON-RPC-equivalent params
 //! of its path and query.
 
-use std::collections::BTreeMap;
-
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value};
 
@@ -51,7 +49,7 @@ struct Turn<'a> {
 
 /// The params of a request: what `body` carries in `binding` or, for an HTTP+JSON request without a body, the
 /// JSON-RPC-equivalent params from its path and query (DES-a2a-rq C3): `id` the task the path names, beside each
-/// query parameter (an integer value as a number, any other as text), keys in canonical order. `None` when the
+/// query parameter in URL order (an integer value as a number, any other as text). `None` when the
 /// body is not one readable request, or a bodyless request names no task or an undecodable query.
 pub(crate) fn params(
     binding: Binding,
@@ -70,22 +68,25 @@ pub(crate) fn bodyless(binding: Binding, body: &[u8]) -> bool {
     binding == Binding::Rest && body.is_empty()
 }
 
-/// The JSON-RPC-equivalent params of a bodyless request for `task` with `query`.
+/// The JSON-RPC-equivalent params of a bodyless request for `task` with `query`: `id` first, then each query
+/// parameter in the order the URL gives it (no sort on the request path, BLD-9). `None` when a name repeats
+/// (`id` included): the params would be ambiguous, so the request is not projected and a rewrite of it is
+/// REFUSED R_INVALID.
 fn path_params(task: &str, query: &str) -> Option<Value> {
-    let mut members: BTreeMap<String, Value> = BTreeMap::new();
+    let mut params = Value::new_object();
+    let object = params.as_object_mut()?;
+    object.insert("id", Value::from(task));
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = decoded(name)?;
+        if object.get(&name).is_some() {
+            return None;
+        }
         let value = decoded(value)?;
         let value = match value.parse::<i64>() {
             Ok(number) => Value::from(number),
             Err(_) => Value::from(value.as_str()),
         };
-        members.insert(decoded(name)?, value);
-    }
-    members.insert("id".into(), Value::from(task));
-    let mut params = Value::new_object();
-    let object = params.as_object_mut()?;
-    for (name, value) in members {
         object.insert(&name, value);
     }
     Some(params)
