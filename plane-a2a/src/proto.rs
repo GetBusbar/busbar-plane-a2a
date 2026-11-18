@@ -86,7 +86,6 @@ pub(crate) enum Binding {
 /// A request, understood.
 #[derive(Debug, Clone)]
 pub(crate) struct Parsed {
-    pub binding: Binding,
     pub op: Op,
     /// The task the request names (by id, resource name, or a message continuing one).
     pub task: Option<String>,
@@ -276,7 +275,6 @@ pub(crate) fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
         .with_id(id));
     }
     Ok(Parsed {
-        binding: Binding::JsonRpc,
         op,
         task,
         rpc_id: id,
@@ -291,7 +289,6 @@ pub(crate) fn parse_rest(method: &str, rest: &str) -> Result<Parsed, RpcFail> {
     let no_route = || RpcFail::method_not_found(&format!("{method} {rest}"));
     let done = |op: Op, task: Option<&str>| {
         Ok(Parsed {
-            binding: Binding::Rest,
             op,
             task: task.map(str::to_owned),
             rpc_id: None,

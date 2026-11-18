@@ -49,7 +49,6 @@ fn both_spellings_of_a_method_are_one_operation() {
         let b = parse_rpc(&rpc(new, r#"{"id":"t1"}"#)).expect(new);
         assert_eq!(a.op, op, "{old}");
         assert_eq!(b.op, op, "{new}");
-        assert_eq!(a.binding, Binding::JsonRpc);
     }
     let list = parse_rpc(&rpc("ListTasks", "{}")).expect("ListTasks");
     assert_eq!(list.op, Op::ListTasks);
@@ -158,7 +157,6 @@ fn the_http_json_routes_map_to_operations() {
         let p = parse_rest(method, path).unwrap_or_else(|_| panic!("{method} {path}"));
         assert_eq!(p.op, op, "{method} {path}");
         assert_eq!(p.task.as_deref(), task, "{method} {path}");
-        assert_eq!(p.binding, Binding::Rest);
     }
     assert!(parse_rest("GET", "/nothing").is_err());
     assert!(parse_rest("GET", "/message:send").is_err());

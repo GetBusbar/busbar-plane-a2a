@@ -256,7 +256,6 @@ impl Plane for A2a {
         } else {
             match req.route {
                 route::CARD | route::CARD_ROOT => Ok(Parsed {
-                    binding: Binding::Rest,
                     op: Op::Card,
                     task: None,
                     rpc_id: None,
