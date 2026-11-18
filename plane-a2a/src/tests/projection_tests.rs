@@ -7,7 +7,9 @@
 
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-use crate::projection::{params, project, rewritten, same_params, with_params, Projection, Unfit};
+use crate::projection::{
+    params, project, rewritten, same_params, with_params, Params, Projection, Unfit,
+};
 use crate::proto::{Binding, Op};
 
 const PARAMS: &str =
@@ -75,15 +77,23 @@ fn absent_params_are_the_empty_object_and_a_bodyless_request_naming_no_task_is_n
 fn a_rewrite_reads_back_the_last_turns_params() {
     let object = format!(r#"{{"messages":[{{"role":"user","content":{PARAMS}}}]}}"#);
     let params = rewritten(object.as_bytes()).expect("an object content");
-    assert_eq!(sonic_rs::to_string(&params).unwrap(), PARAMS);
+    assert_eq!(
+        params.text(),
+        PARAMS,
+        "the hook's object, member order as written"
+    );
 
     let text = br#"{"messages":[{"role":"user","content":"{\"a\":1}"},{"role":"user","content":"{\"b\":2}"}]}"#;
     let params = rewritten(text).expect("a JSON string content");
-    assert_eq!(params["b"].as_u64(), Some(2), "the last turn's params");
+    assert_eq!(
+        params.value().unwrap()["b"].as_u64(),
+        Some(2),
+        "the last turn's params"
+    );
 
     let bare = br#"{"messages":[{"c":3}]}"#;
     let params = rewritten(bare).expect("a role-less turn is the params");
-    assert_eq!(params["c"].as_u64(), Some(3));
+    assert_eq!(params.value().unwrap()["c"].as_u64(), Some(3));
 
     assert_eq!(
         rewritten(br#"{"messages":[{"role":"user","content":"[REDACTED]"}]}"#).err(),
@@ -100,15 +110,15 @@ fn a_rewrite_reads_back_the_last_turns_params() {
 
 #[test]
 fn a_rewrite_replaces_the_params_and_keeps_every_other_member() {
-    let params: Value = sonic_rs::from_str(r#"{"x":1}"#).unwrap();
-    let body = with_params(Binding::JsonRpc, &rpc(PARAMS), params.clone()).expect("replaced");
+    let params = Params::from_text(r#"{"x":1}"#).unwrap();
+    let body = with_params(Binding::JsonRpc, &rpc(PARAMS), &params).expect("replaced");
     assert_eq!(body, rpc(r#"{"x":1}"#));
 
-    let body = with_params(Binding::Rest, PARAMS.as_bytes(), params.clone()).expect("replaced");
+    let body = with_params(Binding::Rest, PARAMS.as_bytes(), &params).expect("replaced");
     assert_eq!(body, br#"{"x":1}"#);
 
     assert_eq!(
-        with_params(Binding::Rest, b"", params),
+        with_params(Binding::Rest, b"", &params),
         None,
         "no params to replace"
     );
@@ -118,10 +128,7 @@ fn a_rewrite_replaces_the_params_and_keeps_every_other_member() {
 fn a_bodyless_request_projects_its_jsonrpc_equivalent_params() {
     // DES-a2a-rq C3: the same params a JSON-RPC `tasks/get` carries, `id` first, then the query in URL order (no sort, BLD-9).
     let held = params(Binding::Rest, b"", Some("t1"), "historyLength=3").expect("params");
-    assert_eq!(
-        sonic_rs::to_string(&held).unwrap(),
-        r#"{"id":"t1","historyLength":3}"#
-    );
+    assert_eq!(held.text(), r#"{"id":"t1","historyLength":3}"#);
     let rpc_params = params(
         Binding::JsonRpc,
         &rpc(r#"{"id":"t1","historyLength":3}"#),
@@ -137,7 +144,7 @@ fn a_bodyless_request_projects_its_jsonrpc_equivalent_params() {
 
     let text = params(Binding::Rest, b"", Some("t%2F1"), "a%20b=c%C3%A9").expect("params");
     assert_eq!(
-        sonic_rs::to_string(&text).unwrap(),
+        text.text(),
         r#"{"id":"t%2F1","a b":"cé"}"#,
         "the query is decoded; the task is the path's"
     );
@@ -157,10 +164,10 @@ fn a_bodyless_request_projects_its_jsonrpc_equivalent_params() {
 
 #[test]
 fn same_params_ignore_member_order_only() {
-    let a: Value = sonic_rs::from_str(r#"{"id":"t1","historyLength":2}"#).unwrap();
-    let b: Value = sonic_rs::from_str(r#"{"historyLength":2,"id":"t1"}"#).unwrap();
-    let c: Value = sonic_rs::from_str(r#"{"historyLength":5,"id":"t1"}"#).unwrap();
-    let d: Value = sonic_rs::from_str(r#"{"id":"t1"}"#).unwrap();
+    let a = Params::from_text(r#"{"id":"t1","historyLength":2}"#).unwrap();
+    let b = Params::from_text(r#"{"historyLength":2,"id":"t1"}"#).unwrap();
+    let c = Params::from_text(r#"{"historyLength":5,"id":"t1"}"#).unwrap();
+    let d = Params::from_text(r#"{"id":"t1"}"#).unwrap();
     assert!(same_params(&a, &b));
     assert!(!same_params(&a, &c));
     assert!(!same_params(&a, &d));

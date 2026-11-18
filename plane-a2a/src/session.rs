@@ -450,7 +450,7 @@ impl Plane for A2a {
             }
             return put_projected_facts(s, out);
         }
-        let Some(body) = projection::with_params(s.binding, &s.body, params) else {
+        let Some(body) = projection::with_params(s.binding, &s.body, &params) else {
             return Err(not_applied("this request carries no params to rewrite"));
         };
         let moved = match s.binding {
@@ -518,7 +518,7 @@ fn project<W: Writer>(flags: u32, s: &Call, out: &mut W) -> Result<(), Fail> {
 }
 
 /// The params of the request `s` holds ([`projection::params`]); a bodyless request's query is in its tail.
-fn params_of(s: &Call) -> Option<Value> {
+fn params_of(s: &Call) -> Option<projection::Params> {
     let query = s.tail.split_once('?').map_or("", |(_, query)| query);
     projection::params(s.binding, &s.body, s.task.as_deref(), query)
 }
