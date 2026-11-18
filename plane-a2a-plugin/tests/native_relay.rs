@@ -1055,7 +1055,7 @@ fn g2_a_tripped_agent_refuses_a_fresh_submission_with_core_s_503_and_creates_no_
         let body: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
         assert_eq!(body["error"]["message"], TEXT);
         if rpc {
-            assert_eq!(body["error"]["code"], -32603);
+            assert_eq!(body["error"]["code"], -32000);
             assert!(body.get("result").is_none(), "no result member: {body}");
         } else {
             assert_eq!(body["error"]["details"][0]["reason"], "UNAVAILABLE");
