@@ -322,7 +322,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
     let a2a = a2a();
     let mut s = with_callback(Op::Send, Stage::Entitling);
     let mut out = Reply::new();
-    a2a.from_core(&mut s, plane::P_ENTITLE, granted().as_bytes(), &mut out)
+    a2a.core_answer(&mut s, plane::P_ENTITLE, granted().as_bytes(), &mut out)
         .expect("answered");
     assert!(!tags(&out).contains(&tag::FORWARD));
     let judge = Records::new(out.as_bytes())
@@ -340,7 +340,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
 
     let mut refused = Reply::new();
     let mut internal = s;
-    a2a.from_core(
+    a2a.core_answer(
         &mut internal,
         plane::P_JUDGED,
         judged(plane::DEST_INTERNAL).as_bytes(),
@@ -363,7 +363,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
 
     let mut s = with_callback(Op::Send, Stage::Judging);
     let mut allowed = Reply::new();
-    a2a.from_core(
+    a2a.core_answer(
         &mut s,
         plane::P_JUDGED,
         judged(plane::DEST_ALLOWED).as_bytes(),
@@ -387,7 +387,7 @@ fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
     let a2a = a2a();
     let mut s = with_callback(Op::PushSet, Stage::Looking);
     let mut out = Reply::new();
-    a2a.from_core(
+    a2a.core_answer(
         &mut s,
         plane::P_LOOKUP,
         hit("t1", "vendor").as_bytes(),
@@ -409,7 +409,7 @@ fn a_granted_message_without_a_callback_is_forwarded() {
         ..with_callback(Op::Send, Stage::Entitling)
     };
     let mut out = Reply::new();
-    a2a.from_core(&mut s, plane::P_ENTITLE, granted().as_bytes(), &mut out)
+    a2a.core_answer(&mut s, plane::P_ENTITLE, granted().as_bytes(), &mut out)
         .expect("answered");
     let t = tags(&out);
     assert!(t.contains(&tag::FORWARD), "{t:?}");
