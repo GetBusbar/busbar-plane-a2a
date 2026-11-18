@@ -162,9 +162,6 @@ impl RpcFail {
             format!("task not found: {task}"),
         )
     }
-    pub(crate) fn unsupported(detail: &str) -> Self {
-        Self::new(-32004, "UNSUPPORTED_OPERATION", 400, detail)
-    }
     /// PushNotificationNotSupported: busbar holds and relays no push notification config.
     pub(crate) fn push_not_supported(detail: &str) -> Self {
         Self::new(-32003, "PUSH_NOTIFICATION_NOT_SUPPORTED", 400, detail)
