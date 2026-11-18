@@ -104,7 +104,7 @@ fn path_params(task: &str, query: &str) -> Option<Params> {
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = decoded(name)?;
-        if names.iter().any(|seen| *seen == name) {
+        if names.contains(&name) {
             return None;
         }
         let value = decoded(value)?;

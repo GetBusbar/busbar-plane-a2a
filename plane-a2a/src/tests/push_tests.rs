@@ -89,7 +89,7 @@ fn with_callback(op: Op, stage: Stage) -> Call {
     Call {
         binding: Binding::Rest,
         op,
-        task: Some("t1").filter(|_| op.needs_task()).map(str::to_owned),
+        task: op.needs_task().then(|| "t1".to_owned()),
         agent: Some("vendor".to_owned()),
         stage,
         callback: Some(Callback::read(CALLBACK).expect("a well-formed callback")),

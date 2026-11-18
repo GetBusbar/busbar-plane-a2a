@@ -408,7 +408,7 @@ impl Plane for A2a {
         let bytes = bytes.get();
         match from {
             plane::FROM_UPSTREAM => from_upstream(h, s, flags, bytes, out),
-            plane::FROM_CORE => self.from_core(s, flags, bytes, out),
+            plane::FROM_CORE => self.core_answer(s, flags, bytes, out),
             _ => Ok(()),
         }
     }
@@ -785,7 +785,7 @@ fn store_chain(out: &mut Out<'_>, task: &str, entry: &[u8]) -> Result<(), Fail> 
 
 impl A2a {
     /// Core's answers: lookup hits, entitlement answers, or its refusal after the walk gave up.
-    fn from_core<W: Writer>(
+    fn core_answer<W: Writer>(
         &self,
         s: &mut Call,
         flags: u32,

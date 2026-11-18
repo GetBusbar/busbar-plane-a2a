@@ -4,12 +4,15 @@
 //! C-PLANE-CHAIN through the admitted image and native plane port. The core replies carry global
 //! CHAIN_STATE; page limits restrict hits only. Every existing health report/cursor assertion is retained.
 
+#[path = "support/observed.rs"]
+mod observed;
 mod support;
 
 use busbar_plugin_abi::plane::{self, tag, ChainState, LookupHit, LookupRec};
 use busbar_plugin_abi::records::{Reply, Writer};
+use observed::Observed;
 use std::collections::BTreeMap;
-use support::{harness, request, Observed, ADMIN_HEALTH, CANONICAL};
+use support::{harness, request, ADMIN_HEALTH, CANONICAL};
 
 const PAGE: u32 = 100;
 

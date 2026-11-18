@@ -5,12 +5,15 @@
 //! the upstream's answers as ABI records; they do not stand in for core authentication, trust,
 //! record isolation, retry policy or a published-binary deployment conformance run.
 
+#[path = "support/observed.rs"]
+mod observed;
 mod support;
 
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
 use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, Writer};
 use busbar_plugin_test::PlaneOut;
-use support::{harness, request, Observed, CANONICAL};
+use observed::Observed;
+use support::{harness, request, CANONICAL};
 
 const ROOT_RPC: u32 = 5;
 const ROOT_REST: u32 = 6;
