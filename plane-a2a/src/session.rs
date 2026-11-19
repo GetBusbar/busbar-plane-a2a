@@ -618,7 +618,7 @@ fn from_upstream(
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
     if s.connect.is_some() {
-        return connect_piece(s, flags, bytes, out);
+        return connect_piece(h, s, flags, bytes, out);
     }
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
@@ -969,7 +969,13 @@ fn go<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
 
 /// The agent's answer to a `connect` card fetch, piece by piece. Nothing is relayed to the
 /// operator: the card is held, and the verb answers with its report (or the fetch's failure).
-fn connect_piece(s: &mut Call, flags: u32, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+fn connect_piece(
+    h: &Host,
+    s: &mut Call,
+    flags: u32,
+    bytes: &[u8],
+    out: &mut Out<'_>,
+) -> Result<(), Fail> {
     if flags & plane::P_HEAD != 0 {
         let Some((status, _, retry_after)) = upstream_head(bytes) else {
             s.failed = true;
@@ -1012,7 +1018,7 @@ fn connect_piece(s: &mut Call, flags: u32, bytes: &[u8], out: &mut Out<'_>) -> R
     }
     if flags & plane::P_END != 0 {
         let finished = match s.connect.as_mut() {
-            Some(connect) => connect.finish(out)?,
+            Some(connect) => connect.finish(out, |card| connect::sha256(h, card))?,
             None => None,
         };
         if let Some((status, body)) = finished {

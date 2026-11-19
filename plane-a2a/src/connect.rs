@@ -16,6 +16,7 @@
 //! 5. `piece(FROM_CORE, P_TRUST)`: the report is answered.
 
 use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, SightRec, TrustAns, TrustItemState, TrustRec};
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
 
@@ -48,6 +49,14 @@ pub(crate) fn agent_of(path: &str) -> Option<&str> {
     let (_, rest) = path.split_once("/agents/")?;
     let name = rest.strip_suffix("/connect")?;
     (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
+/// The SHA-256 of a card through the host's crypto (IF 5.1 `digest`): the plane names no crypto
+/// crate, so the fingerprint comes from the one FIPS-switchable facade the host links. A host
+/// that cannot hash fails the verb; a digest of any other length is a host bug (`Rng`).
+pub(crate) fn sha256(h: &Host, card: &[u8]) -> Result<[u8; 32], Fail> {
+    let digest = h.digest(Hash::Sha256, card)?;
+    <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| Fail::from(CryptoErr::Rng))
 }
 
 fn hex(digest: &[u8; 32]) -> String {
@@ -113,10 +122,13 @@ impl Connect {
 
     /// The card has ended. A card that was fetched whole and is JSON is sighted and the trust
     /// book asked (`Ok(None)`: the report follows core's answer); anything else is reported now
-    /// (`Ok(Some(status, body))`), and nothing is told to the trust book.
+    /// (`Ok(Some(status, body))`), and nothing is told to the trust book. `sha256` hashes the card
+    /// (the host's, [`sha256`]); it is called only for a card that is sighted, and when it fails
+    /// nothing is told to the trust book.
     pub(crate) fn finish<W: Writer>(
         &mut self,
         out: &mut W,
+        sha256: impl FnOnce(&[u8]) -> Result<[u8; 32], Fail>,
     ) -> Result<Option<(u16, Vec<u8>)>, Fail> {
         if !(200..300).contains(&self.status) {
             return Ok(Some((
@@ -133,7 +145,7 @@ impl Connect {
         if sonic_rs::from_slice::<sonic_rs::Value>(&self.card).is_err() {
             return Ok(Some((502, self.failure("the agent's card is not JSON"))));
         }
-        let digest: [u8; 32] = busbar_crypto::sha256(&self.card);
+        let digest: [u8; 32] = sha256(&self.card)?;
         self.digest = Some(digest);
         // SIGHT: this plane saw the agent offer its card with this digest. A digest that drifts
         // from the approved one quarantines the agent in the trust book.
@@ -251,6 +263,18 @@ pub(crate) fn unknown(agent: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// The reference SHA-256 the unit tests hash with in place of the host's (`ring`, a
+    /// dev-dependency only): the known answer below pins the bytes the plane hashes.
+    fn reference(card: &[u8]) -> Result<[u8; 32], Fail> {
+        let digest = ring::digest::digest(&ring::digest::SHA256, card);
+        <[u8; 32]>::try_from(digest.as_ref()).map_err(|_| Fail::from(CryptoErr::Rng))
+    }
+
+    /// A card that is not sighted is never hashed.
+    fn not_hashed(_: &[u8]) -> Result<[u8; 32], Fail> {
+        panic!("a card that is not sighted is hashed")
+    }
+
     #[test]
     fn the_path_names_one_agent() {
         assert_eq!(agent_of("/agents/billing/connect"), Some("billing"));
@@ -275,7 +299,7 @@ mod tests {
         connect.body(&vec![b' '; CARD_MAX]);
         connect.body(b"{}");
         let mut out = Reply::new();
-        let (status, body) = connect.finish(&mut out).unwrap().unwrap();
+        let (status, body) = connect.finish(&mut out, not_hashed).unwrap().unwrap();
         assert_eq!(status, 502);
         assert!(String::from_utf8(body).unwrap().contains("larger"));
         assert!(
@@ -293,7 +317,7 @@ mod tests {
         connect.head(404);
         connect.body(b"{}");
         let mut out = Reply::new();
-        let (status, _) = connect.finish(&mut out).unwrap().unwrap();
+        let (status, _) = connect.finish(&mut out, not_hashed).unwrap().unwrap();
         assert_eq!(status, 502);
         assert!(out.as_bytes().is_empty());
     }
@@ -307,7 +331,7 @@ mod tests {
         connect.head(200);
         connect.body(br#"{"name":"Billing","version":"1.0"}"#);
         let mut out = Reply::new();
-        assert_eq!(connect.finish(&mut out).unwrap(), None);
+        assert_eq!(connect.finish(&mut out, reference).unwrap(), None);
         let tags: Vec<u16> = Records::new(out.as_bytes())
             .flatten()
             .map(|rec| rec.tag)
@@ -318,6 +342,24 @@ mod tests {
         // The fingerprint is the SHA-256 of the card's bytes exactly as the agent sent them.
         let expected = "ba6e061c608500e1b13f8ee9b736e6a4ab0aa8d63b38ee2824a32812000fd358";
         assert_eq!(hex(&digest), expected);
+    }
+
+    #[test]
+    fn a_card_the_host_cannot_hash_is_not_sighted() {
+        let mut connect = Connect {
+            agent: "billing".into(),
+            ..Connect::default()
+        };
+        connect.head(200);
+        connect.body(br#"{"name":"Billing","version":"1.0"}"#);
+        let mut out = Reply::new();
+        let failed = connect.finish(&mut out, |_| Err(Fail::from(CryptoErr::Rng)));
+        assert!(failed.is_err(), "the verb fails when the host cannot hash");
+        assert!(
+            out.as_bytes().is_empty(),
+            "nothing is told to the trust book"
+        );
+        assert_eq!(connect.digest, None);
     }
 
     #[test]

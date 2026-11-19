@@ -57,8 +57,6 @@ large_futures = "deny"
 # Core's pin: core dev 0f85eef946 (the plugin SDK and the safe test facade), the rev in `.busbar-ref`.
 busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "ca7ab8b09061be549d8f188291307d5211b8d022" }
 busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "ca7ab8b09061be549d8f188291307d5211b8d022" }
-# The crypto facade (FIPS-switchable): the plane hashes an agent card through it, never a hash crate.
-busbar-crypto = { git = "https://github.com/GetBusbar/busbar", rev = "ca7ab8b09061be549d8f188291307d5211b8d022" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
