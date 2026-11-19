@@ -4,8 +4,9 @@
 //! The `Plane` impl: one A2A request is one [`Call`]. The flow, in IF 8.6's terms:
 //!
 //! 1. `request` classifies the request (route, path, body). A malformed one is answered here, in A2A's own error
-//!    shape. A card fetch, the extended card and the push-config reads are refused here and never relayed (#19,
-//!    #20): the agent's own card names its addresses, not busbar's. A request naming an existing task
+//!    shape. Busbar's own card is answered here ([`crate::card`]). An agent's card fetch, the extended card and
+//!    the push-config reads are refused here and never relayed (#19, #20): the agent's own card names its
+//!    addresses, not busbar's. A request naming an existing task
 //!    (`tasks/get`, `tasks/cancel`, a message continuing a task, a push-config set) asks core to `LOOKUP` the
 //!    caller's record of which agent created it; any other asks core whether the caller holds the agent's grant
 //!    (`ENTITLE`). When a hook on the route screens it (`RQ_PROJECT`), the answer also carries its projection
@@ -257,6 +258,23 @@ impl Plane for A2a {
             call.health = Some(Health::start(out)?);
             call.stage = Stage::Healthing;
             return Ok(call);
+        }
+
+        // Busbar's own card (never an agent's): protocol content built from core's `public_url` alone. Without
+        // one, the route answers the card refusal below.
+        if req.route == route::CARD_ROOT {
+            if let Some(card) = &self.card {
+                call.stage = Stage::Answered;
+                call.responded = true;
+                wire::respond_with(
+                    out,
+                    200,
+                    "application/json",
+                    &[("cache-control", crate::card::CACHE_CONTROL)],
+                    card,
+                )?;
+                return Ok(call);
+            }
         }
 
         // A gRPC call is composed to the JSON-RPC request it states; any other body is JSON as it came.
@@ -951,8 +969,8 @@ impl A2a {
 }
 
 /// What the plane refuses before asking core or any agent anything (#19, #20): a card (the agent's own card names
-/// its addresses and security schemes, not busbar's; the card busbar serves itself is not in this build) and the
-/// push-config reads (busbar holds no push config, and relays none).
+/// its addresses and security schemes, not busbar's; busbar's own card is answered in `request`, and only where
+/// core bound a `public_url`) and the push-config reads (busbar holds no push config, and relays none).
 fn answered_here(op: Op) -> Option<RpcFail> {
     match op {
         Op::Card => Some(RpcFail::refused(

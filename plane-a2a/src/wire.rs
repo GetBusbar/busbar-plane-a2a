@@ -40,6 +40,17 @@ pub(crate) fn respond<W: Writer>(
     content_type: &str,
     body: &[u8],
 ) -> Result<(), Fail> {
+    respond_with(out, status, content_type, &[], body)
+}
+
+/// [`respond`] with more header pairs after the content type.
+pub(crate) fn respond_with<W: Writer>(
+    out: &mut W,
+    status: u16,
+    content_type: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(), Fail> {
     out.put_pod(
         tag::RESPOND,
         &Respond {
@@ -48,6 +59,9 @@ pub(crate) fn respond<W: Writer>(
         },
     )?;
     out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
+    for &(name, value) in headers {
+        out.put_pair(generic::PAIR, name, value.as_bytes())?;
+    }
     if !body.is_empty() {
         out.put(tag::BODY, body)?;
     }

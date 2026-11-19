@@ -27,6 +27,7 @@ use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 mod attempt;
+mod card;
 mod connect;
 mod grpc;
 mod grpc_model;
@@ -49,6 +50,9 @@ mod adversarial_tests;
 #[cfg(test)]
 #[path = "tests/attempt_tests.rs"]
 mod attempt_tests;
+#[cfg(test)]
+#[path = "tests/card_tests.rs"]
+mod card_tests;
 #[cfg(test)]
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
@@ -190,6 +194,9 @@ pub(crate) mod route {
 #[derive(Debug)]
 pub struct A2a {
     pub(crate) agents: BTreeSet<String>,
+    /// Busbar's own agent card for `/.well-known/agent-card.json`, built once from core's `public_url`; `None`
+    /// when core bound no usable `public_url` (the card route then stays 404).
+    pub(crate) card: Option<Vec<u8>>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
 }
@@ -213,6 +220,7 @@ impl Open for A2a {
         });
         Ok(A2a {
             agents: s.agents.into_keys().collect(),
+            card: s.public_url.as_deref().and_then(card::own),
             converted,
         })
     }

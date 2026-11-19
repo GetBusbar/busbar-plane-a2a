@@ -23,6 +23,7 @@ fn a2a() -> A2a {
     let s = crate::migrate::settle(CANONICAL).expect("the canonical bag settles");
     A2a {
         agents: s.agents.into_keys().collect(),
+        card: None,
         converted: None,
     }
 }
