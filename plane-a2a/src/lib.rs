@@ -17,7 +17,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::Host;
@@ -186,10 +186,10 @@ pub(crate) mod route {
     ];
 }
 
-/// The A2A plane: the registrations it serves (names and pin words; urls, pins and credentials are core's).
+/// The A2A plane: the names of the registrations it serves (urls, pins and credentials are core's).
 #[derive(Debug)]
 pub struct A2a {
-    pub(crate) agents: BTreeMap<String, migrate::AgentCfg>,
+    pub(crate) agents: BTreeSet<String>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
 }
@@ -212,7 +212,7 @@ impl Open for A2a {
             approvals: s.approvals,
         });
         Ok(A2a {
-            agents: s.agents,
+            agents: s.agents.into_keys().collect(),
             converted,
         })
     }

@@ -8,9 +8,33 @@
 
 use sonic_rs::JsonValueTrait;
 
-use crate::proto::{
-    error_body, parse_rest, parse_rpc, rest_message_task, task_id_of, Binding, Op, RpcFail,
-};
+use crate::proto::{error_body, message_task, parse_rest, Binding, Op, Parsed, RpcFail};
+use crate::task::{heard, Seen};
+
+/// One JSON-RPC request body, read and understood as `request` does.
+fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
+    let root = crate::json::parse(body).map_err(|e| RpcFail::unread(&e))?;
+    crate::proto::parse_rpc(&root)
+}
+
+/// The task an HTTP+JSON message body continues.
+fn rest_message_task(body: &[u8]) -> Option<String> {
+    crate::json::parse(body)
+        .ok()
+        .as_ref()
+        .and_then(message_task)
+}
+
+/// What one answer says about its task.
+fn seen_in(body: &[u8]) -> Seen {
+    heard(body, &[]).0
+}
+
+/// The id a create's answer is recorded under.
+fn task_id_of(body: &[u8]) -> Option<String> {
+    let (seen, loose) = heard(body, &[]);
+    seen.id.or(loose)
+}
 
 fn rpc(method: &str, params: &str) -> Vec<u8> {
     format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{params}}}"#).into_bytes()
@@ -162,12 +186,11 @@ fn deep_nesting_is_refused_without_overflowing() {
 /// caller. A document nested within the bound is still read.
 #[test]
 fn deep_nesting_is_refused_on_every_other_body_the_plane_reads() {
-    use crate::task::{seen_in, Seen};
-
     let depth = 2000;
     let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     let rest = format!(r#"{{"message":{{"taskId":"t1","parts":[{{"data":{nested}}}]}}}}"#);
-    match crate::push::callback(Op::Send, Binding::Rest, rest.as_bytes()) {
+    let read = crate::json::parse(rest.as_bytes());
+    match crate::push::callback(Op::Send, Binding::Rest, || &read) {
         Some(Err(f)) => {
             assert_eq!(f.code, -32700);
             assert!(f.http < 500);

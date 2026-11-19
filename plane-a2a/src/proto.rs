@@ -18,9 +18,6 @@ const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
 /// implementation-defined server error, as MCP's hook refusal.
 pub(crate) const CODE_REFUSED: i64 = -32000;
 
-/// The path suffix of an agent's card under its endpoint.
-pub(crate) const CARD_PATH: &str = "/.well-known/agent-card.json";
-
 /// One A2A operation, spelling-independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Op {
@@ -86,7 +83,6 @@ pub(crate) enum Binding {
 /// A request, understood.
 #[derive(Debug, Clone)]
 pub(crate) struct Parsed {
-    pub binding: Binding,
     pub op: Op,
     /// The task the request names (by id, resource name, or a message continuing one).
     pub task: Option<String>,
@@ -163,9 +159,6 @@ impl RpcFail {
             format!("task not found: {task}"),
         )
     }
-    pub(crate) fn unsupported(detail: &str) -> Self {
-        Self::new(-32004, "UNSUPPORTED_OPERATION", 400, detail)
-    }
     /// PushNotificationNotSupported: busbar holds and relays no push notification config.
     pub(crate) fn push_not_supported(detail: &str) -> Self {
         Self::new(-32003, "PUSH_NOTIFICATION_NOT_SUPPORTED", 400, detail)
@@ -222,20 +215,19 @@ fn task_of_name(name: &str) -> Option<&str> {
 }
 
 /// The task a message continues (`message.taskId`).
-fn message_task(root: &Value) -> Option<String> {
+pub(crate) fn message_task(root: &Value) -> Option<String> {
     root.get("message")?
         .get("taskId")?
         .as_str()
         .map(str::to_owned)
 }
 
-/// Parse one JSON-RPC request body.
+/// Understand one JSON-RPC request, `root` being its body as read ([`json::parse`]).
 ///
 /// # Errors
-/// -32700 for bad JSON, -32600 for a body that is not a request, -32601 for an unknown method, -32602 for a task
-/// verb with no task. Every refusal after the body parsed echoes the request's `id`.
-pub(crate) fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
-    let root = json::parse(body).map_err(|e| RpcFail::unread(&e))?;
+/// -32600 for a body that is not a request, -32601 for an unknown method, -32602 for a task verb with no task,
+/// each echoing the request's `id`.
+pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
     if !root.is_object() {
         return Err(RpcFail::invalid_request("a JSON-RPC request is one object"));
     }
@@ -250,20 +242,19 @@ pub(crate) fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
     // A push-config verb names its task as `taskId` (v1.0, and v0.3's `set`), where `id` is the config's own id;
     // v0.3's `get`/`list`/`delete` name it as `id`. Every other task verb names it as `id` or a resource name.
     // A present `taskId` is the only answer: an empty one names no task (never the config's `id`).
-    let named = params.and_then(|p| {
-        let task_id = p.get("taskId").filter(|_| op.is_push_config());
-        let task = match task_id {
-            Some(v) => v.as_str().filter(|s| !s.is_empty()),
-            None => p.get("id").and_then(|v| v.as_str()).or_else(|| {
-                p.get("name")
-                    .and_then(|v| v.as_str())
-                    .and_then(task_of_name)
-            }),
-        };
-        task.map(str::to_owned)
-    });
     let task = if op.needs_task() {
-        named
+        params.and_then(|p| {
+            let task_id = p.get("taskId").filter(|_| op.is_push_config());
+            let task = match task_id {
+                Some(v) => v.as_str().filter(|s| !s.is_empty()),
+                None => p.get("id").and_then(|v| v.as_str()).or_else(|| {
+                    p.get("name")
+                        .and_then(|v| v.as_str())
+                        .and_then(task_of_name)
+                }),
+            };
+            task.map(str::to_owned)
+        })
     } else if op.creates_task() {
         params.and_then(message_task)
     } else {
@@ -276,7 +267,6 @@ pub(crate) fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
         .with_id(id));
     }
     Ok(Parsed {
-        binding: Binding::JsonRpc,
         op,
         task,
         rpc_id: id,
@@ -291,7 +281,6 @@ pub(crate) fn parse_rest(method: &str, rest: &str) -> Result<Parsed, RpcFail> {
     let no_route = || RpcFail::method_not_found(&format!("{method} {rest}"));
     let done = |op: Op, task: Option<&str>| {
         Ok(Parsed {
-            binding: Binding::Rest,
             op,
             task: task.map(str::to_owned),
             rpc_id: None,
@@ -350,76 +339,30 @@ fn nonempty(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
 }
 
-/// The task a REST `message:send`/`message:stream` body continues.
-pub(crate) fn rest_message_task(body: &[u8]) -> Option<String> {
-    let root = json::parse(body).ok()?;
-    message_task(&root)
-}
-
-/// Where a request path points: the agent it names, what follows the mount, and whether it is a card fetch.
+/// Where a request path points: the agent it names and what follows the mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Located<'a> {
     pub agent: Option<&'a str>,
     /// Starts with `/` or is empty.
     pub rest: &'a str,
-    pub card: bool,
 }
 
-/// Locate `path` under the plane's mounts: `/agents/{agent}[/...]`, `/a2a[/...]` and the root card.
+/// Locate `path` under the plane's mounts: `/agents/{agent}[/...]` and `/a2a[/...]`.
 pub(crate) fn locate(path: &str) -> Located<'_> {
-    let none = Located {
-        agent: None,
-        rest: "",
-        card: false,
-    };
-    if path == CARD_PATH {
-        return Located { card: true, ..none };
-    }
     if let Some(under) = path.strip_prefix("/agents/") {
         let id = under.split('/').next().unwrap_or("");
-        let after = &under[id.len()..];
-        if after == CARD_PATH {
-            return Located {
-                agent: Some(id),
-                rest: "",
-                card: true,
-            };
-        }
         return Located {
             agent: nonempty(id),
-            rest: after,
-            card: false,
+            rest: &under[id.len()..],
         };
     }
-    match path.strip_prefix("/a2a") {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => Located { rest, ..none },
-        _ => none,
+    let rest = path
+        .strip_prefix("/a2a")
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    Located {
+        agent: None,
+        rest: rest.unwrap_or(""),
     }
-}
-
-/// The id of the task a response created, in every shape the protocol answers with: a JSON-RPC result (a task,
-/// or v1.0's `{task: ...}`), an HTTP+JSON body (the task, or `{task: ...}`), or the first event of an SSE stream
-/// that carries one.
-pub(crate) fn task_id_of(body: &[u8]) -> Option<String> {
-    if let Ok(root) = json::parse(body) {
-        return task_in(&root);
-    }
-    let text = std::str::from_utf8(body).ok()?;
-    text.lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .filter_map(|data| json::parse(data.trim().as_bytes()).ok())
-        .find_map(|event| task_in(&event))
-}
-
-fn task_in(root: &Value) -> Option<String> {
-    let holder = if root.get("jsonrpc").is_some() {
-        root.get("result")?
-    } else {
-        root
-    };
-    let task = holder.get("task").unwrap_or(holder);
-    // A message result has `messageId`, never `id`.
-    task.get("id")?.as_str().map(str::to_owned)
 }
 
 /// The body of an error in the binding's own shape.

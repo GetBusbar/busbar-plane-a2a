@@ -5,12 +5,15 @@
 //! the upstream's answers as ABI records; they do not stand in for core authentication, trust,
 //! record isolation, retry policy or a published-binary deployment conformance run.
 
+#[path = "support/observed.rs"]
+mod observed;
 mod support;
 
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
 use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, Writer};
 use busbar_plugin_test::PlaneOut;
-use support::{harness, request, Observed, CANONICAL};
+use observed::Observed;
+use support::{harness, request, CANONICAL};
 
 const ROOT_RPC: u32 = 5;
 const ROOT_REST: u32 = 6;
@@ -1055,7 +1058,7 @@ fn g2_a_tripped_agent_refuses_a_fresh_submission_with_core_s_503_and_creates_no_
         let body: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
         assert_eq!(body["error"]["message"], TEXT);
         if rpc {
-            assert_eq!(body["error"]["code"], -32603);
+            assert_eq!(body["error"]["code"], -32000);
             assert!(body.get("result").is_none(), "no result member: {body}");
         } else {
             assert_eq!(body["error"]["details"][0]["reason"], "UNAVAILABLE");

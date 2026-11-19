@@ -5,9 +5,14 @@
 //! plane sees the task in is one entry of its event chain. Pure functions, no host.
 
 use crate::task::{
-    chain_key, event_entry, event_kind, is_terminal, record_key, seen_in, state_word, ttl_for,
-    Seen, TERMINAL_TTL_S,
+    chain_key, event_entry, event_kind, heard, is_terminal, record_key, state_word, ttl_for, Seen,
+    TERMINAL_TTL_S,
 };
+
+/// What one answer says about its task.
+fn seen_in(body: &[u8]) -> Seen {
+    heard(body, &[]).0
+}
 
 #[test]
 fn both_spellings_of_a_state_are_one_state() {
@@ -129,4 +134,17 @@ fn a_stream_is_folded_in_order_and_its_last_state_wins() {
             state: Some("completed"),
         }
     );
+}
+
+/// The head of a long answer ends where the capture bound falls, which can be inside a character: the events
+/// before the cut are still read.
+#[test]
+fn a_stream_cut_inside_a_character_still_yields_the_events_before_the_cut() {
+    let mut head = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"t1\",\"contextId\":\"c1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n".to_vec();
+    // The next event is cut inside the two-byte `é`.
+    head.extend_from_slice(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"message\":{\"parts\":[{\"text\":\"caf\xc3");
+    let seen = seen_in(&head);
+    assert_eq!(seen.id.as_deref(), Some("t1"));
+    assert_eq!(seen.context.as_deref(), Some("c1"));
+    assert_eq!(seen.state, Some("working"));
 }

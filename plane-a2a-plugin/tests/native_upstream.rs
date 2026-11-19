@@ -4,13 +4,16 @@
 //! Historical client/version/history probes at the actual native upstream boundary. Version
 //! custody is asserted here; card-driven version negotiation remains #21 producer work.
 
+#[path = "support/observed.rs"]
+mod observed;
 mod support;
 
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit};
 use busbar_plugin_abi::records::{Reply, Writer};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::{PlaneOut, TargetIn};
-use support::{harness, request, Observed, CANONICAL};
+use observed::Observed;
+use support::{harness, request, CANONICAL};
 
 const AGENT_RPC: u32 = 3;
 const AGENT_REST: u32 = 4;

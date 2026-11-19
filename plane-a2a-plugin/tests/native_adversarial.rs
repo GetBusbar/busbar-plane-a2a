@@ -4,10 +4,13 @@
 //! #17: hostile inputs through the admitted image and native plane port, retaining full wire assertions.
 //! The pure parser battery remains in place, including its independent REST/response-scan depth checks.
 
+#[path = "support/observed.rs"]
+mod observed;
 mod support;
 
 use busbar_plugin_abi::plane;
-use support::{harness, request, Observed, CANONICAL};
+use observed::Observed;
+use support::{harness, request, CANONICAL};
 
 const ROOT_RPC: u32 = 5;
 const ROOT_REST: u32 = 6;
