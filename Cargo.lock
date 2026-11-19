@@ -363,6 +363,7 @@ dependencies = [
 name = "busbar-plane-a2a"
 version = "1.6.0"
 dependencies = [
+ "busbar-crypto",
  "busbar-plugin-abi",
  "jsonschema",
  "pbjson",
