@@ -195,3 +195,34 @@ fn legacy_private_reach_is_boolean_and_names_the_registration() {
         assert!(error.text().contains("agents.vendor.allow_private"));
     }
 }
+
+#[test]
+fn current_format_accepts_the_documented_pin_object_and_the_short_word() {
+    for (pin, word) in [
+        (r#"{"mechanism":"unpinned"}"#, "unpinned"),
+        (r#""unpinned""#, "unpinned"),
+        (r#"{"mechanism":"jws_issuer_key"}"#, "jws_issuer_key"),
+        (r#"{"mechanism":"cert_spki"}"#, "cert_spki"),
+        (r#"{"mechanism":"mtls"}"#, "mtls"),
+    ] {
+        let bag = format!(r#"{{"format":2,"agents":{{"a":{{"pin":{pin}}}}}}}"#);
+        let settled = settle(bag.as_bytes()).expect("documented pin form");
+        let agent = &settled.agents["a"];
+        assert_eq!(format!("{:?}", agent.pin).to_lowercase().replace('_', ""), word.replace('_', ""));
+    }
+}
+
+#[test]
+fn current_format_refuses_a_pin_object_that_is_not_exactly_a_mechanism() {
+    for pin in [
+        r#"{}"#,
+        r#"{"mechanism":"none"}"#,
+        r#"{"mechanism":"unpinned","extra":1}"#,
+        r#"{"mechanism":"unpinned","key":"k"}"#,
+        r#""none""#,
+        r#"null"#,
+    ] {
+        let bag = format!(r#"{{"format":2,"agents":{{"a":{{"pin":{pin}}}}}}}"#);
+        settle(bag.as_bytes()).expect_err(pin);
+    }
+}
