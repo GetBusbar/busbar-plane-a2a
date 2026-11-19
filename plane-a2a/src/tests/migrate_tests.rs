@@ -208,7 +208,10 @@ fn current_format_accepts_the_documented_pin_object_and_the_short_word() {
         let bag = format!(r#"{{"format":2,"agents":{{"a":{{"pin":{pin}}}}}}}"#);
         let settled = settle(bag.as_bytes()).expect("documented pin form");
         let agent = &settled.agents["a"];
-        assert_eq!(format!("{:?}", agent.pin).to_lowercase().replace('_', ""), word.replace('_', ""));
+        assert_eq!(
+            format!("{:?}", agent.pin).to_lowercase().replace('_', ""),
+            word.replace('_', "")
+        );
     }
 }
 

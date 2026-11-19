@@ -30,7 +30,9 @@ const PUBLIC_URL: &str = "public_url";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AgentCfg {
-    /// The pin mechanism word: `jws_issuer_key`, `cert_spki`, `mtls` or `unpinned`.
+    /// The pin mechanism: the word (`pin: unpinned`) or the documented object (`pin: {mechanism: unpinned}`);
+    /// the word is one of `jws_issuer_key`, `cert_spki`, `mtls` or `unpinned`. Nothing is inferred.
+    #[serde(deserialize_with = "pin_form")]
     pub pin: Mechanism,
     /// `<n><s|m|h|d>`: the longest a card verification is reused.
     #[serde(default)]
@@ -51,6 +53,25 @@ pub(crate) enum Mechanism {
     CertSpki,
     Mtls,
     Unpinned,
+}
+
+/// The two spellings of a current-format pin: the bare word, or an object holding exactly `mechanism`.
+fn pin_form<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Mechanism, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Form {
+        Word(Mechanism),
+        Object(Wrapped),
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wrapped {
+        mechanism: Mechanism,
+    }
+    Ok(match Form::deserialize(d)? {
+        Form::Word(m) => m,
+        Form::Object(w) => w.mechanism,
+    })
 }
 
 impl Mechanism {
