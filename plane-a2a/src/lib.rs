@@ -27,9 +27,9 @@ use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 mod attempt;
+mod connect;
 mod grpc;
 mod grpc_model;
-mod connect;
 mod health;
 mod json;
 mod wkt;

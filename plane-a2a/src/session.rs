@@ -31,8 +31,8 @@ use busbar_plugin_abi::Plane;
 use sonic_rs::Value;
 
 use crate::attempt::{classify, Verdict};
-use crate::grpc;
 use crate::connect::{self, Connect};
+use crate::grpc;
 use crate::health::{self, Health};
 use crate::projection::{self, Projection, Unfit};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
