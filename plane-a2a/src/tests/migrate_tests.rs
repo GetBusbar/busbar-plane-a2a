@@ -197,22 +197,34 @@ fn legacy_private_reach_is_boolean_and_names_the_registration() {
 }
 
 #[test]
-fn current_format_accepts_the_documented_pin_object_and_the_short_word() {
-    for (pin, word) in [
-        (r#"{"mechanism":"unpinned"}"#, "unpinned"),
-        (r#""unpinned""#, "unpinned"),
-        (r#"{"mechanism":"jws_issuer_key"}"#, "jws_issuer_key"),
-        (r#"{"mechanism":"cert_spki"}"#, "cert_spki"),
-        (r#"{"mechanism":"mtls"}"#, "mtls"),
-    ] {
-        let bag = format!(r#"{{"format":2,"agents":{{"a":{{"pin":{pin}}}}}}}"#);
-        let settled = settle(bag.as_bytes()).expect("documented pin form");
-        let agent = &settled.agents["a"];
-        assert_eq!(
-            format!("{:?}", agent.pin).to_lowercase().replace('_', ""),
-            word.replace('_', "")
-        );
-    }
+fn the_migrator_turns_a_legacy_pin_object_into_the_current_word_and_keeps_the_key() {
+    let legacy =
+        br#"{"a":{"url":"https://a.example/","pin":{"mechanism":"cert_spki","key":"sha256:AAAA"}},
+        "b":{"url":"https://b.example/","pin":{"mechanism":"unpinned"}}}"#;
+    let settled = settle(legacy).expect("legacy migrates");
+    let config = parse(&settled.config.expect("CONFIG"));
+    assert_eq!(config["agents"]["a"]["pin"], "cert_spki");
+    assert_eq!(
+        config["agents"]["a"]["tls"]["pin_spki"],
+        json!(["sha256:AAAA"])
+    );
+    assert_eq!(config["agents"]["b"]["pin"], "unpinned");
+    // the migrated output is the current form and the current reader takes it.
+    let again = settle(
+        &serde_json::to_vec(&json!({
+            "format": 2,
+            "agents": {"b": {"pin": config["agents"]["b"]["pin"]}}
+        }))
+        .unwrap(),
+    )
+    .expect("current form");
+    assert_eq!(again.agents.len(), 1);
+}
+
+#[test]
+fn the_current_reader_refuses_the_legacy_pin_object() {
+    let bag = br#"{"format":2,"agents":{"a":{"pin":{"mechanism":"unpinned"}}}}"#;
+    settle(bag).expect_err("current format takes the word only");
 }
 
 #[test]
