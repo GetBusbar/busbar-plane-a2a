@@ -8,9 +8,20 @@
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::projection::{
-    params, project, rewritten, same_params, with_params, Params, Projection, Unfit,
+    self, project, rewritten, same_params, with_params, Params, Projection, Unfit,
 };
 use crate::proto::{Binding, Op};
+
+/// The params of a request with `body`, read as `request` reads it.
+fn params<'a>(
+    binding: Binding,
+    body: &'a [u8],
+    task: Option<&str>,
+    query: &str,
+) -> Option<Params<'a>> {
+    let read = crate::json::parse(body);
+    projection::params(binding, body, task, query, || &read)
+}
 
 const PARAMS: &str =
     r#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"say \"hi\" ☃"}]}}"#;
@@ -129,13 +140,8 @@ fn a_bodyless_request_projects_its_jsonrpc_equivalent_params() {
     // DES-a2a-rq C3: the same params a JSON-RPC `tasks/get` carries, `id` first, then the query in URL order (no sort, BLD-9).
     let held = params(Binding::Rest, b"", Some("t1"), "historyLength=3").expect("params");
     assert_eq!(held.text(), r#"{"id":"t1","historyLength":3}"#);
-    let rpc_params = params(
-        Binding::JsonRpc,
-        &rpc(r#"{"id":"t1","historyLength":3}"#),
-        Some("t1"),
-        "",
-    )
-    .expect("params");
+    let body = rpc(r#"{"id":"t1","historyLength":3}"#);
+    let rpc_params = params(Binding::JsonRpc, &body, Some("t1"), "").expect("params");
     assert_eq!(
         project(&held, Op::GetTask).map(|p| p.conversation),
         project(&rpc_params, Op::GetTask).map(|p| p.conversation),

@@ -34,67 +34,75 @@ pub(crate) fn not_served() -> RpcFail {
     RpcFail::push_not_supported(NOT_SERVED)
 }
 
-/// Every value at `path` under `root`, duplicate members included: a parser that keeps the last duplicate must
-/// not see a config this one missed.
-fn at<'a>(root: &'a Value, path: &[&str]) -> Vec<&'a Value> {
-    let mut found = vec![root];
-    for key in path {
-        found = found
-            .into_iter()
-            .filter_map(|v| v.as_object())
-            .flat_map(|o| o.iter())
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v)
-            .collect();
-    }
-    found
+/// Where a push config carries its url, flat or nested.
+const URL_PATHS: [&[&str]; 4] = [
+    &["url"],
+    &["pushNotificationConfig", "url"],
+    &["config", "url"],
+    &["config", "pushNotificationConfig", "url"],
+];
+
+/// The first answer `f` gives for a value at `path` under `root`, in document order, duplicate members
+/// included: a parser that keeps the last duplicate must not see a config this one missed.
+fn first<'a, T>(
+    root: &'a Value,
+    path: &[&str],
+    f: &mut impl FnMut(&'a Value) -> Option<T>,
+) -> Option<T> {
+    let Some((key, rest)) = path.split_first() else {
+        return f(root);
+    };
+    root.as_object()?
+        .iter()
+        .filter(|(k, _)| k == key)
+        .find_map(|(_, v)| first(v, rest, &mut *f))
 }
 
-/// The callback URL a request sets: None when it sets no push config; `Some(Err)` for a body the plane cannot
-/// read or a config that names no url (refused, never relayed for the agent to read differently).
-pub(crate) fn callback(op: Op, binding: Binding, body: &[u8]) -> Option<Result<String, RpcFail>> {
+/// The callback URL a request sets, `read` giving its body as read (asked only of a request that can set one):
+/// None when it sets no push config; `Some(Err)` for a body the plane cannot read or a config that names no url
+/// (refused, never relayed for the agent to read differently).
+pub(crate) fn callback<'a>(
+    op: Op,
+    binding: Binding,
+    read: impl FnOnce() -> &'a Result<Value, crate::json::Unread>,
+) -> Option<Result<String, RpcFail>> {
     if !matches!(op, Op::PushSet | Op::Send | Op::Stream) {
         return None;
     }
-    let root = match crate::json::parse(body) {
+    let root = match read() {
         Ok(root) => root,
-        Err(e) => return Some(Err(RpcFail::unread(&e))),
+        Err(e) => return Some(Err(RpcFail::unread(e))),
     };
-    let scopes = match binding {
-        Binding::JsonRpc | Binding::Grpc => at(&root, &["params"]),
-        Binding::Rest => vec![&root],
+    let mount: &[&str] = match binding {
+        Binding::JsonRpc | Binding::Grpc => &["params"],
+        Binding::Rest => &[],
     };
-    let mut configs: Vec<&Value> = Vec::new();
-    for scope in scopes {
+    // The set verb's params (or body) are the config; a message carries one inline.
+    let mut set = op == Op::PushSet;
+    let mut url_of = |config: &'a Value| {
+        set = true;
+        URL_PATHS
+            .iter()
+            .find_map(|path| first(config, path, &mut |v| v.as_str()))
+    };
+    let url = first(root, mount, &mut |scope| {
         if op == Op::PushSet {
-            // The set verb's params (or body) are the config, its url flat or nested.
-            configs.push(scope);
-        } else {
-            for key in INLINE_KEYS {
-                configs.extend(
-                    at(scope, &["configuration", *key])
-                        .into_iter()
-                        .filter(|v| !v.is_null()),
-                );
-            }
+            return url_of(scope);
         }
-    }
-    if configs.is_empty() && op != Op::PushSet {
+        INLINE_KEYS.iter().find_map(|key| {
+            first(scope, &["configuration", *key], &mut |config| {
+                if config.is_null() {
+                    None
+                } else {
+                    url_of(config)
+                }
+            })
+        })
+    });
+    if !set {
         return None;
     }
-    let paths: [&[&str]; 4] = [
-        &["url"],
-        &["pushNotificationConfig", "url"],
-        &["config", "url"],
-        &["config", "pushNotificationConfig", "url"],
-    ];
-    let url = configs.iter().find_map(|config| {
-        paths
-            .iter()
-            .flat_map(|path| at(config, path))
-            .find_map(|v| v.as_str().map(str::to_owned))
-    });
-    Some(url.ok_or_else(|| {
+    Some(url.map(str::to_owned).ok_or_else(|| {
         RpcFail::invalid_params("a push notification config must name the `url` busbar is to call")
     }))
 }

@@ -10,6 +10,8 @@
 //! `params` member, absent read as `{}`; an HTTP+JSON request's body or, without one, the JSON-RPC-equivalent params
 //! of its path and query.
 
+use std::borrow::Cow;
+
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
@@ -52,13 +54,13 @@ struct Turn<'a> {
 /// JSON writes every built object's members in key order (sonic-rs `sort_keys`, busbar dd39de9dbd), and a hook sees,
 /// and a rewrite sends, the params in the order the caller (or the hook) wrote them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Params(String);
+pub(crate) struct Params<'a>(Cow<'a, str>);
 
-impl Params {
+impl<'a> Params<'a> {
     /// `text` when it is one JSON object (depth-bounded read); `None` otherwise.
-    pub(crate) fn from_text(text: &str) -> Option<Self> {
+    pub(crate) fn from_text(text: &'a str) -> Option<Self> {
         let value = json::parse(text.as_bytes()).ok()?;
-        value.is_object().then(|| Self(text.to_owned()))
+        value.is_object().then_some(Self(Cow::Borrowed(text)))
     }
 
     /// The params as JSON text.
@@ -66,26 +68,38 @@ impl Params {
         &self.0
     }
 
+    /// `PJ_TOTAL_CHARS`: the characters of the params as JSON text.
+    pub(crate) fn chars(&self) -> u64 {
+        u64::try_from(self.0.chars().count()).unwrap_or(u64::MAX)
+    }
+
     /// The params as a tree, to compare them member by member.
     pub(crate) fn value(&self) -> Option<Value> {
         json::parse(self.0.as_bytes()).ok()
     }
+
+    /// The params kept past the bytes they were read from.
+    fn owned(self) -> Params<'static> {
+        Params(Cow::Owned(self.0.into_owned()))
+    }
 }
 
-/// The params of a request: what `body` carries in `binding` or, for an HTTP+JSON request without a body, the
-/// JSON-RPC-equivalent params from its path and query (DES-a2a-rq C3): `id` the task the path names, beside each
-/// query parameter in URL order (an integer value as a number, any other as text). `None` when the
-/// body is not one readable request, or a bodyless request names no task or an undecodable query.
-pub(crate) fn params(
+/// The params of a request: what `body` carries in `binding` (lent from it, `read` giving `body` as read) or, for
+/// an HTTP+JSON request without a body, the JSON-RPC-equivalent params from its path and query (DES-a2a-rq C3):
+/// `id` the task the path names, beside each query parameter in URL order (an integer value as a number, any
+/// other as text). `None` when the body is not one readable request, or a bodyless request names no task or an
+/// undecodable query.
+pub(crate) fn params<'a, 'r>(
     binding: Binding,
-    body: &[u8],
+    body: &'a [u8],
     task: Option<&str>,
     query: &str,
-) -> Option<Params> {
+    read: impl FnOnce() -> &'r Result<Value, json::Unread>,
+) -> Option<Params<'a>> {
     if bodyless(binding, body) {
         return path_params(task?, query);
     }
-    params_of(binding, body)
+    params_in(binding, body, read().as_ref().ok()?)
 }
 
 /// An HTTP+JSON request without a body: its params are its path and query, and a rewrite cannot re-encode them.
@@ -97,7 +111,7 @@ pub(crate) fn bodyless(binding: Binding, body: &[u8]) -> bool {
 /// parameter in the order the URL gives it (no sort on the request path, BLD-9), written member by member.
 /// `None` when a name repeats (`id` included): the params would be ambiguous, so the request is not projected
 /// and a rewrite of it is REFUSED R_INVALID.
-fn path_params(task: &str, query: &str) -> Option<Params> {
+pub(crate) fn path_params(task: &str, query: &str) -> Option<Params<'static>> {
     let mut names: Vec<String> = vec!["id".to_owned()];
     let mut text = String::from("{\"id\":");
     text.push_str(&sonic_rs::to_string(task).ok()?);
@@ -118,7 +132,7 @@ fn path_params(task: &str, query: &str) -> Option<Params> {
         names.push(name);
     }
     text.push('}');
-    Some(Params(text))
+    Some(Params(Cow::Owned(text)))
 }
 
 /// `text` with its `%XX` escapes decoded; `None` when an escape is malformed or the result is not UTF-8.
@@ -140,7 +154,7 @@ fn decoded(text: &str) -> Option<String> {
 }
 
 /// The same params: the same members with equal values, in any order.
-pub(crate) fn same_params(a: &Params, b: &Params) -> bool {
+pub(crate) fn same_params(a: &Params<'_>, b: &Params<'_>) -> bool {
     let (Some(a), Some(b)) = (a.value(), b.value()) else {
         return false;
     };
@@ -161,46 +175,36 @@ fn params_span(body: &[u8]) -> Option<std::ops::Range<usize>> {
     (body.get(start..end) == Some(raw.as_bytes())).then_some(start..end)
 }
 
-/// The params `body` carries in `binding`, as written; `None` when the body is not one readable request.
-fn params_of(binding: Binding, body: &[u8]) -> Option<Params> {
-    let root = json::parse(body).ok()?;
-    match binding {
-        Binding::JsonRpc | Binding::Grpc => {
-            if !root.is_object() {
-                return None;
-            }
-            match root.get("params") {
-                None => Some(Params("{}".to_owned())),
-                Some(params) if params.is_object() => {
-                    let span = params_span(body)?;
-                    let text = std::str::from_utf8(&body[span]).ok()?;
-                    Some(Params(text.to_owned()))
-                }
-                Some(_) => None,
-            }
-        }
-        Binding::Rest => {
-            if !root.is_object() {
-                return None;
-            }
-            let text = std::str::from_utf8(body).ok()?;
-            Some(Params(text.trim().to_owned()))
-        }
+/// The params `body` carries in `binding`, as written and lent from it, `root` being `body` as read; `None` when
+/// the body is not one request.
+fn params_in<'a>(binding: Binding, body: &'a [u8], root: &Value) -> Option<Params<'a>> {
+    if !root.is_object() {
+        return None;
     }
+    let text = match binding {
+        Binding::JsonRpc | Binding::Grpc => match root.get("params") {
+            None => "{}",
+            Some(params) if params.is_object() => {
+                std::str::from_utf8(&body[params_span(body)?]).ok()?
+            }
+            Some(_) => return None,
+        },
+        Binding::Rest => std::str::from_utf8(body).ok()?.trim(),
+    };
+    Some(Params(Cow::Borrowed(text)))
 }
 
 /// The projection of `op`'s request whose params are `params` (see [`params`]).
-pub(crate) fn project(params: &Params, op: Op) -> Option<Projection> {
-    let text = params.text();
+pub(crate) fn project(params: &Params<'_>, op: Op) -> Option<Projection> {
     let conversation = sonic_rs::to_vec(&Conversation {
         messages: [Turn {
             role: "user",
-            content: text,
+            content: params.text(),
         }],
     })
     .ok()?;
     Some(Projection {
-        total_chars: u64::try_from(text.chars().count()).unwrap_or(u64::MAX),
+        total_chars: params.chars(),
         stream: op.streams(),
         conversation,
     })
@@ -218,7 +222,7 @@ pub(crate) enum Unfit {
 /// The params a hook's rewrite of the projected conversation names: the last turn's content, an object (kept as
 /// the hook wrote it) or a JSON string that parses to one. A turn with no content and no role is read as the
 /// content itself.
-pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params, Unfit> {
+pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
     let reply = json::parse(conversation).map_err(|_| Unfit::Unreadable)?;
     let count = reply
         .get("messages")
@@ -226,7 +230,7 @@ pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params, Unfit> {
         .ok_or(Unfit::Unreadable)?
         .len();
     let messages = sonic_rs::get(conversation, ["messages"]).map_err(|_| Unfit::Unreadable)?;
-    let mut params: Option<Params> = None;
+    let mut params: Option<Params<'static>> = None;
     let mut seen = 0usize;
     for message in sonic_rs::to_array_iter(messages.as_raw_str()) {
         let message = message.map_err(|_| Unfit::Unreadable)?;
@@ -243,11 +247,13 @@ pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params, Unfit> {
                 continue;
             }
         };
-        params = Params::from_text(&candidate).or_else(|| {
-            sonic_rs::from_str::<String>(&candidate)
-                .ok()
-                .and_then(|text| Params::from_text(&text))
-        });
+        params = Params::from_text(&candidate)
+            .map(Params::owned)
+            .or_else(|| {
+                sonic_rs::from_str::<String>(&candidate)
+                    .ok()
+                    .and_then(|text| Params::from_text(&text).map(Params::owned))
+            });
     }
     if seen != count {
         return Err(Unfit::Unreadable);
@@ -257,8 +263,8 @@ pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params, Unfit> {
 
 /// `body` with its params replaced by `params`, every other member (and its order) as the caller wrote it; `None`
 /// when `body` carries no params object to replace.
-pub(crate) fn with_params(binding: Binding, body: &[u8], params: &Params) -> Option<Vec<u8>> {
-    params_of(binding, body)?;
+pub(crate) fn with_params(binding: Binding, body: &[u8], params: &Params<'_>) -> Option<Vec<u8>> {
+    params_in(binding, body, &json::parse(body).ok()?)?;
     match binding {
         Binding::JsonRpc | Binding::Grpc => {
             let mut out = Vec::with_capacity(body.len() + params.text().len());

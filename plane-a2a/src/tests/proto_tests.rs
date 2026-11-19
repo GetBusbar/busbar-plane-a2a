@@ -4,7 +4,19 @@
 //! The protocol layer: which operation a request is (both spellings, both bindings), which task and agent it
 //! names, and what an A2A error looks like on the wire. Pure functions, no host.
 
-use crate::proto::{error_body, locate, parse_rest, parse_rpc, task_id_of, Binding, Op, RpcFail};
+use crate::proto::{error_body, locate, parse_rest, Binding, Op, Parsed, RpcFail};
+
+/// One JSON-RPC request body, read and understood as `request` does.
+fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
+    let root = crate::json::parse(body).map_err(|e| RpcFail::unread(&e))?;
+    crate::proto::parse_rpc(&root)
+}
+
+/// The id a create's answer is recorded under.
+fn task_id_of(body: &[u8]) -> Option<String> {
+    let (seen, loose) = crate::task::heard(body, &[]);
+    seen.id.or(loose)
+}
 
 fn rpc(method: &str, params: &str) -> Vec<u8> {
     format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{params}}}"#).into_bytes()
@@ -166,17 +178,16 @@ fn the_http_json_routes_map_to_operations() {
 fn a_path_names_its_agent_and_the_rest_after_the_mount() {
     let l = locate("/agents/foo/.well-known/agent-card.json");
     assert_eq!(l.agent, Some("foo"));
-    assert!(l.card);
     let l = locate("/agents/foo");
-    assert_eq!((l.agent, l.rest, l.card), (Some("foo"), "", false));
+    assert_eq!((l.agent, l.rest), (Some("foo"), ""));
     let l = locate("/agents/foo/message:send");
     assert_eq!((l.agent, l.rest), (Some("foo"), "/message:send"));
     let l = locate("/a2a/tasks/1");
     assert_eq!((l.agent, l.rest), (None, "/tasks/1"));
     let l = locate("/a2a");
-    assert_eq!((l.agent, l.rest, l.card), (None, "", false));
+    assert_eq!((l.agent, l.rest), (None, ""));
     let l = locate("/.well-known/agent-card.json");
-    assert_eq!((l.agent, l.card), (None, true));
+    assert_eq!((l.agent, l.rest), (None, ""));
 }
 
 #[test]

@@ -11,9 +11,21 @@ use busbar_plugin_abi::plane::{self, tag, EntitleAns, JudgeAns, JudgeRec, Lookup
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 
 use super::{answered_here, Call, Stage};
-use crate::proto::{parse_rest, parse_rpc, Binding, Op};
+use crate::proto::{parse_rest, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
 use crate::A2a;
+
+/// One JSON-RPC request body, read and understood as `request` does.
+fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
+    let root = crate::json::parse(body).map_err(|e| RpcFail::unread(&e))?;
+    crate::proto::parse_rpc(&root)
+}
+
+/// The push callback `body` sets, read as `request` reads it.
+fn callback(op: Op, binding: Binding, body: &[u8]) -> Option<Result<String, RpcFail>> {
+    let read = crate::json::parse(body);
+    push::callback(op, binding, || &read)
+}
 
 const CANONICAL: &[u8] =
     br#"{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}"#;
@@ -22,7 +34,7 @@ const CALLBACK: &str = "https://hooks.example.com/a2a/cb";
 fn a2a() -> A2a {
     let s = crate::migrate::settle(CANONICAL).expect("the canonical bag settles");
     A2a {
-        agents: s.agents,
+        agents: s.agents.into_keys().collect(),
         converted: None,
     }
 }
@@ -191,7 +203,7 @@ fn every_spelling_of_a_client_set_callback_is_found() {
     ];
     for (op, params) in &rpc_cases {
         let body = rpc("method", params);
-        let found = push::callback(*op, Binding::JsonRpc, &body);
+        let found = callback(*op, Binding::JsonRpc, &body);
         assert_eq!(
             found.and_then(Result::ok).as_deref(),
             Some(CALLBACK),
@@ -212,7 +224,7 @@ fn every_spelling_of_a_client_set_callback_is_found() {
         ),
     ];
     for (op, body) in &rest_cases {
-        let found = push::callback(*op, Binding::Rest, body.as_bytes());
+        let found = callback(*op, Binding::Rest, body.as_bytes());
         assert_eq!(
             found.and_then(Result::ok).as_deref(),
             Some(CALLBACK),
@@ -223,17 +235,17 @@ fn every_spelling_of_a_client_set_callback_is_found() {
     let dup = format!(
         r#"{{{message},"configuration":{{}},"configuration":{{"pushNotificationConfig":{{"url":"{CALLBACK}"}}}}}}"#
     );
-    assert!(push::callback(Op::Send, Binding::Rest, dup.as_bytes()).is_some());
+    assert!(callback(Op::Send, Binding::Rest, dup.as_bytes()).is_some());
 }
 
 /// No config, a null one, or a verb that cannot carry one: nothing to judge, the request goes on.
 #[test]
 fn a_request_without_a_callback_is_left_alone() {
     let plain = br#"{"message":{"messageId":"m1","role":"user","parts":[]}}"#;
-    assert!(push::callback(Op::Send, Binding::Rest, plain).is_none());
+    assert!(callback(Op::Send, Binding::Rest, plain).is_none());
     let null = br#"{"message":{"messageId":"m1","parts":[]},"configuration":{"pushNotificationConfig":null,"blocking":true}}"#;
-    assert!(push::callback(Op::Send, Binding::Rest, null).is_none());
-    assert!(push::callback(
+    assert!(callback(Op::Send, Binding::Rest, null).is_none());
+    assert!(callback(
         Op::GetTask,
         Binding::JsonRpc,
         &rpc("GetTask", r#"{"id":"t1"}"#)
@@ -245,7 +257,7 @@ fn a_request_without_a_callback_is_left_alone() {
 /// to read differently).
 #[test]
 fn a_config_without_a_url_or_an_unreadable_body_is_refused() {
-    let no_url = push::callback(
+    let no_url = callback(
         Op::PushSet,
         Binding::JsonRpc,
         &rpc(
@@ -256,10 +268,10 @@ fn a_config_without_a_url_or_an_unreadable_body_is_refused() {
     assert_eq!(no_url.and_then(Result::err).map(|f| f.code), Some(-32602));
     let not_object = br#"{"message":{"messageId":"m1","parts":[]},"configuration":{"pushNotificationConfig":"https://x.example"}}"#;
     assert!(matches!(
-        push::callback(Op::Send, Binding::Rest, not_object),
+        callback(Op::Send, Binding::Rest, not_object),
         Some(Err(_))
     ));
-    let garbage = push::callback(Op::Send, Binding::Rest, b"{\"message\": ");
+    let garbage = callback(Op::Send, Binding::Rest, b"{\"message\": ");
     assert_eq!(garbage.and_then(Result::err).map(|f| f.code), Some(-32700));
 }
 

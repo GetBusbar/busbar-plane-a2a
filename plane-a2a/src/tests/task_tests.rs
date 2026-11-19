@@ -5,9 +5,14 @@
 //! plane sees the task in is one entry of its event chain. Pure functions, no host.
 
 use crate::task::{
-    chain_key, event_entry, event_kind, is_terminal, record_key, seen_in, state_word, ttl_for,
-    Seen, TERMINAL_TTL_S,
+    chain_key, event_entry, event_kind, heard, is_terminal, record_key, state_word, ttl_for, Seen,
+    TERMINAL_TTL_S,
 };
+
+/// What one answer says about its task.
+fn seen_in(body: &[u8]) -> Seen {
+    heard(body, &[]).0
+}
 
 #[test]
 fn both_spellings_of_a_state_are_one_state() {

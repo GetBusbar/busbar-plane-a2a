@@ -20,6 +20,9 @@
 //!    once ended) with one `STORE(LK_CHAIN)` event per state seen, and reports the bytes (`USAGE`).
 //! 4. `render` states a core refusal in A2A's error shape; `end` has nothing left to say.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
+
 use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
@@ -33,10 +36,11 @@ use sonic_rs::Value;
 use crate::attempt::{classify, Verdict};
 use crate::grpc;
 use crate::health::{self, Health};
+use crate::json::{self, Unread};
 use crate::projection::{self, Projection, Unfit};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
-use crate::task::{self, Seen};
+use crate::task;
 use crate::wire;
 use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
@@ -76,9 +80,11 @@ pub struct Call {
     rpc_id: Option<String>,
     /// The agent named by the path or query (a hint for a task verb, the target for any other).
     agent: Option<String>,
-    http_method: String,
+    /// The HTTP+JSON request's method ([`verb`]); empty for the other bindings, which POST.
+    http_method: &'static str,
     /// REST path after the mount plus its query; empty for JSON-RPC.
     tail: String,
+    /// What the agent is sent: the request's body, a gRPC call's composed to JSON-RPC.
     body: Vec<u8>,
     version: Option<Vec<u8>>,
     extensions: Option<Vec<u8>>,
@@ -90,7 +96,8 @@ pub struct Call {
     responded: bool,
     /// The head of the answer (up to CAPTURE_MAX), read for the task it names.
     captured: Vec<u8>,
-    /// The latest TAIL_MAX bytes past the head, read for the task's last state in a long stream.
+    /// The latest bytes past the head (TAIL_MAX of them are read, up to twice that held), for the task's last
+    /// state in a long stream.
     seen_tail: Vec<u8>,
     /// The state the caller's record held for the task this request names (None = none recorded, or a create).
     held_state: Option<&'static str>,
@@ -99,6 +106,8 @@ pub struct Call {
     sent_bytes: u64,
     received_bytes: u64,
     grpc_pending: Vec<u8>,
+    /// How much of `grpc_pending` was searched without finding an event's end.
+    grpc_searched: usize,
     grpc_ended: bool,
 }
 
@@ -136,8 +145,20 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         .find_map(|(k, v)| (k == name).then(|| v.to_owned()))
 }
 
-/// The head an upstream answered with: status, content type and `retry-after`.
-fn upstream_head(bytes: &[u8]) -> Option<(u16, Option<String>, Option<String>)> {
+/// The query of a REST tail (`<path>?<query>`); empty when it has none.
+fn query_of(tail: &str) -> &str {
+    tail.split_once('?').map_or("", |(_, query)| query)
+}
+
+/// The HTTP+JSON binding's methods, as its routes spell them; `None` for any other.
+fn verb(method: &str) -> Option<&'static str> {
+    ["GET", "POST", "DELETE"]
+        .into_iter()
+        .find(|verb| method.eq_ignore_ascii_case(verb))
+}
+
+/// The head an upstream answered with: status, content type and `retry-after`, lent from `bytes`.
+fn upstream_head(bytes: &[u8]) -> Option<(u16, Option<Cow<'_, str>>, Option<Cow<'_, str>>)> {
     let mut status = None;
     let mut content_type = None;
     let mut retry_after = None;
@@ -151,11 +172,10 @@ fn upstream_head(bytes: &[u8]) -> Option<(u16, Option<String>, Option<String>)> 
             }
             generic::PAIR => {
                 if let Ok((name, value)) = rec.pair() {
-                    let value = String::from_utf8_lossy(value).into_owned();
                     if name.eq_ignore_ascii_case("content-type") {
-                        content_type = Some(value);
+                        content_type = Some(String::from_utf8_lossy(value));
                     } else if name.eq_ignore_ascii_case("retry-after") {
-                        retry_after = Some(value);
+                        retry_after = Some(String::from_utf8_lossy(value));
                     }
                 }
             }
@@ -163,15 +183,6 @@ fn upstream_head(bytes: &[u8]) -> Option<(u16, Option<String>, Option<String>)> 
         }
     }
     status.map(|s| (s, content_type, retry_after))
-}
-
-/// `base` joined to `suffix` with exactly one `/` between.
-fn join(base: &str, suffix: &str) -> String {
-    format!(
-        "{}/{}",
-        base.trim_end_matches('/'),
-        suffix.trim_start_matches('/')
-    )
 }
 
 impl Plane for A2a {
@@ -184,48 +195,30 @@ impl Plane for A2a {
         body: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<Call, Fail> {
-        let loc = proto::locate(req.path.get());
-        let http_method = req.method.get().to_ascii_uppercase();
+        let path = req.path.get();
+        let loc = proto::locate(path);
         let query = req.query.get();
         let body = body.get();
-        let rpc_route = matches!(req.route, route::AGENT_RPC | route::ROOT_RPC);
+        let is_grpc = grpc::method(path).is_some();
         let mut call = Call {
-            binding: if grpc::method(req.path.get()).is_some() {
+            binding: if is_grpc {
                 Binding::Grpc
-            } else if rpc_route {
+            } else if matches!(req.route, route::AGENT_RPC | route::ROOT_RPC) {
                 Binding::JsonRpc
             } else {
                 Binding::Rest
             },
             op: Op::Card,
-            task: None,
-            rpc_id: None,
             agent: loc
                 .agent
                 .map(str::to_owned)
                 .or_else(|| query_param(query, "agent"))
                 .or_else(|| {
                     (self.agents.len() == 1)
-                        .then(|| self.agents.keys().next().cloned())
+                        .then(|| self.agents.first().cloned())
                         .flatten()
                 }),
-            tail: String::new(),
-            body: body.to_vec(),
-            version: None,
-            extensions: None,
-            callback: None,
-            stage: Stage::Answered,
-            failed: false,
-            responded: false,
-            captured: Vec::new(),
-            seen_tail: Vec::new(),
-            held_state: None,
-            health: None,
-            sent_bytes: 0,
-            received_bytes: 0,
-            grpc_pending: Vec::new(),
-            grpc_ended: false,
-            http_method,
+            ..Call::default()
         };
         for pair in req.headers.get() {
             let name = pair.name.get();
@@ -242,35 +235,47 @@ impl Plane for A2a {
             return Ok(call);
         }
 
-        if call.binding == Binding::Grpc {
-            match grpc::compose(req.path.get(), body) {
-                Ok(json) => call.body = json,
-                Err(fail) => {
-                    call.refuse(out, &fail)?;
-                    return Ok(call);
-                }
+        // A gRPC call is composed to the JSON-RPC request it states; any other body is JSON as it came.
+        let composed = match is_grpc.then(|| grpc::compose(path, body)) {
+            Some(Err(fail)) => {
+                call.refuse(out, &fail)?;
+                return Ok(call);
             }
-        }
-        let parsed: Result<Parsed, RpcFail> = if call.binding == Binding::Grpc {
-            proto::parse_rpc(&call.body)
-        } else {
-            match req.route {
-                route::CARD | route::CARD_ROOT => Ok(Parsed {
-                    op: Op::Card,
-                    task: None,
-                    rpc_id: None,
-                }),
-                route::AGENT_RPC | route::ROOT_RPC => proto::parse_rpc(body),
-                route::AGENT_REST | route::ROOT_REST => {
-                    proto::parse_rest(&call.http_method, loc.rest).map(|mut p| {
-                        if p.op.creates_task() {
-                            p.task = proto::rest_message_task(body);
-                        }
-                        p
-                    })
-                }
-                _ => Err(RpcFail::method_not_found(req.path.get())),
+            Some(Ok(json)) => Some(json),
+            None => None,
+        };
+        let text = composed.as_deref().unwrap_or(body);
+        // Read at most once, and only if something asks: the method, the task a message continues, a push
+        // callback and the projection all read this one tree.
+        let root = OnceCell::new();
+        let read = || root.get_or_init(|| json::parse(text));
+        let parsed: Result<Parsed, RpcFail> = match (call.binding, req.route) {
+            (Binding::Rest, route::CARD | route::CARD_ROOT) => Ok(Parsed {
+                op: Op::Card,
+                task: None,
+                rpc_id: None,
+            }),
+            (Binding::Rest, route::AGENT_REST | route::ROOT_REST) => {
+                let parsed = match verb(req.method.get()) {
+                    Some(method) => {
+                        call.http_method = method;
+                        proto::parse_rest(method, loc.rest)
+                    }
+                    // No route takes any other method: the refusal names it as the routes spell methods.
+                    None => proto::parse_rest(&req.method.get().to_ascii_uppercase(), loc.rest),
+                };
+                parsed.map(|mut p| {
+                    if p.op.creates_task() {
+                        p.task = read().as_ref().ok().and_then(proto::message_task);
+                    }
+                    p
+                })
             }
+            (Binding::Rest, _) => Err(RpcFail::method_not_found(path)),
+            (Binding::JsonRpc | Binding::Grpc, _) => match read() {
+                Ok(root) => proto::parse_rpc(root),
+                Err(why) => Err(RpcFail::unread(why)),
+            },
         };
         let parsed = match parsed {
             Ok(parsed) => parsed,
@@ -294,7 +299,7 @@ impl Plane for A2a {
             call.refuse(out, &fail)?;
             return Ok(call);
         }
-        match push::callback(call.op, call.binding, &call.body) {
+        match push::callback(call.op, call.binding, &read) {
             None => {}
             Some(Ok(url)) => match Callback::read(&url) {
                 Ok(callback) => call.callback = Some(callback),
@@ -309,7 +314,7 @@ impl Plane for A2a {
             }
         }
 
-        if let Some(task) = call.task.clone() {
+        if let Some(task) = &call.task {
             // An existing task: only the caller's own record says which agent holds it.
             out.put_pod_tail(
                 tag::LOOKUP,
@@ -317,29 +322,32 @@ impl Plane for A2a {
                     flags: plane::LK_CALLER,
                     limit: 1,
                 },
-                task::record_key(&task).as_bytes(),
+                task::record_key(task).as_bytes(),
             )?;
-            project(req.flags, &call, out)?;
             call.stage = Stage::Looking;
-            return Ok(call);
+        } else {
+            let Some(agent) = &call.agent else {
+                let fail = RpcFail::invalid_params("name the agent: /agents/{agent} (or ?agent=)");
+                call.refuse(out, &fail)?;
+                return Ok(call);
+            };
+            if !self.agents.contains(agent) {
+                let fail = RpcFail::refused(404, &format!("no such agent: {agent}"));
+                call.refuse(out, &fail)?;
+                return Ok(call);
+            }
+            out.put_pod_tail(
+                tag::ENTITLE,
+                &EntitleRec { check: 1, _r: 0 },
+                grant(agent).as_bytes(),
+            )?;
+            call.stage = Stage::Entitling;
         }
-        let Some(agent) = call.agent.clone() else {
-            let fail = RpcFail::invalid_params("name the agent: /agents/{agent} (or ?agent=)");
-            call.refuse(out, &fail)?;
-            return Ok(call);
-        };
-        if !self.agents.contains_key(&agent) {
-            let fail = RpcFail::refused(404, &format!("no such agent: {agent}"));
-            call.refuse(out, &fail)?;
-            return Ok(call);
+        project(req.flags, &call, text, &read, out)?;
+        // What the agent is sent. A request that sets a push callback is never forwarded: its body is not kept.
+        if call.callback.is_none() {
+            call.body = composed.unwrap_or_else(|| body.to_vec());
         }
-        out.put_pod_tail(
-            tag::ENTITLE,
-            &EntitleRec { check: 1, _r: 0 },
-            grant(&agent).as_bytes(),
-        )?;
-        project(req.flags, &call, out)?;
-        call.stage = Stage::Entitling;
         Ok(call)
     }
 
@@ -361,19 +369,24 @@ impl Plane for A2a {
             return wire::attempt(out, declined, "not the agent this request names");
         }
         let base = target.base_path.get();
-        let (method, path) = match (s.op, s.binding) {
-            (_, Binding::JsonRpc | Binding::Grpc) => (
-                "POST",
-                if base.is_empty() {
-                    "/".to_owned()
-                } else {
-                    base.to_owned()
-                },
-            ),
-            (_, Binding::Rest) => (s.http_method.as_str(), join(base, &s.tail)),
-        };
-        out.put_text(generic::H_METHOD, method)?;
-        out.put_text(generic::H_PATH, &path)?;
+        match s.binding {
+            Binding::JsonRpc | Binding::Grpc => {
+                out.put_text(generic::H_METHOD, "POST")?;
+                out.put_text(generic::H_PATH, if base.is_empty() { "/" } else { base })?;
+            }
+            // The agent's base joined to the request's tail with exactly one `/` between, written in place.
+            Binding::Rest => {
+                out.put_text(generic::H_METHOD, s.http_method)?;
+                out.put_parts(
+                    generic::H_PATH,
+                    &[
+                        base.trim_end_matches('/').as_bytes(),
+                        b"/".as_slice(),
+                        s.tail.trim_start_matches('/').as_bytes(),
+                    ],
+                )?;
+            }
+        }
         let accept = if s.op.streams() {
             "text/event-stream"
         } else {
@@ -442,33 +455,48 @@ impl Plane for A2a {
         })?;
         if projection::bodyless(s.binding, &s.body) {
             // Its params are its path and query, which a rewrite does not re-encode: unchanged is a no-op.
-            if !params_of(s).is_some_and(|held| projection::same_params(&held, &params)) {
-                return Err(not_applied(
+            let held = s
+                .task
+                .as_deref()
+                .and_then(|task| projection::path_params(task, query_of(&s.tail)));
+            return match held {
+                Some(held) if projection::same_params(&held, &params) => {
+                    put_facts(held.chars(), s.op.streams(), out)
+                }
+                _ => Err(not_applied(
                     "a request without a body takes its params from its path, which a rewrite does not change",
-                ));
-            }
-            return put_projected_facts(s, out);
+                )),
+            };
         }
         let Some(body) = projection::with_params(s.binding, &s.body, &params) else {
             return Err(not_applied("this request carries no params to rewrite"));
         };
+        // The rewritten request, read once for the three things it must not change.
+        let read = json::parse(&body);
         let moved = match s.binding {
-            Binding::JsonRpc | Binding::Grpc => match proto::parse_rpc(&body) {
-                Ok(parsed) if parsed.op == s.op => parsed.task != s.task,
+            Binding::JsonRpc | Binding::Grpc => match read.as_ref().ok().map(proto::parse_rpc) {
+                Some(Ok(parsed)) if parsed.op == s.op => parsed.task != s.task,
                 _ => return Err(not_applied("a rewrite keeps the method a request names")),
             },
-            Binding::Rest => s.op.creates_task() && proto::rest_message_task(&body) != s.task,
+            Binding::Rest => {
+                s.op.creates_task() && read.as_ref().ok().and_then(proto::message_task) != s.task
+            }
         };
         if moved {
             return Err(not_applied(
                 "a rewrite does not change the task a request names",
             ));
         }
-        if push::callback(s.op, s.binding, &body).is_some() {
+        if push::callback(s.op, s.binding, || &read).is_some() {
             return Err(not_applied("a rewrite does not set a push callback"));
         }
+        let chars =
+            projection::params(s.binding, &body, None, "", || &read).map(|held| held.chars());
         s.body = body;
-        put_projected_facts(s, out)
+        match chars {
+            Some(chars) => put_facts(chars, s.op.streams(), out),
+            None => Ok(()),
+        }
     }
 
     fn render(
@@ -483,15 +511,15 @@ impl Plane for A2a {
             return Err(Fail::unsupported());
         }
         let (status, text) = refusal_of(arg.get());
+        let fail = RpcFail::refused(status, &text);
         if grpc::method(req.path.get()).is_some() {
-            return grpc::refuse(out, &RpcFail::refused(status, &text));
+            return grpc::refuse(out, &fail);
         }
         let binding = if matches!(req.route, route::AGENT_RPC | route::ROOT_RPC) {
             Binding::JsonRpc
         } else {
             Binding::Rest
         };
-        let fail = RpcFail::refused(status, &text);
         let body = proto::error_body(binding, None, &fail);
         wire::respond(out, status, "application/json", &body)
     }
@@ -504,39 +532,33 @@ fn grant(agent: &str) -> String {
 
 /// On `RQ_PROJECT` (a hook on this route screens the request), the request answer's projection: the PJ_* size
 /// facts and one CONVERSATION. A request that sets a push callback is never forwarded, so no hook screens it.
-fn project<W: Writer>(flags: u32, s: &Call, out: &mut W) -> Result<(), Fail> {
+/// `body` is what the agent would be sent and `read` gives it as read; a bodyless request's query is in its tail.
+fn project<'r, W: Writer>(
+    flags: u32,
+    s: &Call,
+    body: &[u8],
+    read: impl FnOnce() -> &'r Result<Value, Unread>,
+    out: &mut W,
+) -> Result<(), Fail> {
     if flags & plane::RQ_PROJECT == 0 || s.callback.is_some() {
         return Ok(());
     }
-    let Some(p) = params_of(s).and_then(|params| projection::project(&params, s.op)) else {
+    let params = projection::params(s.binding, body, s.task.as_deref(), query_of(&s.tail), read);
+    let Some(p) = params.and_then(|params| projection::project(&params, s.op)) else {
         return Ok(());
     };
-    put_facts(&p, out)?;
+    put_facts(p.total_chars, p.stream, out)?;
     out.put(generic::CONVERSATION, &p.conversation)?;
     Ok(())
 }
 
-/// The params of the request `s` holds ([`projection::params`]); a bodyless request's query is in its tail.
-fn params_of(s: &Call) -> Option<projection::Params> {
-    let query = s.tail.split_once('?').map_or("", |(_, query)| query);
-    projection::params(s.binding, &s.body, s.task.as_deref(), query)
-}
-
-/// After an applied (or unchanged) rewrite, the size facts of the params `s` now holds.
-fn put_projected_facts(s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
-    match params_of(s).and_then(|params| projection::project(&params, s.op)) {
-        Some(p) => put_facts(&p, out),
-        None => Ok(()),
-    }
-}
-
-/// The PJ_* size facts of `p`.
-fn put_facts<W: Writer>(p: &Projection, out: &mut W) -> Result<(), Fail> {
-    out.put_fact(fact::PJ_TOTAL_CHARS, p.total_chars)?;
+/// The PJ_* size facts of a request whose params are `total_chars` long as JSON text.
+fn put_facts<W: Writer>(total_chars: u64, stream: bool, out: &mut W) -> Result<(), Fail> {
+    out.put_fact(fact::PJ_TOTAL_CHARS, total_chars)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, Projection::MESSAGES)?;
     out.put_fact(fact::PJ_TOOL_COUNT, Projection::TOOLS)?;
     out.put_fact(fact::PJ_SYSTEM_CHARS, Projection::SYSTEM_CHARS)?;
-    out.put_fact(fact::PJ_STREAM, u64::from(p.stream))?;
+    out.put_fact(fact::PJ_STREAM, u64::from(stream))?;
     // The params as JSON text, read back whole by `projection::rewritten`: the conversation is lossless.
     out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
     Ok(())
@@ -579,12 +601,12 @@ fn from_upstream(
             return wire::attempt(out, v, "the upstream head carried no status");
         };
         let verdict = classify(status, retry_after.as_deref());
-        if matches!(verdict.verdict, plane::ATT_RETRY | plane::ATT_HARD) {
-            s.failed = true;
-            return wire::attempt(out, verdict, &format!("the agent answered {status}"));
-        }
-        if verdict.verdict == plane::ATT_RELAY {
+        if verdict.verdict != plane::ATT_OK {
             wire::attempt(out, verdict, &format!("the agent answered {status}"))?;
+            if verdict.verdict != plane::ATT_RELAY {
+                s.failed = true;
+                return Ok(());
+            }
         }
         s.responded = true;
         out.put_pod(
@@ -595,9 +617,9 @@ fn from_upstream(
             },
         )?;
         let content_type = if s.binding == Binding::Grpc {
-            "application/grpc".to_owned()
+            "application/grpc"
         } else {
-            content_type.unwrap_or_else(|| "application/json".to_owned())
+            content_type.as_deref().unwrap_or("application/json")
         };
         out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
         return Ok(());
@@ -634,8 +656,11 @@ fn from_upstream(
             let room = CAPTURE_MAX.saturating_sub(s.captured.len());
             let (head, rest) = bytes.split_at(bytes.len().min(room));
             s.captured.extend_from_slice(head);
-            s.seen_tail.extend_from_slice(rest);
-            if s.seen_tail.len() > TAIL_MAX {
+            // Only a piece's last TAIL_MAX bytes can be in the tail, and the tail is cut back to that once it
+            // holds twice as much: one move per TAIL_MAX bytes relayed, not one per piece.
+            s.seen_tail
+                .extend_from_slice(&rest[rest.len().saturating_sub(TAIL_MAX)..]);
+            if s.seen_tail.len() > 2 * TAIL_MAX {
                 let over = s.seen_tail.len() - TAIL_MAX;
                 s.seen_tail.drain(..over);
             }
@@ -671,9 +696,7 @@ fn from_upstream(
 
         wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
         wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
-        if let Some(agent) = s.agent.clone() {
-            record_task(h, s, &agent, out)?;
-        }
+        record_task(h, s, out)?;
     }
     Ok(())
 }
@@ -690,94 +713,82 @@ const fn tracks(op: Op) -> bool {
 /// WBS P r12 (d): what the relayed answer said about its task. A fresh task's record names its agent; the record
 /// keeps the last state seen, with ttl 0 while the task is active and the terminal TTL once it has ended; each
 /// state seen that the record did not hold is one entry of the task's event chain.
-fn record_task(h: &Host, s: &Call, agent: &str, out: &mut Out<'_>) -> Result<(), Fail> {
-    if !tracks(s.op) {
+fn record_task(h: &Host, s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    let (true, Some(agent)) = (tracks(s.op), s.agent.as_deref()) else {
         return Ok(());
-    }
-    let mut seen: Seen = task::seen_in(&s.captured);
-    if !s.seen_tail.is_empty() {
-        // The tail starts mid-line: read it from its first line break.
-        let from = s
-            .seen_tail
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(s.seen_tail.len(), |i| i + 1);
-        seen.absorb(task::seen_in(&s.seen_tail[from..]));
-    }
+    };
+    // The tail is the latest TAIL_MAX bytes and starts mid-line: read it from its first line break.
+    let tail = &s.seen_tail[s.seen_tail.len().saturating_sub(TAIL_MAX)..];
+    let from = tail
+        .iter()
+        .position(|b| *b == b'\n')
+        .map_or(tail.len(), |i| i + 1);
+    let (seen, loose) = task::heard(&s.captured, &tail[from..]);
     // A create names its task in the answer; a verb on a task (or a message continuing one) names it in the request.
     let fresh = s.op.creates_task() && s.task.is_none();
     let id = if fresh {
-        seen.id.clone().or_else(|| proto::task_id_of(&s.captured))
+        seen.id.as_deref().or(loose.as_deref())
     } else {
-        s.task.clone()
+        s.task.as_deref()
     };
     let Some(id) = id else {
         return Ok(());
     };
     let moved = seen.state.filter(|state| Some(*state) != s.held_state);
     if fresh || moved.is_some() {
+        // Which agent holds the task and the last state seen (`<agent>` or `<agent>\n<state>`), with ttl 0
+        // while it is active and the terminal TTL once it has ended.
         let state = seen.state.or(s.held_state);
-        store_task(out, &id, agent, state, task::ttl_for(state))?;
+        let mut record = task::record_key(id).into_bytes();
+        let key_len = record.len();
+        record.extend_from_slice(agent.as_bytes());
+        if let Some(state) = state {
+            record.push(b'\n');
+            record.extend_from_slice(state.as_bytes());
+        }
+        store(
+            out,
+            plane::LK_CALLER,
+            key_len,
+            task::ttl_for(state),
+            &record,
+        )?;
     }
     if fresh {
-        out.put_fact_text(plane::F_TASK_ID, &id)?;
+        out.put_fact_text(plane::F_TASK_ID, id)?;
     }
     if let Some(state) = moved {
-        let entry = task::event_entry(
+        // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it).
+        let mut entry = task::chain_key(id).into_bytes();
+        let key_len = entry.len();
+        entry.extend_from_slice(&task::event_entry(
             h.now_s(),
             task::event_kind(s.held_state, state),
             seen.context.as_deref().unwrap_or_default(),
             agent,
             state,
-        );
-        store_chain(out, &id, &entry)?;
+        ));
+        store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)?;
     }
     Ok(())
 }
 
-/// Record, in the caller's scope, which agent holds `task` and the last state seen (`<agent>` or
-/// `<agent>\n<state>`), with `ttl_s` 0 while it is active and the terminal TTL once it has ended.
-fn store_task(
+/// One STORE in the caller's scope: `tail` is the key (its first `key_len` bytes) then the value.
+fn store(
     out: &mut Out<'_>,
-    task: &str,
-    agent: &str,
-    state: Option<&str>,
+    flags: u32,
+    key_len: usize,
     ttl_s: u64,
+    tail: &[u8],
 ) -> Result<(), Fail> {
-    let key = task::record_key(task);
-    let mut tail = Vec::with_capacity(key.len() + agent.len() + 16);
-    tail.extend_from_slice(key.as_bytes());
-    tail.extend_from_slice(agent.as_bytes());
-    if let Some(state) = state {
-        tail.push(b'\n');
-        tail.extend_from_slice(state.as_bytes());
-    }
     out.put_pod_tail(
         tag::STORE,
         &StoreRec {
-            flags: plane::LK_CALLER,
-            key_len: u32::try_from(key.len()).map_err(|_| Fail::unsupported())?,
+            flags,
+            key_len: u32::try_from(key_len).map_err(|_| Fail::unsupported())?,
             ttl_s,
         },
-        &tail,
-    )?;
-    Ok(())
-}
-
-/// Append one entry to the caller's event chain of `task` (STORE `LK_CHAIN`: ttl 0, core frames and seals it).
-fn store_chain(out: &mut Out<'_>, task: &str, entry: &[u8]) -> Result<(), Fail> {
-    let key = task::chain_key(task);
-    let mut tail = Vec::with_capacity(key.len() + entry.len());
-    tail.extend_from_slice(key.as_bytes());
-    tail.extend_from_slice(entry);
-    out.put_pod_tail(
-        tag::STORE,
-        &StoreRec {
-            flags: plane::LK_CALLER | plane::LK_CHAIN,
-            key_len: u32::try_from(key.len()).map_err(|_| Fail::unsupported())?,
-            ttl_s: 0,
-        },
-        &tail,
+        tail,
     )?;
     Ok(())
 }
@@ -824,31 +835,29 @@ impl A2a {
             }
         }
         match s.stage {
-            Stage::Looking if flags & plane::P_LOOKUP != 0 => {
-                let task = s.task.clone().unwrap_or_default();
-                match hit {
-                    Some(agent)
-                        if self.agents.contains_key(&agent)
-                            && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
-                    {
-                        go(s, &agent, out)?;
-                        s.agent = Some(agent);
-                        Ok(())
-                    }
-                    _ => s.refuse(out, &RpcFail::task_not_found(&task)),
+            Stage::Looking if flags & plane::P_LOOKUP != 0 => match hit {
+                Some(agent)
+                    if self.agents.contains(&agent)
+                        && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
+                {
+                    s.agent = Some(agent);
+                    go(s, out)
                 }
-            }
-            Stage::Entitling if flags & plane::P_ENTITLE != 0 => {
-                let agent = s.agent.clone().unwrap_or_default();
-                if granted == Some(true) {
-                    go(s, &agent, out)
-                } else {
-                    let fail = RpcFail::refused(
-                        403,
-                        &format!("the caller does not hold the grant {}", grant(&agent)),
-                    );
+                _ => {
+                    let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
                     s.refuse(out, &fail)
                 }
+            },
+            Stage::Entitling if flags & plane::P_ENTITLE != 0 => {
+                if granted == Some(true) {
+                    return go(s, out);
+                }
+                let agent = s.agent.as_deref().unwrap_or_default();
+                let fail = RpcFail::refused(
+                    403,
+                    &format!("the caller does not hold the grant {}", grant(agent)),
+                );
+                s.refuse(out, &fail)
             }
             Stage::Healthing if flags & plane::P_LOOKUP != 0 => {
                 let Some(read) = s.health.as_mut() else {
@@ -899,14 +908,15 @@ fn answered_here(op: Op) -> Option<RpcFail> {
     }
 }
 
-/// The caller may reach `agent`: FORWARD, unless the request sets a push callback, which core judges instead and
-/// which is never relayed, so the caller's URL and credential never reach the agent (C-A2A-PUSH-URL).
-fn go<W: Writer>(s: &mut Call, agent: &str, out: &mut W) -> Result<(), Fail> {
+/// The caller may reach the agent `s` names: FORWARD, unless the request sets a push callback, which core judges
+/// instead and which is never relayed, so the caller's URL and credential never reach the agent (C-A2A-PUSH-URL).
+fn go<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
     if let Some(callback) = &s.callback {
         push::judge(out, callback)?;
         s.stage = Stage::Judging;
         return Ok(());
     }
+    let agent = s.agent.as_deref().unwrap_or_default();
     wire::forward(out, agent, s.op.streams())?;
     s.stage = Stage::Forwarded;
     Ok(())
@@ -932,27 +942,46 @@ fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
     .map_err(Fail::from)
 }
 
+/// The length of the first whole SSE event of `bytes`, its blank line included: up to the first `\n\n` or, with
+/// none, the first `\r\n\r\n`. The first `searched` bytes are known to hold neither.
+fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
+    let find = |end: &[u8]| {
+        let from = searched.saturating_sub(end.len() - 1);
+        let at = bytes
+            .get(from..)?
+            .windows(end.len())
+            .position(|w| w == end)?;
+        Some(from + at + end.len())
+    };
+    find(b"\n\n").or_else(|| find(b"\r\n\r\n"))
+}
+
+/// Relay every whole event the agent's stream holds so far as one gRPC message; what follows them waits for
+/// more, and is searched for its end only from where the last search stopped.
 fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
-    while let Some((at, size)) = s
-        .grpc_pending
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|at| (at, 2))
-        .or_else(|| {
-            s.grpc_pending
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|at| (at, 4))
-        })
-    {
-        let event: Vec<_> = s.grpc_pending.drain(..at + size).collect();
-        let text = String::from_utf8_lossy(&event);
-        let data = text
+    let mut done = 0;
+    let mut searched = s.grpc_searched;
+    while let Some(len) = event_len(&s.grpc_pending[done..], searched) {
+        let text = String::from_utf8_lossy(&s.grpc_pending[done..done + len]);
+        done += len;
+        searched = 0;
+        // The event's data lines, joined by line breaks: one line is lent, not copied.
+        let mut lines = text
             .lines()
             .filter_map(|line| line.strip_prefix("data:"))
-            .map(str::trim_start)
-            .collect::<Vec<_>>()
-            .join("\n");
+            .map(str::trim_start);
+        let data = match (lines.next(), lines.next()) {
+            (None, _) => continue,
+            (Some(only), None) => Cow::Borrowed(only),
+            (Some(first), Some(second)) => {
+                let mut data = [first, second].join("\n");
+                for line in lines {
+                    data.push('\n');
+                    data.push_str(line);
+                }
+                Cow::Owned(data)
+            }
+        };
         if data.is_empty() {
             continue;
         }
@@ -966,6 +995,12 @@ fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
             }
         }
     }
+    s.grpc_pending.drain(..done);
+    s.grpc_searched = if s.grpc_ended {
+        0
+    } else {
+        s.grpc_pending.len()
+    };
     Ok(())
 }
 
