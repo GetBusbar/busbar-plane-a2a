@@ -241,7 +241,7 @@ impl Plane for A2a {
             // The operator names one registered agent; an unknown name is the admin envelope's 404
             // and nothing is dialled.
             let named = connect::agent_of(req.path.get()).unwrap_or_default();
-            if !self.agents.contains_key(named) {
+            if !self.agents.contains(named) {
                 call.stage = Stage::Answered;
                 call.responded = true;
                 wire::respond(out, 404, "application/json", &connect::unknown(named))?;
