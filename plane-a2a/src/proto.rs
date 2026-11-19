@@ -15,7 +15,7 @@ const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
 
 /// The JSON-RPC code of a refusal (a core decision, or the plane's own refusal at an HTTP status): JSON-RPC's
-/// implementation-defined server error, as MCP's hook refusal.
+/// implementation-defined server error.
 pub(crate) const CODE_REFUSED: i64 = -32000;
 
 /// One A2A operation, spelling-independent.

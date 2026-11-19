@@ -252,7 +252,4 @@ allow-git = [
     # The forge copy of core: Cargo.toml's [patch] row pins busbar-crypto-backend to .busbar-ref there
     # (cargo refuses a [patch] that names the URL it patches, so this row cannot be spelled github.com).
     "https://github.com/GetBusbar/busbar.git",
-    "https://github.com/GetBusbar/busbar-transport-grpc",
-    "https://github.com/GetBusbar/busbar-transport-http",
-    "https://github.com/GetBusbar/busbar-transport-tcp",
 ]
