@@ -23,7 +23,7 @@ crate-type = ["rlib"]
 busbar-plugin-abi = { workspace = true }
 # The bag and every wire value (AGREED 223: the plugin parses with its own JSON stack).
 sonic-rs = { workspace = true }
-sha2 = { workspace = true }
+busbar-crypto = { workspace = true }
 serde = { workspace = true }
 
 prost = { workspace = true, features = ["derive"] }

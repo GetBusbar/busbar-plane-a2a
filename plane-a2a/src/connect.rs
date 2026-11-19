@@ -18,7 +18,6 @@
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{self, tag, SightRec, TrustAns, TrustItemState, TrustRec};
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
-use sha2::{Digest, Sha256};
 
 /// The audit action of the verb.
 pub(crate) const AUDIT_ACTION: &str = "a2a.connect";
@@ -134,7 +133,7 @@ impl Connect {
         if sonic_rs::from_slice::<sonic_rs::Value>(&self.card).is_err() {
             return Ok(Some((502, self.failure("the agent's card is not JSON"))));
         }
-        let digest: [u8; 32] = Sha256::digest(&self.card).into();
+        let digest: [u8; 32] = busbar_crypto::sha256(&self.card);
         self.digest = Some(digest);
         // SIGHT: this plane saw the agent offer its card with this digest. A digest that drifts
         // from the approved one quarantines the agent in the trust book.
@@ -317,8 +316,8 @@ mod tests {
         let digest = connect.digest.unwrap();
         assert_eq!(hex(&digest).len(), 64);
         // The fingerprint is the SHA-256 of the card's bytes exactly as the agent sent them.
-        let expected: [u8; 32] = Sha256::digest(br#"{"name":"Billing","version":"1.0"}"#).into();
-        assert_eq!(digest, expected);
+        let expected = "ba6e061c608500e1b13f8ee9b736e6a4ab0aa8d63b38ee2824a32812000fd358";
+        assert_eq!(hex(&digest), expected);
     }
 
     #[test]
