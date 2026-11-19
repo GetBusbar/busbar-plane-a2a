@@ -157,8 +157,11 @@ fn verb(method: &str) -> Option<&'static str> {
         .find(|verb| method.eq_ignore_ascii_case(verb))
 }
 
-/// The head an upstream answered with: status, content type and `retry-after`, lent from `bytes`.
-fn upstream_head(bytes: &[u8]) -> Option<(u16, Option<Cow<'_, str>>, Option<Cow<'_, str>>)> {
+/// A header value an upstream sent, lent from the head it came in.
+type Sent<'a> = Option<Cow<'a, str>>;
+
+/// The head an upstream answered with: status, content type and `retry-after`.
+fn upstream_head(bytes: &[u8]) -> Option<(u16, Sent<'_>, Sent<'_>)> {
     let mut status = None;
     let mut content_type = None;
     let mut retry_after = None;
@@ -299,7 +302,7 @@ impl Plane for A2a {
             call.refuse(out, &fail)?;
             return Ok(call);
         }
-        match push::callback(call.op, call.binding, &read) {
+        match push::callback(call.op, call.binding, read) {
             None => {}
             Some(Ok(url)) => match Callback::read(&url) {
                 Ok(callback) => call.callback = Some(callback),
@@ -343,7 +346,7 @@ impl Plane for A2a {
             )?;
             call.stage = Stage::Entitling;
         }
-        project(req.flags, &call, text, &read, out)?;
+        project(req.flags, &call, text, read, out)?;
         // What the agent is sent. A request that sets a push callback is never forwarded: its body is not kept.
         if call.callback.is_none() {
             call.body = composed.unwrap_or_else(|| body.to_vec());
