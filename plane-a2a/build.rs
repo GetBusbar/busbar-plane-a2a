@@ -93,14 +93,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     generated = generated.replace("&FIELDS)", "FIELDS)");
     // Every allowance the generators write is stated with its reason: a bare `#[allow]` is an
     // escape nobody can review (lint rule LR-110).
-    let (generated, serde_allows) = reasoned(&generated, "pbjson-build")?;
+    let (generated, _) = reasoned(&generated, "pbjson-build")?;
     let prost_path = out_dir.join("lf.a2a.v1.rs");
-    let (messages, prost_allows) = reasoned(&std::fs::read_to_string(&prost_path)?, "prost-build")?;
+    let (messages, _) = reasoned(&std::fs::read_to_string(&prost_path)?, "prost-build")?;
     std::fs::write(&prost_path, messages)?;
-    println!(
-        "cargo::warning=a2a generated code: {} allowances given their reason",
-        serde_allows + prost_allows
-    );
     std::fs::write(serde_path, generated)?;
     Ok(())
 }
