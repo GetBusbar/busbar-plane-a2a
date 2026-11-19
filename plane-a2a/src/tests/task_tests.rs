@@ -130,3 +130,16 @@ fn a_stream_is_folded_in_order_and_its_last_state_wins() {
         }
     );
 }
+
+/// The head of a long answer ends where the capture bound falls, which can be inside a character: the events
+/// before the cut are still read.
+#[test]
+fn a_stream_cut_inside_a_character_still_yields_the_events_before_the_cut() {
+    let mut head = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"t1\",\"contextId\":\"c1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n".to_vec();
+    // The next event is cut inside the two-byte `é`.
+    head.extend_from_slice(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"message\":{\"parts\":[{\"text\":\"caf\xc3");
+    let seen = seen_in(&head);
+    assert_eq!(seen.id.as_deref(), Some("t1"));
+    assert_eq!(seen.context.as_deref(), Some("c1"));
+    assert_eq!(seen.state, Some("working"));
+}
