@@ -44,7 +44,9 @@ pub(crate) struct Connect {
 
 /// The agent a connect path names: `/agents/<name>/connect`, relative to the admin ops mount.
 pub(crate) fn agent_of(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("/agents/")?;
+    // The verb arrives relative to the admin ops mount or under it: the name is the segment
+    // after the first `/agents/`.
+    let (_, rest) = path.split_once("/agents/")?;
     let name = rest.strip_suffix("/connect")?;
     (!name.is_empty() && !name.contains('/')).then_some(name)
 }
@@ -253,6 +255,11 @@ mod tests {
     #[test]
     fn the_path_names_one_agent() {
         assert_eq!(agent_of("/agents/billing/connect"), Some("billing"));
+        assert_eq!(
+            agent_of("/api/v1/admin/agents/billing/connect"),
+            Some("billing")
+        );
+        assert_eq!(agent_of("/agents/agents/connect"), Some("agents"));
         assert_eq!(agent_of("/agents//connect"), None);
         assert_eq!(agent_of("/agents/a/b/connect"), None);
         assert_eq!(agent_of("/agents/billing"), None);
