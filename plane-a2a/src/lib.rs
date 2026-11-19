@@ -29,6 +29,7 @@ use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 mod attempt;
 mod grpc;
 mod grpc_model;
+mod connect;
 mod health;
 mod json;
 mod wkt;
@@ -37,6 +38,7 @@ mod migrate;
 mod projection;
 mod proto;
 mod push;
+mod route_record;
 mod session;
 mod task;
 mod wire;
@@ -89,6 +91,8 @@ pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 /// claims and the authentication; the plane only names what it takes.
 pub(crate) mod route {
     /// `RouteRec.methods`: the kept encoding of core's route table (the abi names no method bits).
+    use crate::route_record::Admission;
+
     pub(crate) const GET: u32 = 1;
     pub(crate) const POST: u32 = 1 << 2;
 
@@ -106,11 +110,39 @@ pub(crate) mod route {
     pub(crate) const ROOT_REST: u32 = 6;
     /// The admin verb `health` (ROUTE_ADMIN; id apart from the data routes and from the `connect` verb's).
     pub(crate) const ADMIN_HEALTH: u32 = 8;
+    /// The admin verb `connect`: fetch one agent's card, sight it, report its fingerprint.
+    pub(crate) const ADMIN_CONNECT: u32 = 9;
     pub(crate) const GRPC: u32 = 10;
 
     /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with auth exactly AUTH_OPERATOR, the pattern
     /// relative to the instance's admin ops mount.
-    pub(crate) const ADMIN: &[(u32, u32, &str)] = &[(ADMIN_HEALTH, GET, "/health")];
+    pub(crate) const ADMIN: &[(u32, u32, &str)] = &[
+        (ADMIN_HEALTH, GET, "/health"),
+        (ADMIN_CONNECT, POST, "/agents/{name}/connect"),
+    ];
+
+    /// The scope kind an agent's name is judged under: a key granted `agent: [billing]` reaches
+    /// that agent and no other (`docs/a2a.md`).
+    pub(crate) const KIND_AGENT: &str = "agent";
+
+    /// A call to an agent: core's walk judges the agent's name against the key under `agent`, a
+    /// unit is opened, and the tasks it creates are the caller's own, so the route is not served
+    /// to a subject its callers share.
+    const CALL: Admission = Admission::walk(KIND_AGENT).distinct();
+
+    /// Every route's record, by id: the data routes and the admin verbs. A card is public and
+    /// an admin verb is the operator's: scope none, money none.
+    pub(crate) const ADMISSIONS: &[(u32, Admission)] = &[
+        (GRPC, CALL),
+        (CARD_ROOT, Admission::free()),
+        (CARD, Admission::free()),
+        (AGENT_RPC, CALL),
+        (AGENT_REST, CALL),
+        (ROOT_RPC, CALL),
+        (ROOT_REST, CALL),
+        (ADMIN_HEALTH, Admission::free()),
+        (ADMIN_CONNECT, Admission::free()),
+    ];
 
     /// `(id, methods, auth, pattern)`.
     pub(crate) const TABLE: &[(u32, u32, u32, &str)] = &[
@@ -227,6 +259,13 @@ impl Open for A2a {
                 ),
             );
         }
+        // Every route states its record, so none can be mounted unadmitted.
+        for (id, admission) in route::ADMISSIONS {
+            d.item(route_record::D_ROUTE_ADMISSION, &admission.item(*id));
+            if let Some(challenge) = admission.challenge_item(*id) {
+                d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
+            }
+        }
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
         for class in [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES] {
             d.item(
@@ -238,3 +277,7 @@ impl Open for A2a {
 }
 
 busbar_plugin_abi::plugin!(Plane, A2a, former_names: "a2a");
+
+#[cfg(test)]
+#[path = "tests/route_record_tests.rs"]
+mod route_record_tests;

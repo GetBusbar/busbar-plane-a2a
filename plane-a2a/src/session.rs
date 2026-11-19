@@ -32,6 +32,7 @@ use sonic_rs::Value;
 
 use crate::attempt::{classify, Verdict};
 use crate::grpc;
+use crate::connect::{self, Connect};
 use crate::health::{self, Health};
 use crate::projection::{self, Projection, Unfit};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
@@ -62,6 +63,8 @@ enum Stage {
     Judging,
     /// FORWARD answered; core drives upstream attempts.
     Forwarded,
+    /// The `connect` admin verb: the agent's card is being fetched, then the trust book asked.
+    Connecting,
     /// The `health` admin verb is paging task chains through core.
     Healthing,
 }
@@ -96,6 +99,8 @@ pub struct Call {
     held_state: Option<&'static str>,
     /// The `health` read in progress.
     health: Option<Health>,
+    /// The `connect` in progress.
+    connect: Option<Connect>,
     sent_bytes: u64,
     received_bytes: u64,
     grpc_pending: Vec<u8>,
@@ -236,6 +241,22 @@ impl Plane for A2a {
             }
         }
 
+        if req.route == route::ADMIN_CONNECT {
+            // The operator names one registered agent; an unknown name is the admin envelope's 404
+            // and nothing is dialled.
+            let named = connect::agent_of(req.path.get()).unwrap_or_default();
+            if !self.agents.contains_key(named) {
+                call.stage = Stage::Answered;
+                call.responded = true;
+                wire::respond(out, 404, "application/json", &connect::unknown(named))?;
+                return Ok(call);
+            }
+            call.agent = Some(named.to_owned());
+            call.connect = Some(Connect::start(out, named)?);
+            call.stage = Stage::Connecting;
+            return Ok(call);
+        }
+
         if req.route == route::ADMIN_HEALTH {
             call.health = Some(Health::start(out)?);
             call.stage = Stage::Healthing;
@@ -362,6 +383,9 @@ impl Plane for A2a {
             return wire::attempt(out, declined, "not the agent this request names");
         }
         let base = target.base_path.get();
+        if let Some(connect) = &s.connect {
+            return connect.encode(base, out);
+        }
         let (method, path) = match (s.op, s.binding) {
             (_, Binding::JsonRpc | Binding::Grpc) => (
                 "POST",
@@ -569,6 +593,9 @@ fn from_upstream(
     bytes: &[u8],
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
+    if s.connect.is_some() {
+        return connect_piece(s, flags, bytes, out);
+    }
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
             s.failed = true;
@@ -851,6 +878,21 @@ impl A2a {
                     s.refuse(out, &fail)
                 }
             }
+            Stage::Connecting if flags & plane::P_TRUST != 0 => {
+                let Some(report) = s.connect.as_ref().and_then(|c| c.trust(bytes)) else {
+                    return Ok(());
+                };
+                let agent = s.connect.as_ref().map(|c| c.agent().to_owned());
+                s.stage = Stage::Answered;
+                s.responded = true;
+                wire::respond(out, 200, "application/json", &report)?;
+                wire::audit(
+                    out,
+                    plane::AUDIT_APPLIED,
+                    connect::AUDIT_ACTION,
+                    agent.as_deref().unwrap_or_default(),
+                )
+            }
             Stage::Healthing if flags & plane::P_LOOKUP != 0 => {
                 let Some(read) = s.health.as_mut() else {
                     return Ok(());
@@ -910,6 +952,65 @@ fn go<W: Writer>(s: &mut Call, agent: &str, out: &mut W) -> Result<(), Fail> {
     }
     wire::forward(out, agent, s.op.streams())?;
     s.stage = Stage::Forwarded;
+    Ok(())
+}
+
+/// The agent's answer to a `connect` card fetch, piece by piece. Nothing is relayed to the
+/// operator: the card is held, and the verb answers with its report (or the fetch's failure).
+fn connect_piece(s: &mut Call, flags: u32, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    if flags & plane::P_HEAD != 0 {
+        let Some((status, _, retry_after)) = upstream_head(bytes) else {
+            s.failed = true;
+            let v = Verdict {
+                verdict: plane::ATT_RETRY,
+                class: plane::FC_PROTOCOL,
+                retry_after_s: 0,
+            };
+            return wire::attempt(out, v, "the upstream head carried no status");
+        };
+        // An agent that is down or throttling is core's to retry, as for any call to it; any
+        // answer the agent did give (a 404 for its card included) is what the operator is told.
+        let verdict = classify(status, retry_after.as_deref());
+        if verdict.verdict == plane::ATT_RETRY {
+            s.failed = true;
+            return wire::attempt(out, verdict, &format!("the agent answered {status}"));
+        }
+        if let Some(connect) = s.connect.as_mut() {
+            connect.head(status);
+        }
+        return Ok(());
+    }
+    if flags & plane::P_ERROR != 0 {
+        s.failed = true;
+        let v = Verdict {
+            verdict: plane::ATT_RETRY,
+            class: plane::FC_SERVER,
+            retry_after_s: 0,
+        };
+        return wire::attempt(out, v, "the exchange with the agent failed");
+    }
+    if s.failed {
+        return Ok(());
+    }
+    if flags & plane::P_BODY != 0 {
+        if let Some(connect) = s.connect.as_mut() {
+            connect.body(bytes);
+        }
+        s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
+    }
+    if flags & plane::P_END != 0 {
+        let finished = match s.connect.as_mut() {
+            Some(connect) => connect.finish(out)?,
+            None => None,
+        };
+        if let Some((status, body)) = finished {
+            s.stage = Stage::Answered;
+            s.responded = true;
+            wire::respond(out, status, "application/json", &body)?;
+            let agent = s.agent.clone().unwrap_or_default();
+            wire::audit(out, plane::AUDIT_REJECTED, connect::AUDIT_ACTION, &agent)?;
+        }
+    }
     Ok(())
 }
 
