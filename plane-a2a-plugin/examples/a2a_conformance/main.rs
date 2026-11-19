@@ -29,6 +29,12 @@
 //!                     admitted) is core's key verifier, not this plane, so it is judged in the qa
 //!                     pipeline (owner ruling Q2, 2026-11-15), not here.
 //!
+//!   PRODUCT STAGE     with `A2A_CONFORMANCE_PRODUCT_BIN` set, the SUBJECT is that binary instead: the
+//!                     assembled product, which already carries this plane signed by the release
+//!                     key. No pack is dropped in, no throwaway key is trusted, and the settings
+//!                     carry no `plugins:` block. Everything else (the signed card, connect and
+//!                     approve, the three bindings, the negative control) is the same run.
+//!
 //! THE INSTRUMENT is upstream's, used as a tool and never vendored here: the CI image provides it
 //! under [`INSTRUMENT_HOME`] (`tck-ref`, `tck/`, `venv/`, `sut-venv/`; see the image's own notes).
 //! Its pinned commit is stated here and checked against the image's. A missing or different
@@ -50,6 +56,10 @@ const TCK_REF: &str = "5996b79f9cefa6fc390980e383e358a66fb9e49e";
 
 /// Where the CI image provisions the pinned instrument (`A2A_CONFORMANCE_HOME` overrides it).
 const INSTRUMENT_HOME: &str = "/opt/busbar-conformance/a2a";
+
+/// The product stage's subject: the assembled product binary (example-private/busbar-release,
+/// `busbar-conformance product suite a2a`). Unset in plugin CI, which judges the harness build.
+const PRODUCT_BIN: &str = "A2A_CONFORMANCE_PRODUCT_BIN";
 
 /// The fronted agent's registration name.
 const AGENT_ID: &str = "conformance";
@@ -531,14 +541,26 @@ struct Pins {
     secret_file: String,
 }
 
-fn config(p: &Ports, plugins: &Path, pins: &Pins, key: &Path, issuer_key: &str) -> String {
+/// The `plugins:` block that drops the two harness-signed packs in, each by its pin.
+fn plugins_block(plugins: &Path, pins: &Pins) -> String {
+    format!(
+        "plugins:\n  enabled: true\n  dir: \"{plugins}\"\n  fetch:\n    - url: \"https://plugins.example/busbar-plane-a2a.tar.gz\"\n      sha256: \"{plane}\"\n    - url: \"https://plugins.example/busbar-secret-file.tar.gz\"\n      sha256: \"{secret_file}\"\n",
+        plugins = plugins.display(),
+        plane = pins.plane,
+        secret_file = pins.secret_file,
+    )
+}
+
+/// The subject's settings. `plugins_block` is [`plugins_block`]'s text for the harness build and
+/// empty for the assembled product, which carries its plugins.
+fn config(p: &Ports, plugins_block: &str, key: &Path, issuer_key: &str) -> String {
     format!(
         "listen: \"127.0.0.1:{data}\"\n\
          admin_listen: \"127.0.0.1:{admin}\"\n\
          admin_require_mtls: false\n\
          public_url: \"http://127.0.0.1:{public}\"\n\
          store: {{ module: memory }}\n\
-         plugins:\n  enabled: true\n  dir: \"{plugins}\"\n  fetch:\n    - url: \"https://plugins.example/busbar-plane-a2a.tar.gz\"\n      sha256: \"{plane}\"\n    - url: \"https://plugins.example/busbar-secret-file.tar.gz\"\n      sha256: \"{secret_file}\"\n\
+         {plugins_block}\
          providers: {{}}\n\
          models: {{}}\n\
          auth:\n  chain: [keys]\n  admin_auth: []\n  signing_key: {{ file: \"{key}\" }}\n\
@@ -548,9 +570,6 @@ fn config(p: &Ports, plugins: &Path, pins: &Pins, key: &Path, issuer_key: &str) 
         admin = p.admin,
         public = p.public,
         vendor = p.vendor,
-        plugins = plugins.display(),
-        plane = pins.plane,
-        secret_file = pins.secret_file,
         key = key.display(),
     )
 }
@@ -644,13 +663,41 @@ fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
     Ok(())
 }
 
-fn subject(i: &Instrument, work: &Path) -> Res<String> {
-    // HARNESS-SIGN: the harness build at .busbar-ref, the key it trusts as first-party, and this
-    // plane's own pack signed with it (made by the conformance job from this repo's release cdylib).
+/// The binary the subject leg boots, the `plugins:` block of its settings, and (harness build
+/// only) the throwaway first-party key it is told to trust.
+struct Build {
+    bin: PathBuf,
+    plugins_block: String,
+    first_party: Option<String>,
+}
+
+/// THE PRODUCT STAGE (`A2A_CONFORMANCE_PRODUCT_BIN`): the assembled product, as released. It already
+/// holds this plane and its secret source, signed by the release key, so nothing is dropped in, no
+/// key is injected and the settings carry no `plugins:` block. An unset variable means plugin CI.
+fn product_build() -> Res<Option<Build>> {
+    let Some(path) = std::env::var_os(PRODUCT_BIN).map(PathBuf::from) else {
+        return Ok(None);
+    };
+    if !(path.is_absolute() && path.is_file()) {
+        return Err(format!(
+            "{PRODUCT_BIN}={} does not name an absolute file",
+            path.display()
+        ));
+    }
+    Ok(Some(Build {
+        bin: path,
+        plugins_block: String::new(),
+        first_party: None,
+    }))
+}
+
+/// PLUGIN CI (HARNESS-SIGN): the harness build at .busbar-ref, the key it trusts as first-party,
+/// and this plane's own pack signed with it (made by the conformance job from this repo's release
+/// cdylib), dropped into `<dir>/plugins` beside the `file` secret source's pack.
+fn harness_build(dir: &Path) -> Res<Build> {
     let bin = named("BUSBAR_TEST_HARNESS_BIN")?;
     let first_party = first_party_key()?;
     let self_pack = named("BUSBAR_CONFORMANCE_SELF_PACK")?;
-    let dir = work.join("subject");
     let plugins = dir.join("plugins");
     std::fs::create_dir_all(&plugins).map_err(|e| e.to_string())?;
     let archive = plugins.join("busbar-plane-a2a.tar.gz");
@@ -671,6 +718,21 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
                 .map_err(|e| format!("the busbar-secret-file pack: {e}"))?,
         ),
     };
+    Ok(Build {
+        bin,
+        plugins_block: plugins_block(&plugins, &pins),
+        first_party: Some(first_party),
+    })
+}
+
+fn subject(i: &Instrument, work: &Path) -> Res<String> {
+    let dir = work.join("subject");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let build = match product_build()? {
+        Some(product) => product,
+        None => harness_build(&dir)?,
+    };
+    let bin = build.bin.clone();
 
     // The backend: the TCK's own SUT agent, behind the vendor that signs its card.
     let (_sut, sut) = start_sut(i, &dir)?;
@@ -708,14 +770,18 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     std::fs::write(dir.join("providers.yaml"), "{}\n").map_err(|e| e.to_string())?;
     std::fs::write(
         dir.join("config.yaml"),
-        config(&p, &plugins, &pins, &key_file, &issuer_key),
+        config(&p, &build.plugins_block, &key_file, &issuer_key),
     )
     .map_err(|e| e.to_string())?;
     let mut cmd = Command::new(bin);
     cmd.env("BUSBAR_CONFIG", dir.join("config.yaml"))
         .env("BUSBAR_STATE_FILE", "")
-        .env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", &first_party)
         .current_dir(&dir);
+    match &build.first_party {
+        Some(first_party) => cmd.env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", first_party),
+        // The released product is never told to trust a throwaway key, whatever the job exports.
+        None => cmd.env_remove("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY"),
+    };
     let mut busbar = Proc::spawn(cmd, "busbar", dir.join("busbar.log"))?;
     wait_until(
         "busbar publishing the A2A protected-resource metadata",
@@ -846,8 +912,21 @@ fn main() -> ExitCode {
         }
     }
     let pass = failed.is_empty();
+    // Which subject was judged is part of the verdict: the two are never described alike.
+    let product = std::env::var_os(PRODUCT_BIN).is_some();
+    let (subject_was, plan_subject) = if product {
+        (
+            "the assembled product, as released",
+            "the assembled product (A2A_CONFORMANCE_PRODUCT_BIN), which carries this plane signed by the release key; nothing dropped in, no key injected",
+        )
+    } else {
+        (
+            "core's published test-harness build with this plane's signed pack dropped in",
+            "core's published test-harness build at .busbar-ref (HARNESS-SIGN) with this plane's harness-signed pack dropped in (no allow_unsigned)",
+        )
+    };
     let reason = if pass {
-        "the TCK graded the broken peer red with the injected violation named, and passed core's published test-harness build with this plane's signed pack dropped in, fronting the TCK's own SUT agent, on every binding".to_owned()
+        format!("the TCK graded the broken peer red with the injected violation named, and passed {subject_was}, fronting the TCK's own SUT agent, on every binding")
     } else {
         failed.join("; ")
     };
@@ -856,7 +935,7 @@ fn main() -> ExitCode {
         "status": if pass { "pass" } else { "fail" },
         "armed": true,
         "standard": "Agent2Agent (A2A) protocol, specification v1.0",
-        "plan": "a2aproject/a2a-tck (upstream, from the CI image) against core's published test-harness build at .busbar-ref (HARNESS-SIGN) with this plane's harness-signed pack dropped in (no allow_unsigned), fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red",
+        "plan": format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red"),
         "spec_version": format!("a2a-tck@{TCK_REF}"),
         "reason": reason,
     });
