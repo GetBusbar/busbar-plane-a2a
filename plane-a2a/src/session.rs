@@ -339,7 +339,9 @@ impl Plane for A2a {
         }
 
         if let Some(task) = &call.task {
-            // An existing task: only the caller's own record says which agent holds it.
+            // An existing task: only the caller's own record says which agent holds it. Its id is the
+            // anonymous caller's caller reference (HANDLE): a foreign or guessed id finds no record.
+            handle(out, task)?;
             out.put_pod_tail(
                 tag::LOOKUP,
                 &LookupRec {
@@ -764,6 +766,9 @@ fn record_task(h: &Host, s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
     let Some(id) = id else {
         return Ok(());
     };
+    // The task id is the anonymous caller's caller reference (HANDLE): its records are made under it,
+    // and reached only by presenting it. Nothing for a verified caller.
+    handle(out, id)?;
     let moved = seen.state.filter(|state| Some(*state) != s.held_state);
     if fresh || moved.is_some() {
         // Which agent holds the task and the last state seen (`<agent>` or `<agent>\n<state>`), with ttl 0
@@ -799,6 +804,16 @@ fn record_task(h: &Host, s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
             state,
         ));
         store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)?;
+    }
+    Ok(())
+}
+
+/// HANDLE: the task id this session acts on, the anonymous caller's caller reference (core keys its
+/// records by it; nothing for a verified caller). The IF bounds it at 1..=128 bytes: a longer id an
+/// agent named is stated as none, so an anonymous caller keeps no record of it.
+fn handle<W: Writer>(out: &mut W, id: &str) -> Result<(), Fail> {
+    if (1..=128).contains(&id.len()) {
+        out.put_text(tag::HANDLE, id)?;
     }
     Ok(())
 }
