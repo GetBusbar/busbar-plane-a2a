@@ -40,7 +40,10 @@ pub(crate) struct Connect {
     /// The card ran past [`CARD_MAX`].
     over: bool,
     digest: Option<[u8; 32]>,
+    pin: Option<crate::migrate::Mechanism>,
 }
+
+const CHECK_VERIFY: u32 = 2;
 
 /// The agent a connect path names: `/agents/<name>/connect`, relative to the admin ops mount.
 pub(crate) fn agent_of(path: &str) -> Option<&str> {
@@ -167,6 +170,15 @@ impl Connect {
         Ok(None)
     }
 
+    pub(crate) fn answer<W: Writer>(
+        &mut self,
+        _out: &mut W,
+        bytes: &[u8],
+        _sha256: impl FnOnce(&[u8]) -> Result<[u8; 32], Fail>,
+    ) -> Result<Option<Vec<u8>>, Fail> {
+        Ok(self.trust(bytes))
+    }
+
     /// Core's answer to the TRUST intent: the report. `None`: these records hold no answer to it.
     pub(crate) fn trust(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         let digest = self.digest.as_ref()?;
@@ -262,6 +274,7 @@ pub(crate) fn unknown(agent: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migrate::Mechanism;
 
     /// The reference SHA-256 the unit tests hash with in place of the host's (`ring`, a
     /// dev-dependency only): the known answer below pins the bytes the plane hashes.
@@ -322,32 +335,313 @@ mod tests {
         assert!(out.as_bytes().is_empty());
     }
 
-    #[test]
-    fn a_whole_card_is_sighted_and_the_trust_book_asked() {
+    /// A connect for `billing` pinned by `pin` that has fetched `card` whole.
+    fn fetched(pin: Option<Mechanism>, card: &[u8]) -> Connect {
         let mut connect = Connect {
             agent: "billing".into(),
+            pin,
             ..Connect::default()
         };
         connect.head(200);
-        connect.body(br#"{"name":"Billing","version":"1.0"}"#);
-        let mut out = Reply::new();
-        assert_eq!(connect.finish(&mut out, reference).unwrap(), None);
-        let tags: Vec<u16> = Records::new(out.as_bytes())
+        connect.body(card);
+        connect
+    }
+
+    /// A signed-shaped card: what the plane hands core is the card without `signatures`.
+    const SIGNED: &[u8] = br#"{"version":"1.0","name":"Billing","signatures":[{"protected":"e30","signature":"c2ln"}]}"#;
+    const SIGNED_PAYLOAD: &[u8] = br#"{"name":"Billing","version":"1.0"}"#;
+
+    fn tags(bytes: &[u8]) -> Vec<u16> {
+        Records::new(bytes).flatten().map(|rec| rec.tag).collect()
+    }
+
+    /// The one TRUST intent in `bytes`: its op and its tail.
+    fn trust_intent(bytes: &[u8]) -> (u32, Vec<(u16, Vec<u8>)>) {
+        let rec = Records::new(bytes)
             .flatten()
-            .map(|rec| rec.tag)
+            .find(|rec| rec.tag == tag::TRUST)
+            .expect("a TRUST intent");
+        let (head, tail) = rec.pod_tail::<TrustRec>().unwrap();
+        let pieces = Records::new(tail)
+            .flatten()
+            .map(|piece| (piece.tag, piece.body.to_vec()))
             .collect();
-        assert_eq!(tags, vec![tag::SIGHT, tag::TRUST]);
-        let digest = connect.digest.unwrap();
-        assert_eq!(hex(&digest).len(), 64);
-        // The fingerprint is the SHA-256 of the card's bytes exactly as the agent sent them.
-        let expected = "ba6e061c608500e1b13f8ee9b736e6a4ab0aa8d63b38ee2824a32812000fd358";
-        assert_eq!(hex(&digest), expected);
+        (head.op, pieces)
+    }
+
+    /// Core's TRUST_ANS under `check` with `verdict` and `tail`.
+    fn answer_of(check: u32, verdict: u32, tail: &[u8]) -> Vec<u8> {
+        let mut out = Reply::new();
+        out.put_pod_tail(tag::TRUST_ANS, &TrustAns { check, verdict }, tail)
+            .unwrap();
+        out.as_bytes().to_vec()
+    }
+
+    /// The TRUST_STATE answer for the card: `verdict`, approved at `approved` when given.
+    fn state_answer(verdict: u32, approved: Option<[u8; 32]>) -> Vec<u8> {
+        let mut item_tail = ITEM.as_bytes().to_vec();
+        let mut flags = 0;
+        if let Some(approved) = approved {
+            item_tail.extend_from_slice(&approved);
+            flags |= plane::TS_APPROVED;
+        }
+        let mut items = Reply::new();
+        items
+            .put_pod_tail(
+                tag::TR_ITEM_STATE,
+                &TrustItemState {
+                    verdict,
+                    flags,
+                    name_len: 4,
+                    _r: 0,
+                },
+                &item_tail,
+            )
+            .unwrap();
+        answer_of(CHECK, verdict, items.as_bytes())
+    }
+
+    fn json(report: &[u8]) -> sonic_rs::Value {
+        sonic_rs::from_slice(report).unwrap()
+    }
+
+    fn text<'a>(report: &'a sonic_rs::Value, name: &str) -> Option<&'a str> {
+        use sonic_rs::JsonValueTrait;
+        report.get(name).and_then(|value| value.as_str())
+    }
+
+    #[test]
+    fn a_cert_spki_or_mtls_card_is_sighted_and_the_trust_book_asked() {
+        for pin in [Mechanism::CertSpki, Mechanism::Mtls] {
+            let mut connect = fetched(Some(pin), br#"{"name":"Billing","version":"1.0"}"#);
+            let mut out = Reply::new();
+            assert_eq!(connect.finish(&mut out, reference).unwrap(), None);
+            assert_eq!(tags(out.as_bytes()), vec![tag::SIGHT, tag::TRUST]);
+            assert_eq!(trust_intent(out.as_bytes()).0, plane::TRUST_STATE);
+            let digest = connect.digest.unwrap();
+            // The fingerprint is the SHA-256 of the card's bytes exactly as the agent sent them.
+            let expected = "ba6e061c608500e1b13f8ee9b736e6a4ab0aa8d63b38ee2824a32812000fd358";
+            assert_eq!(hex(&digest), expected);
+        }
+    }
+
+    #[test]
+    fn a_jws_agents_card_is_put_to_verification_first_and_nothing_else() {
+        let mut connect = fetched(Some(Mechanism::JwsIssuerKey), SIGNED);
+        let mut out = Reply::new();
+        assert_eq!(connect.finish(&mut out, not_hashed).unwrap(), None);
+        assert_eq!(
+            tags(out.as_bytes()),
+            vec![tag::TRUST],
+            "no SIGHT before the verdict"
+        );
+        let (op, pieces) = trust_intent(out.as_bytes());
+        assert_eq!(op, plane::TRUST_VERIFY);
+        assert_eq!(
+            pieces,
+            vec![
+                (tag::TR_PARTY, b"billing".to_vec()),
+                (tag::TR_PAYLOAD, SIGNED_PAYLOAD.to_vec()),
+                (
+                    tag::TR_SIGNATURES,
+                    br#"[{"protected":"e30","signature":"c2ln"}]"#.to_vec()
+                ),
+            ]
+        );
+        assert_eq!(
+            connect.digest, None,
+            "no fingerprint is taken before the verdict"
+        );
+    }
+
+    #[test]
+    fn an_agent_whose_pin_the_verb_was_not_told_is_held_to_verification() {
+        let mut connect = fetched(None, SIGNED);
+        let mut out = Reply::new();
+        assert_eq!(connect.finish(&mut out, not_hashed).unwrap(), None);
+        assert_eq!(tags(out.as_bytes()), vec![tag::TRUST]);
+        assert_eq!(trust_intent(out.as_bytes()).0, plane::TRUST_VERIFY);
+    }
+
+    #[test]
+    fn a_jws_agents_unsigned_card_is_a_failed_sighting_without_asking() {
+        let mut connect = fetched(Some(Mechanism::JwsIssuerKey), br#"{"name":"Billing"}"#);
+        let mut out = Reply::new();
+        let (status, body) = connect.finish(&mut out, not_hashed).unwrap().unwrap();
+        assert_eq!(
+            status, 200,
+            "a card that could not be authenticated is still a 200"
+        );
+        assert!(
+            out.as_bytes().is_empty(),
+            "nothing is told to the trust book"
+        );
+        let report = json(&body);
+        assert_eq!(text(&report, "state"), Some("error"));
+        assert_eq!(text(&report, "failure"), Some(crate::card_verify::UNSIGNED));
+        assert_eq!(text(&report, "fingerprint"), None);
+    }
+
+    #[test]
+    fn a_verdict_other_than_verified_is_an_error_and_nothing_is_sighted() {
+        for verdict in [
+            plane::SIGNED_NONE,
+            plane::SIGNED_TOO_MANY,
+            plane::SIGNED_MALFORMED_HEADER,
+            plane::SIGNED_ALGORITHM,
+            plane::SIGNED_CRITICAL,
+            plane::SIGNED_MALFORMED_SIGNATURE,
+            plane::SIGNED_NOT_BY_ROOT,
+            plane::SIGNED_MALFORMED_ROOT,
+            99,
+        ] {
+            let mut connect = fetched(Some(Mechanism::JwsIssuerKey), SIGNED);
+            connect.finish(&mut Reply::new(), not_hashed).unwrap();
+            let mut out = Reply::new();
+            let report = connect
+                .answer(
+                    &mut out,
+                    &answer_of(CHECK_VERIFY, verdict, b"HS256"),
+                    not_hashed,
+                )
+                .unwrap()
+                .expect("the verb is answered");
+            assert!(
+                out.as_bytes().is_empty(),
+                "verdict {verdict}: nothing is sighted"
+            );
+            let report = json(&report);
+            assert_eq!(text(&report, "state"), Some("error"), "verdict {verdict}");
+            let failure = text(&report, "failure").unwrap_or_default();
+            assert!(
+                !failure.is_empty(),
+                "verdict {verdict}: the failure is named"
+            );
+            assert_eq!(text(&report, "fingerprint"), None, "verdict {verdict}");
+            use sonic_rs::JsonValueTrait;
+            assert_eq!(
+                report.get("approvable").and_then(|v| v.as_bool()),
+                Some(false)
+            );
+        }
+        let mut connect = fetched(Some(Mechanism::JwsIssuerKey), SIGNED);
+        connect.finish(&mut Reply::new(), not_hashed).unwrap();
+        let report = connect
+            .answer(
+                &mut Reply::new(),
+                &answer_of(CHECK_VERIFY, plane::SIGNED_NOT_BY_ROOT, &[]),
+                not_hashed,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(text(&json(&report), "failure")
+            .unwrap_or_default()
+            .contains("not_by_root"));
+    }
+
+    #[test]
+    fn a_verified_card_is_then_sighted_and_its_state_asked() {
+        let mut connect = fetched(Some(Mechanism::JwsIssuerKey), SIGNED);
+        connect.finish(&mut Reply::new(), not_hashed).unwrap();
+        let mut out = Reply::new();
+        let verified = answer_of(CHECK_VERIFY, plane::SIGNED_VERIFIED, &[]);
+        assert_eq!(
+            connect.answer(&mut out, &verified, reference).unwrap(),
+            None
+        );
+        assert_eq!(tags(out.as_bytes()), vec![tag::SIGHT, tag::TRUST]);
+        assert_eq!(trust_intent(out.as_bytes()).0, plane::TRUST_STATE);
+        let digest = connect
+            .digest
+            .expect("the fingerprint is taken once verified");
+        assert_eq!(digest, reference(SIGNED).unwrap());
+
+        let report = connect
+            .answer(
+                &mut Reply::new(),
+                &state_answer(plane::DISTRUST_NOT_APPROVED, None),
+                not_hashed,
+            )
+            .unwrap()
+            .expect("the report");
+        let report = json(&report);
+        assert_eq!(text(&report, "state"), Some("pending"));
+        assert_eq!(text(&report, "fingerprint"), Some(hex(&digest).as_str()));
+        use sonic_rs::JsonValueTrait;
+        assert_eq!(
+            report.get("approvable").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_state_answer_while_verification_is_owed_is_not_a_report() {
+        let mut connect = fetched(Some(Mechanism::JwsIssuerKey), SIGNED);
+        connect.finish(&mut Reply::new(), not_hashed).unwrap();
+        let mut out = Reply::new();
+        let early = state_answer(plane::DISTRUST_NONE, None);
+        assert_eq!(connect.answer(&mut out, &early, not_hashed).unwrap(), None);
+        assert!(out.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn an_unpinned_agent_is_never_sighted_and_reported_pending_not_approvable() {
+        let mut connect = fetched(Some(Mechanism::Unpinned), SIGNED);
+        let mut out = Reply::new();
+        let (status, body) = connect.finish(&mut out, reference).unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert!(
+            !tags(out.as_bytes()).contains(&tag::SIGHT),
+            "an unpinned card is never sighted"
+        );
+        assert!(out.as_bytes().is_empty());
+        let report = json(&body);
+        assert_eq!(text(&report, "state"), Some("pending"));
+        use sonic_rs::JsonValueTrait;
+        assert_eq!(
+            report.get("approvable").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_card_that_drifted_from_its_approval_reports_quarantined() {
+        let mut connect = fetched(
+            Some(Mechanism::CertSpki),
+            br#"{"name":"Billing","version":"2.0"}"#,
+        );
+        connect.finish(&mut Reply::new(), reference).unwrap();
+        let report = connect
+            .answer(
+                &mut Reply::new(),
+                &state_answer(plane::DISTRUST_CHANGED, Some([7; 32])),
+                not_hashed,
+            )
+            .unwrap()
+            .expect("the report");
+        assert_eq!(text(&json(&report), "state"), Some("quarantined"));
+        // An approval of another digest is quarantine whatever verdict the book stated beside it.
+        let mut connect = fetched(
+            Some(Mechanism::CertSpki),
+            br#"{"name":"Billing","version":"2.0"}"#,
+        );
+        connect.finish(&mut Reply::new(), reference).unwrap();
+        let report = connect
+            .answer(
+                &mut Reply::new(),
+                &state_answer(plane::DISTRUST_NONE, Some([7; 32])),
+                not_hashed,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(text(&json(&report), "state"), Some("quarantined"));
     }
 
     #[test]
     fn a_card_the_host_cannot_hash_is_not_sighted() {
         let mut connect = Connect {
             agent: "billing".into(),
+            pin: Some(Mechanism::CertSpki),
             ..Connect::default()
         };
         connect.head(200);
@@ -367,7 +661,9 @@ mod tests {
         assert_eq!(state_word(plane::DISTRUST_NONE), "approved");
         assert_eq!(state_word(plane::DISTRUST_NOT_APPROVED), "pending");
         assert_eq!(state_word(plane::DISTRUST_UNSIGHTED), "pending");
-        assert_eq!(state_word(plane::DISTRUST_CHANGED), "changed");
+        assert_eq!(state_word(plane::DISTRUST_UNKNOWN), "pending");
+        // A drift is quarantine: the documented states are pending|approved|quarantined|suspended|error.
+        assert_eq!(state_word(plane::DISTRUST_CHANGED), "quarantined");
         assert_eq!(state_word(plane::DISTRUST_QUARANTINED), "quarantined");
     }
 }
