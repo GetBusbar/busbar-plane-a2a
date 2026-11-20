@@ -24,9 +24,10 @@ fn code(fail: &RpcFail) -> u32 {
             503 => 14,
             _ => 13,
         },
+        // A2A v1.0 section 5.4: NOT_FOUND, FAILED_PRECONDITION, UNIMPLEMENTED, INVALID_ARGUMENT.
         -32001 => 5,
-        -32002 | -32003 | -32004 | -32007 | -32008 => 9,
-        -32009 | -32601 => 12,
+        -32002 | -32007 | -32008 => 9,
+        -32003 | -32004 | -32009 | -32601 => 12,
         -32005 | -32600 | -32602 | -32700 => 3,
         _ => 13,
     }
@@ -151,10 +152,35 @@ pub(crate) fn method(path: &str) -> Option<&str> {
     path.rsplit_once(SERVICE).map(|(_, name)| name)
 }
 
-pub(crate) fn compose(path: &str, bytes: &[u8]) -> Result<Vec<u8>, RpcFail> {
+/// The one message a gRPC request body carries (gRPC over HTTP/2, `Length-Prefixed-Message`): the compression
+/// flag, the message's length as four big-endian bytes, then the message. A unary or server-streaming A2A call
+/// sends exactly one; a body that is anything else, or a compressed message (no `grpc-encoding` is accepted), is
+/// INVALID_ARGUMENT and nothing is decoded.
+pub(crate) fn unframe(body: &[u8]) -> Result<&[u8], RpcFail> {
+    let Some((head, message)) = body.split_first_chunk::<5>() else {
+        return Err(RpcFail::invalid_request(
+            "a gRPC request carries one length-prefixed message",
+        ));
+    };
+    if head[0] != 0 {
+        return Err(RpcFail::invalid_request(
+            "a compressed gRPC message is not accepted",
+        ));
+    }
+    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+    if usize::try_from(len).ok() != Some(message.len()) {
+        return Err(RpcFail::invalid_request(
+            "a gRPC request carries exactly one whole length-prefixed message",
+        ));
+    }
+    Ok(message)
+}
+
+pub(crate) fn compose(path: &str, body: &[u8]) -> Result<Vec<u8>, RpcFail> {
     use crate::grpc_model::pb;
     let method = method(path).ok_or_else(|| RpcFail::method_not_found(path))?;
     let op = crate::proto::op_of(method).ok_or_else(|| RpcFail::method_not_found(method))?;
+    let bytes = unframe(body)?;
     let params = match op {
         crate::proto::Op::Send | crate::proto::Op::Stream => {
             decode::<pb::SendMessageRequest>(bytes)
@@ -192,7 +218,8 @@ fn decode<M>(bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail>
 where
     M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
 {
-    let mut message = M::decode(bytes).map_err(|e| RpcFail::refused(500, &e.to_string()))?;
+    // A message that is not the method's request is the caller's fault: INVALID_ARGUMENT, never INTERNAL.
+    let mut message = M::decode(bytes).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
     message
         .normal()
         .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;

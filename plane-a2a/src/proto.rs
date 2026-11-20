@@ -159,6 +159,15 @@ impl RpcFail {
             format!("task not found: {task}"),
         )
     }
+    /// ContentTypeNotSupported: the request's `content-type` names a media type that is not JSON.
+    pub(crate) fn content_type_not_supported(media: &str) -> Self {
+        Self::new(
+            -32005,
+            "CONTENT_TYPE_NOT_SUPPORTED",
+            415,
+            format!("the request body must be application/json, not {media}"),
+        )
+    }
     /// PushNotificationNotSupported: busbar holds and relays no push notification config.
     pub(crate) fn push_not_supported(detail: &str) -> Self {
         Self::new(-32003, "PUSH_NOTIFICATION_NOT_SUPPORTED", 400, detail)
@@ -450,8 +459,22 @@ const fn status_word(http: u16) -> &'static str {
         401 => "UNAUTHENTICATED",
         403 => "PERMISSION_DENIED",
         404 => "NOT_FOUND",
+        // ContentTypeNotSupported's gRPC status (A2A v1.0 section 5.4).
+        415 => "INVALID_ARGUMENT",
         429 => "RESOURCE_EXHAUSTED",
         503 => "UNAVAILABLE",
         _ => "INTERNAL",
     }
+}
+
+/// A `content-type` value names a JSON body: `application/json` or `application/a2a+json`, any parameters
+/// (`; charset=utf-8`) aside, in any case.
+pub(crate) fn json_media(value: &[u8]) -> bool {
+    let media = value
+        .split(|&b| b == b';')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii();
+    media.eq_ignore_ascii_case(b"application/json")
+        || media.eq_ignore_ascii_case(b"application/a2a+json")
 }
