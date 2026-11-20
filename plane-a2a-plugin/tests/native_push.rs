@@ -190,11 +190,6 @@ impl Log {
     fn holds(&self, needle: &[u8]) -> bool {
         self.evs.iter().any(|(_, d)| contains(d, needle))
     }
-
-    fn clear(&mut self) {
-        self.evs.clear();
-        self.upstream = false;
-    }
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -545,7 +540,7 @@ impl Push {
 /// the agent then pushes with that token is one POST to the caller's webhook, with the caller's credential, the
 /// state the agent reported and Busbar's task id, never the agent's id or address.
 #[test]
-fn a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_callers_webhook() {
+fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_callers_webhook() {
     let host = harness();
     let port = host.open_plane("push-deliver", PUBLISHED).expect("open");
     let log = register!(port, "t1", "far-1", 7);
@@ -630,7 +625,7 @@ fn a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_callers_webh
 /// C16: an `http` callback is refused by scheme whatever the destination judge answers (an operator allowance
 /// included): nothing is signed, registered, sent to the agent or queued.
 #[test]
-fn an_http_callback_is_refused_by_scheme_whatever_the_judge_answers() {
+fn native_push_an_http_callback_is_refused_by_scheme_whatever_the_judge_answers() {
     let host = harness();
     let port = host.open_plane("push-http", PUBLISHED).expect("open");
     for verdict in [
@@ -693,7 +688,7 @@ fn an_http_callback_is_refused_by_scheme_whatever_the_judge_answers() {
 /// C16: a callback whose host resolves private is refused at registration, in the judge's words, before anything
 /// is signed or sent to the agent.
 #[test]
-fn a_private_callback_is_refused_at_registration() {
+fn native_push_a_private_callback_is_refused_at_registration() {
     let host = harness();
     let port = host
         .open_plane("push-private-set", PUBLISHED)
@@ -744,7 +739,7 @@ fn a_private_callback_is_refused_at_registration() {
 /// C16: the guard runs again on every delivery: a callback that passed at registration and resolves private at
 /// delivery is not queued. The agent's push itself is accepted (202): the agent did its part.
 #[test]
-fn a_callback_turned_private_is_refused_at_delivery() {
+fn native_push_a_callback_turned_private_is_refused_at_delivery() {
     let host = harness();
     let port = host
         .open_plane("push-private-deliver", PUBLISHED)
@@ -769,7 +764,7 @@ fn a_callback_turned_private_is_refused_at_delivery() {
 /// again moves nothing and queues nothing. The plane never re-sends: every further attempt is core's push queue's,
 /// bounded by its retry policy (NEEDS: core's `PUSH_ATTEMPTS` is 8, not the site's 3).
 #[test]
-fn an_event_is_pushed_once_and_never_again_by_the_plane() {
+fn native_push_an_event_is_pushed_once_and_never_again_by_the_plane() {
     let host = harness();
     let port = host.open_plane("push-once", PUBLISHED).expect("open");
     register!(port, "t1", "far-1", 7);
@@ -792,7 +787,7 @@ fn an_event_is_pushed_once_and_never_again_by_the_plane() {
 /// The token is the task's capability and nothing more: another task's token, a forged one, or a token whose task
 /// has ended is refused 401 with the one sentence, and costs nothing further.
 #[test]
-fn a_token_is_bound_to_its_task_and_dies_with_it() {
+fn native_push_a_token_is_bound_to_its_task_and_dies_with_it() {
     let host = harness();
     let port = host.open_plane("push-token", PUBLISHED).expect("open");
     register!(port, "t1", "far-1", 7);
@@ -867,7 +862,7 @@ fn a_token_is_bound_to_its_task_and_dies_with_it() {
 /// The endpoint bounds what a token may cost: a body over 64 KiB is 413, a body that is not JSON is 400, and past
 /// 60 pushes in the task's 60-second window the answer is 429 with `Retry-After: 60`.
 #[test]
-fn the_push_endpoint_bounds_size_shape_and_volume() {
+fn native_push_the_push_endpoint_bounds_size_shape_and_volume() {
     let host = harness();
     let port = host.open_plane("push-bounds", PUBLISHED).expect("open");
     register!(port, "t1", "far-1", 7);
@@ -900,7 +895,7 @@ fn the_push_endpoint_bounds_size_shape_and_volume() {
 /// The read verbs answer from Busbar's own registration, never the agent, and never echo the credential; a
 /// delete retires the token.
 #[test]
-fn get_list_and_delete_answer_from_busbar_and_never_echo_the_credential() {
+fn native_push_get_list_and_delete_answer_from_busbar_and_never_echo_the_credential() {
     let host = harness();
     let port = host.open_plane("push-read", PUBLISHED).expect("open");
     register!(port, "t1", "far-1", 7);
@@ -954,7 +949,7 @@ fn get_list_and_delete_answer_from_busbar_and_never_echo_the_credential() {
 
 /// The JSON-RPC set (v1.0 spelling) takes the same path: the caller's url and credential never reach the agent.
 #[test]
-fn the_json_rpc_set_never_hands_the_agent_the_callers_callback() {
+fn native_push_the_json_rpc_set_never_hands_the_agent_the_callers_callback() {
     let host = harness();
     let port = host.open_plane("push-rpc", PUBLISHED).expect("open");
     let body = format!(
@@ -1088,7 +1083,7 @@ fn the_json_rpc_set_never_hands_the_agent_the_callers_callback() {
 /// Busbar's card advertises push notifications only where the agent can call Busbar back: an `https`
 /// `public_url`.
 #[test]
-fn the_card_states_push_notifications_only_with_an_https_public_url() {
+fn native_push_the_card_states_push_notifications_only_with_an_https_public_url() {
     let host = harness();
     for (config, expected) in [(PUBLISHED, true), (PLAIN, false)] {
         let port = host.open_plane("push-card", config).expect("open");
