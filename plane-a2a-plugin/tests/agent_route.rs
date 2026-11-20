@@ -16,7 +16,7 @@ use busbar_plugin_abi::plane::{self, tag};
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::FakeNeeds;
 use observed::Observed;
-use support::{harness, request};
+use support::{harness, request, CANONICAL};
 
 /// Two registrations, so no request reaches an agent by the one-registration fallback: the path must name it.
 const TWO: &[u8] = br#"{"format":2,"public_url":null,"agents":{"billing":{"pin":"cert_spki","reverify_ttl":"0s"},"travel":{"pin":"cert_spki","reverify_ttl":"0s"}}}"#;
@@ -170,26 +170,32 @@ fn the_per_agent_endpoint_is_its_own_json_rpc_route_and_its_card_route() {
 }
 
 /// A JSON-RPC `SendMessage` on the per-agent endpoint is read as JSON-RPC, for the agent its path names: the plane
-/// asks core for the caller's grant on that agent and answers nothing yet, on both spellings.
+/// asks core for the caller's grant on that agent and answers nothing yet, on both spellings, in a deployment of
+/// two registrations and of one.
 #[test]
 fn a_json_rpc_call_on_the_per_agent_endpoint_asks_for_the_agent_it_names() {
     let table = declared();
     let host = harness();
-    let port = host.open_plane("agent-route-rpc", TWO).expect("open");
-    for path in ["/a2a/agents/billing", "/a2a/agents/billing/"] {
-        let route = route_of(&table, POST, path).expect("mounted");
-        let mut observed = Observed::default();
-        port.request(&request(route, "POST", path), SEND, &mut |item| {
-            observed.take(item)
-        })
-        .expect("request");
-        assert!(
-            observed.statuses.is_empty(),
-            "{path}: answered {:?} before any grant: {}",
-            observed.statuses,
-            String::from_utf8_lossy(&observed.body)
-        );
-        assert_eq!(observed.grants, [(1, "agent:billing".to_owned())], "{path}");
+    for (bag, agent) in [(TWO, "billing"), (CANONICAL, "vendor")] {
+        let port = host.open_plane("agent-route-rpc", bag).expect("open");
+        for path in [
+            format!("/a2a/agents/{agent}"),
+            format!("/a2a/agents/{agent}/"),
+        ] {
+            let route = route_of(&table, POST, &path).expect("mounted");
+            let mut observed = Observed::default();
+            port.request(&request(route, "POST", &path), SEND, &mut |item| {
+                observed.take(item)
+            })
+            .expect("request");
+            assert!(
+                observed.statuses.is_empty(),
+                "{path}: answered {:?} before any grant: {}",
+                observed.statuses,
+                String::from_utf8_lossy(&observed.body)
+            );
+            assert_eq!(observed.grants, [(1, format!("agent:{agent}"))], "{path}");
+        }
     }
 }
 
