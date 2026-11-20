@@ -1,24 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `connect` admin verb: fetch one registered agent's card, tell core's trust book what was
-//! seen, and report the card's fingerprint and what the trust book says of it. It approves
-//! nothing: approving a fingerprint is the operator's second act, on core's admin API (the trust
-//! book is core's; approve is never a plane verb, IF 12.14).
+//! The `connect` admin verb: fetch one registered agent's card, have core verify it against the
+//! operator's out-of-band root, tell core's trust book what was seen, and report the card's
+//! fingerprint and what the trust book says of it. It approves nothing: approving a fingerprint is
+//! the operator's second act, on core's admin API (the trust book is core's; approve is never a
+//! plane verb, IF 12.14).
 //!
 //! The sequence, one admin request:
 //! 1. `request`: FORWARD pinned to the agent (`W_UPSTREAM`). Core dials it as it dials any call to
 //!    that agent: the configured url, pin, client identity and credential are core's.
 //! 2. `upstream`: exchange 0 is `GET <base>/.well-known/agent-card.json`.
 //! 3. `piece(FROM_UPSTREAM)`: the card is held (up to [`CARD_MAX`]); nothing is relayed.
-//! 4. at the end of the card: SIGHT (the agent offered one item, `card`, with this digest) and
-//!    TRUST(TRUST_STATE) for the agent.
-//! 5. `piece(FROM_CORE, P_TRUST)`: the report is answered.
+//! 4. at the end of the card, by the agent's pin (docs/a2a.md "What Busbar verifies"):
+//!    - `jws_issuer_key`: TRUST(TRUST_VERIFY) and nothing else ([`crate::card_verify`]); only a
+//!      `SIGNED_VERIFIED` answer goes on to step 5. Any other verdict, or a card with no
+//!      signatures, is a failed sighting: nothing is sighted and the report is `error` with its
+//!      `failure`.
+//!    - `cert_spki`, `mtls`: core's dial held the connection to the pinned key: on to step 5.
+//!    - `unpinned`: there is no root, so nothing to approve: never sighted, reported `pending` and
+//!      not approvable.
+//! 5. SIGHT (the agent offered one item, `card`, with this digest) and TRUST(TRUST_STATE).
+//! 6. `piece(FROM_CORE, P_TRUST)`: the report is answered.
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, SightRec, TrustAns, TrustItemState, TrustRec};
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
+
+use crate::card_verify::{self, Asked};
+use crate::migrate::Mechanism;
 
 /// The audit action of the verb.
 pub(crate) const AUDIT_ACTION: &str = "a2a.connect";
@@ -28,8 +39,24 @@ pub(crate) const CARD_PATH: &str = "/.well-known/agent-card.json";
 pub(crate) const CARD_MAX: usize = 256 * 1024;
 /// The one item an agent offers the trust book: its card.
 pub(crate) const ITEM: &str = "card";
-/// The `check` word of the verb's one TRUST intent.
+/// The `check` word of the verb's TRUST(TRUST_STATE) intent.
 const CHECK: u32 = 1;
+/// The `check` word of the verb's TRUST(TRUST_VERIFY) intent.
+const CHECK_VERIFY: u32 = 2;
+/// The report's state for a card that failed verification (a failed sighting).
+const ERROR: &str = "error";
+
+/// Where a connect stands with core.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Nothing asked of core yet (or nothing will be).
+    #[default]
+    Fetching,
+    /// TRUST(TRUST_VERIFY) stated; its verdict is owed.
+    Verifying,
+    /// SIGHT and TRUST(TRUST_STATE) stated; the trust book's word is owed.
+    Sighted,
+}
 
 /// A connect in progress (one per admin request).
 #[derive(Debug, Default)]
@@ -39,11 +66,13 @@ pub(crate) struct Connect {
     card: Vec<u8>,
     /// The card ran past [`CARD_MAX`].
     over: bool,
+    /// The card's fingerprint, taken only once it may be sighted.
     digest: Option<[u8; 32]>,
-    pin: Option<crate::migrate::Mechanism>,
+    /// The agent's configured pin. `None`: the verb was not told it, and the card is held to the
+    /// strictest, a signature verified against core's root.
+    pin: Option<Mechanism>,
+    stage: Stage,
 }
-
-const CHECK_VERIFY: u32 = 2;
 
 /// The agent a connect path names: `/agents/<name>/connect`, relative to the admin ops mount.
 pub(crate) fn agent_of(path: &str) -> Option<&str> {
@@ -72,15 +101,79 @@ fn hex(digest: &[u8; 32]) -> String {
     out
 }
 
-/// The word the report states for the trust book's verdict on the card.
+/// The word the report states for the trust book's verdict on the card: one of the documented
+/// states (pending, approved, quarantined, suspended, error).
 fn state_word(verdict: u32) -> &'static str {
     match verdict {
         plane::DISTRUST_NONE => "approved",
-        plane::DISTRUST_CHANGED => "changed",
-        plane::DISTRUST_QUARANTINED => "quarantined",
+        // A card that drifted from its approval is quarantined.
+        plane::DISTRUST_CHANGED | plane::DISTRUST_QUARANTINED => "quarantined",
         // Seen and not approved, or not yet known to the book: the operator's approval is owed.
         _ => "pending",
     }
+}
+
+/// The pin mechanism's word, as the registration spells it.
+fn pin_word(pin: Mechanism) -> &'static str {
+    match pin {
+        Mechanism::JwsIssuerKey => "jws_issuer_key",
+        Mechanism::CertSpki => "cert_spki",
+        Mechanism::Mtls => "mtls",
+        Mechanism::Unpinned => "unpinned",
+    }
+}
+
+/// The report's `failure` for a TRUST_VERIFY verdict other than `SIGNED_VERIFIED`, naming the
+/// verdict. `named`: the algorithm or critical member the signature named (core-cut).
+fn verdict_failure(verdict: u32, named: &[u8]) -> String {
+    let (word, why) = match verdict {
+        plane::SIGNED_NONE => ("none", "core found no signature on the card"),
+        plane::SIGNED_TOO_MANY => (
+            "too_many",
+            "the card carries more signatures than core checks",
+        ),
+        plane::SIGNED_MALFORMED_HEADER => (
+            "malformed_header",
+            "a signature's protected header is malformed",
+        ),
+        plane::SIGNED_ALGORITHM => (
+            "algorithm",
+            "a signature names an algorithm the agent's root does not verify",
+        ),
+        plane::SIGNED_CRITICAL => (
+            "critical",
+            "a signature names a critical member core does not understand",
+        ),
+        plane::SIGNED_MALFORMED_SIGNATURE => ("malformed_signature", "a signature is malformed"),
+        plane::SIGNED_NOT_BY_ROOT => (
+            "not_by_root",
+            "the card is not signed by the agent's out-of-band root",
+        ),
+        plane::SIGNED_MALFORMED_ROOT => (
+            "malformed_root",
+            "core holds no usable out-of-band root for the agent",
+        ),
+        _ => (
+            "unknown",
+            "core answered a verdict this plane does not know",
+        ),
+    };
+    let mut failure = format!("the card's signature was not verified ({word}): {why}");
+    if matches!(verdict, plane::SIGNED_ALGORITHM | plane::SIGNED_CRITICAL) && !named.is_empty() {
+        failure.push_str(": ");
+        failure.push_str(&String::from_utf8_lossy(named));
+    }
+    failure
+}
+
+/// Core's TRUST_ANS under `check` in `bytes`: its verdict and tail.
+fn answer_to(bytes: &[u8], check: u32) -> Option<(u32, &[u8])> {
+    Records::new(bytes)
+        .flatten()
+        .filter(|rec| rec.tag == tag::TRUST_ANS)
+        .filter_map(|rec| rec.pod_tail::<TrustAns>().ok())
+        .find(|(ans, _)| ans.check == check)
+        .map(|(ans, tail)| (ans.verdict, tail))
 }
 
 impl Connect {
@@ -91,6 +184,12 @@ impl Connect {
             agent: agent.to_owned(),
             ..Connect::default()
         })
+    }
+
+    /// The agent's configured pin: it decides what the card must prove before it is sighted.
+    pub(crate) fn pinned(mut self, pin: Mechanism) -> Connect {
+        self.pin = Some(pin);
+        self
     }
 
     pub(crate) fn agent(&self) -> &str {
@@ -123,10 +222,10 @@ impl Connect {
         self.card.extend_from_slice(&bytes[..bytes.len().min(room)]);
     }
 
-    /// The card has ended. A card that was fetched whole and is JSON is sighted and the trust
-    /// book asked (`Ok(None)`: the report follows core's answer); anything else is reported now
-    /// (`Ok(Some(status, body))`), and nothing is told to the trust book. `sha256` hashes the card
-    /// (the host's, [`sha256`]); it is called only for a card that is sighted, and when it fails
+    /// The card has ended. A card that was fetched whole and is JSON is put to core by the
+    /// agent's pin (`Ok(None)`: the report follows core's answer, [`Connect::answer`]); anything
+    /// else is reported now (`Ok(Some(status, body))`). `sha256` hashes the card (the host's,
+    /// [`sha256`]); it is called only for a card that is sighted or unpinned, and when it fails
     /// nothing is told to the trust book.
     pub(crate) fn finish<W: Writer>(
         &mut self,
@@ -145,13 +244,39 @@ impl Connect {
                 self.failure("the agent's card is larger than a card may be"),
             )));
         }
-        if sonic_rs::from_slice::<sonic_rs::Value>(&self.card).is_err() {
-            return Ok(Some((502, self.failure("the agent's card is not JSON"))));
+        if crate::json::parse(&self.card).is_err() {
+            return Ok(Some((502, self.failure(card_verify::NOT_JSON))));
         }
-        let digest: [u8; 32] = sha256(&self.card)?;
+        match self.pin {
+            // No root: nothing to approve, so nothing is sighted (core holds no sighting to
+            // approve). The fingerprint is reported for the operator's information.
+            Some(Mechanism::Unpinned) => {
+                self.digest = Some(sha256(&self.card)?);
+                Ok(Some((200, self.report("pending", None))))
+            }
+            // Core's dial held the connection to the pinned key: the card came from the agent.
+            Some(Mechanism::CertSpki | Mechanism::Mtls) => {
+                self.sight(out, sha256(&self.card)?)?;
+                Ok(None)
+            }
+            // A signature against core's root, first and alone.
+            Some(Mechanism::JwsIssuerKey) | None => {
+                match card_verify::ask(out, &self.agent, &self.card, CHECK_VERIFY)? {
+                    Asked::Put => {
+                        self.stage = Stage::Verifying;
+                        Ok(None)
+                    }
+                    // A card with no signatures is a failed sighting without asking.
+                    Asked::Refused(why) => Ok(Some((200, self.report(ERROR, Some(why))))),
+                }
+            }
+        }
+    }
+
+    /// SIGHT: this plane saw the agent offer its card with this digest (a digest that drifts from
+    /// the approved one quarantines the agent in the trust book); then TRUST(TRUST_STATE).
+    fn sight<W: Writer>(&mut self, out: &mut W, digest: [u8; 32]) -> Result<(), Fail> {
         self.digest = Some(digest);
-        // SIGHT: this plane saw the agent offer its card with this digest. A digest that drifts
-        // from the approved one quarantines the agent in the trust book.
         let mut tail = Reply::new();
         tail.put_text(tag::TR_PARTY, &self.agent)?;
         tail.put(tag::TR_CATALOG, &digest)?;
@@ -167,69 +292,86 @@ impl Connect {
             },
             party.as_bytes(),
         )?;
-        Ok(None)
+        self.stage = Stage::Sighted;
+        Ok(())
     }
 
+    /// Core's answer (`piece(FROM_CORE, P_TRUST)`). A `SIGNED_VERIFIED` verdict on the card goes on
+    /// to SIGHT and TRUST(TRUST_STATE) (`Ok(None)`: the report follows); otherwise the report
+    /// when these records end the verb ([`Connect::trust`]). `sha256` as in [`Connect::finish`].
     pub(crate) fn answer<W: Writer>(
         &mut self,
-        _out: &mut W,
+        out: &mut W,
         bytes: &[u8],
-        _sha256: impl FnOnce(&[u8]) -> Result<[u8; 32], Fail>,
+        sha256: impl FnOnce(&[u8]) -> Result<[u8; 32], Fail>,
     ) -> Result<Option<Vec<u8>>, Fail> {
+        if self.stage == Stage::Verifying
+            && answer_to(bytes, CHECK_VERIFY)
+                .is_some_and(|(verdict, _)| verdict == plane::SIGNED_VERIFIED)
+        {
+            self.sight(out, sha256(&self.card)?)?;
+            return Ok(None);
+        }
         Ok(self.trust(bytes))
     }
 
-    /// Core's answer to the TRUST intent: the report. `None`: these records hold no answer to it.
+    /// The report core's answer ends the verb with. `None`: these records hold no such answer
+    /// (a `SIGNED_VERIFIED` verdict does not end it: [`Connect::answer`] goes on).
     pub(crate) fn trust(&self, bytes: &[u8]) -> Option<Vec<u8>> {
-        let digest = self.digest.as_ref()?;
-        for rec in Records::new(bytes).flatten() {
-            if rec.tag != tag::TRUST_ANS {
-                continue;
+        match self.stage {
+            Stage::Fetching => None,
+            Stage::Verifying => {
+                let (verdict, named) = answer_to(bytes, CHECK_VERIFY)?;
+                // A failed verification is a failed sighting: it serves nothing.
+                (verdict != plane::SIGNED_VERIFIED)
+                    .then(|| self.report(ERROR, Some(&verdict_failure(verdict, named))))
             }
-            let Ok((ans, tail)) = rec.pod_tail::<TrustAns>() else {
-                continue;
-            };
-            if ans.check != CHECK {
-                continue;
-            }
-            // The card's own verdict when the book lists it; else the agent's.
-            let mut verdict = ans.verdict;
-            let mut approved: Option<[u8; 32]> = None;
-            for item in Records::new(tail).flatten() {
-                if item.tag != tag::TR_ITEM_STATE {
-                    continue;
-                }
-                let Ok((head, tail)) = item.pod_tail::<TrustItemState>() else {
-                    continue;
-                };
-                let Some(name) = usize::try_from(head.name_len)
-                    .ok()
-                    .and_then(|n| tail.get(..n))
-                else {
-                    continue;
-                };
-                if name != ITEM.as_bytes() {
-                    continue;
-                }
-                verdict = head.verdict;
-                if head.flags & plane::TS_APPROVED != 0 {
-                    approved = tail
-                        .get(name.len()..name.len() + 32)
-                        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
-                }
-            }
-            // An approval of another digest is not an approval of this card.
-            let state = match approved {
-                Some(approved) if &approved != digest => "changed",
-                _ => state_word(verdict),
-            };
-            return Some(self.report(state, digest));
+            Stage::Sighted => self.state(bytes),
         }
-        None
     }
 
-    fn report(&self, state: &str, digest: &[u8; 32]) -> Vec<u8> {
-        let card: sonic_rs::Value = sonic_rs::from_slice(&self.card).unwrap_or_default();
+    /// The report of a TRUST_STATE answer on the sighted card.
+    fn state(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let digest = self.digest.as_ref()?;
+        let (agent_verdict, tail) = answer_to(bytes, CHECK)?;
+        // The card's own verdict when the book lists it; else the agent's.
+        let mut verdict = agent_verdict;
+        let mut approved: Option<[u8; 32]> = None;
+        for item in Records::new(tail).flatten() {
+            if item.tag != tag::TR_ITEM_STATE {
+                continue;
+            }
+            let Ok((head, tail)) = item.pod_tail::<TrustItemState>() else {
+                continue;
+            };
+            let Some(name) = usize::try_from(head.name_len)
+                .ok()
+                .and_then(|n| tail.get(..n))
+            else {
+                continue;
+            };
+            if name != ITEM.as_bytes() {
+                continue;
+            }
+            verdict = head.verdict;
+            if head.flags & plane::TS_APPROVED != 0 {
+                approved = tail
+                    .get(name.len()..name.len() + 32)
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+            }
+        }
+        // An approval of another digest is not an approval of this card: it drifted.
+        let state = match approved {
+            Some(approved) if &approved != digest => "quarantined",
+            _ => state_word(verdict),
+        };
+        Some(self.report(state, None))
+    }
+
+    /// The report (docs/a2a.md A2aTrustView's words): `fingerprint` once the card may be
+    /// fingerprinted, `approvable` only for a sighted card, `failure` for a failed sighting.
+    fn report(&self, state: &str, failure: Option<&str>) -> Vec<u8> {
+        let card = crate::json::parse(&self.card).unwrap_or_default();
         let field = |name: &str| -> sonic_rs::Value {
             use sonic_rs::JsonValueTrait;
             card.get(name)
@@ -239,8 +381,11 @@ impl Connect {
         };
         let body = sonic_rs::json!({
             "agent": self.agent,
-            "fingerprint": hex(digest),
+            "fingerprint": self.digest.as_ref().map(hex),
             "state": state,
+            "pin_mechanism": self.pin.map(pin_word),
+            "approvable": self.stage == Stage::Sighted,
+            "failure": failure,
             "card": {
                 "name": field("name"),
                 "version": field("version"),
