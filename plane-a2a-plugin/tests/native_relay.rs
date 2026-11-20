@@ -831,7 +831,17 @@ fn malformed_and_future_state_peer_answers_leave_the_instance_usable() {
                 out.answered(200, "application/json", bytes, far, &ours);
             }
             None => {
-                out.response(200, "application/json", bytes);
+                // Not JSON: relayed byte for byte. JSON the plane reads and writes: the same document.
+                if serde_json::from_slice::<serde_json::Value>(bytes).is_ok() {
+                    assert_eq!(out.statuses, [200]);
+                    assert_eq!(out.ends, 1);
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&out.body).expect("JSON"),
+                        serde_json::from_slice::<serde_json::Value>(bytes).expect("JSON")
+                    );
+                } else {
+                    out.response(200, "application/json", bytes);
+                }
                 assert!(out.stores.is_empty(), "an answer that names no task makes none");
             }
         }
