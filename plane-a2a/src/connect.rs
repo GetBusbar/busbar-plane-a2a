@@ -8,8 +8,11 @@
 //! plane verb, IF 12.14).
 //!
 //! The sequence, one admin request:
-//! 1. `request`: FORWARD pinned to the agent (`W_UPSTREAM`). Core dials it as it dials any call to
-//!    that agent: the configured url, pin, client identity and credential are core's.
+//! 1. `request`: FORWARD pinned to the agent (`W_UPSTREAM`), stated as the operator's sighting
+//!    fetch (`W_SIGHT`). Core dials it as it dials any call to that agent (the configured url, pin,
+//!    client identity and credential are core's), but as a sighting (`TGT_SIGHT`): an agent the
+//!    trust book holds and the operator has not approved yet is reached for its card, and only a
+//!    body-less GET is sent. Without `W_SIGHT` an unapproved agent is refused, like any call to it.
 //! 2. `upstream`: exchange 0 is `GET <base>/.well-known/agent-card.json`.
 //! 3. `piece(FROM_UPSTREAM)`: the card is held (up to [`CARD_MAX`]); nothing is relayed.
 //! 4. at the end of the card, by the agent's pin (docs/a2a.md "What Busbar verifies"):
@@ -177,9 +180,10 @@ fn answer_to(bytes: &[u8], check: u32) -> Option<(u32, &[u8])> {
 }
 
 impl Connect {
-    /// Begin: FORWARD pinned to `agent`.
+    /// Begin: FORWARD pinned to `agent`, stated as the operator's sighting fetch (`W_SIGHT`).
     pub(crate) fn start<W: Writer>(out: &mut W, agent: &str) -> Result<Connect, Fail> {
         crate::wire::forward(out, agent, false)?;
+        out.put_fact(plane::W_SIGHT, 1)?;
         Ok(Connect {
             agent: agent.to_owned(),
             ..Connect::default()
