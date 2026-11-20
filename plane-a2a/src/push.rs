@@ -41,6 +41,9 @@ use crate::proto::{Binding, Op, RpcFail};
 /// `$trust` handle of the operator CA a delivery is pinned to. The ABI pin in `.busbar-ref` (e08d5467e2) predates
 /// the tag; it is stated here by its number until the pin moves.
 const PUSH_TRUST: u16 = 0x0166;
+/// busbar-plugin-abi plane tag `PUSH_REF` (0x0167, PUSH-CORE): nested in PUSH, TEXT, the plane's own reference for
+/// the delivery; core audits the outcome under it. Stated by number for the same reason as [`PUSH_TRUST`].
+const PUSH_REF: u16 = 0x0167;
 use crate::task;
 
 /// The JUDGE check number of a callback (one per request).
@@ -1073,6 +1076,8 @@ impl Onward {
                 },
             )?;
         }
+        // Busbar's own task id: core audits this delivery's outcome under it (never the agent's id or the URL).
+        nested.put_text(PUSH_REF, &self.ours)?;
         nested.put_pair(generic::PAIR, "content-type", b"application/json")?;
         if let Some(credential) = &self.credential {
             nested.put_pair(generic::PAIR, "authorization", credential.0.as_bytes())?;

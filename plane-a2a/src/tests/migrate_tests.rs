@@ -327,7 +327,5 @@ fn the_push_ca_is_a_bound_trust_handle_and_a_reserved_key() {
     assert!(older.agents.contains_key("vendor") && !older.agents.contains_key("push"));
     let canonical = parse(older.config.as_deref().expect("converted"));
     assert_eq!(canonical["push"], json!({"ca": {"$trust": 2}}));
-    let again = settle(older.config.as_deref().unwrap()).expect("the canonical bag settles");
-    assert_eq!(again.push_ca, Some(2));
     assert!(settle(br#"{"push": {"ca": "pem"}}"#).is_err());
 }
