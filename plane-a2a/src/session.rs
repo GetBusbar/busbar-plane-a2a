@@ -722,6 +722,12 @@ impl Plane for A2a {
             self.list_entitle(&mut call, out)?;
             return Ok(call);
         }
+        // A card that says `pushNotifications: false` answers every push-config verb PushNotificationNotSupported
+        // (A2A 3.3.4), before any lookup can answer TaskNotFound.
+        if let Some(fail) = self.push_unsupported(call.op) {
+            call.refuse(out, &fail)?;
+            return Ok(call);
+        }
         match push::callback(call.op, call.binding, read) {
             None => {}
             Some(Ok(url)) => match Callback::read(&url) {
@@ -2340,6 +2346,19 @@ impl A2a {
         push::ask_token(out, &ours)?;
         s.stage = Stage::Minting;
         Ok(())
+    }
+
+    /// PushNotificationNotSupported for a push-config verb when busbar's published card says
+    /// `pushNotifications: false` (its `public_url` is not `https`, so it has no callback to register).
+    pub(crate) fn push_unsupported(&self, op: Op) -> Option<RpcFail> {
+        (op.is_push_config() && self.card.as_ref().is_some_and(|c| c.callback.is_none())).then(
+            || {
+                RpcFail::push_not_supported(
+                    "this gateway's agent card says pushNotifications is false: no push notification config \
+                     is held; set public_url to an https address to serve them",
+                )
+            },
+        )
     }
 
     /// Busbar's own callback URL, when `public_url` is `https`.
