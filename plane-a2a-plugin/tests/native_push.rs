@@ -586,7 +586,8 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
         "the caller's credential is echoed or stated nowhere"
     );
 
-    let event = br#"{"id":"far-1","contextId":"far-1","kind":"task","status":{"state":"working"}}"#;
+    let event =
+        br#"{"id":"far-1","contextId":"far-1","kind":"task","status":{"state":"input-required"}}"#;
     let push = push_event!(port, &token, event, plane::DEST_ALLOWED);
     assert_eq!(
         push.log.texts("judge"),
@@ -612,7 +613,7 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
         .expect("a body");
     let note: serde_json::Value = serde_json::from_str(body).expect("a JSON notification");
     assert_eq!(note["id"], "t1", "Busbar's task id: {note}");
-    assert_eq!(note["status"]["state"], "working", "{note}");
+    assert_eq!(note["status"]["state"], "input-required", "{note}");
     assert!(note["status"]["timestamp"].is_string(), "{note}");
     for leak in ["far-1", BACKEND] {
         assert!(
@@ -745,7 +746,7 @@ fn native_push_a_callback_turned_private_is_refused_at_delivery() {
         .open_plane("push-private-deliver", PUBLISHED)
         .expect("open");
     register!(port, "t1", "far-1", 7);
-    let event = br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#;
+    let event = br#"{"id":"far-1","kind":"task","status":{"state":"input-required"}}"#;
     let push = push_event!(port, &token_of("far-1", 7), event, plane::DEST_INTERNAL);
     assert_eq!(push.log.texts("judge"), [HOOK], "judged again at delivery");
     assert_eq!(push.log.statuses(), [202], "{}", push.text());
@@ -769,11 +770,11 @@ fn native_push_an_event_is_pushed_once_and_never_again_by_the_plane() {
     let port = host.open_plane("push-once", PUBLISHED).expect("open");
     register!(port, "t1", "far-1", 7);
     let token = token_of("far-1", 7);
-    let working = br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#;
-    let first = push_event!(port, &token, working, plane::DEST_ALLOWED);
+    let interrupted = br#"{"id":"far-1","kind":"task","status":{"state":"input-required"}}"#;
+    let first = push_event!(port, &token, interrupted, plane::DEST_ALLOWED);
     assert_eq!(first.log.count("push"), 1, "{}", first.text());
     for _ in 0..3 {
-        let again = push_event!(port, &token, working, plane::DEST_ALLOWED);
+        let again = push_event!(port, &token, interrupted, plane::DEST_ALLOWED);
         assert_eq!(again.log.statuses(), [202], "{}", again.text());
         assert_eq!(again.log.count("judge"), 0, "the same state moves nothing");
         assert_eq!(
@@ -853,7 +854,7 @@ fn native_push_a_token_is_bound_to_its_task_and_dies_with_it() {
     let other = push_event!(
         port,
         &token_of("far-2", 9),
-        &event("far-2", "working"),
+        &event("far-2", "input-required"),
         plane::DEST_ALLOWED
     );
     assert_eq!(other.log.count("push"), 1, "{}", other.text());

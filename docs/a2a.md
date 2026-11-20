@@ -336,13 +336,13 @@ The sweep **runs from a submission**, in the same record writes that open a fres
 
 ## Push notifications
 
-A caller registers a push-notification config — with the push-config verbs, or inline on a message — and expects a callback when its task moves. Busbar holds exactly **one config per task**; registering a second with a different id is refused until the first is deleted.
+A caller registers a push-notification config with the push-config verbs (`tasks/pushNotificationConfig/set` and `CreateTaskPushNotificationConfig`, `POST /tasks/{id}/pushNotificationConfigs`, and the gRPC method) on a task Busbar holds as live, that the caller created, and whose agent has named it; it expects a callback when its task moves. Busbar holds exactly **one config per task**: a second set replaces the first, and its token. A config set inline on a message (`configuration.pushNotificationConfig`) is not taken: the message is refused with `PushNotificationNotSupported`, never relayed, and the caller sets the config once the task exists.
 
-**What Busbar stores.** The config is a `push_config` host record: the callback URL, the A2A version it was registered under (which decides the notification's shape), and, if the caller gave one, its `authentication` credential as a sealed field. A read verb answers `id` and `url` only and never echoes the credential. Because the record is durable, **the URL and the caller's credential both survive a restart**: each delivery reads the task's config record and takes the credential from it. Between a config naming a credential and the task ending (its terminal delivery settling) or the config being deleted, the plane also holds it in memory. The credential type has no `Display` and a redacted `Debug`, and it never reaches a log line or an error text.
+**What Busbar holds.** The config — the callback URL, the A2A version it was registered under (which decides the notification's shape), and, if the caller gave one, its `authentication` credential — is held in the instance's memory for the task's agent, from the set until the task ends or the config is deleted. A read verb answers `id` and `url` only and never echoes the credential. Because it is memory, **a restart or a reload forgets every config and refuses every earlier token**, and another replica holds its own: the caller sets the config again. The credential type has no `Display` and a redacted `Debug`; it reaches no log line, error text, record or agent, only the delivery's `Authorization` header.
 
-A config's `authentication` must name a `scheme` (an HTTP authentication scheme token such as `Bearer`), or `schemes[0]`; its `credentials` must be bytes an HTTP header can carry. A config `token` is refused with `UnsupportedOperation`: there is no header or body member a delivery would put it in.
+A config's `authentication` must name a `scheme` (an HTTP authentication scheme token such as `Bearer`), or `schemes[0]`; its `credentials` must be bytes an HTTP header can carry. A config `token` is refused with `UnsupportedOperation`: there is no header or body member a delivery would put it in. A config `id` is 1 to 128 letters, digits, `-`, `.`, `_` or `~`; without one the config's id is Busbar's task id.
 
-**The callback floor.** A callback URL is judged when it is registered and again on every delivery attempt, by the host's destination judge — the one check every outbound connection passes — with private reach refused whatever the deployment's private-address setting. The words a refused callback gets (`local::judge_callback`):
+**The callback floor.** A callback URL is judged when it is registered and again for every delivery, by the host's destination judge — the one check every outbound connection passes — with private reach refused whatever the deployment's private-address setting, and core's push queue judges every connection it opens once more. **The callback must be `https`**: any other scheme is refused by its scheme, before its host is judged, whatever the judge answers, and no setting relaxes it. The words a refused callback gets (`push.rs`, `Callback::refusal`):
 
 - a scheme other than **https** — "a callback carries task metadata off-box and must be https";
 - a URL with no host, or one carrying a userinfo, is malformed;
@@ -350,57 +350,39 @@ A config's `authentication` must name a `scheme` (an HTTP authentication scheme 
 - a host that resolves to no addresses — "nothing was checked, so nothing is allowed";
 - an internal or metadata address.
 
-**Busbar's own callback at the agent.** Busbar does not hand the caller's URL or credential to the backend. When a caller creates, reads, lists or deletes a push config for a task Busbar holds as live and whose agent has named it, Busbar mirrors that onto the agent: a create registers busbar's own callback, `<public_url>/a2a/push`, under config id `busbar-<agent's task id>`, with `authentication: {scheme: Bearer, credentials: <token>}`; a delete removes it; a read that does not find busbar's registration re-arms it. The mirror is best effort, never changes the caller's answer, and bills nothing. It is skipped when `public_url` is not `https`.
+**Busbar's own callback at the agent.** Busbar does not hand the caller's URL or credential to the backend. When a set is taken, Busbar registers its own callback with the agent, `<public_url>/a2a/push`, under config id `busbar-<agent's task id>`, with `authentication: {scheme: Bearer, credentials: <token>}` (v0.3: `schemes: [Bearer]`), in the caller's version and binding, once the trust book serves the agent's card. The registration is best effort, never changes the caller's answer, and bills nothing. It is skipped when `public_url` is not `https`: the config is then held but nothing can be delivered, and Busbar's card says `pushNotifications: false`. A delete forgets the config and its token, so the agent's registration is inert; get and list are answered from Busbar's registration and never reach the agent.
 
-**The callback token.** The token is `<task-id>.<64 lower-case hex>`: the first 32 bytes of the host signing service's signature over the domain `busbar-a2a-push-token\0` followed by the task id. The plane never holds the key; it verifies a presented token by asking the host to sign again and comparing in constant time. Which caller each token's task belongs to is plane memory, so **a restart refuses every earlier token**. At most 4096 tokens are held per instance; past that no token is minted, and Busbar registers no callback of its own for that task.
+**The callback token.** The token is `<agent's task id>.<64 lower-case hex>`: the first 32 bytes of the host signing service's signature over the domain `busbar-a2a-push-token\0` followed by Busbar's task id, which never leaves Busbar. The plane never holds the key: the host signs once, at the set, and the plane keeps the token's signature bytes for the task's life and compares a presented token against them in constant time, so a wrong token costs no host call. At most **4096** configs are held per instance; past that a set is refused (`503`) until a task ends.
 
 **Busbar's callback endpoint** (`POST /a2a/push`) takes no Busbar key. The backend presents the token as `Authorization: Bearer <token>`. In order, each step a refusal that costs nothing further:
 
 | Condition | Answer |
 |---|---|
-| no token, a token this instance did not mint, or one whose signature does not verify | `401` |
+| no token, a token this instance did not mint (another task's, a forged signature), or a task that has ended or was deleted | `401` |
 | the task's push-volume budget is spent: more than **60** pushes in its fixed **60-second** window | `429`, `Retry-After: 60` |
 | body over **64 KiB** | `413` |
-| the task is gone, past its retention window, or has ENDED | `401` — the same sentence, so existence is never revealed |
 | body not JSON | `400` |
 | otherwise | `202` with an empty body |
 
-Every `401` carries the one sentence "this endpoint is addressed by the push token busbar registered with the agent". Refusals are `{"error":{"message":…}}`, not a JSON-RPC error body.
+Every `401` carries the one sentence "this endpoint is addressed by the push token busbar registered with the agent", so existence is never revealed. Refusals are `{"error":{"message":…}}`, not a JSON-RPC error body.
 
-**The token's lifetime is the task's.** It is a capability for one task, not a one-time nonce: a backend reports `working`, then `input-required`, then `completed` with the same token. The report that moves the task to a terminal state is the last one it authorises: the token is forgotten once that answer is final, and it is also forgotten whenever the task ends any other way (a relayed answer, a cancel). An active task's token is never retired for idling.
+**The token's lifetime is the task's.** It is a capability for one task, not a one-time nonce: a backend reports `working`, then `input-required`, then `completed` with the same token. The report that moves the task to a terminal state is the last one it authorises: the token is forgotten once that report is taken, and it is also forgotten whenever the task ends any other way (a relayed answer, a cancel) or the config is deleted. An active task's token is never retired for idling.
 
-**What a push records.** The reported state goes through the same transition table as every other observation of the task. A push that reports no state this build can read, or the state the task already holds, is `202` and moves nothing. A move the table refuses — an older state replayed after a newer one, anything after a terminal — is `202` and records nothing, so the backend does not retry-loop. **Nothing from the pushed body reaches the caller's webhook**: the onward delivery is composed from Busbar's own task row.
+**What a push moves.** The reported state goes through the transition rule: a terminal state is left by nothing, a state is not re-entered, and nothing goes back to `submitted`. A push that reports no state this build can read, the state the task already holds, a move the rule refuses, or a task other than the token's is `202` and moves nothing, so the backend does not retry-loop. **Nothing from the pushed body reaches the caller's webhook**: the onward delivery is composed from Busbar's own task id and the state.
 
-**The onward delivery** is shaped by the version the callback was registered under, always with Busbar's ids:
+**The onward delivery** is shaped by the version the config was registered under, always with Busbar's ids:
 
 ```json
-{ "task": { "id": "a2a-planner-…", "contextId": "…",
-            "status": { "state": "TASK_STATE_COMPLETED", "timestamp": "2026-02-14T00:00:00Z" } } }
+{ "task": { "id": "…", "status": { "state": "TASK_STATE_COMPLETED", "timestamp": "2026-02-14T00:00:00Z" } } }
 ```
 
-That is v1.0 (and a config written before the version was kept): a `StreamResponse` with the task under `"task"`, the ProtoJSON state token and no `kind`. A v0.3 callback gets the `Task` object itself, `"kind": "task"` and the lower-case state word. `status.timestamp` is RFC 3339.
+That is v1.0: a `StreamResponse` with the task under `"task"` and the ProtoJSON state token. A v0.3 config gets the `Task` object itself, `"kind": "task"` and the lower-case state word. `status.timestamp` is RFC 3339.
 
-**Delivery.** Each task's notifications are queued in order, at most **64** per task; past that the oldest not-yet-attempted one is dropped and counted. One due notification is attempted per lifecycle tick, the tasks served in turn. Each attempt re-runs the destination judge, dials only the addresses that judgement admitted, attaches the caller's credential as `Authorization: <scheme> <credentials>` **only after** the judge has passed, and is bounded at **10 seconds**. A delivery makes **at most three attempts**: the second waits 250 ms and the third 500 ms, each moved by up to 20% either way, and only a transport error, a `5xx` or a `429` is retried. A refused destination or any other `4xx` ends it at once. Success is a `2xx`. Delivery is best-effort: a failure never touches the task.
+**Delivery.** A move the caller's callback still passes the judge for is stated once, as one core `PUSH` (POST, JSON, the caller's credential as `Authorization: <scheme> <credentials>`, attached only after the judge has passed); a refused callback queues nothing. Core's durable push queue delivers it through the connector's guarded fetch, which judges every connection again, follows no redirect, and counts a `2xx` as success; the plane opens no socket and never re-sends. Being aligned: the site's retry bound (**at most three attempts**, 250 ms then 500 ms apart with up to 20% jitter, only a transport error, a `5xx` or a `429` retried) is core's push retry policy to apply, and core's policy today allows more attempts on a longer backoff. Delivery is best-effort: a failure never touches the task.
 
-**Which certificates a delivery trusts.** A delivery verifies the webhook's certificate chain and name against the public roots. An operator whose callers' webhooks sit under a private CA writes that CA, as PEM, in the plane's own `agent_push:` section, beside `agents:`:
+**Which certificates a delivery trusts.** A delivery verifies the webhook's certificate chain and name against the public roots. Being built: an operator CA for callers' webhooks under a private CA will be the plane's reserved sub-key `agents.push.ca` (PEM, trusted **on top of** the public roots, never instead of them), beside `agents.hooks` and `agents.upstream_credentials`; core's push delivery does not take one yet, so no such key is read in this build.
 
-```yaml
-agent_push:
-  ca: |
-    -----BEGIN CERTIFICATE-----
-    …
-    -----END CERTIFICATE-----
-```
-
-The CA is trusted **on top of** the public roots, never instead of them, and chain and name verification stay on: it is the connector's per-connection operator CA, reached through the push need's `trust_from`. The section is optional. Its one key is `ca`; any other key, a non-mapping section, or a `ca` that is not non-empty text refuses the configuration (`read_push_section`), and a `ca` the host cannot use as a trust anchor refuses the boot.
-
-Every attempt's outcome is chained to the task's own provenance under one of three kinds, filed on a later relayed answer of the same caller:
-
-| Provenance kind | When |
-|---|---|
-| `task.push_delivered` | the receiver answered `2xx` |
-| `task.push_refused` | **nothing left the process** — the destination judge refused it, or the request could not be framed |
-| `task.push_failed` | it went out and the receiver failed it, or the transport did |
+Being built: each delivery's outcome (`task.push_delivered`, `task.push_refused`, `task.push_failed`) is to be chained to the task's own provenance; core's push queue does not yet tell the plane an outcome, so none is filed.
 
 ---
 
