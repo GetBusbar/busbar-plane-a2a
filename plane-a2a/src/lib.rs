@@ -50,6 +50,9 @@ mod task;
 mod wire;
 
 #[cfg(test)]
+#[path = "tests/admin_approve_route.rs"]
+mod admin_approve_route;
+#[cfg(test)]
 #[path = "tests/adversarial_tests.rs"]
 mod adversarial_tests;
 #[cfg(test)]

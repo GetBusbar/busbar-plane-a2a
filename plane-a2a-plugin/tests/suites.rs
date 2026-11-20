@@ -236,7 +236,9 @@ const PUBLISHED: &[u8] = br#"{"format": 2, "public_url": "https://gw.example",
     "agents": {"vendor": {"pin": "cert_spki"}}}"#;
 
 /// A2A v1.0 section 8.2, end to end through the port: with `public_url` bound, busbar's own card is served at the
-/// well-known path to a caller with no grant at all; an agent's own card is still never relayed (#20).
+/// well-known path to a caller with no grant at all; a fronted agent's card is a key holder's, so a caller without
+/// the agent's grant is refused it, and nothing of the agent's is dialled or relayed (#20; the card a granted caller
+/// is served, rewritten, is promised_security's C15).
 #[test]
 fn busbar_serves_its_own_card_where_public_url_is_bound() {
     suites::plane(
@@ -250,7 +252,7 @@ fn busbar_serves_its_own_card_where_public_url_is_bound() {
                 "GET",
                 "/a2a/agents/vendor/.well-known/agent-card.json",
                 b"",
-                404,
+                403,
             ),
         ],
     );

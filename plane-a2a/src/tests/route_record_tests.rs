@@ -27,6 +27,13 @@ fn every_declared_route_has_exactly_one_record() {
 
 #[test]
 fn a_call_walks_agent_with_a_unit_and_a_card_is_free() {
+    // Busbar's own card is public; a fronted agent's card is a key holder's (below).
+    let fronted = [route::CARD, route::AGENT_CARD];
+    for (id, _, auth, pattern) in route::TABLE {
+        if fronted.contains(id) {
+            assert_eq!(*auth, plane::AUTH_PRINCIPAL, "{pattern}");
+        }
+    }
     for (id, _, auth, pattern) in route::TABLE {
         let (_, admission) = ADMISSIONS
             .iter()
@@ -34,6 +41,13 @@ fn a_call_walks_agent_with_a_unit_and_a_card_is_free() {
             .expect("a record");
         if *auth == plane::AUTH_PUBLIC {
             assert_eq!(admission.scope, Scope::None, "{pattern}");
+            assert_eq!(admission.money, Money::None, "{pattern}");
+            assert_eq!(admission.callers, Callers::Shared, "{pattern}");
+        } else if route::is_card(*id) {
+            // A fronted agent's card: judged under `agent` as a call to it is, for a key holder only, and it moves
+            // no money and creates nothing a caller owns (docs/a2a.md "The three bindings": chain).
+            assert_eq!(*auth, plane::AUTH_PRINCIPAL, "{pattern}");
+            assert_eq!(admission.scope, Scope::Walk(KIND_AGENT), "{pattern}");
             assert_eq!(admission.money, Money::None, "{pattern}");
             assert_eq!(admission.callers, Callers::Shared, "{pattern}");
         } else {
