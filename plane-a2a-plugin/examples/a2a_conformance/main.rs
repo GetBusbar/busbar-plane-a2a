@@ -590,6 +590,16 @@ fn plugins_block(plugins: &Path, pins: &Pins) -> String {
     )
 }
 
+/// How the registration states its authenticity root.
+#[derive(Clone, Copy)]
+enum PinForm {
+    /// `pin: {mechanism: jws_issuer_key, key: ...}`, as docs/a2a.md writes it.
+    Documented,
+    /// `pin: jws_issuer_key` with the key at `trust.a2a.<agent>.root`: the settled format-2 form,
+    /// booted only when busbar refuses the documented one (which is then reported).
+    TrustRoot,
+}
+
 /// The reason written beside each loopback plaintext acceptance (the 1.6 grammar asks for one).
 const PLAINTEXT_REASON: &str =
     "a2a conformance run on loopback: the TCK and its SUT speak plain HTTP";
@@ -606,7 +616,23 @@ fn config(
     key: &Path,
     issuer_key: &str,
     operator_sha256: &str,
+    form: PinForm,
 ) -> String {
+    // Where the issuer key is written: in the pin itself (docs/a2a.md), or as the format-2 home of
+    // the operator's root, `trust.<instance>.<agent>.root`, beside a bare mechanism word.
+    let (pin, trust) = match form {
+        PinForm::Documented => (
+            format!("{{ mechanism: jws_issuer_key, key: \"{issuer_key}\" }}"),
+            String::new(),
+        ),
+        PinForm::TrustRoot => (
+            "jws_issuer_key".to_owned(),
+            format!(
+                "trust:\n  a2a:\n    {AGENT_ID}:\n      \
+                 root: {{ mechanism: jws_issuer_key, key: \"{issuer_key}\" }}\n"
+            ),
+        ),
+    };
     format!(
         "config_version: 1\n\
          listen: \"127.0.0.1:{data}\"\n\
@@ -621,7 +647,8 @@ fn config(
          auth:\n  chain: [keys]\n  signing_key: {{ file: \"{key}\" }}\n  admin_auth: [admin-tokens]\n\
          a2a:\n  insecure_transport: {{ accept: plaintext, reason: \"{PLAINTEXT_REASON}\" }}\n  format: 2\n  \
          agents:\n    {AGENT_ID}:\n      url: \"http://127.0.0.1:{vendor}/\"\n      \
-         pin: {{ mechanism: jws_issuer_key, key: \"{issuer_key}\" }}\n      allow_private: true\n",
+         pin: {pin}\n      allow_private: true\n\
+         {trust}",
         data = p.data,
         admin = p.admin,
         public = p.public,
@@ -845,37 +872,65 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         vendor,
     };
     std::fs::write(dir.join("providers.yaml"), "{}\n").map_err(|e| e.to_string())?;
-    std::fs::write(
-        dir.join("config.yaml"),
-        config(
-            &p,
-            &build.plugins_block,
-            &key_file,
-            &issuer_key,
-            &operator_sha256,
-        ),
-    )
-    .map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(bin);
-    cmd.arg("-c")
-        .arg(dir.join("config.yaml"))
-        .arg("--providers")
-        .arg(dir.join("providers.yaml"))
-        .current_dir(&dir);
-    match &build.first_party {
-        Some(first_party) => cmd.env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", first_party),
-        // The released product is never told to trust a throwaway key, whatever the job exports.
-        None => cmd.env_remove("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY"),
+    // Every documented operator step is taken and judged, but a step busbar gets wrong does not
+    // stop the run: the TCK still judges what busbar serves, and the step is reported beside it.
+    let mut findings: Vec<String> = Vec::new();
+    let mut booted = None;
+    for form in [PinForm::Documented, PinForm::TrustRoot] {
+        let name = match form {
+            PinForm::Documented => "config.yaml",
+            PinForm::TrustRoot => "config-trust-root.yaml",
+        };
+        std::fs::write(
+            dir.join(name),
+            config(
+                &p,
+                &build.plugins_block,
+                &key_file,
+                &issuer_key,
+                &operator_sha256,
+                form,
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-c")
+            .arg(dir.join(name))
+            .arg("--providers")
+            .arg(dir.join("providers.yaml"))
+            .current_dir(&dir);
+        match &build.first_party {
+            Some(first_party) => cmd.env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", first_party),
+            // The released product is never told to trust a throwaway key, whatever the job exports.
+            None => cmd.env_remove("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY"),
+        };
+        let log = dir.join(format!("busbar-{}.log", name.trim_end_matches(".yaml")));
+        let mut busbar = Proc::spawn(cmd, "busbar", log)?;
+        // Busbar's own card (docs/a2a.md "The three bindings"): public, served once the plane
+        // claims its routes. It is the document the TCK starts from.
+        let up = wait_until(
+            "busbar serving its own agent card",
+            90,
+            Some(&mut busbar),
+            || status(p.data, CARD, None) == 200,
+        );
+        match (up, form) {
+            (Ok(()), _) => {
+                booted = Some(busbar);
+                break;
+            }
+            (Err(why), PinForm::Documented) => findings.push(format!(
+                "the documented registration `pin: {{mechanism: jws_issuer_key, key}}` does not boot \
+                 ({why}); booted again with the key at trust.a2a.{AGENT_ID}.root"
+            )),
+            (Err(why), PinForm::TrustRoot) => {
+                return Err(format!("{}; {why}", findings.join("; ")));
+            }
+        }
+    }
+    let Some(mut busbar) = booted else {
+        return Err("busbar booted under no registration form".to_owned());
     };
-    let mut busbar = Proc::spawn(cmd, "busbar", dir.join("busbar.log"))?;
-    // Busbar's own card (docs/a2a.md "The three bindings"): public, served once the plane claims
-    // its routes. It is the document the TCK starts from.
-    wait_until(
-        "busbar serving its own agent card",
-        90,
-        Some(&mut busbar),
-        || status(p.data, CARD, None) == 200,
-    )?;
     wait_until(
         "busbar listening on its admin port",
         30,
@@ -886,10 +941,6 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     // The audience is derived, never configured (docs/a2a.md "The audience"): `<public_url>/a2a`.
     let canonical = format!("http://127.0.0.1:{}/a2a", p.public);
     let bound = mint(p.admin, &operator, "a2a-conformance-subject", &canonical)?;
-
-    // Every documented operator step is taken and judged, but a step busbar gets wrong does not
-    // stop the run: the TCK still judges what busbar serves, and the step is reported beside it.
-    let mut findings: Vec<String> = Vec::new();
 
     // RFC 9728 metadata: unauthenticated, naming the derived audience.
     match get(p.data, METADATA, None) {
