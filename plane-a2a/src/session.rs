@@ -132,6 +132,14 @@ pub struct Call {
     seen_tail: Vec<u8>,
     /// The state the caller's record held for the task this request names (None = none recorded, or a create).
     held_state: Option<&'static str>,
+    /// The task's id on each side (docs/a2a.md "Task ids"): busbar's minted for a create, or the one the caller
+    /// named with the agent's from its record. Set, the agent's answer is held back until whole and leaves under
+    /// busbar's id.
+    ids: Option<task::Ids>,
+    /// The agent's answer held back for [`task::to_caller`]: a stream's next event, any other answer whole.
+    withheld: Vec<u8>,
+    /// How much of `withheld` was searched without finding an event's end.
+    withheld_searched: usize,
     /// The `health` read in progress.
     health: Option<Health>,
     /// The `connect` in progress.
@@ -507,6 +515,17 @@ impl Plane for A2a {
                 call.refuse(out, &fail)?;
                 return Ok(call);
             }
+            if call.op.creates_task() {
+                // A fresh task's id is busbar's own, from the host's randomness (docs/a2a.md "Task ids").
+                match h.random::<{ task::MINT_BYTES }>() {
+                    Ok(random) => call.ids = Some(task::Ids::fresh(task::mint(&random))),
+                    Err(_) => {
+                        let fail = RpcFail::refused(503, "the task could not be recorded");
+                        call.refuse(out, &fail)?;
+                        return Ok(call);
+                    }
+                }
+            }
             out.put_pod_tail(
                 tag::ENTITLE,
                 &EntitleRec { check: 1, _r: 0 },
@@ -715,6 +734,11 @@ fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(),
 /// The caller's call to the agent at `base`, as the request's binding spells it (exchange 0, or the call
 /// exchange a look's UP_NEW opened).
 fn encode_call<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
+    // A task the caller names by busbar's id reaches the agent under the agent's own id (docs/a2a.md "Task ids").
+    let named = s
+        .ids
+        .as_ref()
+        .and_then(|ids| Some((ids.ours.as_str(), ids.far.as_deref()?)));
     match s.binding {
         Binding::JsonRpc | Binding::Grpc => {
             out.put_text(generic::H_METHOD, "POST")?;
@@ -722,24 +746,31 @@ fn encode_call<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), F
         }
         // The agent's base joined to the request's tail with exactly one `/` between, written in place.
         Binding::Rest => {
+            let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
             out.put_text(generic::H_METHOD, s.http_method)?;
             out.put_parts(
                 generic::H_PATH,
                 &[
                     base.trim_end_matches('/').as_bytes(),
                     b"/".as_slice(),
-                    s.tail.trim_start_matches('/').as_bytes(),
+                    tail.as_deref()
+                        .unwrap_or(s.tail.as_str())
+                        .trim_start_matches('/')
+                        .as_bytes(),
                 ],
             )?;
         }
     }
+    let spliced = named
+        .and_then(|(ours, far)| task::to_agent(s.binding != Binding::Rest, &s.body, ours, far));
+    let body = spliced.as_deref().unwrap_or(s.body.as_slice());
     let accept = if s.op.streams() {
         "text/event-stream"
     } else {
         "application/json"
     };
     out.put_pair(generic::PAIR, "accept", accept.as_bytes())?;
-    if !s.body.is_empty() {
+    if !body.is_empty() {
         out.put_pair(generic::PAIR, "content-type", b"application/json")?;
     }
     if let Some(version) = &s.version {
@@ -748,8 +779,9 @@ fn encode_call<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), F
     if let Some(extensions) = &s.extensions {
         out.put_pair(generic::PAIR, "a2a-extensions", extensions)?;
     }
-    out.put(tag::UP_BODY, &s.body)?;
-    s.sent_bytes = s.sent_bytes.saturating_add(s.body.len() as u64);
+    out.put(tag::UP_BODY, body)?;
+    let sent = body.len() as u64;
+    s.sent_bytes = s.sent_bytes.saturating_add(sent);
     Ok(())
 }
 
@@ -879,6 +911,13 @@ fn from_upstream(
             if s.op.streams() {
                 grpc_events(s, out)?;
             }
+        } else if s.ids.is_some() {
+            // The answer names the task under the agent's id: it leaves under busbar's, an event or the whole
+            // answer at a time.
+            s.withheld.extend_from_slice(bytes);
+            if s.op.streams() {
+                relay_events(s, out)?;
+            }
         } else {
             out.put(tag::BODY, bytes)?;
         }
@@ -900,7 +939,12 @@ fn from_upstream(
     if flags & plane::P_END != 0 {
         if s.binding == Binding::Grpc && !s.grpc_ended {
             if !s.op.streams() {
-                match grpc::answer(s.op, &s.grpc_pending) {
+                let named = s
+                    .ids
+                    .as_mut()
+                    .and_then(|ids| task::to_caller(&s.grpc_pending, ids));
+                let answer = named.as_deref().unwrap_or(s.grpc_pending.as_slice());
+                match grpc::answer(s.op, answer) {
                     Ok(message) => grpc_message(out, &message)?,
                     Err(fail) => {
                         grpc::trailers(out, &fail)?;
@@ -922,6 +966,7 @@ fn from_upstream(
             }
         }
         if !s.grpc_ended {
+            relay_withheld(s, out)?;
             out.put(tag::END, &[])?;
         }
 
@@ -945,7 +990,13 @@ const fn tracks(op: Op) -> bool {
 /// keeps the last state seen, with ttl 0 while the task is active and the terminal TTL once it has ended; each
 /// state seen that the record did not hold is one entry of the task's event chain.
 fn record_task(h: &Host, s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
-    let (true, Some(agent)) = (tracks(s.op), s.agent.as_deref()) else {
+    let (true, Some(agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
+        return Ok(());
+    };
+    // The task is busbar's id: a create's minted one once its answer named the agent's (which the caller was
+    // given as busbar's), or the one a verb on a task (or a message continuing one) names, whose record holds
+    // the agent's. An answer that named no task made none.
+    let (id, Some(far)) = (ids.ours.as_str(), ids.far.as_deref()) else {
         return Ok(());
     };
     // The tail is the latest TAIL_MAX bytes and starts mid-line: read it from its first line break.
@@ -954,32 +1005,17 @@ fn record_task(h: &Host, s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
         .iter()
         .position(|b| *b == b'\n')
         .map_or(tail.len(), |i| i + 1);
-    let (seen, loose) = task::heard(&s.captured, &tail[from..]);
-    // A create names its task in the answer; a verb on a task (or a message continuing one) names it in the request.
+    let (seen, _) = task::heard(&s.captured, &tail[from..]);
     let fresh = s.op.creates_task() && s.task.is_none();
-    let id = if fresh {
-        seen.id.as_deref().or(loose.as_deref())
-    } else {
-        s.task.as_deref()
-    };
-    let Some(id) = id else {
-        return Ok(());
-    };
     // The task id is the anonymous caller's caller reference (HANDLE): its records are made under it,
     // and reached only by presenting it. Nothing for a verified caller.
     handle(out, id)?;
     let moved = seen.state.filter(|state| Some(*state) != s.held_state);
     if fresh || moved.is_some() {
-        // Which agent holds the task and the last state seen (`<agent>` or `<agent>\n<state>`), with ttl 0
-        // while it is active and the terminal TTL once it has ended.
+        // Which agent holds the task, the last state seen and the agent's own id for it, with ttl 0 while it is
+        // active and the terminal TTL once it has ended.
         let state = seen.state.or(s.held_state);
-        let mut record = task::record_key(id).into_bytes();
-        let key_len = record.len();
-        record.extend_from_slice(agent.as_bytes());
-        if let Some(state) = state {
-            record.push(b'\n');
-            record.extend_from_slice(state.as_bytes());
-        }
+        let (key_len, record) = task::record(id, agent, state, far);
         store(
             out,
             plane::LK_CALLER,
@@ -992,18 +1028,63 @@ fn record_task(h: &Host, s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
         out.put_fact_text(plane::F_TASK_ID, id)?;
     }
     if let Some(state) = moved {
-        // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it).
+        // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
+        // that is the agent's task id is busbar's, as the caller read it.
+        let context = seen.context.as_deref().unwrap_or_default();
+        let context = if context == far { id } else { context };
         let mut entry = task::chain_key(id).into_bytes();
         let key_len = entry.len();
         entry.extend_from_slice(&task::event_entry(
             h.now_s(),
             task::event_kind(s.held_state, state),
-            seen.context.as_deref().unwrap_or_default(),
+            context,
             agent,
             state,
         ));
         store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)?;
     }
+    Ok(())
+}
+
+/// Relay every whole event of the agent's stream held so far, each under busbar's task id
+/// ([`task::event_to_caller`]); what follows them waits for more, and is searched for its end only from where the
+/// last search stopped.
+fn relay_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    let Some(ids) = s.ids.as_mut() else {
+        return Ok(());
+    };
+    let mut done = 0;
+    let mut searched = s.withheld_searched;
+    while let Some(len) = event_len(&s.withheld[done..], searched) {
+        out.put(
+            tag::BODY,
+            &task::event_to_caller(&s.withheld[done..done + len], ids),
+        )?;
+        done += len;
+        searched = 0;
+    }
+    s.withheld.drain(..done);
+    s.withheld_searched = s.withheld.len();
+    Ok(())
+}
+
+/// At the answer's end, what was held back of it, under busbar's task id: a whole JSON answer, or a stream's last
+/// event that no blank line ended.
+fn relay_withheld<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    if s.withheld.is_empty() {
+        return Ok(());
+    }
+    let held = std::mem::take(&mut s.withheld);
+    s.withheld_searched = 0;
+    let relayed = match s.ids.as_mut() {
+        Some(ids) => match task::to_caller(&held, ids) {
+            Some(json) => json,
+            None if s.op.streams() => task::event_to_caller(&held, ids),
+            None => held,
+        },
+        None => held,
+    };
+    out.put(tag::BODY, &relayed)?;
     Ok(())
 }
 
@@ -1053,22 +1134,20 @@ impl A2a {
             let fail = RpcFail::refused(status, &text);
             return s.refuse(out, &fail);
         }
-        let mut hit: Option<String> = None;
+        let mut hit: Option<task::Held> = None;
         let mut granted: Option<bool> = None;
         for rec in Records::new(bytes).flatten() {
             match rec.tag {
                 tag::LOOKUP_HIT => {
                     if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
-                        let value = usize::try_from(head.key_len)
+                        // `<agent>\n<state>\n<agent's task id>` (`task::record`).
+                        let held = usize::try_from(head.key_len)
                             .ok()
-                            .and_then(|n| tail.get(n..));
-                        // `<agent>`, or `<agent>\n<state>` once a state was seen.
-                        if let Some(v) = value {
-                            let text = String::from_utf8_lossy(v);
-                            let (agent, state) =
-                                text.split_once('\n').unwrap_or((text.as_ref(), ""));
-                            s.held_state = task::state_word(state);
-                            hit = Some(agent.to_owned());
+                            .and_then(|n| tail.get(n..))
+                            .and_then(task::held);
+                        if let Some(held) = held {
+                            s.held_state = held.state;
+                            hit = Some(held);
                         }
                     }
                 }
@@ -1081,12 +1160,20 @@ impl A2a {
             }
         }
         match s.stage {
+            // A record that names no agent's id holds a task nothing may be sent to the agent about: only a
+            // request that is never relayed (one setting a push callback) is admitted on it.
             Stage::Looking if flags & plane::P_LOOKUP != 0 => match hit {
-                Some(agent)
-                    if self.agents.contains_key(&agent)
-                        && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
+                Some(held)
+                    if self.agents.contains_key(&held.agent)
+                        && s.agent.as_deref().is_none_or(|hint| hint == held.agent)
+                        && (held.far.is_some() || s.callback.is_some()) =>
                 {
-                    s.agent = Some(agent);
+                    s.ids = s
+                        .task
+                        .clone()
+                        .zip(held.far)
+                        .map(|(ours, far)| task::Ids::held(ours, far));
+                    s.agent = Some(held.agent);
                     admit(s, out)
                 }
                 _ => {
@@ -1633,7 +1720,12 @@ fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
         if data.is_empty() {
             continue;
         }
-        match grpc::answer(s.op, data.as_bytes()) {
+        // The event leaves under busbar's task id (docs/a2a.md "Task ids").
+        let named = s
+            .ids
+            .as_mut()
+            .and_then(|ids| task::to_caller(data.as_bytes(), ids));
+        match grpc::answer(s.op, named.as_deref().unwrap_or(data.as_bytes())) {
             Ok(message) => grpc_message(out, &message)?,
             Err(fail) => {
                 grpc::trailers(out, &fail)?;

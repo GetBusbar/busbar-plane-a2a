@@ -177,7 +177,9 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
     assert_eq!(ids.far.as_deref(), Some("1"), "the agent's id is held");
     // The JSON-RPC id is the caller's own, and a data part is the agent's content: neither is a task id.
     assert_eq!(text_at(&relayed, &["id"]).as_deref(), Some("1"));
-    let data = ["result", "status", "message", "parts", "0", "data", "taskId"];
+    let data = [
+        "result", "status", "message", "parts", "0", "data", "taskId",
+    ];
     assert_eq!(text_at(&relayed, &data).as_deref(), Some("1"));
     for at in [
         &["result", "id"][..],
@@ -187,35 +189,74 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
         &["result", "history", "0", "taskId"],
         &["result", "history", "0", "referenceTaskIds", "0"],
     ] {
-        assert_eq!(text_at(&relayed, at).as_deref(), Some(ours.as_str()), "{at:?}");
+        assert_eq!(
+            text_at(&relayed, at).as_deref(),
+            Some(ours.as_str()),
+            "{at:?}"
+        );
     }
     // A reference to a task busbar cannot name for this caller is not relayed.
     assert_eq!(
-        text_at(&relayed, &["result", "history", "0", "referenceTaskIds", "1"]),
+        text_at(
+            &relayed,
+            &["result", "history", "0", "referenceTaskIds", "1"]
+        ),
         None
     );
 
     // The record is made under busbar's id and holds the agent's.
     let (key_len, tail) = record(&ours, "planner", Some("submitted"), "1");
-    let store = std::collections::HashMap::from([(tail[..key_len].to_vec(), tail[key_len..].to_vec())]);
-    assert!(!store.contains_key(record_key("1").as_bytes()), "get with \"1\" is TASK_NOT_FOUND");
+    let store =
+        std::collections::HashMap::from([(tail[..key_len].to_vec(), tail[key_len..].to_vec())]);
+    assert!(
+        !store.contains_key(record_key("1").as_bytes()),
+        "get with \"1\" is TASK_NOT_FOUND"
+    );
     let held = held(&store[record_key(&ours).as_bytes()]).expect("the minted id's record");
     assert_eq!(held.agent, "planner");
     assert_eq!(held.state, Some("submitted"));
-    assert_eq!(held.far, "1");
+    let far = held.far.expect("the agent's id");
+    assert_eq!(far, "1");
 
     // A get naming the minted id reaches the agent as "1", in every binding's shape.
-    let get = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{{"id":"{ours}"}}}}"#);
-    let sent = to_agent(true, get.as_bytes(), &ours, &held.far).expect("spliced");
+    let get =
+        format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{{"id":"{ours}"}}}}"#);
+    let sent = to_agent(true, get.as_bytes(), &ours, &far).expect("spliced");
     assert_eq!(text_at(&sent, &["params", "id"]).as_deref(), Some("1"));
-    let named = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{{"name":"tasks/{ours}"}}}}"#);
-    let sent = to_agent(true, named.as_bytes(), &ours, &held.far).expect("spliced");
-    assert_eq!(text_at(&sent, &["params", "name"]).as_deref(), Some("tasks/1"));
-    let more = format!(r#"{{"message":{{"messageId":"m2","taskId":"{ours}","contextId":"{ours}","referenceTaskIds":["{ours}","x"]}}}}"#);
-    let sent = to_agent(false, more.as_bytes(), &ours, &held.far).expect("spliced");
+    assert_eq!(
+        crate::json::parse(&sent)
+            .expect("json")
+            .get("id")
+            .and_then(|v| v.as_u64()),
+        Some(2),
+        "the JSON-RPC id is the caller's"
+    );
+    let named = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{{"name":"tasks/{ours}"}}}}"#
+    );
+    let sent = to_agent(true, named.as_bytes(), &ours, &far).expect("spliced");
+    assert_eq!(
+        text_at(&sent, &["params", "name"]).as_deref(),
+        Some("tasks/1")
+    );
+    let foreign = r#"{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"id":"1"}}"#;
+    assert!(
+        to_agent(true, foreign.as_bytes(), &ours, &far).is_none(),
+        "only busbar's id is spliced"
+    );
+    let more = format!(
+        r#"{{"message":{{"messageId":"m2","taskId":"{ours}","contextId":"{ours}","referenceTaskIds":["{ours}","x"]}}}}"#
+    );
+    let sent = to_agent(false, more.as_bytes(), &ours, &far).expect("spliced");
     assert_eq!(text_at(&sent, &["message", "taskId"]).as_deref(), Some("1"));
-    assert_eq!(text_at(&sent, &["message", "contextId"]).as_deref(), Some("1"));
-    assert_eq!(text_at(&sent, &["message", "referenceTaskIds", "0"]).as_deref(), Some("1"));
+    assert_eq!(
+        text_at(&sent, &["message", "contextId"]).as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        text_at(&sent, &["message", "referenceTaskIds", "0"]).as_deref(),
+        Some("1")
+    );
     assert_eq!(text_at(&sent, &["message", "referenceTaskIds", "1"]), None);
     assert_eq!(
         tail_to_agent(&format!("/tasks/{ours}:cancel"), &ours, "1").as_deref(),
@@ -225,7 +266,11 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
         tail_to_agent(&format!("/tasks/{ours}?historyLength=2"), &ours, "a/b c").as_deref(),
         Some("/tasks/a%2Fb%20c?historyLength=2")
     );
-    assert_eq!(tail_to_agent("/tasks/1", &ours, "1"), None, "a foreign id is not spliced");
+    assert_eq!(
+        tail_to_agent("/tasks/1", &ours, "1"),
+        None,
+        "a foreign id is not spliced"
+    );
 }
 
 #[test]
@@ -240,13 +285,21 @@ fn a_minted_id_is_sixteen_bytes_in_unpadded_base64url() {
 }
 
 #[test]
-fn a_record_without_the_agents_id_is_no_task() {
-    assert!(held(b"planner").is_none());
-    assert!(held(b"planner\nworking").is_none());
-    assert!(held(b"planner\nworking\n").is_none());
+fn a_record_names_the_agents_id_or_none_to_send() {
+    assert!(held(b"").is_none(), "a record names its agent");
+    assert!(held(b"\nworking\n1").is_none(), "a record names its agent");
+    for value in [
+        &b"planner"[..],
+        &b"planner\nworking"[..],
+        &b"planner\nworking\n"[..],
+    ] {
+        let held = held(value).expect("a record");
+        assert_eq!(held.agent, "planner");
+        assert_eq!(held.far, None, "{value:?} names no agent's id");
+    }
     let held = held(b"planner\n\nid\nwith\nbreaks").expect("record");
     assert_eq!(held.state, None);
-    assert_eq!(held.far, "id\nwith\nbreaks");
+    assert_eq!(held.far.as_deref(), Some("id\nwith\nbreaks"));
 }
 
 #[test]
@@ -272,9 +325,16 @@ fn a_stream_event_and_a_continued_task_leave_under_busbars_id() {
         "a context that is not the agent's task id is the caller's to read"
     );
     // An answer naming another id of the agent's still leaves as the task this call is about.
-    let other = to_caller(br#"{"task":{"id":"far-2","contextId":"far-1"}}"#, &mut ids).expect("json");
-    assert_eq!(text_at(&other, &["task", "id"]).as_deref(), Some(ours.as_str()));
-    assert_eq!(text_at(&other, &["task", "contextId"]).as_deref(), Some(ours.as_str()));
+    let other =
+        to_caller(br#"{"task":{"id":"far-2","contextId":"far-1"}}"#, &mut ids).expect("json");
+    assert_eq!(
+        text_at(&other, &["task", "id"]).as_deref(),
+        Some(ours.as_str())
+    );
+    assert_eq!(
+        text_at(&other, &["task", "contextId"]).as_deref(),
+        Some(ours.as_str())
+    );
     assert_eq!(ids.far.as_deref(), Some("far-1"));
     // Not JSON: nothing to rewrite.
     assert!(to_caller(b"upstream exploded", &mut ids).is_none());
