@@ -1,22 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Push callbacks a client sets (IF 8.6 `dest.judge` mapping row, round 16; 12.9; C-A2A-PUSH-URL).
+//! Push notifications (docs/a2a.md "Push notifications"; IF 8.6 `dest.judge` mapping row, round 16; 12.9;
+//! C-A2A-PUSH-URL).
 //!
 //! A push config names a URL busbar is to call and, often, the credential to call it with. The plane never hands
-//! either to the agent: a request that carries one is never FORWARDed. The plane reads the URL itself (scheme,
-//! userinfo, host), then asks core to judge it (JUDGE with OPEN_WEB, JUDGE_RESOLVE | JUDGE_REFUSE_PRIVATE), and a
-//! refused verdict is answered in that verdict's own words. Busbar-side delivery (the callback route and core's
-//! PUSH queue) is not in this build, so a callback the judge allows is still refused, with
-//! PushNotificationNotSupported; nothing is stored.
+//! either to the agent: a request that carries one is never relayed. The plane reads the URL itself (scheme,
+//! userinfo, host), then asks core to judge it (JUDGE with OPEN_WEB, JUDGE_RESOLVE | JUDGE_REFUSE_PRIVATE). A
+//! callback that is not `https` is refused by its scheme whatever the verdict (no setting relaxes it), and a
+//! refused verdict is answered in that verdict's own words.
+//!
+//! A callback the set verb registers is held in this instance's [`Book`] for the task's agent, with the caller's
+//! credential, until the task ends or the config is deleted. Busbar registers its OWN callback with the agent,
+//! `<public_url>/a2a/push`, under a per-task token ([`ask_token`], [`token`]): the first 32 bytes of the host
+//! signing service's signature over [`TOKEN_DOMAIN`] and busbar's task id, as 64 lower-case hex digits after the
+//! agent's task id. The plane holds no key. When the agent pushes an event to that endpoint ([`inbound`]), the
+//! token is checked in constant time against the one this instance minted, the push is bounded (a fixed 60-second
+//! window of 60, 64 KiB), the reported state goes through the transition rule, and a move is delivered onward
+//! ([`Onward`]): judged again by core, then one PUSH intent to the caller's webhook, composed from busbar's own ids
+//! and never from the pushed body. Core's push queue dials it through its guard (judging every connection again),
+//! retries and drops it; the plane opens no socket and states each event once.
+//!
+//! A config set inline on a message (`configuration.pushNotificationConfig`) is never taken: a message carrying
+//! one is never relayed, and the caller is told to set it with the push-config verb once the task exists.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::plane::{self, tag, JudgeAns, JudgeRec};
-use busbar_plugin_abi::records::{Records, Writer};
+use busbar_plugin_abi::plane::{self, tag, JudgeAns, JudgeRec, PushRec, SignRec, SignedRec};
+use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
+use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::proto::{Binding, Op, RpcFail};
+use crate::task;
 
 /// The JUDGE check number of a callback (one per request).
 const CHECK: u32 = 1;
@@ -25,13 +45,55 @@ const DEST_MAX: usize = 2048;
 /// The members of a message's `configuration` that set a push callback (v0.3 and v1.0 spellings).
 const INLINE_KEYS: &[&str] = &["pushNotificationConfig", "taskPushNotificationConfig"];
 
-/// Why every push config is refused, whatever the judge says.
-const NOT_SERVED: &str = "push notifications are not served: busbar 1.6.0 neither stores a push \
-     notification config nor hands a caller's callback or credential to the agent";
+/// Busbar's own callback endpoint under `public_url`'s origin (the plane's [`crate::route::PUSH_IN`] route).
+pub(crate) const CALLBACK_PATH: &str = "/a2a/push";
+/// The domain a token's signature covers ahead of busbar's task id (docs/a2a.md "The callback token").
+const TOKEN_DOMAIN: &[u8] = b"busbar-a2a-push-token\0";
+/// The SIGN check number of a token (one per request).
+const CHECK_SIGN: u32 = 1;
+/// The bytes of the host's signature a token carries (docs/a2a.md: the first 32, as 64 lower-case hex digits).
+const MAC_LEN: usize = 32;
+/// The most registrations one instance holds (docs/a2a.md: at most 4096 tokens per instance).
+pub(crate) const HELD_MAX: usize = 4096;
+/// A task's push budget: at most [`WINDOW_PUSHES`] in each fixed window of [`WINDOW_S`] seconds (docs/a2a.md).
+const WINDOW_S: u64 = 60;
+const WINDOW_PUSHES: u32 = 60;
+/// The `Retry-After` of a spent budget: the window (docs/a2a.md).
+pub(crate) const RETRY_AFTER: &str = "60";
+/// The largest pushed body taken (docs/a2a.md: 64 KiB).
+const BODY_MAX: usize = 64 * 1024;
+/// The longest config id taken: the key-text bound of the IF's handles (HANDLE, SIGNAL, CHANNEL keys).
+const ID_MAX: usize = 128;
+/// The one sentence of every 401 at the callback endpoint (docs/a2a.md): existence is never revealed.
+const UNADDRESSED: &str =
+    "this endpoint is addressed by the push token busbar registered with the agent";
+/// The v1.0 spellings of the push-config verbs (a request spelling one is answered in v1.0's shapes).
+const V1_METHODS: [&str; 5] = [
+    "CreateTaskPushNotificationConfig",
+    "GetTaskPushNotificationConfig",
+    "ListTaskPushNotificationConfigs",
+    "ListTaskPushNotificationConfig",
+    "DeleteTaskPushNotificationConfig",
+];
 
-/// PushNotificationNotSupported (-32003), the answer to every push config the judge does not refuse.
+/// Why a config set inline on a message is not taken, whatever the judge says.
+const NOT_INLINE: &str = "a push notification config is not taken inline on a message: busbar never hands a \
+     caller's callback or credential to the agent; set it with the push-config verb once the task exists";
+
+/// PushNotificationNotSupported (-32003), the answer to a config set inline that the judge does not refuse.
 pub(crate) fn not_served() -> RpcFail {
-    RpcFail::push_not_supported(NOT_SERVED)
+    RpcFail::push_not_supported(NOT_INLINE)
+}
+
+/// UnsupportedOperation (-32004).
+fn unsupported(detail: &str) -> RpcFail {
+    RpcFail {
+        code: -32004,
+        reason: "UNSUPPORTED_OPERATION",
+        message: detail.to_owned(),
+        http: 400,
+        id: None,
+    }
 }
 
 /// Where a push config carries its url, flat or nested.
@@ -209,11 +271,32 @@ impl Callback {
         Some(text)
     }
 
-    /// The refusal the client gets once core has answered: the verdict's words, or PushNotificationNotSupported
-    /// for an allowed callback (no busbar-side delivery in this build).
+    /// The URL as the caller wrote it.
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Whether busbar may deliver to it at all: an `https` callback. Any other scheme is refused before its host
+    /// is judged, whatever core's verdict, and no setting relaxes it.
+    fn https(&self) -> bool {
+        self.scheme == "https"
+    }
+
+    /// Why a callback is refused once core has answered `verdict`: its scheme first, then the verdict's words;
+    /// None for an `https` callback core allows.
+    pub(crate) fn refused(&self, verdict: u32) -> Option<RpcFail> {
+        let text = if self.https() {
+            self.refusal(verdict)?
+        } else {
+            self.refusal(plane::DEST_SCHEME)?
+        };
+        Some(RpcFail::invalid_params(&text))
+    }
+
+    /// The answer to a config set inline on a message once core has answered: the refusal, or
+    /// PushNotificationNotSupported (an inline config is never taken).
     pub(crate) fn answer(&self, verdict: u32) -> RpcFail {
-        self.refusal(verdict)
-            .map_or_else(not_served, |text| RpcFail::invalid_params(&text))
+        self.refused(verdict).unwrap_or_else(not_served)
     }
 }
 
@@ -240,4 +323,824 @@ pub(crate) fn verdict_in(bytes: &[u8]) -> Option<u32> {
         .filter_map(|rec| rec.pod::<JudgeAns>().ok())
         .find(|ans| ans.check == CHECK)
         .map(|ans| ans.verdict)
+}
+
+/// Busbar's own callback URL for `public_url`: its origin (scheme and authority, any userinfo dropped) and
+/// [`CALLBACK_PATH`]. None unless `public_url` is an absolute `https` URL with a host: busbar registers no
+/// callback an agent would reach in plain text.
+pub(crate) fn callback_at(public_url: &str) -> Option<String> {
+    let (scheme, rest) = public_url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if authority.is_empty() || authority.starts_with(':') {
+        return None;
+    }
+    Some(format!("https://{authority}{CALLBACK_PATH}"))
+}
+
+/// A request spelled in A2A v1.0: the gRPC line, a 1.x `A2A-Version`, or a v1.0 method name. Its push configs are
+/// answered in v1.0's shapes (and its mirror sent in them); any other is v0.3.
+pub(crate) fn v1(binding: Binding, version: Option<&[u8]>, method: Option<&str>) -> bool {
+    binding == Binding::Grpc
+        || version.is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
+        || method.is_some_and(|m| V1_METHODS.contains(&m))
+}
+
+/// The caller's credential for its webhook, as the `Authorization` value a delivery carries
+/// (`<scheme> <credentials>`). It has no `Display`, its `Debug` is redacted, and it reaches no log line, error
+/// text, record or agent.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Credential(String);
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Credential(<redacted>)")
+    }
+}
+
+/// What a set verb names besides its url: the config's own id and the caller's credential.
+#[derive(Debug, Default)]
+pub(crate) struct SetCfg {
+    id: Option<String>,
+    credential: Option<Credential>,
+}
+
+impl SetCfg {
+    /// The config's id: the one the caller named, else busbar's task id `ours` (A2A's default).
+    pub(crate) fn id_or<'a>(&'a self, ours: &'a str) -> &'a str {
+        self.id.as_deref().unwrap_or(ours)
+    }
+}
+
+/// `{"error":{"message":…}}`, the callback endpoint's refusal body (not a JSON-RPC error).
+pub(crate) fn error_body(text: &str) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Message<'a> {
+        message: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Error<'a> {
+        error: Message<'a>,
+    }
+    sonic_rs::to_vec(&Error {
+        error: Message { message: text },
+    })
+    .unwrap_or_default()
+}
+
+/// Where a set verb's config sits under its params (or body): flat (v1.0), or nested (v0.3, and v1.0's `config`).
+const CONFIG_PATHS: [&[&str]; 4] = [
+    &[],
+    &["pushNotificationConfig"],
+    &["config"],
+    &["config", "pushNotificationConfig"],
+];
+
+/// An HTTP token (RFC 9110 `tchar`): what an authentication scheme is spelled in.
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Bytes an HTTP field value can carry: no control byte but HTAB, no DEL.
+fn is_field_value(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80)
+}
+
+/// A config id busbar holds and repeats in paths: 1..=[`ID_MAX`] bytes of URL-unreserved characters.
+fn is_config_id(text: &str) -> bool {
+    (1..=ID_MAX).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// The id and credential a set verb names (its url is [`callback`]'s). A config `token` is UnsupportedOperation:
+/// there is no header or body member a delivery would put it in. An `authentication` must name its scheme
+/// (`scheme`, or `schemes[0]`), and its `credentials` must be bytes an HTTP header can carry.
+///
+/// # Errors
+/// The refusal the caller is answered with.
+pub(crate) fn set_fields(
+    binding: Binding,
+    read: &Result<Value, crate::json::Unread>,
+) -> Result<SetCfg, RpcFail> {
+    let root = read.as_ref().map_err(RpcFail::unread)?;
+    let scope = match binding {
+        Binding::Rest => Some(root),
+        Binding::JsonRpc | Binding::Grpc => root.get("params"),
+    };
+    let config = scope.and_then(|scope| {
+        CONFIG_PATHS.iter().find_map(|path| {
+            let at = path.iter().try_fold(scope, |v, key| v.get(*key))?;
+            at.get("url").and_then(|u| u.as_str()).map(|_| at)
+        })
+    });
+    let Some(config) = config else {
+        return Err(RpcFail::invalid_params(
+            "a push notification config must name the `url` busbar is to call",
+        ));
+    };
+    if config
+        .get("token")
+        .is_some_and(|t| !t.is_null() && t.as_str() != Some(""))
+    {
+        return Err(unsupported(
+            "a push notification config `token` is not taken: no header or body member of a delivery would carry \
+             it; name the webhook's credential in `authentication`",
+        ));
+    }
+    let id = match config.get("id").filter(|v| !v.is_null()) {
+        None => None,
+        Some(id) => match id.as_str() {
+            Some(text) if text.is_empty() => None,
+            Some(text) if is_config_id(text) => Some(text.to_owned()),
+            _ => return Err(RpcFail::invalid_params(
+                "a push notification config `id` is 1 to 128 letters, digits, `-`, `.`, `_` or `~`",
+            )),
+        },
+    };
+    let credential = match config.get("authentication").filter(|v| !v.is_null()) {
+        None => None,
+        Some(auth) => {
+            let scheme = auth.get("scheme").and_then(|s| s.as_str()).or_else(|| {
+                auth.get("schemes")
+                    .and_then(|s| s.get(0))
+                    .and_then(|s| s.as_str())
+            });
+            let Some(scheme) = scheme.filter(|s| is_token(s)) else {
+                return Err(RpcFail::invalid_params(
+                    "a push notification config's `authentication` must name its HTTP authentication scheme \
+                     (`scheme`, or `schemes[0]`)",
+                ));
+            };
+            match auth.get("credentials").filter(|v| !v.is_null()) {
+                None => None,
+                Some(credentials) => match credentials.as_str() {
+                    Some(text) if is_field_value(text) => {
+                        Some(Credential(format!("{scheme} {text}")))
+                    }
+                    _ => {
+                        return Err(RpcFail::invalid_params(
+                            "a push notification config's `credentials` must be text an HTTP header can carry",
+                        ))
+                    }
+                },
+            }
+        }
+    };
+    Ok(SetCfg { id, credential })
+}
+
+/// The config id a get or delete names: the REST path's last segment, or `params.id` beside a `taskId` (v1.0),
+/// else `params.pushNotificationConfigId` (v0.3). None names no particular config.
+pub(crate) fn named_config(binding: Binding, read: Option<&Value>, tail: &str) -> Option<String> {
+    match binding {
+        Binding::Rest => {
+            let path = tail.split_once('?').map_or(tail, |(path, _)| path);
+            let (_, id) = path.rsplit_once("/pushNotificationConfigs/")?;
+            (!id.is_empty()).then(|| id.to_owned())
+        }
+        Binding::JsonRpc | Binding::Grpc => {
+            let params = read?.get("params")?;
+            let id = if params.get("taskId").is_some() {
+                params.get("id")
+            } else {
+                params.get("pushNotificationConfigId")
+            };
+            id.and_then(|id| id.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        }
+    }
+}
+
+/// SIGN the token of busbar's task `ours`: a detached signature by the host's key over [`TOKEN_DOMAIN`] and the
+/// task id (core picks the key; the plane never holds one).
+pub(crate) fn ask_token<W: Writer>(out: &mut W, ours: &str) -> Result<(), Fail> {
+    let mut payload = Vec::with_capacity(TOKEN_DOMAIN.len() + ours.len());
+    payload.extend_from_slice(TOKEN_DOMAIN);
+    payload.extend_from_slice(ours.as_bytes());
+    out.put_pod_tail(
+        tag::SIGN,
+        &SignRec {
+            check: CHECK_SIGN,
+            flags: plane::SIGN_JWS_DETACHED,
+        },
+        &payload,
+    )?;
+    Ok(())
+}
+
+/// The first [`MAC_LEN`] bytes of the signature core answered for [`ask_token`] (P_SIGNED); None when it refused
+/// or its signature is shorter.
+pub(crate) fn mac_in(bytes: &[u8]) -> Option<[u8; MAC_LEN]> {
+    let (head, nested) = Records::new(bytes)
+        .flatten()
+        .filter(|rec| rec.tag == tag::SIGNED)
+        .filter_map(|rec| rec.pod_tail::<SignedRec>().ok())
+        .find(|(head, _)| head.check == CHECK_SIGN)?;
+    if head.status != 0 {
+        return None;
+    }
+    let signature = Records::new(nested)
+        .flatten()
+        .find(|rec| rec.tag == tag::SG_SIGNATURE)?;
+    let raw = base64url(signature.text().ok()?)?;
+    raw.get(..MAC_LEN)?.try_into().ok()
+}
+
+/// Unpadded (or padded) base64url (RFC 4648 section 5); None for any other text.
+fn base64url(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut bits: u32 = 0;
+    let mut held = 0;
+    for b in text.bytes() {
+        let sextet = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(sextet);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push(u8::try_from((bits >> held) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// The token the agent presents for its task `far`: `<far>.<64 lower-case hex>`.
+pub(crate) fn token(far: &str, mac: &[u8; MAC_LEN]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(far.len() + 1 + 2 * MAC_LEN);
+    out.push_str(far);
+    out.push('.');
+    for b in mac {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// A presented token's task id and signature bytes; None unless it is `<id>.<64 lower-case hex>`.
+fn read_token(text: &str) -> Option<(&str, [u8; MAC_LEN])> {
+    let (far, hex) = text.rsplit_once('.')?;
+    if far.is_empty() || hex.len() != 2 * MAC_LEN {
+        return None;
+    }
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut mac = [0; MAC_LEN];
+    for (slot, pair) in mac.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        *slot = (digit(pair[0])? << 4) | digit(pair[1])?;
+    }
+    Some((far, mac))
+}
+
+/// `a == b` in time that depends on neither's bytes.
+fn same(a: &[u8; MAC_LEN], b: &[u8; MAC_LEN]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The token an `Authorization: Bearer <token>` value presents.
+pub(crate) fn bearer(value: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(value).ok()?.trim();
+    let (scheme, token) = text.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(token.trim_start())
+}
+
+/// The mirror's body: busbar's own callback registered with the agent for its task `far` under `token`, in the
+/// caller's version; a JSON-RPC request when `rpc`, else the HTTP+JSON body. The caller's url and credential are
+/// not in it.
+pub(crate) fn mirror(
+    rpc: bool,
+    v1: bool,
+    far: &str,
+    callback: &str,
+    token: &str,
+) -> Result<Vec<u8>, Fail> {
+    #[derive(Serialize)]
+    struct AuthV1<'a> {
+        scheme: &'static str,
+        credentials: &'a str,
+    }
+    #[derive(Serialize)]
+    struct AuthV03<'a> {
+        schemes: [&'static str; 1],
+        credentials: &'a str,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SetV1<'a> {
+        task_id: &'a str,
+        id: &'a str,
+        url: &'a str,
+        authentication: AuthV1<'a>,
+    }
+    #[derive(Serialize)]
+    struct InnerV03<'a> {
+        id: &'a str,
+        url: &'a str,
+        authentication: AuthV03<'a>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SetV03<'a> {
+        task_id: &'a str,
+        push_notification_config: InnerV03<'a>,
+    }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Params<'a> {
+        V1(SetV1<'a>),
+        V03(SetV03<'a>),
+    }
+    #[derive(Serialize)]
+    struct Rpc<'a> {
+        jsonrpc: &'static str,
+        id: u32,
+        method: &'static str,
+        params: Params<'a>,
+    }
+    let id = format!("busbar-{far}");
+    let params = if v1 {
+        Params::V1(SetV1 {
+            task_id: far,
+            id: &id,
+            url: callback,
+            authentication: AuthV1 {
+                scheme: "Bearer",
+                credentials: token,
+            },
+        })
+    } else {
+        Params::V03(SetV03 {
+            task_id: far,
+            push_notification_config: InnerV03 {
+                id: &id,
+                url: callback,
+                authentication: AuthV03 {
+                    schemes: ["Bearer"],
+                    credentials: token,
+                },
+            },
+        })
+    };
+    let body = if rpc {
+        sonic_rs::to_vec(&Rpc {
+            jsonrpc: "2.0",
+            id: 1,
+            method: if v1 {
+                "CreateTaskPushNotificationConfig"
+            } else {
+                "tasks/pushNotificationConfig/set"
+            },
+            params,
+        })
+    } else {
+        sonic_rs::to_vec(&params)
+    };
+    body.map_err(|_| Fail::unsupported())
+}
+
+/// One task's registration: busbar's id for it, the token's signature bytes (None: no token was minted, so the
+/// agent cannot push), the caller's config and credential, the version it was set in, the state the task was
+/// last seen in, and its push window.
+pub(crate) struct Reg {
+    ours: String,
+    mac: Option<[u8; MAC_LEN]>,
+    id: String,
+    url: Callback,
+    credential: Option<Credential>,
+    v1: bool,
+    state: Option<&'static str>,
+    window_at: u64,
+    window_n: u32,
+}
+
+impl Reg {
+    /// The registration a set verb makes for busbar's task `ours`, last seen in `state`.
+    pub(crate) fn new(
+        ours: &str,
+        mac: Option<[u8; MAC_LEN]>,
+        set: &SetCfg,
+        url: &Callback,
+        v1: bool,
+        state: Option<&'static str>,
+    ) -> Reg {
+        Reg {
+            ours: ours.to_owned(),
+            mac,
+            id: set.id.clone().unwrap_or_else(|| ours.to_owned()),
+            url: url.clone(),
+            credential: set.credential.clone(),
+            v1,
+            state,
+            window_at: 0,
+            window_n: 0,
+        }
+    }
+}
+
+/// One agent's registrations in this instance, keyed by the agent's own task id. Plane memory: a restart or a
+/// reload forgets every one (and refuses every earlier token); another replica holds its own.
+#[derive(Default)]
+pub(crate) struct Book {
+    held: Mutex<BTreeMap<String, Reg>>,
+}
+
+impl fmt::Debug for Book {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Book")
+            .field("held", &self.lock().len())
+            .finish()
+    }
+}
+
+/// A registration as a read verb answers it: its id and url, never the credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct View {
+    pub(crate) id: String,
+    pub(crate) url: String,
+}
+
+/// Whether a task last seen in `from` may be recorded in `to` (the transition rule every observation of a task
+/// goes through): a terminal state is left by nothing, a state is never re-entered, and nothing goes back to
+/// `submitted`.
+fn moves(from: Option<&str>, to: &str) -> bool {
+    match from {
+        None => true,
+        Some(from) => from != to && !task::is_terminal(from) && to != "submitted",
+    }
+}
+
+impl Book {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Reg>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many registrations it holds.
+    pub(crate) fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Whether it holds none.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    /// Hold `reg` for the agent's task `far`, replacing any earlier one (and its token).
+    pub(crate) fn hold(&self, far: &str, reg: Reg) {
+        self.lock().insert(far.to_owned(), reg);
+    }
+
+    /// The registration of busbar's task `ours` (the agent's `far`), as a read verb answers it.
+    pub(crate) fn view(&self, far: &str, ours: &str) -> Option<View> {
+        self.lock()
+            .get(far)
+            .filter(|reg| reg.ours == ours)
+            .map(|reg| View {
+                id: reg.id.clone(),
+                url: reg.url.url.clone(),
+            })
+    }
+
+    /// Forget the registration of busbar's task `ours` (the agent's `far`), and so its token. Whether one was held.
+    pub(crate) fn forget(&self, far: &str, ours: &str) -> bool {
+        let mut held = self.lock();
+        if held.get(far).is_some_and(|reg| reg.ours == ours) {
+            held.remove(far);
+            return true;
+        }
+        false
+    }
+
+    /// A relayed answer saw busbar's task `ours` (the agent's `far`) in `state`: the registration follows it, and
+    /// a terminal state forgets it (the token dies with the task).
+    pub(crate) fn observe(&self, far: &str, ours: &str, state: &'static str) {
+        let mut held = self.lock();
+        let Some(reg) = held.get_mut(far).filter(|reg| reg.ours == ours) else {
+            return;
+        };
+        if moves(reg.state, state) {
+            reg.state = Some(state);
+        }
+        if task::is_terminal(state) {
+            held.remove(far);
+        }
+    }
+}
+
+/// What the callback endpoint answers the agent.
+#[derive(Debug)]
+pub(crate) enum Inbound {
+    /// A refusal: its status, its text, and whether it carries `Retry-After`.
+    Refused {
+        status: u16,
+        text: &'static str,
+        retry_after: bool,
+    },
+    /// 202: the push is taken; with the delivery it moves on, if any.
+    Taken(Option<Onward>),
+}
+
+impl Inbound {
+    const fn refused(status: u16, text: &'static str) -> Inbound {
+        Inbound::Refused {
+            status,
+            text,
+            retry_after: false,
+        }
+    }
+}
+
+/// One push the agent made to busbar's callback endpoint (docs/a2a.md "Busbar's callback endpoint"), judged in
+/// order, each refusal costing nothing further: a token this instance did not mint (none, malformed, another
+/// task's, a forged signature, or a task that has ended) is 401; a spent budget 429; a body over 64 KiB 413; a body
+/// that is not JSON 400. Otherwise 202, and a reported state the transition rule admits becomes the [`Onward`]
+/// delivery (a terminal one forgets the registration once composed). `authorization` is the header's value;
+/// `now_s` is the operation's one clock reading.
+pub(crate) fn inbound<'b>(
+    books: impl Iterator<Item = &'b Book>,
+    authorization: Option<&[u8]>,
+    body: &[u8],
+    now_s: u64,
+) -> Inbound {
+    let Some((far, mac)) = authorization.and_then(bearer).and_then(read_token) else {
+        return Inbound::refused(401, UNADDRESSED);
+    };
+    for book in books {
+        let mut held = book.lock();
+        let Some(reg) = held
+            .get_mut(far)
+            .filter(|reg| reg.mac.as_ref().is_some_and(|m| same(m, &mac)))
+        else {
+            continue;
+        };
+        if now_s < reg.window_at || now_s - reg.window_at >= WINDOW_S {
+            reg.window_at = now_s;
+            reg.window_n = 0;
+        }
+        reg.window_n = reg.window_n.saturating_add(1);
+        if reg.window_n > WINDOW_PUSHES {
+            return Inbound::Refused {
+                status: 429,
+                text:
+                    "this task's push budget is spent: at most 60 pushes in each 60-second window",
+                retry_after: true,
+            };
+        }
+        if body.len() > BODY_MAX {
+            return Inbound::refused(413, "a push body is at most 64 KiB");
+        }
+        if crate::json::parse(body).is_err() {
+            return Inbound::refused(400, "a push body is one JSON value");
+        }
+        let (seen, _) = task::heard(body, &[]);
+        // A push about another task than the token's, or with no state this build reads, moves nothing.
+        let Some(state) = seen
+            .state
+            .filter(|_| seen.id.as_deref().is_none_or(|id| id == far))
+        else {
+            return Inbound::Taken(None);
+        };
+        if !moves(reg.state, state) {
+            return Inbound::Taken(None);
+        }
+        reg.state = Some(state);
+        let onward = Onward {
+            url: reg.url.clone(),
+            credential: reg.credential.clone(),
+            ours: reg.ours.clone(),
+            state,
+            v1: reg.v1,
+            at_s: now_s,
+        };
+        if task::is_terminal(state) {
+            held.remove(far);
+        }
+        return Inbound::Taken(Some(onward));
+    }
+    Inbound::refused(401, UNADDRESSED)
+}
+
+/// One delivery to the caller's webhook: its callback (judged again before anything is queued), the caller's
+/// credential, and the notification busbar composes from its own ids and the reported state.
+pub(crate) struct Onward {
+    url: Callback,
+    credential: Option<Credential>,
+    ours: String,
+    state: &'static str,
+    v1: bool,
+    at_s: u64,
+}
+
+impl fmt::Debug for Onward {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Onward")
+            .field("url", &self.url)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A v1.0 `TaskState` token for a folded state word.
+fn v1_state(word: &str) -> &'static str {
+    match word {
+        "submitted" => "TASK_STATE_SUBMITTED",
+        "working" => "TASK_STATE_WORKING",
+        "input-required" => "TASK_STATE_INPUT_REQUIRED",
+        "auth-required" => "TASK_STATE_AUTH_REQUIRED",
+        "completed" => "TASK_STATE_COMPLETED",
+        "failed" => "TASK_STATE_FAILED",
+        "canceled" => "TASK_STATE_CANCELED",
+        "rejected" => "TASK_STATE_REJECTED",
+        _ => "TASK_STATE_UNSPECIFIED",
+    }
+}
+
+/// UNIX seconds as RFC 3339 UTC (`YYYY-MM-DDThh:mm:ssZ`), by the civil-from-days rule.
+fn rfc3339(secs: u64) -> String {
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+impl Onward {
+    /// The callback a delivery is judged by before it is queued.
+    pub(crate) fn callback(&self) -> &Callback {
+        &self.url
+    }
+
+    /// Queue it: one PUSH to the caller's webhook (POST, JSON, the caller's credential as `Authorization`), its
+    /// body busbar's own: a v1.0 `StreamResponse` with the task under `task`, or the v0.3 `Task`. Core delivers it
+    /// through its guard, which judges every connection again, and retries it; the plane states it once.
+    ///
+    /// # Errors
+    /// The notification could not be rendered or the record does not fit.
+    pub(crate) fn put<W: Writer>(&self, out: &mut W) -> Result<(), Fail> {
+        #[derive(Serialize)]
+        struct Status<'a> {
+            state: &'a str,
+            timestamp: &'a str,
+        }
+        #[derive(Serialize)]
+        struct TaskV1<'a> {
+            id: &'a str,
+            status: Status<'a>,
+        }
+        #[derive(Serialize)]
+        struct StreamV1<'a> {
+            task: TaskV1<'a>,
+        }
+        #[derive(Serialize)]
+        struct TaskV03<'a> {
+            id: &'a str,
+            kind: &'static str,
+            status: Status<'a>,
+        }
+        let timestamp = rfc3339(self.at_s);
+        let body = if self.v1 {
+            sonic_rs::to_vec(&StreamV1 {
+                task: TaskV1 {
+                    id: &self.ours,
+                    status: Status {
+                        state: v1_state(self.state),
+                        timestamp: &timestamp,
+                    },
+                },
+            })
+        } else {
+            sonic_rs::to_vec(&TaskV03 {
+                id: &self.ours,
+                kind: "task",
+                status: Status {
+                    state: self.state,
+                    timestamp: &timestamp,
+                },
+            })
+        }
+        .map_err(|_| Fail::unsupported())?;
+        let mut nested = Reply::new();
+        nested.put_text(generic::H_METHOD, "POST")?;
+        nested.put_text(tag::PUSH_URL, &self.url.url)?;
+        nested.put_pair(generic::PAIR, "content-type", b"application/json")?;
+        if let Some(credential) = &self.credential {
+            nested.put_pair(generic::PAIR, "authorization", credential.0.as_bytes())?;
+        }
+        nested.put(tag::BODY, &body)?;
+        out.put_pod_tail(tag::PUSH, &PushRec { ttl_s: 0 }, nested.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// One config as a read or set verb answers it, in the caller's version: v1.0's flat
+/// `TaskPushNotificationConfig`, or v0.3's `{taskId, pushNotificationConfig}`. Never the credential.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum Shown<'a> {
+    V1(ShownV1<'a>),
+    V03(ShownV03<'a>),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShownV1<'a> {
+    id: &'a str,
+    task_id: &'a str,
+    url: &'a str,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ShownInner<'a> {
+    id: &'a str,
+    url: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShownV03<'a> {
+    task_id: &'a str,
+    push_notification_config: ShownInner<'a>,
+}
+
+impl<'a> Shown<'a> {
+    /// Busbar's task `ours`'s config `id` at `url`.
+    pub(crate) fn of(v1: bool, ours: &'a str, id: &'a str, url: &'a str) -> Shown<'a> {
+        if v1 {
+            Shown::V1(ShownV1 {
+                id,
+                task_id: ours,
+                url,
+            })
+        } else {
+            Shown::V03(ShownV03 {
+                task_id: ours,
+                push_notification_config: ShownInner { id, url },
+            })
+        }
+    }
+}
+
+/// A verb's answer: one config (set, get), the task's configs (list: v1.0's `{configs}`, v0.3's array), or a
+/// delete's (v1.0's empty object, v0.3's null).
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum Answer<'a> {
+    One(Shown<'a>),
+    ListV1 { configs: Vec<Shown<'a>> },
+    ListV03(Vec<Shown<'a>>),
+    DeletedV1 {},
+    DeletedV03(Option<()>),
+}
+
+/// `answer` as its binding carries it: the JSON-RPC response echoing `rpc_id`, or the bare body.
+pub(crate) fn render(answer: &Answer<'_>, rpc_id: Option<&Value>) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Rpc<'a> {
+        jsonrpc: &'static str,
+        id: &'a Value,
+        result: &'a Answer<'a>,
+    }
+    let rendered = match rpc_id {
+        Some(id) => sonic_rs::to_vec(&Rpc {
+            jsonrpc: "2.0",
+            id,
+            result: answer,
+        }),
+        None => sonic_rs::to_vec(answer),
+    };
+    rendered.unwrap_or_default()
 }

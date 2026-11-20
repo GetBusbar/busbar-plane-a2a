@@ -70,7 +70,7 @@ pub(crate) fn own(public_url: &str) -> Option<Vec<u8>> {
         ],
         "capabilities": {
             "streaming": true,
-            "pushNotifications": false,
+            "pushNotifications": scheme.eq_ignore_ascii_case("https"),
             "extendedAgentCard": false,
         },
         "defaultInputModes": ["text/plain", "application/json"],

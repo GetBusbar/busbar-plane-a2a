@@ -147,16 +147,12 @@ fn the_extended_card_is_refused_in_every_spelling() {
 // #19: a push callback is judged and never relayed.
 // ------------------------------------------------------------------------------------------------
 
-/// Push configs are not held or relayed: get, list and delete are PushNotificationNotSupported (-32003) before
-/// any lookup; a set goes through the judge; every other verb is untouched.
+/// Push configs are answered by busbar and never relayed: get, list and delete find the caller's own task record
+/// first, then answer from busbar's registration for it (none here: a get and a delete are refused in A2A's
+/// shape, a list is empty), with no FORWARD, no JUDGE and nothing stored; a set goes through the judge; no verb
+/// is refused before its lookup.
 #[test]
-fn push_config_reads_are_refused_and_other_verbs_pass() {
-    for op in [Op::PushGet, Op::PushList, Op::PushDelete] {
-        let f = answered_here(op).expect("answered here");
-        assert_eq!(f.code, -32003, "{op:?}");
-        assert_eq!(f.reason, "PUSH_NOTIFICATION_NOT_SUPPORTED");
-        assert!(f.http < 500);
-    }
+fn push_config_reads_answer_from_busbar_and_never_relay() {
     for op in [
         Op::Send,
         Op::Stream,
@@ -165,8 +161,42 @@ fn push_config_reads_are_refused_and_other_verbs_pass() {
         Op::CancelTask,
         Op::Subscribe,
         Op::PushSet,
+        Op::PushGet,
+        Op::PushList,
+        Op::PushDelete,
     ] {
         assert!(answered_here(op).is_none(), "{op:?}");
+    }
+    let a2a = a2a();
+    for (op, status) in [
+        (Op::PushGet, 400),
+        (Op::PushList, 200),
+        (Op::PushDelete, 400),
+    ] {
+        let mut s = Call {
+            callback: None,
+            ..with_callback(op, Stage::Looking)
+        };
+        let mut out = Reply::new();
+        a2a.core_answer(
+            &mut s,
+            plane::P_LOOKUP,
+            hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+            &mut out,
+            &super::unhashed,
+        )
+        .expect("answered");
+        let t = tags(&out);
+        for never in [tag::FORWARD, tag::JUDGE, tag::STORE, tag::TRUST] {
+            assert!(!t.contains(&never), "{op:?}: {t:?}");
+        }
+        let respond = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == tag::RESPOND)
+            .and_then(|r| r.pod::<plane::Respond>().ok())
+            .expect("answered by busbar");
+        assert_eq!(respond.status, status, "{op:?}");
+        assert_eq!(s.stage, Stage::Answered, "{op:?}");
     }
 }
 

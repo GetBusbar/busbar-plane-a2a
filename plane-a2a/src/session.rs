@@ -104,6 +104,11 @@ enum Stage {
     Connecting,
     /// The `health` admin verb is paging task chains through core.
     Healthing,
+    /// A push-config set whose callback core allowed: waiting on the host's signature for the task's token.
+    Minting,
+    /// A push the agent made to busbar's callback endpoint moves the task: waiting on core's judge of the caller's
+    /// callback before the delivery is queued.
+    Delivering,
 }
 
 /// One A2A request in flight (the session type of IF 6.5).
@@ -166,6 +171,17 @@ pub struct Call {
     /// How much of `grpc_pending` was searched without finding an event's end.
     grpc_searched: usize,
     grpc_ended: bool,
+    /// A push-config set's id and credential, read with the request (never relayed).
+    push_set: Option<push::SetCfg>,
+    /// The config id a push-config get or delete names.
+    push_named: Option<String>,
+    /// The push-config verb is spelled in A2A v1.0 ([`push::v1`]): it is answered (and mirrored) in v1.0's shapes.
+    push_v1: bool,
+    /// Busbar's own callback registration for the agent (the mirror of a set): while it is held, the call to the
+    /// agent is this and nothing the caller sent, and the caller's answer is its config whatever the agent says.
+    mirror: Option<Vec<u8>>,
+    /// The delivery a push to busbar's callback endpoint moves on, once core judged the caller's callback again.
+    onward: Option<push::Onward>,
 }
 
 impl Call {
@@ -342,6 +358,9 @@ impl Plane for A2a {
         body: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<Call, Fail> {
+        if req.route == route::PUSH_IN {
+            return self.push_in(h, req, body.get(), out);
+        }
         let path = req.path.get();
         let loc = proto::locate(path);
         let query = req.query.get();
@@ -402,7 +421,7 @@ impl Plane for A2a {
         // Busbar's own card (never an agent's): protocol content built from core's `public_url` alone. Without
         // one, the route answers the card refusal below.
         if req.route == route::CARD_ROOT {
-            if let Some(card) = &self.card {
+            if let Some(published) = &self.card {
                 call.stage = Stage::Answered;
                 call.responded = true;
                 wire::respond_with(
@@ -410,7 +429,7 @@ impl Plane for A2a {
                     200,
                     "application/json",
                     &[("cache-control", crate::card::CACHE_CONTROL)],
-                    card,
+                    &published.card,
                 )?;
                 return Ok(call);
             }
@@ -525,6 +544,28 @@ impl Plane for A2a {
                 return Ok(call);
             }
         }
+        if call.op.is_push_config() {
+            // A push-config verb is answered by busbar in the version it is spelled in; a set's id and
+            // credential are read now (its body is never kept), a get's or delete's config id from its params.
+            let method = read()
+                .as_ref()
+                .ok()
+                .and_then(|root| root.get("method"))
+                .and_then(|m| m.as_str());
+            call.push_v1 = push::v1(call.binding, call.version.as_deref(), method);
+            if call.op == Op::PushSet {
+                match push::set_fields(call.binding, read()) {
+                    Ok(set) => call.push_set = Some(set),
+                    Err(fail) => {
+                        call.refuse(out, &fail)?;
+                        return Ok(call);
+                    }
+                }
+            } else {
+                call.push_named =
+                    push::named_config(call.binding, read().as_ref().ok(), &call.tail);
+            }
+        }
 
         // The call's one clock reading: whether the agent's card is due a look is decided on it.
         call.now_ns = h.mono_ns();
@@ -617,7 +658,13 @@ impl Plane for A2a {
             {
                 self.look_upstream(s, flags, bytes, out, &sha256)
             }
-            plane::FROM_UPSTREAM => from_upstream(h, s, flags, bytes, out),
+            plane::FROM_UPSTREAM => {
+                from_upstream(h, s, flags, bytes, out)?;
+                if flags & plane::P_END != 0 {
+                    self.push_observe(s);
+                }
+                Ok(())
+            }
             plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
             _ => Ok(()),
         }
@@ -776,6 +823,37 @@ fn encode_call<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), F
         .ids
         .as_ref()
         .and_then(|ids| Some((ids.ours.as_str(), ids.far.as_deref()?)));
+    if let Some(mirror) = &s.mirror {
+        // Busbar's own callback registration, never the caller's request: the set verb's path (the agent's task
+        // id in it) on HTTP+JSON, the agent's endpoint on JSON-RPC. No usage is reported for it.
+        out.put_text(generic::H_METHOD, "POST")?;
+        match s.binding {
+            Binding::JsonRpc | Binding::Grpc => {
+                out.put_text(generic::H_PATH, if base.is_empty() { "/" } else { base })?;
+            }
+            Binding::Rest => {
+                let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
+                out.put_parts(
+                    generic::H_PATH,
+                    &[
+                        base.trim_end_matches('/').as_bytes(),
+                        b"/".as_slice(),
+                        tail.as_deref()
+                            .unwrap_or(s.tail.as_str())
+                            .trim_start_matches('/')
+                            .as_bytes(),
+                    ],
+                )?;
+            }
+        }
+        out.put_pair(generic::PAIR, "accept", b"application/json")?;
+        out.put_pair(generic::PAIR, "content-type", b"application/json")?;
+        if let Some(version) = &s.version {
+            out.put_pair(generic::PAIR, "a2a-version", version)?;
+        }
+        out.put(tag::UP_BODY, mirror)?;
+        return Ok(());
+    }
     match s.binding {
         Binding::JsonRpc | Binding::Grpc => {
             out.put_text(generic::H_METHOD, "POST")?;
@@ -890,6 +968,14 @@ fn from_upstream(
 ) -> Result<(), Fail> {
     if s.connect.is_some() {
         return connect_piece(h, s, flags, bytes, out);
+    }
+    if s.mirror.is_some() {
+        // Busbar's own registration with the agent: best effort, billed nothing, and whatever the agent answers
+        // (or if the exchange fails) the caller is answered its config. Nothing the agent says is relayed.
+        if !s.responded && flags & (plane::P_HEAD | plane::P_ERROR) != 0 {
+            return set_answer(s, out);
+        }
+        return Ok(());
     }
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
@@ -1168,6 +1254,10 @@ impl A2a {
         sha256: Sha256<'_>,
     ) -> Result<(), Fail> {
         if flags & plane::P_EXHAUSTED != 0 {
+            if s.mirror.is_some() {
+                // Busbar's own registration with the agent is best effort: the caller's set stands.
+                return set_answer(s, out);
+            }
             let (status, text) = refusal_of(bytes);
             let fail = RpcFail::refused(status, &text);
             return s.refuse(out, &fail);
@@ -1212,6 +1302,9 @@ impl A2a {
                         .zip(held.far)
                         .map(|(ours, far)| task::Ids::held(ours, far));
                     s.agent = Some(held.agent);
+                    if s.op.is_push_config() {
+                        return self.push_held(s, out);
+                    }
                     admit(s, out)
                 }
                 _ => {
@@ -1293,13 +1386,32 @@ impl A2a {
                 Ok(())
             }
             Stage::Judging if flags & plane::P_JUDGED != 0 => {
-                // Whatever the verdict, the callback is refused: busbar-side delivery is not in this build.
                 let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
+                if s.op == Op::PushSet {
+                    return self.push_judged(s, verdict, out);
+                }
+                // A config set inline on a message is refused whatever the verdict: it is never taken.
                 let fail = s
                     .callback
                     .as_ref()
                     .map_or_else(push::not_served, |callback| callback.answer(verdict));
                 s.refuse(out, &fail)
+            }
+            Stage::Minting if flags & plane::P_SIGNED != 0 => {
+                self.push_minted(s, push::mac_in(bytes), out)
+            }
+            Stage::Delivering if flags & plane::P_JUDGED != 0 => {
+                // The caller's callback is judged again for every delivery: a host that turned private (or a
+                // verdict that is missing) queues nothing. The agent's push itself was taken either way.
+                let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
+                if let Some(onward) = s.onward.take() {
+                    if onward.callback().refused(verdict).is_none() {
+                        onward.put(out)?;
+                    }
+                }
+                s.stage = Stage::Answered;
+                s.responded = true;
+                wire::respond(out, 202, "application/json", &[])
             }
             _ => Ok(()),
         }
@@ -1308,9 +1420,9 @@ impl A2a {
 
 /// What the plane refuses before asking core or any agent anything (#19, #20): a card (the agent's own card names
 /// its addresses and security schemes, not busbar's; busbar's own card is answered in `request`, and only where
-/// core bound a `public_url`) and the push-config reads (busbar holds no push config, and relays none).
-/// `ListTasks` is answered here too, but never refused outright: the caller's grant is asked first, and the list
-/// is built from the caller's own task records ([`A2a::list_entitle`]).
+/// core bound a `public_url`). `ListTasks` is answered by busbar too, but never refused outright: the caller's
+/// grant is asked first, and the list is built from the caller's own task records ([`A2a::list_entitle`]); the
+/// push-config verbs are answered by busbar once the caller's own task record is found ([`A2a::push_held`]).
 fn answered_here(op: Op) -> Option<RpcFail> {
     match op {
         Op::Card => Some(RpcFail::refused(
@@ -1321,7 +1433,6 @@ fn answered_here(op: Op) -> Option<RpcFail> {
         Op::ExtendedCard => Some(RpcFail::extended_card_not_configured(
             "no extended agent card is served here: busbar does not relay an agent's own card",
         )),
-        Op::PushGet | Op::PushList | Op::PushDelete => Some(push::not_served()),
         _ => None,
     }
 }
@@ -1429,6 +1540,290 @@ fn refuse_list<W: Writer>(s: &mut Call, out: &mut W, fail: &RpcFail) -> Result<(
     s.refuse(out, fail)
 }
 
+impl A2a {
+    /// `POST /a2a/push`, busbar's own callback endpoint (docs/a2a.md "Busbar's callback endpoint"): public, the
+    /// agent presenting the per-task token. A refusal costs nothing further; a push that moves its task asks core
+    /// to judge the caller's callback again before the delivery is queued ([`push::inbound`]).
+    fn push_in(
+        &self,
+        h: &Host,
+        req: &PlaneReq<'_>,
+        body: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<Call, Fail> {
+        let authorization = req
+            .headers
+            .get()
+            .iter()
+            .find(|pair| pair.name.get().eq_ignore_ascii_case("authorization"))
+            .map(|pair| pair.value.get());
+        let mut call = Call {
+            binding: Binding::Rest,
+            responded: true,
+            ..Call::default()
+        };
+        let books = self.agents.values().map(|agent| &agent.pushes);
+        match push::inbound(books, authorization, body, h.now_s()) {
+            push::Inbound::Refused {
+                status,
+                text,
+                retry_after,
+            } => {
+                let headers: &[(&str, &str)] = if retry_after {
+                    &[("retry-after", push::RETRY_AFTER)]
+                } else {
+                    &[]
+                };
+                wire::respond_with(
+                    out,
+                    status,
+                    "application/json",
+                    headers,
+                    &push::error_body(text),
+                )?;
+            }
+            push::Inbound::Taken(None) => wire::respond(out, 202, "application/json", &[])?,
+            push::Inbound::Taken(Some(onward)) => {
+                push::judge(out, onward.callback())?;
+                call.responded = false;
+                call.stage = Stage::Delivering;
+                call.onward = Some(onward);
+            }
+        }
+        Ok(call)
+    }
+
+    /// The registrations this instance holds, every agent's.
+    fn pushes_held(&self) -> usize {
+        self.agents.values().map(|agent| agent.pushes.len()).sum()
+    }
+
+    /// A push-config verb on the caller's own task (its record found). A set on a task that has ended is refused;
+    /// a live one has its callback judged by core next ([`admit`]). Get, list and delete are answered from busbar's
+    /// registration for the task, never relayed, and never repeat the caller's credential.
+    fn push_held<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        if s.op == Op::PushSet {
+            if s.held_state.is_some_and(task::is_terminal) {
+                let fail = RpcFail::invalid_params(
+                    "the task has ended: no push notification can follow it",
+                );
+                return s.refuse(out, &fail);
+            }
+            return admit(s, out);
+        }
+        let Some((agent, ours, far)) = self.push_task(s) else {
+            let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
+            return s.refuse(out, &fail);
+        };
+        let view = agent.pushes.view(&far, &ours);
+        let named = s.push_named.clone();
+        let found = view.filter(|view| named.as_deref().is_none_or(|id| id == view.id));
+        let missing = || {
+            RpcFail::invalid_params(&format!(
+                "task {ours} has no push notification config{}",
+                named
+                    .as_deref()
+                    .map(|id| format!(" `{id}`"))
+                    .unwrap_or_default()
+            ))
+        };
+        let v1 = s.push_v1;
+        match s.op {
+            Op::PushGet => match &found {
+                Some(view) => push_reply(
+                    s,
+                    out,
+                    &push::Answer::One(push::Shown::of(v1, &ours, &view.id, &view.url)),
+                ),
+                None => s.refuse(out, &missing()),
+            },
+            Op::PushList => {
+                let shown: Vec<push::Shown<'_>> = found
+                    .iter()
+                    .map(|view| push::Shown::of(v1, &ours, &view.id, &view.url))
+                    .collect();
+                let answer = if v1 {
+                    push::Answer::ListV1 { configs: shown }
+                } else {
+                    push::Answer::ListV03(shown)
+                };
+                push_reply(s, out, &answer)
+            }
+            _ => {
+                if found.is_none() || !agent.pushes.forget(&far, &ours) {
+                    return s.refuse(out, &missing());
+                }
+                let answer = if v1 {
+                    push::Answer::DeletedV1 {}
+                } else {
+                    push::Answer::DeletedV03(None)
+                };
+                push_reply(s, out, &answer)
+            }
+        }
+    }
+
+    /// Core judged a set's callback. Its scheme is judged first (only `https`, whatever the verdict), then the
+    /// verdict. An allowed one is registered for the task: with a token, signed by the host, when busbar has an
+    /// `https` `public_url` for the agent to call back; else held without one (nothing can be delivered, and the
+    /// card says so).
+    fn push_judged<W: Writer>(&self, s: &mut Call, verdict: u32, out: &mut W) -> Result<(), Fail> {
+        if let Some(fail) = s.callback.as_ref().and_then(|cb| cb.refused(verdict)) {
+            return s.refuse(out, &fail);
+        }
+        let Some((agent, ours, far)) = self.push_task(s) else {
+            let fail = RpcFail::invalid_params(
+                "the agent has not named this task yet: a push notification config can follow once it has",
+            );
+            return s.refuse(out, &fail);
+        };
+        if agent.pushes.view(&far, &ours).is_none() && self.pushes_held() >= push::HELD_MAX {
+            let fail = RpcFail::refused(
+                503,
+                "this instance holds as many push notification configs as it may (4096); try again once a task \
+                 has ended",
+            );
+            return s.refuse(out, &fail);
+        }
+        if self.callback().is_none() {
+            return self.push_minted(s, None, out);
+        }
+        push::ask_token(out, &ours)?;
+        s.stage = Stage::Minting;
+        Ok(())
+    }
+
+    /// Busbar's own callback URL, when `public_url` is `https`.
+    fn callback(&self) -> Option<&str> {
+        self.card.as_ref()?.callback.as_deref()
+    }
+
+    /// The agent, busbar's task id and the agent's task id of the push-config verb `s`.
+    fn push_task(&self, s: &Call) -> Option<(&crate::Agent, String, String)> {
+        let ids = s.ids.as_ref()?;
+        let far = ids.far.clone()?;
+        let agent = self.agents.get(s.agent.as_deref()?)?;
+        Some((agent, ids.ours.clone(), far))
+    }
+
+    /// The host signed the task's token (`mac` its first 32 bytes; None: refused, or no `https` public_url). The
+    /// caller's config is registered; with a token, busbar's own callback is then registered with the agent (the
+    /// mirror) once the trust book serves the agent's card, else the caller is answered now.
+    fn push_minted<W: Writer>(
+        &self,
+        s: &mut Call,
+        mac: Option<[u8; 32]>,
+        out: &mut W,
+    ) -> Result<(), Fail> {
+        let (Some((agent, ours, far)), Some(callback)) = (self.push_task(s), s.callback.clone())
+        else {
+            let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
+            return s.refuse(out, &fail);
+        };
+        // A set that named neither an id nor a credential is the default config.
+        let named = push::SetCfg::default();
+        let set = s.push_set.as_ref().unwrap_or(&named);
+        agent.pushes.hold(
+            &far,
+            push::Reg::new(&ours, mac, set, &callback, s.push_v1, s.held_state),
+        );
+        let (Some(mac), Some(at)) = (mac, self.callback()) else {
+            return set_answer(s, out);
+        };
+        let token = push::token(&far, &mac);
+        s.mirror = Some(push::mirror(
+            s.binding != Binding::Rest,
+            s.push_v1,
+            &far,
+            at,
+            &token,
+        )?);
+        serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
+        s.stage = Stage::Trusting;
+        Ok(())
+    }
+
+    /// A relayed answer about a task ended: its push registration follows the state it saw, and a terminal one
+    /// forgets it (the token dies with the task).
+    fn push_observe(&self, s: &Call) {
+        let (true, Some(ids)) = (tracks(s.op), s.ids.as_ref()) else {
+            return;
+        };
+        let (Some(far), Some(agent)) = (
+            ids.far.as_deref(),
+            s.agent.as_deref().and_then(|name| self.agents.get(name)),
+        ) else {
+            return;
+        };
+        if agent.pushes.is_empty() {
+            return;
+        }
+        let tail = &s.seen_tail[s.seen_tail.len().saturating_sub(TAIL_MAX)..];
+        let from = tail
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(tail.len(), |i| i + 1);
+        if let Some(state) = task::heard(&s.captured, &tail[from..]).0.state {
+            agent.pushes.observe(far, &ids.ours, state);
+        }
+    }
+}
+
+/// A set is answered: the caller's config (its id and url, never its credential), in its version and binding.
+fn set_answer<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    if let Some(look) = s.look.as_mut() {
+        look.step = Step::Done;
+    }
+    let (Some(ours), Some(callback)) = (s.task.clone(), s.callback.clone()) else {
+        let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
+        return s.refuse(out, &fail);
+    };
+    let id = s
+        .push_set
+        .as_ref()
+        .map_or(ours.as_str(), |set| set.id_or(&ours))
+        .to_owned();
+    let answer = push::Answer::One(push::Shown::of(s.push_v1, &ours, &id, callback.url()));
+    push_reply(s, out, &answer)
+}
+
+/// A push-config verb's answer in the request's binding: the JSON-RPC response, the HTTP+JSON body, or the gRPC
+/// message.
+fn push_reply<W: Writer>(s: &mut Call, out: &mut W, answer: &push::Answer<'_>) -> Result<(), Fail> {
+    let rpc_id = s.rpc_id_value();
+    let null = Value::default();
+    let body = match s.binding {
+        Binding::Rest => push::render(answer, None),
+        Binding::JsonRpc | Binding::Grpc => {
+            push::render(answer, Some(rpc_id.as_ref().unwrap_or(&null)))
+        }
+    };
+    if s.binding != Binding::Grpc {
+        s.stage = Stage::Answered;
+        s.responded = true;
+        return wire::respond(out, 200, "application/json", &body);
+    }
+    let message = match grpc::answer(s.op, &body) {
+        Ok(message) => message,
+        Err(fail) => return s.refuse(out, &fail),
+    };
+    s.stage = Stage::Answered;
+    s.responded = true;
+    out.put_pod(
+        tag::RESPOND,
+        &plane::Respond {
+            status: 200,
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
+    grpc_message(out, &message)?;
+    out.put(tag::TRAILERS, &[])?;
+    out.put_pair(generic::PAIR, "grpc-status", b"0")?;
+    out.put(tag::END, &[])?;
+    Ok(())
+}
+
 /// The caller may reach the agent `s` names (its grant, or its record of the task). A request that sets a push
 /// callback is judged by core instead and never relayed, so the caller's URL and credential never reach the agent
 /// (C-A2A-PUSH-URL). Any other call first asks the trust book whether the agent's card serves (TRUST_SERVES, the
@@ -1498,6 +1893,13 @@ fn not_serving<W: Writer>(
     state: &str,
     why: Option<&str>,
 ) -> Result<(), Fail> {
+    if s.mirror.is_some() {
+        // Busbar's own registration is not sent to an agent that is not serving; the caller's set stands.
+        if let Some(look) = s.look.as_mut() {
+            look.step = Step::Done;
+        }
+        return set_answer(s, out);
+    }
     let agent = s.agent.clone().unwrap_or_default();
     let mut text = format!("fronted agent `{agent}` is not serving ({state})");
     if let Some(why) = why {

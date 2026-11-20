@@ -6,7 +6,9 @@
 //! bindings.
 //!
 //! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
-//! holds a credential, delivers a push, owns a socket or keeps state across replicas: core does. So this crate
+//! dials a push, owns a socket or keeps state across replicas: core does. The one secret it holds is a caller's
+//! push-callback credential, in this instance's memory for the task's life, handed only to core's PUSH
+//! (`push.rs`); an upstream credential is never the plane's. So this crate
 //! holds no door, no task store, no relay and no lease: it names the agent a request is for (`FORWARD` + the
 //! `W_UPSTREAM` want), asks core whether the caller holds the agent's grant (`ENTITLE`), records which agent
 //! created a task (`STORE`, scoped to the caller) and finds it again (`LOOKUP`), encodes the one upstream request
@@ -129,6 +131,9 @@ pub(crate) mod route {
     /// The admin verb `connect`: fetch one agent's card, sight it, report its fingerprint.
     pub(crate) const ADMIN_CONNECT: u32 = 9;
     pub(crate) const GRPC: u32 = 10;
+    /// Busbar's own push callback endpoint (docs/a2a.md "Busbar's callback endpoint"): the agent presents the
+    /// per-task token busbar registered with it; no busbar key is taken, so the route is public and moves no money.
+    pub(crate) const PUSH_IN: u32 = 11;
 
     /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with auth exactly AUTH_OPERATOR, the pattern
     /// relative to the instance's admin ops mount.
@@ -168,6 +173,7 @@ pub(crate) mod route {
         (ROOT_REST, CALL),
         (ADMIN_HEALTH, Admission::free()),
         (ADMIN_CONNECT, Admission::free()),
+        (PUSH_IN, Admission::free()),
     ];
 
     /// `(id, methods, auth, pattern)`.
@@ -204,6 +210,12 @@ pub(crate) mod route {
         ),
         (ROOT_RPC, POST, super::plane::AUTH_PRINCIPAL, "/a2a"),
         (
+            PUSH_IN,
+            POST,
+            super::plane::AUTH_PUBLIC,
+            crate::push::CALLBACK_PATH,
+        ),
+        (
             ROOT_REST,
             GET | POST,
             super::plane::AUTH_PRINCIPAL,
@@ -227,6 +239,8 @@ pub(crate) struct Agent {
     /// The monotonic reading (`h.mono_ns`) of the call or probe whose look last verified the card and was
     /// served; 0 = never (a reading of 0 is a failed clock read and is never recorded).
     pub(crate) verified: AtomicU64,
+    /// The push callbacks callers registered for this agent's tasks, in this instance's memory ([`push::Book`]).
+    pub(crate) pushes: push::Book,
 }
 
 impl Agent {
@@ -247,6 +261,7 @@ impl Agent {
             pin: cfg.pin,
             reverify_ns,
             verified: AtomicU64::new(0),
+            pushes: push::Book::default(),
         })
     }
 }
@@ -281,13 +296,23 @@ pub(crate) fn registrations(
     Ok(out)
 }
 
+/// What busbar publishes at core's `public_url`, built once at open.
+#[derive(Debug)]
+pub(crate) struct Published {
+    /// Busbar's own agent card for `/.well-known/agent-card.json`.
+    pub(crate) card: Vec<u8>,
+    /// `<public_url origin>/a2a/push`, the callback busbar registers with an agent; `None` unless `public_url` is
+    /// `https` (busbar then registers no callback of its own, and a push config is held but never delivered).
+    pub(crate) callback: Option<String>,
+}
+
 /// The A2A plane: the registrations it serves, by name (urls, pin keys and credentials are core's).
 #[derive(Debug)]
 pub struct A2a {
     pub(crate) agents: BTreeMap<String, Agent>,
-    /// Busbar's own agent card for `/.well-known/agent-card.json`, built once from core's `public_url`; `None`
-    /// when core bound no usable `public_url` (the card route then stays 404).
-    pub(crate) card: Option<Vec<u8>>,
+    /// What busbar publishes at core's `public_url`: its own agent card and, for an `https` one, its push callback;
+    /// `None` when core bound no usable `public_url` (the card route then stays 404).
+    pub(crate) card: Option<Published>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
 }
@@ -311,7 +336,12 @@ impl Open for A2a {
         });
         Ok(A2a {
             agents: registrations(&s.agents)?,
-            card: s.public_url.as_deref().and_then(card::own),
+            card: s.public_url.as_deref().and_then(|url| {
+                Some(Published {
+                    card: card::own(url)?,
+                    callback: push::callback_at(url),
+                })
+            }),
             converted,
         })
     }
