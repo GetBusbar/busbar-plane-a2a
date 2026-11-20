@@ -106,7 +106,7 @@ fn held_task() -> Reply {
                 lookup: 0,
                 key_len: 7,
             },
-            b"task/t1vendor",
+            b"task/t1vendor\nworking\nfar-t1",
         )
         .expect("caller task");
     answer
@@ -522,9 +522,14 @@ fn rewrite_applies_or_refuses_r_invalid() {
     forward!(port, session, plane::P_LOOKUP, held_task());
     port.rewrite(&mut session, &conversation_of(kept), &mut |_| {})
         .expect("the rewrite applies");
+    // The agent is sent its own id for the task the message continues, never busbar's.
     assert_eq!(
         sent!(port, session),
-        rpc_body("SendMessage", kept).into_bytes()
+        rpc_body(
+            "SendMessage",
+            &kept.replace("\"taskId\":\"t1\"", "\"taskId\":\"far-t1\"")
+        )
+        .into_bytes()
     );
     port.end(session, &mut |_| {}).expect("end");
     host.assert_needs_declared("hooks-rewrite");

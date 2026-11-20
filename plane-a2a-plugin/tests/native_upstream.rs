@@ -144,7 +144,7 @@ fn held_task() -> Reply {
                 lookup: 0,
                 key_len: 7,
             },
-            b"task/t1vendor\nworking",
+            b"task/t1vendor\nworking\nfar-t1",
         )
         .expect("caller task");
     answer
@@ -305,7 +305,7 @@ fn rest_get_preserves_zero_positive_and_absent_history_limits_and_version_parame
         assert_eq!(upstream.method.as_deref(), Some("GET"));
         assert_eq!(
             upstream.path.as_deref(),
-            Some(format!("/peer/api/tasks/t1?{query}").as_str())
+            Some(format!("/peer/api/tasks/far-t1?{query}").as_str())
         );
         assert_eq!(
             upstream.headers,
