@@ -403,7 +403,7 @@ pub(crate) fn page(query: &Query, mut tasks: Vec<Listed>) -> Page {
         });
     }
     // Most recently moved first, as A2A 3.1.4 sorts; the id breaks a tie so the order is total.
-    tasks.sort_unstable_by(|a, b| order(a).cmp(&order(b)));
+    tasks.sort_by(|a, b| order(a).cmp(&order(b)));
     tasks.dedup_by(|a, b| a.id == b.id);
     let total_size = tasks.len();
     let start = query.after.as_ref().map_or(0, |(at, id)| {

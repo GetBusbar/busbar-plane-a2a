@@ -11,6 +11,8 @@ mod gate;
 #[path = "support/observed.rs"]
 mod observed;
 mod support;
+#[path = "support/unstamped.rs"]
+mod unstamped;
 
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
 use busbar_plugin_abi::records::{Reply, Writer};
@@ -84,7 +86,7 @@ impl Relay {
                 value,
             } => self
                 .stores
-                .push((flags, ttl_s, key.to_vec(), support::unstamped(key, value))),
+                .push((flags, ttl_s, key.to_vec(), unstamped::unstamped(key, value))),
             PlaneOut::Usage {
                 class,
                 amount,
