@@ -274,8 +274,9 @@ mod tests {
 
     #[test]
     fn strings_are_escaped_as_rfc_8785_writes_them() {
+        // RFC 8785 3.2.2.2's example string, read from its JSON escapes.
         assert_eq!(
-            canonical_of(r#""€$\u000f\u000aA'B"\\\\"\/""#),
+            canonical_of(r#""€$\u000f\u000aA'B\"\\\\\"\/""#),
             "\"€$\\u000f\\nA'B\\\"\\\\\\\\\\\"/\""
         );
         assert_eq!(
