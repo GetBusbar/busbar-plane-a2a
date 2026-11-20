@@ -503,3 +503,33 @@ fn a_granted_message_without_a_callback_is_forwarded() {
     assert!(t.contains(&tag::FORWARD), "{t:?}");
     assert!(!t.contains(&tag::JUDGE), "{t:?}");
 }
+
+/// A card that says `pushNotifications: false` (an `http` `public_url`) makes every push-config verb answer
+/// PushNotificationNotSupported (-32003, A2A 3.3.4), not TaskNotFound; an `https` card serves them.
+#[test]
+fn every_push_config_verb_is_not_supported_when_the_card_says_false() {
+    let bag = br#"{"format": 2, "public_url": "http://gw.example.com", "agents": {"vendor": {"pin": "cert_spki"}}}"#;
+    let plain = crate::migrate::settle(bag).expect("the bag settles");
+    let http = A2a {
+        agents: crate::registrations(&plain.agents).expect("the registrations are read"),
+        card: plain.public_url.as_deref().and_then(|url| {
+            Some(crate::Published {
+                card: crate::card::own(url)?,
+                callback: push::callback_at(url),
+                agents_at: crate::card::agents_at(url)?,
+            })
+        }),
+        resource_metadata: None,
+        converted: None,
+        push_ca: None,
+    };
+    for op in [Op::PushSet, Op::PushGet, Op::PushList, Op::PushDelete] {
+        let fail = http
+            .push_unsupported(op)
+            .unwrap_or_else(|| panic!("{op:?} is refused"));
+        assert_eq!(fail.code, -32003, "{op:?}");
+        assert_eq!(fail.reason, "PUSH_NOTIFICATION_NOT_SUPPORTED", "{op:?}");
+    }
+    assert!(http.push_unsupported(Op::GetTask).is_none());
+    assert!(a2a().push_unsupported(Op::PushGet).is_none());
+}
