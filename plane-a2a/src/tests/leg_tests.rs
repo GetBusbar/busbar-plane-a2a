@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The client legs' pure maps (docs/a2a.md "Reaching an agent over the binding its card declares"): which leg a
+//! card declares, which one a call goes out on, every relayed call spelled on every leg byte for byte as the XD-5
+//! cases' far ends take it (`vendor_spec/xdialect/cases`, whose request units these lengths are), and the agents'
+//! answers read back into each relay form.
+
+use super::*;
+
+const JSONRPC_V03: Leg = Leg::new(Binding::JsonRpc, false);
+const JSONRPC_V10: Leg = Leg::new(Binding::JsonRpc, true);
+const REST_V03: Leg = Leg::new(Binding::Rest, false);
+const REST_V10: Leg = Leg::new(Binding::Rest, true);
+const GRPC_V10: Leg = Leg::new(Binding::Grpc, true);
+
+const SEND_V03_RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}}"#;
+const SEND_V10_RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+const SEND_V03_REST: &str = r#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#;
+const SEND_V10_REST: &str = r#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).expect("text")
+}
+
+#[test]
+fn a_1_0_card_declares_its_supported_interfaces_in_order() {
+    let card = br#"{"supportedInterfaces":[{"url":"g","protocolBinding":"GRPC","protocolVersion":"1.0"},{"url":"r","protocolBinding":"HTTP+JSON","protocolVersion":"0.3"},{"url":"j","protocolBinding":"jsonrpc"}]}"#;
+    let word = declared(card);
+    assert_eq!(
+        legs(word).collect::<Vec<_>>(),
+        [GRPC_V10, REST_V03, JSONRPC_V10]
+    );
+}
+
+#[test]
+fn a_0_3_card_declares_its_preferred_transport_then_its_additional_interfaces() {
+    let card = br#"{"protocolVersion":"0.3.0","url":"u","preferredTransport":"HTTP+JSON","additionalInterfaces":[{"url":"u","transport":"JSONRPC"},{"url":"g","transport":"GRPC"}]}"#;
+    // A2A 0.3.0's own gRPC binding (package a2a.v1) is declared but not kept: busbar has no client for it.
+    assert_eq!(
+        legs(declared(card)).collect::<Vec<_>>(),
+        [REST_V03, JSONRPC_V03]
+    );
+    // No preferredTransport is JSON-RPC (A2A 0.3.0 section 5.6).
+    let card = br#"{"protocolVersion":"0.3.0","url":"u"}"#;
+    assert_eq!(legs(declared(card)).collect::<Vec<_>>(), [JSONRPC_V03]);
+}
+
+#[test]
+fn the_caller_s_own_leg_then_the_relay_form_then_the_card_s_first() {
+    let card = br#"{"supportedInterfaces":[{"url":"g","protocolBinding":"GRPC","protocolVersion":"1.0"},{"url":"j","protocolBinding":"JSONRPC","protocolVersion":"1.0"}]}"#;
+    let word = declared(card);
+    assert_eq!(reach(word, GRPC_V10, JSONRPC_V10), Reach::Over(GRPC_V10));
+    assert_eq!(
+        reach(word, JSONRPC_V10, JSONRPC_V10),
+        Reach::Over(JSONRPC_V10)
+    );
+    assert_eq!(reach(word, REST_V03, REST_V03), Reach::Over(GRPC_V10));
+    // A card that declares no interface: the call goes out as it came. One whose interfaces busbar speaks none of:
+    // nothing is dialled.
+    assert_eq!(
+        reach(declared(br#"{"name":"x"}"#), REST_V03, REST_V03),
+        Reach::Undeclared
+    );
+    assert_eq!(reach(0, REST_V03, REST_V03), Reach::Undeclared);
+    let none = declared(
+        br#"{"supportedInterfaces":[{"url":"s","protocolBinding":"SLIMRPC","protocolVersion":"1.0"}]}"#,
+    );
+    assert_eq!(reach(none, REST_V03, REST_V03), Reach::Unreachable);
+}
+
+#[test]
+fn a_send_is_spelled_on_every_leg_as_the_case_far_ends_take_it() {
+    for (relay, body, tail) in [
+        (JSONRPC_V03, SEND_V03_RPC, ""),
+        (JSONRPC_V10, SEND_V10_RPC, ""),
+        (REST_V03, SEND_V03_REST, "/v1/message:send"),
+        (REST_V10, SEND_V10_REST, "/message:send"),
+    ] {
+        let rpc_id = (relay.binding == Binding::JsonRpc).then_some("1");
+        let on =
+            |to: Leg| request(Op::Send, relay, to, body.as_bytes(), tail, rpc_id).expect("spelled");
+        let sent = on(JSONRPC_V03);
+        assert_eq!((sent.method, sent.path.as_str()), ("POST", ""));
+        assert_eq!(text(&sent.body), SEND_V03_RPC);
+        assert_eq!(sent.body.len(), 181);
+        let sent = on(JSONRPC_V10);
+        assert_eq!(text(&sent.body), SEND_V10_RPC);
+        assert_eq!(sent.body.len(), 154);
+        let sent = on(REST_V03);
+        assert_eq!(
+            (sent.method, sent.path.as_str()),
+            ("POST", "/v1/message:send")
+        );
+        assert_eq!(text(&sent.body), SEND_V03_REST);
+        assert_eq!(sent.body.len(), 123);
+        let sent = on(REST_V10);
+        assert_eq!((sent.method, sent.path.as_str()), ("POST", "/message:send"));
+        assert_eq!(text(&sent.body), SEND_V10_REST);
+        assert_eq!(sent.body.len(), 97);
+        let sent = on(GRPC_V10);
+        assert_eq!(sent.path, "/lf.a2a.v1.A2AService/SendMessage");
+        assert_eq!(sent.content_type, Some("application/grpc"));
+        // The XD-5 case's own message: SendMessageRequest{message{m-1, ctx-1, ROLE_USER, [text hello]}}, framed.
+        let mut message = vec![0x12, 0x17, 0x0a, 3];
+        message.extend_from_slice(b"m-1");
+        message.extend_from_slice(&[0x12, 5]);
+        message.extend_from_slice(b"ctx-1");
+        message.extend_from_slice(&[0x20, 1, 0x2a, 7, 0x0a, 5]);
+        message.extend_from_slice(b"hello");
+        assert_eq!(sent.body, grpc::frame(&message));
+    }
+}
+
+#[test]
+fn a_task_verb_names_its_task_by_path_on_http_json_and_by_params_elsewhere() {
+    let get = |to: Leg| {
+        request(
+            Op::GetTask,
+            JSONRPC_V10,
+            to,
+            br#"{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"far-task-1"}}"#,
+            "",
+            Some("1"),
+        )
+        .expect("spelled")
+    };
+    assert_eq!(
+        text(&get(JSONRPC_V03).body),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"far-task-1"}}"#
+    );
+    assert_eq!(get(JSONRPC_V03).body.len(), 74);
+    assert_eq!(get(JSONRPC_V10).body.len(), 72);
+    let rest = get(REST_V03);
+    assert_eq!(
+        (rest.method, rest.path.as_str()),
+        ("GET", "/v1/tasks/far-task-1")
+    );
+    assert!(rest.body.is_empty() && rest.content_type.is_none());
+    let rest = get(REST_V10);
+    assert_eq!(
+        (rest.method, rest.path.as_str()),
+        ("GET", "/tasks/far-task-1")
+    );
+
+    let cancel = |to: Leg| {
+        request(
+            Op::CancelTask,
+            REST_V10,
+            to,
+            b"",
+            "/tasks/far-task-1:cancel",
+            None,
+        )
+        .expect("spelled")
+    };
+    assert_eq!(
+        text(&cancel(JSONRPC_V03).body),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tasks/cancel","params":{"id":"far-task-1"}}"#
+    );
+    assert_eq!(cancel(JSONRPC_V03).body.len(), 77);
+    assert_eq!(cancel(JSONRPC_V10).body.len(), 75);
+    let rest = cancel(REST_V03);
+    assert_eq!(
+        (rest.method, rest.path.as_str()),
+        ("POST", "/v1/tasks/far-task-1:cancel")
+    );
+    assert!(rest.body.is_empty());
+    let grpc = cancel(GRPC_V10);
+    assert_eq!(grpc.path, "/lf.a2a.v1.A2AService/CancelTask");
+    let mut message = vec![0x12, 10];
+    message.extend_from_slice(b"far-task-1");
+    assert_eq!(grpc.body, grpc::frame(&message));
+
+    let subscribe = request(
+        Op::Subscribe,
+        JSONRPC_V03,
+        REST_V10,
+        br#"{"jsonrpc":"2.0","id":3,"method":"tasks/resubscribe","params":{"id":"far task"}}"#,
+        "",
+        Some("3"),
+    )
+    .expect("spelled");
+    assert_eq!(
+        (subscribe.method, subscribe.path.as_str()),
+        ("POST", "/tasks/far%20task:subscribe")
+    );
+}
+
+#[test]
+fn a_send_s_configuration_maps_blocking_to_return_immediately() {
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m","role":"agent","parts":[{"kind":"file","file":{"uri":"https://f/x","mimeType":"text/plain","name":"x"}},{"kind":"data","data":{"a":1}}]},"configuration":{"blocking":true,"historyLength":2}}}"#;
+    let sent = request(Op::Send, JSONRPC_V03, REST_V10, body, "", Some("1")).expect("spelled");
+    assert_eq!(
+        text(&sent.body),
+        r#"{"message":{"messageId":"m","role":"ROLE_AGENT","parts":[{"url":"https://f/x","filename":"x","mediaType":"text/plain"},{"data":{"a":1}}]},"configuration":{"returnImmediately":false,"historyLength":2}}"#
+    );
+    let back = request(
+        Op::Send,
+        REST_V10,
+        JSONRPC_V03,
+        &sent.body,
+        "/message:send",
+        None,
+    )
+    .expect("spelled back");
+    assert_eq!(
+        text(&back.body),
+        r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m","role":"agent","parts":[{"kind":"file","file":{"uri":"https://f/x","mimeType":"text/plain","name":"x"}},{"kind":"data","data":{"a":1}}]},"configuration":{"blocking":true,"historyLength":2}}}"#
+    );
+}
+
+fn whole(op: Op, from: Leg, to: Leg, status: u16, body: &[u8]) -> (u16, serde_json::Value) {
+    let mut answer = Answer::new(op, from, to, Some("7"));
+    assert!(!answer.head(status, Some("application/json"), &[]));
+    let mut events = Vec::new();
+    answer.body(body, &mut events);
+    assert!(events.is_empty());
+    match answer.end() {
+        End::Whole { status, body, .. } => (
+            status,
+            serde_json::from_slice(&body).expect("the relayed answer is JSON"),
+        ),
+        End::Events(_) => panic!("a whole answer"),
+    }
+}
+
+#[test]
+fn an_answer_is_read_back_into_every_relay_form() {
+    let v10 = br#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"far-task-1","contextId":"ctx-1","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"a-1","parts":[{"text":"hi back"}]}]}}}"#;
+    let (status, answered) = whole(Op::Send, JSONRPC_V10, JSONRPC_V03, 200, v10);
+    assert_eq!(status, 200);
+    assert_eq!(
+        answered,
+        serde_json::json!({"jsonrpc": "2.0", "id": 7, "result": {"kind": "task", "id": "far-task-1", "contextId": "ctx-1", "status": {"state": "completed"}, "artifacts": [{"artifactId": "a-1", "parts": [{"kind": "text", "text": "hi back"}]}]}})
+    );
+    let v03 = br#"{"kind":"task","id":"far-task-1","contextId":"ctx-1","status":{"state":"completed"},"artifacts":[{"artifactId":"a-1","parts":[{"kind":"text","text":"hi back"}]}]}"#;
+    let (_, answered) = whole(Op::Send, REST_V03, REST_V10, 200, v03);
+    assert_eq!(
+        answered,
+        serde_json::json!({"task": {"id": "far-task-1", "contextId": "ctx-1", "status": {"state": "TASK_STATE_COMPLETED"}, "artifacts": [{"artifactId": "a-1", "parts": [{"text": "hi back"}]}]}})
+    );
+    // A GetTask answer is the task itself in both versions.
+    let (_, answered) = whole(Op::GetTask, REST_V03, JSONRPC_V10, 200, v03);
+    assert_eq!(
+        answered["result"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+    assert!(answered["result"].get("kind").is_none());
+}
+
+#[test]
+fn an_agent_s_error_is_the_caller_s_a2a_error() {
+    let rest = br#"{"error":{"code":409,"status":"FAILED_PRECONDITION","message":"done already","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TASK_NOT_CANCELABLE","domain":"a2a-protocol.org"}]}}"#;
+    let (status, answered) = whole(Op::CancelTask, REST_V10, JSONRPC_V03, 409, rest);
+    assert_eq!(status, 409);
+    assert_eq!(answered["id"], 7);
+    assert_eq!(answered["error"]["code"], -32002);
+    assert_eq!(answered["error"]["message"], "done already");
+    let rpc = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"no such task"}}"#;
+    let (status, answered) = whole(Op::GetTask, JSONRPC_V03, REST_V10, 200, rpc);
+    assert_eq!(status, 404);
+    assert_eq!(answered["error"]["code"], 404);
+    assert_eq!(answered["error"]["details"][0]["reason"], "TASK_NOT_FOUND");
+}
+
+#[test]
+fn a_grpc_agent_s_status_is_the_caller_s_a2a_error() {
+    let mut answer = Answer::new(Op::GetTask, GRPC_V10, JSONRPC_V10, Some("7"));
+    let mut head = busbar_plugin_abi::records::Reply::new();
+    busbar_plugin_abi::records::Writer::put_pair(&mut head, generic::PAIR, "grpc-status", b"5")
+        .expect("status");
+    busbar_plugin_abi::records::Writer::put_pair(
+        &mut head,
+        generic::PAIR,
+        "grpc-message",
+        b"no%20such%20task",
+    )
+    .expect("message");
+    assert!(!answer.head(200, Some("application/grpc"), head.as_bytes()));
+    let End::Whole { status, body, .. } = answer.end() else {
+        panic!("a whole answer");
+    };
+    assert_eq!(status, 404);
+    let answered: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(answered["error"]["code"], -32001);
+    assert_eq!(answered["error"]["message"], "no such task");
+}
+
+#[test]
+fn a_stream_is_read_back_event_by_event() {
+    let mut answer = Answer::new(Op::Stream, REST_V03, JSONRPC_V10, Some("7"));
+    assert!(answer.head(200, Some("text/event-stream; charset=utf-8"), &[]));
+    let mut events = Vec::new();
+    answer.body(
+        b"data: {\"kind\":\"status-update\",\"taskId\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"input-required\"},\"final\":true}\r\n\r\ndata: {\"kind\":\"artifact-upd",
+        &mut events,
+    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        text(&events[0]),
+        "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"statusUpdate\":{\"taskId\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"TASK_STATE_INPUT_REQUIRED\"}}}}\n\n"
+    );
+    events.clear();
+    answer.body(
+        b"ate\",\"taskId\":\"t\",\"artifact\":{\"artifactId\":\"a\",\"parts\":[{\"kind\":\"text\",\"text\":\"x\"}]},\"lastChunk\":true}\n\n",
+        &mut events,
+    );
+    assert_eq!(
+        text(&events[0]),
+        "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"artifactUpdate\":{\"taskId\":\"t\",\"artifact\":{\"artifactId\":\"a\",\"parts\":[{\"text\":\"x\"}]},\"lastChunk\":true}}}\n\n"
+    );
+    let End::Events(rest) = answer.end() else {
+        panic!("a stream");
+    };
+    assert!(rest.is_empty());
+
+    // A 1.0 stream to a 0.3 caller states `final` where the agent did not.
+    let mut answer = Answer::new(Op::Subscribe, JSONRPC_V10, REST_V03, None);
+    assert!(answer.head(200, Some("text/event-stream"), &[]));
+    let mut events = Vec::new();
+    answer.body(
+        b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"TASK_STATE_COMPLETED\"}}}}\n\n",
+        &mut events,
+    );
+    assert_eq!(
+        text(&events[0]),
+        "data: {\"kind\":\"status-update\",\"taskId\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"completed\"},\"final\":true}\n\n"
+    );
+}
+
+#[test]
+fn a_grpc_stream_is_read_back_message_by_message_and_its_status_last() {
+    // StreamResponse { status_update (3): TaskStatusUpdateEvent { task_id "t", context_id "c", status { WORKING } } }.
+    let mut update = vec![0x0a, 1, b't', 0x12, 1, b'c', 0x1a, 2, 0x08, 2];
+    let mut message = vec![0x1a, u8::try_from(update.len()).expect("short")];
+    message.append(&mut update);
+    let framed = grpc::frame(&message);
+    let mut answer = Answer::new(Op::Subscribe, GRPC_V10, JSONRPC_V03, Some("7"));
+    assert!(answer.head(200, Some("application/grpc"), &[]));
+    let mut events = Vec::new();
+    answer.body(&framed[..4], &mut events);
+    assert!(events.is_empty(), "half a message is held");
+    answer.body(&framed[4..], &mut events);
+    assert_eq!(
+        text(&events[0]),
+        "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"kind\":\"status-update\",\"taskId\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"working\"},\"final\":false}}\n\n"
+    );
+    let mut trailers = busbar_plugin_abi::records::Reply::new();
+    busbar_plugin_abi::records::Writer::put_pair(
+        &mut trailers,
+        generic::PAIR,
+        "grpc-status",
+        b"14",
+    )
+    .expect("status");
+    answer.trailers(trailers.as_bytes());
+    let End::Events(last) = answer.end() else {
+        panic!("a stream");
+    };
+    let last: serde_json::Value = serde_json::from_slice(
+        last[0]
+            .strip_prefix(b"data: ")
+            .and_then(|e| e.strip_suffix(b"\n\n"))
+            .expect("an event"),
+    )
+    .expect("JSON");
+    assert_eq!(last["error"]["data"][0]["reason"], "UNAVAILABLE");
+}
+
+#[test]
+fn busbar_s_callback_registration_is_spelled_on_the_agent_s_leg() {
+    let rest = mirror(REST_V03, "far-1", "https://busbar.example/a2a/push", "tok").expect("mirror");
+    assert_eq!(rest.path, "/v1/tasks/far-1/pushNotificationConfigs");
+    let body: serde_json::Value = serde_json::from_slice(&rest.body).expect("JSON");
+    assert_eq!(
+        body["pushNotificationConfig"]["url"],
+        "https://busbar.example/a2a/push"
+    );
+    let rpc = mirror(
+        JSONRPC_V10,
+        "far-1",
+        "https://busbar.example/a2a/push",
+        "tok",
+    )
+    .expect("mirror");
+    let body: serde_json::Value = serde_json::from_slice(&rpc.body).expect("JSON");
+    assert_eq!(body["method"], "CreateTaskPushNotificationConfig");
+    let grpc = mirror(GRPC_V10, "far-1", "https://busbar.example/a2a/push", "tok").expect("mirror");
+    assert_eq!(
+        grpc.path,
+        "/lf.a2a.v1.A2AService/CreateTaskPushNotificationConfig"
+    );
+    assert_eq!(grpc.body[0], 0, "one uncompressed message");
+}

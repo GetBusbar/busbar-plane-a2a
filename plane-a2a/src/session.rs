@@ -47,6 +47,7 @@ use crate::connect::{self, Connect};
 use crate::grpc;
 use crate::health::{self, Health};
 use crate::json::{self, Unread};
+use crate::leg::{self, Leg, Reach};
 use crate::list;
 use crate::migrate::Mechanism;
 use crate::projection::{self, Projection, Unfit};
@@ -192,6 +193,18 @@ pub struct Call {
     mirror: Option<Vec<u8>>,
     /// The delivery a push to busbar's callback endpoint moves on, once core judged the caller's callback again.
     onward: Option<push::Onward>,
+    /// The caller spoke A2A 1.0 (the gRPC line; a JSON-RPC method spelled the 1.0 way; an HTTP+JSON call off the
+    /// 0.3 `/v1` routes naming an `A2A-Version` of 1.x); else A2A 0.3 (docs/a2a.md).
+    v1: bool,
+    /// The leg the agent's verified card declares when it is not the one the call is held in ([`Call::relay`]): the
+    /// call is spelled on it and its answer read back (docs/a2a.md "Reaching an agent over the binding its card
+    /// declares"). None: the call goes out as it came.
+    far: Option<Leg>,
+    /// The agent's answer on [`Call::far`], read back into the relay form; set per attempt by the call's encoding.
+    answer: Option<leg::Answer>,
+    /// What busbar's own callback registration names (the agent's task id, the callback, the token), to spell it on
+    /// the agent's leg.
+    mirror_of: Option<(String, String, String)>,
 }
 
 impl Call {
@@ -199,6 +212,60 @@ impl Call {
         self.rpc_id
             .as_deref()
             .and_then(|s| sonic_rs::from_str(s).ok())
+    }
+
+    /// The leg the caller spoke: its binding at its version (busbar's own callback registration at the version
+    /// the caller's set was spelled in).
+    fn caller_leg(&self) -> Leg {
+        let v1 = match self.binding {
+            Binding::Grpc => true,
+            _ if self.mirror.is_some() => self.push_v1,
+            _ => self.v1,
+        };
+        Leg::new(self.binding, v1)
+    }
+
+    /// The leg the call is held in, and its answer relayed from: the caller's own, but a gRPC call, which is held
+    /// as the A2A 1.0 JSON-RPC request it composes to ([`grpc::compose`]).
+    fn relay(&self) -> Leg {
+        match self.binding {
+            Binding::Grpc => Leg::new(Binding::JsonRpc, true),
+            _ => self.caller_leg(),
+        }
+    }
+
+    /// The leg the agent is reached over, as its card declared it in `word` ([`leg::declared`]). A call that cannot
+    /// be spelled on that leg, or an agent whose card declares no binding busbar has a client for, is refused with
+    /// nothing dialled for it.
+    fn take_leg(&mut self, word: u64) -> Result<(), RpcFail> {
+        self.far = None;
+        let relay = self.relay();
+        match leg::reach(word, self.caller_leg(), relay) {
+            Reach::Undeclared => Ok(()),
+            Reach::Over(leg) if leg == relay => Ok(()),
+            Reach::Over(leg) => {
+                if self.mirror.is_none() {
+                    leg::request(
+                        self.op,
+                        relay,
+                        leg,
+                        &self.body,
+                        &self.tail,
+                        self.rpc_id.as_deref(),
+                    )?;
+                }
+                self.far = Some(leg);
+                Ok(())
+            }
+            Reach::Unreachable => Err(RpcFail::refused(
+                502,
+                &format!(
+                    "fronted agent `{}` cannot be reached: its verified card declares no binding busbar has a \
+                     client for",
+                    self.agent.as_deref().unwrap_or_default()
+                ),
+            )),
+        }
     }
 
     /// Write `fail` to the client in this call's binding. Its HTTP status is the one docs/a2a.md "The error
@@ -313,6 +380,23 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         .split('&')
         .filter_map(|pair| pair.split_once('='))
         .find_map(|(k, v)| (k == name).then(|| v.to_owned()))
+}
+
+/// The refusal of a gRPC call that names an A2A version other than 1.x in `a2a-version` (docs/a2a.md "The three
+/// bindings"): the line serves `lf.a2a.v1`, A2A 1.0, only. A call that names none is a 1.0 call.
+fn grpc_version(version: Option<&[u8]>) -> Option<RpcFail> {
+    let named = version?.trim_ascii();
+    if named.is_empty() || named.starts_with(b"1") {
+        return None;
+    }
+    // The version is the caller's own text: it is repeated only when it is a short `major.minor`.
+    let shown = std::str::from_utf8(named)
+        .ok()
+        .filter(|v| v.len() <= 16 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    Some(RpcFail::version_not_supported(&match shown {
+        Some(v) => format!("A2A version {v} is not served on the gRPC binding"),
+        None => "the A2A version named is not served on the gRPC binding".to_owned(),
+    }))
 }
 
 /// The query of a REST tail (`<path>?<query>`); empty when it has none.
@@ -462,6 +546,21 @@ impl Plane for A2a {
             }
         }
 
+        // The gRPC line is A2A 1.0's `lf.a2a.v1` service: a call naming another version (A2A 0.3.0's gRPC binding
+        // is its own `a2a.v1` service) is refused VersionNotSupported, never translated, with nothing asked of core.
+        if is_grpc {
+            if let Some(fail) = grpc_version(call.version.as_deref()) {
+                call.refuse(out, &fail)?;
+                wire::audit(
+                    out,
+                    plane::AUDIT_REJECTED,
+                    CALL_ACTION,
+                    call.agent.as_deref().unwrap_or_default(),
+                )?;
+                return Ok(call);
+            }
+        }
+
         // A gRPC call is composed to the JSON-RPC request it states; any other body is JSON as it came.
         let composed = match is_grpc.then(|| grpc::compose(path, body)) {
             Some(Err(fail)) => {
@@ -514,6 +613,32 @@ impl Plane for A2a {
         call.op = parsed.op;
         call.task = parsed.task;
         call.rpc_id = parsed.rpc_id.and_then(|v| sonic_rs::to_string(&v).ok());
+        // The version the caller spoke (docs/a2a.md): the gRPC line is 1.0; on JSON-RPC the method's spelling
+        // decides; on HTTP+JSON the 0.3 `/v1` routes are 0.3, any other route names its version in `A2A-Version`
+        // (header or query, A2A 1.0 section 3.6), none being 0.3.
+        call.v1 = match call.binding {
+            Binding::Grpc => true,
+            Binding::JsonRpc => read()
+                .as_ref()
+                .ok()
+                .and_then(|root| root.get("method"))
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| !m.contains('/')),
+            Binding::Rest => {
+                !proto::rest_v03(loc.rest)
+                    && call
+                        .version
+                        .as_deref()
+                        .or_else(|| {
+                            query
+                                .split('&')
+                                .filter_map(|pair| pair.split_once('='))
+                                .find(|(k, _)| k.eq_ignore_ascii_case("a2a-version"))
+                                .map(|(_, v)| v.as_bytes())
+                        })
+                        .is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
+            }
+        };
         if call.binding == Binding::Rest && !loc.rest.is_empty() {
             loc.rest.clone_into(&mut call.tail);
             if !query.is_empty() {
@@ -656,6 +781,7 @@ impl Plane for A2a {
     ) -> Result<(), Fail> {
         s.failed = false;
         s.held_head = None;
+        s.answer = None;
         if s.agent.as_deref() != Some(target.upstream.get()) {
             // Not the agent this request names: core's walk moves on without dialling.
             let declined = Verdict {
@@ -844,18 +970,113 @@ fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(),
         out.put(tag::UP_BODY, &[])?;
         return Ok(());
     }
-    encode_call(s, base, out)
+    encode_call(s, base, out, true)
 }
 
-/// The caller's call to the agent at `base`, as the request's binding spells it (exchange 0, or the call
-/// exchange a look's UP_NEW opened).
-fn encode_call<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
+/// One call spelled on the agent's leg ([`leg::Outbound`]) to the agent at `base`. On the `opening` exchange (0) a
+/// gRPC leg names its carrier first; a call a look's UP_NEW opened named it there.
+fn put_outbound<W: Writer>(
+    out: &mut W,
+    base: &str,
+    sent: &leg::Outbound,
+    far: Leg,
+    opening: bool,
+    accept: &str,
+    extensions: Option<&[u8]>,
+) -> Result<(), Fail> {
+    if opening && far.binding == Binding::Grpc {
+        out.put_pod(
+            tag::UP_CARRIER,
+            &plane::UpCarrier {
+                carrier: plane::CARRIER_GRPC,
+                outbound: plane::OUTBOUND_DEFAULT,
+            },
+        )?;
+    }
+    out.put_text(generic::H_METHOD, sent.method)?;
+    if sent.path.is_empty() {
+        out.put_text(generic::H_PATH, if base.is_empty() { "/" } else { base })?;
+    } else {
+        out.put_parts(
+            generic::H_PATH,
+            &[base.trim_end_matches('/').as_bytes(), sent.path.as_bytes()],
+        )?;
+    }
+    if far.binding != Binding::Grpc {
+        out.put_pair(generic::PAIR, "accept", accept.as_bytes())?;
+    }
+    if let Some(content_type) = sent.content_type {
+        out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
+    }
+    out.put_pair(generic::PAIR, "a2a-version", far.version())?;
+    if let Some(extensions) = extensions {
+        out.put_pair(generic::PAIR, "a2a-extensions", extensions)?;
+    }
+    out.put(tag::UP_BODY, &sent.body)?;
+    Ok(())
+}
+
+/// The caller's call to the agent at `base`, as the request's binding spells it, or as the agent's leg takes it
+/// when its card declares another ([`Call::far`]); exchange 0 (`opening`), or the call exchange a look's UP_NEW
+/// opened.
+fn encode_call<W: Writer>(
+    s: &mut Call,
+    base: &str,
+    out: &mut W,
+    opening: bool,
+) -> Result<(), Fail> {
     s.dialled = true;
+    s.answer = None;
     // A task the caller names by busbar's id reaches the agent under the agent's own id (docs/a2a.md "Task ids").
     let named = s
         .ids
         .as_ref()
         .and_then(|ids| Some((ids.ours.as_str(), ids.far.as_deref()?)));
+    if let (Some(to), Some((far_task, at, token)), true) =
+        (s.far, s.mirror_of.as_ref(), s.mirror.is_some())
+    {
+        // Busbar's own callback registration, on the agent's leg. No usage is reported for it.
+        let sent = leg::mirror(to, far_task, at, token)?;
+        return put_outbound(out, base, &sent, to, opening, "application/json", None);
+    }
+    if let (Some(to), None) = (s.far, &s.mirror) {
+        let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
+        let tail = tail.as_deref().unwrap_or(s.tail.as_str());
+        let spliced = named
+            .and_then(|(ours, far)| task::to_agent(s.binding != Binding::Rest, &s.body, ours, far));
+        let body = spliced.as_deref().unwrap_or(s.body.as_slice());
+        let sent = match leg::request(s.op, s.relay(), to, body, tail, s.rpc_id.as_deref()) {
+            Ok(sent) => sent,
+            Err(fail) => {
+                // Only a hook's rewrite can make the call one the leg cannot hold (it was checked when the leg
+                // was chosen): this member is not tried with it.
+                s.failed = true;
+                let v = Verdict {
+                    verdict: plane::ATT_HARD,
+                    class: plane::FC_CLIENT,
+                    retry_after_s: 0,
+                };
+                return wire::attempt(out, v, &fail.message);
+            }
+        };
+        let accept = if s.op.streams() {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        put_outbound(
+            out,
+            base,
+            &sent,
+            to,
+            opening,
+            accept,
+            s.extensions.as_deref(),
+        )?;
+        s.sent_bytes = s.sent_bytes.saturating_add(sent.body.len() as u64);
+        s.answer = Some(leg::Answer::new(s.op, to, s.relay(), s.rpc_id.as_deref()));
+        return Ok(());
+    }
     if let Some(mirror) = &s.mirror {
         // Busbar's own callback registration, never the caller's request: the set verb's path (the agent's task
         // id in it) on HTTP+JSON, the agent's endpoint on JSON-RPC. No usage is reported for it.
@@ -1127,6 +1348,140 @@ fn from_upstream(
         }
         return Ok(());
     }
+    if s.answer.is_some() {
+        return translated(h, s, flags, bytes, out);
+    }
+    relayed(h, s, flags, bytes, out)
+}
+
+/// The agent's answer on its own leg ([`Call::far`]), read back into the relay form and relayed from there as an
+/// answer on the caller's own leg is ([`relayed`]): a head the attempt rule fails is the attempt's, as ever; a
+/// stream's events are relayed as each arrives; a whole answer once it has ended. What is billed is what the agent
+/// answered.
+fn translated(
+    h: &Host,
+    s: &mut Call,
+    flags: u32,
+    bytes: &[u8],
+    out: &mut Out<'_>,
+) -> Result<(), Fail> {
+    if flags & plane::P_HEAD != 0 {
+        let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
+            return relayed(h, s, flags, bytes, out);
+        };
+        let verdict = classify(status, retry_after.as_deref());
+        if matches!(verdict.verdict, plane::ATT_RETRY | plane::ATT_HARD) {
+            return relayed(h, s, flags, bytes, out);
+        }
+        if verdict.verdict == plane::ATT_RELAY {
+            // The agent's own refusal, relayed (as on the caller's leg): read back once it has ended.
+            wire::attempt(out, verdict, &format!("the agent answered {status}"))?;
+        }
+        let streams = s
+            .answer
+            .as_mut()
+            .is_some_and(|answer| answer.head(status, content_type.as_deref(), bytes));
+        if streams {
+            head_ok(s, 200, "text/event-stream", out)?;
+        }
+        return Ok(());
+    }
+    if flags & plane::P_ERROR != 0 {
+        return relayed(h, s, flags, bytes, out);
+    }
+    if s.failed || s.grpc_ended || s.cut {
+        return Ok(());
+    }
+    if flags & plane::P_TRAILERS != 0 {
+        if let Some(answer) = s.answer.as_mut() {
+            answer.trailers(bytes);
+        }
+    }
+    if flags & plane::P_BODY != 0 && !bytes.is_empty() {
+        s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
+        let mut events = Vec::new();
+        if let Some(answer) = s.answer.as_mut() {
+            answer.body(bytes, &mut events);
+        }
+        for event in &events {
+            relayed(h, s, plane::P_BODY, event, out)?;
+        }
+    }
+    if flags & plane::P_END != 0 {
+        let Some(end) = s.answer.as_mut().map(leg::Answer::end) else {
+            return Ok(());
+        };
+        match end {
+            leg::End::Events(events) => {
+                for event in &events {
+                    relayed(h, s, plane::P_BODY, event, out)?;
+                }
+            }
+            leg::End::Whole {
+                status,
+                content_type,
+                body,
+            } => {
+                if s.op.streams() && (s.binding == Binding::Grpc || (200..300).contains(&status)) {
+                    // A stream verb the agent answered whole: one event, the stream's only.
+                    let mut event = Vec::with_capacity(body.len() + 8);
+                    event.extend_from_slice(b"data: ");
+                    event.extend_from_slice(&body);
+                    event.extend_from_slice(b"\n\n");
+                    head_ok(s, 200, "text/event-stream", out)?;
+                    relayed(h, s, plane::P_BODY, &event, out)?;
+                } else {
+                    let status = if s.binding == Binding::Grpc {
+                        200
+                    } else {
+                        status
+                    };
+                    head_ok(s, status, content_type, out)?;
+                    relayed(h, s, plane::P_BODY, &body, out)?;
+                }
+            }
+        }
+        relayed(h, s, plane::P_END, &[], out)?;
+    }
+    Ok(())
+}
+
+/// The answer's head is the caller's: a gRPC caller's response begins now; any other is held to a stream's first
+/// event, and a whole answer's goes out at once.
+fn head_ok<W: Writer>(
+    s: &mut Call,
+    status: u16,
+    content_type: &str,
+    out: &mut W,
+) -> Result<(), Fail> {
+    if s.binding == Binding::Grpc {
+        s.responded = true;
+        out.put_pod(
+            tag::RESPOND,
+            &plane::Respond {
+                status: u32::from(status),
+                flags: 0,
+            },
+        )?;
+        out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
+        return Ok(());
+    }
+    s.held_head = Some((status, content_type.to_owned()));
+    if !s.op.streams() {
+        // Only a stream is held to its first event; any other answer's head is the caller's now.
+        commit(&mut s.held_head, &mut s.responded, out)?;
+    }
+    Ok(())
+}
+
+/// The agent's answer as it is relayed to the caller, piece by piece, in the caller's own leg.
+fn relayed(
+    h: &Host,
+    s: &mut Call,
+    flags: u32,
+    bytes: &[u8],
+    out: &mut Out<'_>,
+) -> Result<(), Fail> {
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
             s.failed = true;
@@ -1145,25 +1500,8 @@ fn from_upstream(
                 return Ok(());
             }
         }
-        if s.binding == Binding::Grpc {
-            s.responded = true;
-            out.put_pod(
-                tag::RESPOND,
-                &plane::Respond {
-                    status: u32::from(status),
-                    flags: 0,
-                },
-            )?;
-            out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
-            return Ok(());
-        }
         let content_type = content_type.as_deref().unwrap_or("application/json");
-        s.held_head = Some((status, content_type.to_owned()));
-        if !s.op.streams() {
-            // Only a stream is held to its first event; any other answer's head is the caller's now.
-            commit(&mut s.held_head, &mut s.responded, out)?;
-        }
-        return Ok(());
+        return head_ok(s, status, content_type, out);
     }
     if s.binding == Binding::Grpc && flags & plane::P_ERROR != 0 && s.responded {
         let (status, text) = refusal_of(bytes);
@@ -1204,7 +1542,10 @@ fn from_upstream(
             commit(&mut s.held_head, &mut s.responded, out)?;
             out.put(tag::BODY, bytes)?;
         }
-        s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
+        if s.answer.is_none() {
+            // A translated answer is billed as the agent answered it, by [`translated`].
+            s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
+        }
         if tracks(s.op) {
             let room = CAPTURE_MAX.saturating_sub(s.captured.len());
             let (head, rest) = bytes.split_at(bytes.len().min(room));
@@ -1999,6 +2340,8 @@ impl A2a {
             at,
             &token,
         )?);
+        // Spelled again on the agent's own leg once its card is read, when that is another ([`encode_call`]).
+        s.mirror_of = Some((far, at.to_owned(), token));
         serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
         s.stage = Stage::Trusting;
         Ok(())
@@ -2174,6 +2517,21 @@ fn not_serving<W: Writer>(
     wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, &agent)
 }
 
+/// Refuse the call: the agent's verified card names no leg busbar can spell it on. Nothing is sent for the call,
+/// and the audit row says rejected.
+fn unreachable<W: Writer>(s: &mut Call, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+    if let Some(look) = s.look.as_mut() {
+        look.step = Step::Done;
+    }
+    if s.mirror.is_some() {
+        // Busbar's own registration is best effort: the caller's set stands.
+        return set_answer(s, out);
+    }
+    let agent = s.agent.clone().unwrap_or_default();
+    s.refuse(out, fail)?;
+    wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, &agent)
+}
+
 /// A look that failed (the card was not fetched whole, is no card, or does not verify against the pin): nothing is
 /// sighted, and a call is refused with no hop. A probe answers no one.
 fn failed_look<W: Writer>(s: &mut Call, out: &mut W, why: &str) -> Result<(), Fail> {
@@ -2217,7 +2575,11 @@ impl A2a {
             return s.refuse(out, &fail);
         };
         if agent.due(s.now_ns) {
+            // The look reads the card's interfaces afresh ([`A2a::look_answer`]).
             s.look = Some(Look::call(agent.pin));
+        } else if let Err(fail) = s.take_leg(agent.legs.load(Ordering::Acquire)) {
+            // The card the last look verified, still within `reverify_ttl`, names the leg.
+            return unreachable(s, out, &fail);
         }
         wire::forward(out, &name, s.op.streams())?;
         s.stage = Stage::Forwarded;
@@ -2327,6 +2689,11 @@ impl A2a {
         if look.probe {
             look.step = Step::Done;
             if let Some(registered) = self.agents.get(agent) {
+                // The probe's sighting is this instance's verification: the calls that reuse it go out over the
+                // interfaces this card declares.
+                registered
+                    .legs
+                    .store(leg::declared(&look.card), Ordering::Release);
                 registered.passed(s.now_ns);
             }
             return Ok(());
@@ -2366,24 +2733,36 @@ impl A2a {
                 if verdict != plane::DISTRUST_NONE {
                     return not_serving(s, out, serving_state(verdict), None);
                 }
+                // The card the book just served names the leg the call goes out on (docs/a2a.md "Reaching an
+                // agent over the binding its card declares"); it is kept for the calls that reuse this look.
+                let word = s.look.as_ref().map_or(0, |look| leg::declared(&look.card));
                 if let Some(agent) = s.agent.as_deref().and_then(|name| self.agents.get(name)) {
+                    agent.legs.store(word, Ordering::Release);
                     agent.passed(s.now_ns);
+                }
+                if let Err(fail) = s.take_leg(word) {
+                    return unreachable(s, out, &fail);
                 }
                 if let Some(look) = s.look.as_mut() {
                     look.step = Step::Passed;
                 }
-                // Exchange 0 carried the card: the call goes out on its own exchange.
+                // Exchange 0 carried the card: the call goes out on its own exchange, over the agent's leg.
+                let grpc = s.far.is_some_and(|far| far.binding == Binding::Grpc);
                 out.put_pod(
                     tag::UP_NEW,
                     &UpNew {
                         exchange: CALL_EXCHANGE,
-                        carrier: plane::CARRIER_DEFAULT,
+                        carrier: if grpc {
+                            plane::CARRIER_GRPC
+                        } else {
+                            plane::CARRIER_DEFAULT
+                        },
                         outbound: plane::OUTBOUND_DEFAULT,
                         _r: 0,
                     },
                 )?;
                 let base = std::mem::take(&mut s.base);
-                let sent = encode_call(s, &base, out);
+                let sent = encode_call(s, &base, out, false);
                 s.base = base;
                 sent
             }
@@ -2747,7 +3126,7 @@ fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
 
 /// The length of the first whole SSE event of `bytes`, its blank line included: up to the first `\n\n` or, with
 /// none, the first `\r\n\r\n`. The first `searched` bytes are known to hold neither.
-fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
+pub(crate) fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
     let find = |end: &[u8]| {
         let from = searched.saturating_sub(end.len() - 1);
         let at = bytes

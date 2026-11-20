@@ -37,6 +37,7 @@ mod grpc;
 mod grpc_model;
 mod health;
 mod json;
+mod leg;
 mod list;
 mod wkt;
 
@@ -277,6 +278,9 @@ pub(crate) struct Agent {
     /// The monotonic reading (`h.mono_ns`) of the call or probe whose look last verified the card and was
     /// served; 0 = never (a reading of 0 is a failed clock read and is never recorded).
     pub(crate) verified: AtomicU64,
+    /// The interfaces the card the last look verified declares (`leg::declared`; 0 = no card read yet): the leg a
+    /// call that reuses that verification goes out on.
+    pub(crate) legs: AtomicU64,
     /// The push callbacks callers registered for this agent's tasks, in this instance's memory ([`push::Book`]).
     pub(crate) pushes: push::Book,
 }
@@ -299,6 +303,7 @@ impl Agent {
             pin: cfg.pin,
             reverify_ns,
             verified: AtomicU64::new(0),
+            legs: AtomicU64::new(0),
             pushes: push::Book::default(),
         })
     }

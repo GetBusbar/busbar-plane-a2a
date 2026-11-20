@@ -879,17 +879,15 @@ fn an_agent_whose_card_declares_no_binding_busbar_speaks_is_never_dialled() {
     let answered = seen.json();
     assert_eq!(answered["id"], 7);
     let text = answered["error"]["message"].as_str().expect("a message");
-    assert!(
-        text.contains("SLIMRPC") || text.contains("declares no binding"),
-        "{text}"
-    );
+    assert!(text.contains("declares no binding"), "{text}");
     assert_eq!(
-        seen.audits,
-        [(
+        seen.audits.last(),
+        Some(&(
             plane::AUDIT_REJECTED,
             "agent.call".to_owned(),
             "vendor".to_owned()
-        )]
+        )),
+        "the call is audited rejected once its card is read"
     );
     host.assert_needs_declared("legs-unknown");
 }
