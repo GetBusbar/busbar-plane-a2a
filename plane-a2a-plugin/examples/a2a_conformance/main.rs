@@ -46,6 +46,8 @@ mod sign;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -66,6 +68,9 @@ const AGENT_ID: &str = "conformance";
 
 /// The protected-resource metadata path the plane mounts when it serves.
 const METADATA: &str = "/.well-known/oauth-protected-resource/a2a";
+
+/// Busbar's own agent card, at the protocol's well-known path on the public base.
+const CARD: &str = "/.well-known/agent-card.json";
 
 /// One TCK run's budget.
 const TCK_BUDGET: Duration = Duration::from_secs(20 * 60);
@@ -197,8 +202,38 @@ fn wait_until(
     }
 }
 
+/// The first port of the range a shared machine gave this run (`A2A_CONFORMANCE_PORT_BASE`), and the
+/// next one to try. Unset: the system picks every port.
+const PORT_BASE: &str = "A2A_CONFORMANCE_PORT_BASE";
+
+/// How many ports past the base the run may use.
+const PORT_SPAN: u16 = 400;
+
+fn port_range() -> Option<&'static (u16, AtomicU16)> {
+    static RANGE: OnceLock<Option<(u16, AtomicU16)>> = OnceLock::new();
+    RANGE
+        .get_or_init(|| {
+            let base = std::env::var(PORT_BASE).ok()?.trim().parse::<u16>().ok()?;
+            Some((base, AtomicU16::new(base)))
+        })
+        .as_ref()
+}
+
 fn listener() -> Res<TcpListener> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("no loopback port: {e}"))
+    let Some((base, next)) = port_range() else {
+        return TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("no loopback port: {e}"));
+    };
+    let end = base.saturating_add(PORT_SPAN);
+    loop {
+        let p = next.fetch_add(1, Ordering::SeqCst);
+        if p >= end {
+            return Err(format!("no free loopback port in {base}..{end}"));
+        }
+        if let Ok(l) = TcpListener::bind((Ipv4Addr::LOCALHOST, p)) {
+            return Ok(l);
+        }
+    }
 }
 
 fn port_of(l: &TcpListener) -> Res<u16> {
@@ -217,6 +252,10 @@ fn port_pair() -> Res<u16> {
         let first = listener()?;
         let p = port_of(&first)?;
         if p < u16::MAX && TcpListener::bind((Ipv4Addr::UNSPECIFIED, p + 1)).is_ok() {
+            // The SUT takes `p + 1` too: no later listener of this run is given it.
+            if let Some((_, next)) = port_range() {
+                next.fetch_max(p + 2, Ordering::SeqCst);
+            }
             return Ok(p);
         }
     }
@@ -551,21 +590,38 @@ fn plugins_block(plugins: &Path, pins: &Pins) -> String {
     )
 }
 
-/// The subject's settings. `plugins_block` is [`plugins_block`]'s text for the harness build and
+/// The reason written beside each loopback plaintext acceptance (the 1.6 grammar asks for one).
+const PLAINTEXT_REASON: &str =
+    "a2a conformance run on loopback: the TCK and its SUT speak plain HTTP";
+
+/// The subject's settings, in the 1.6 grammar (docs/configuration.md; docs/a2a.md): both loopback
+/// listeners accept plaintext with a stated reason, the operator credential is the digest of its
+/// token, and the plane's section is `a2a: {format: 2, agents: ...}` registering the vendor-fronted
+/// agent under its JWS issuer key, reached on loopback (`allow_private`) over plaintext
+/// (`insecure_transport`). `plugins_block` is [`plugins_block`]'s text for the harness build and
 /// empty for the assembled product, which carries its plugins.
-fn config(p: &Ports, plugins_block: &str, key: &Path, issuer_key: &str) -> String {
+fn config(
+    p: &Ports,
+    plugins_block: &str,
+    key: &Path,
+    issuer_key: &str,
+    operator_sha256: &str,
+) -> String {
     format!(
-        "listen: \"127.0.0.1:{data}\"\n\
+        "config_version: 1\n\
+         listen: \"127.0.0.1:{data}\"\n\
+         listen_insecure_transport: {{ accept: [plaintext], reason: \"{PLAINTEXT_REASON}\" }}\n\
          admin_listen: \"127.0.0.1:{admin}\"\n\
+         admin_listen_insecure_transport: {{ accept: [plaintext], reason: \"{PLAINTEXT_REASON}\" }}\n\
          admin_require_mtls: false\n\
          public_url: \"http://127.0.0.1:{public}\"\n\
          store: {{ module: memory }}\n\
          {plugins_block}\
-         providers: {{}}\n\
-         models: {{}}\n\
-         auth:\n  chain: [keys]\n  admin_auth: []\n  signing_key: {{ file: \"{key}\" }}\n\
-         advanced:\n  allow_destinations: [\"127.0.0.1\"]\n\
-         agents:\n  {AGENT_ID}:\n    url: \"http://127.0.0.1:{vendor}/\"\n    pin: {{ mechanism: jws_issuer_key, key: \"{issuer_key}\" }}\n",
+         identity-providers:\n  admin-tokens: {{ module: admin-tokens, settings: {{ sha256: \"{operator_sha256}\" }} }}\n\
+         auth:\n  chain: [keys]\n  signing_key: {{ file: \"{key}\" }}\n  admin_auth: [admin-tokens]\n\
+         a2a:\n  insecure_transport: {{ accept: plaintext, reason: \"{PLAINTEXT_REASON}\" }}\n  format: 2\n  \
+         agents:\n    {AGENT_ID}:\n      url: \"http://127.0.0.1:{vendor}/\"\n      \
+         pin: {{ mechanism: jws_issuer_key, key: \"{issuer_key}\" }}\n      allow_private: true\n",
         data = p.data,
         admin = p.admin,
         public = p.public,
@@ -574,20 +630,36 @@ fn config(p: &Ports, plugins_block: &str, key: &Path, issuer_key: &str) -> Strin
     )
 }
 
-fn mint(admin: u16, name: &str) -> Res<String> {
-    let (code, v) = post_json(admin, "/api/v1/admin/keys", &[], &json!({ "name": name }))?;
+/// The caller's key, minted by busbar over its admin API: bound to `audience` (RFC 8707) and
+/// granted the one fronted agent (`allowed_agents`).
+fn mint(admin: u16, operator: &str, name: &str, audience: &str) -> Res<String> {
+    let auth = format!("Bearer {operator}");
+    let (code, v) = post_json(
+        admin,
+        "/api/v1/admin/keys",
+        &[("authorization", auth.as_str())],
+        &json!({ "name": name, "audience": audience, "allowed_agents": [AGENT_ID] }),
+    )?;
     v.get("token")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| format!("the admin API minted no key ({code}): {}", show(&v)))
+        .ok_or_else(|| {
+            let mut shown = v.clone();
+            if let Some(map) = shown.as_object_mut() {
+                map.remove("token");
+            }
+            format!("the admin API minted no key ({code}): {}", show(&shown))
+        })
 }
 
 /// Connect, then approve the fingerprint `connect` reported: the operator's two acts, in order.
-fn promote(admin: u16, dir: &Path) -> Res<String> {
+fn promote(admin: u16, operator: &str, dir: &Path) -> Res<String> {
     let base = format!("/api/v1/admin/agents/{AGENT_ID}");
+    let auth = format!("Bearer {operator}");
+    let headers = [("authorization", auth.as_str())];
     // `connect` takes no body: it fetches, verifies and reports, and approves nothing.
-    let connected = http::call(admin, "POST", &format!("{base}/connect"), &[], b"", 60)
+    let connected = http::call(admin, "POST", &format!("{base}/connect"), &headers, b"", 60)
         .map_err(|e| format!("`connect` failed outright: {e}"))?;
     let (code, preview) = (
         connected.status,
@@ -601,14 +673,17 @@ fn promote(admin: u16, dir: &Path) -> Res<String> {
         .ok_or_else(|| {
             format!(
                 "`connect` reported no fingerprint ({code}): {}",
-                show(&preview)
+                String::from_utf8_lossy(&connected.body)
+                    .chars()
+                    .take(600)
+                    .collect::<String>()
             )
         })?
         .to_owned();
     let (code, approved) = post_json(
         admin,
         &format!("{base}/approve"),
-        &[],
+        &headers,
         &json!({ "fingerprint": fingerprint }),
     )?;
     let _ = std::fs::write(dir.join("approve.json"), approved.to_string());
@@ -757,7 +832,9 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     }
     let key_file = dir.join("signing.key");
     std::fs::write(&key_file, &generated.stdout).map_err(|e| e.to_string())?;
-    let key_hex = String::from_utf8_lossy(&generated.stdout).trim().to_owned();
+    // The operator's admin credential: busbar holds only its digest.
+    let operator = sign::random_hex(24)?;
+    let operator_sha256 = sha256_hex(operator.as_bytes());
 
     // The suite-facing front is bound now, so `public_url` names the address the TCK will post to.
     let shim = listener()?;
@@ -770,12 +847,20 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     std::fs::write(dir.join("providers.yaml"), "{}\n").map_err(|e| e.to_string())?;
     std::fs::write(
         dir.join("config.yaml"),
-        config(&p, &build.plugins_block, &key_file, &issuer_key),
+        config(
+            &p,
+            &build.plugins_block,
+            &key_file,
+            &issuer_key,
+            &operator_sha256,
+        ),
     )
     .map_err(|e| e.to_string())?;
     let mut cmd = Command::new(bin);
-    cmd.env("BUSBAR_CONFIG", dir.join("config.yaml"))
-        .env("BUSBAR_STATE_FILE", "")
+    cmd.arg("-c")
+        .arg(dir.join("config.yaml"))
+        .arg("--providers")
+        .arg(dir.join("providers.yaml"))
         .current_dir(&dir);
     match &build.first_party {
         Some(first_party) => cmd.env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", first_party),
@@ -783,11 +868,13 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         None => cmd.env_remove("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY"),
     };
     let mut busbar = Proc::spawn(cmd, "busbar", dir.join("busbar.log"))?;
+    // Busbar's own card (docs/a2a.md "The three bindings"): public, served once the plane claims
+    // its routes. It is the document the TCK starts from.
     wait_until(
-        "busbar publishing the A2A protected-resource metadata",
+        "busbar serving its own agent card",
         90,
         Some(&mut busbar),
-        || status(p.data, METADATA, None) == 200,
+        || status(p.data, CARD, None) == 200,
     )?;
     wait_until(
         "busbar listening on its admin port",
@@ -796,39 +883,77 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         || TcpStream::connect((Ipv4Addr::LOCALHOST, p.admin)).is_ok(),
     )?;
 
-    let metadata = get(p.data, METADATA, None).map_err(|e| e.to_string())?;
-    let canonical = serde_json::from_slice::<Value>(&metadata.body)
-        .ok()
-        .and_then(|v| v.get("resource").and_then(Value::as_str).map(str::to_owned))
-        .ok_or("the protected-resource metadata names no resource")?;
-    let expected = format!("http://127.0.0.1:{}/a2a", p.public);
-    if canonical != expected {
-        return Err(format!(
-            "busbar publishes the audience {canonical}, but the TCK posts to {expected}"
-        ));
+    // The audience is derived, never configured (docs/a2a.md "The audience"): `<public_url>/a2a`.
+    let canonical = format!("http://127.0.0.1:{}/a2a", p.public);
+    let bound = mint(p.admin, &operator, "a2a-conformance-subject", &canonical)?;
+
+    // Every documented operator step is taken and judged, but a step busbar gets wrong does not
+    // stop the run: the TCK still judges what busbar serves, and the step is reported beside it.
+    let mut findings: Vec<String> = Vec::new();
+
+    // RFC 9728 metadata: unauthenticated, naming the derived audience.
+    match get(p.data, METADATA, None) {
+        Ok(r) if r.status == 200 => {
+            let named = serde_json::from_slice::<Value>(&r.body)
+                .ok()
+                .and_then(|v| v.get("resource").and_then(Value::as_str).map(str::to_owned));
+            if named.as_deref() != Some(canonical.as_str()) {
+                findings.push(format!(
+                    "{METADATA} names the resource {named:?}, the audience is {canonical}"
+                ));
+            }
+        }
+        Ok(r) => findings.push(format!(
+            "{METADATA} answered {} (documented: unauthenticated): {}",
+            r.status,
+            String::from_utf8_lossy(&r.body)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        )),
+        Err(e) => findings.push(format!("{METADATA} could not be read: {e}")),
     }
 
-    let plain = mint(p.admin, "a2a-conformance-subject")?;
-    let bound = sign::audience_key(&key_hex, &plain, &canonical)?;
-
-    let fingerprint = promote(p.admin, &dir)?;
     let direct = format!("/a2a/agents/{AGENT_ID}");
-    wait_until(
-        "busbar serving the fronted agent's card",
-        180,
-        Some(&mut busbar),
-        || {
-            get(p.data, &direct, Some(&bound)).is_ok_and(|r| {
-                let body = String::from_utf8_lossy(&r.body);
-                r.status == 200
-                    && (body.contains("supportedInterfaces") || body.contains("protocolVersion"))
-            })
-        },
-    )?;
-
-    // What busbar answers the bound key directly; the credential front must reproduce it.
-    let admitted = status(p.data, &direct, Some(&bound));
-    read_the_extended_card(p.data, &bound, &[vendor, sut])?;
+    match promote(p.admin, &operator, &dir) {
+        Ok(fingerprint) => {
+            eprintln!("a2a: subject: `{AGENT_ID}` approved at fingerprint {fingerprint}");
+            let served = wait_until(
+                "busbar serving the fronted agent's card",
+                120,
+                Some(&mut busbar),
+                || {
+                    get(p.data, &direct, Some(&bound)).is_ok_and(|r| {
+                        let body = String::from_utf8_lossy(&r.body);
+                        r.status == 200
+                            && (body.contains("supportedInterfaces")
+                                || body.contains("protocolVersion"))
+                    })
+                },
+            );
+            if let Err(why) = served {
+                busbar.alive()?;
+                let answer = get(p.data, &direct, Some(&bound)).map_or_else(
+                    |e| e.to_string(),
+                    |r| {
+                        format!(
+                            "{} {}",
+                            r.status,
+                            String::from_utf8_lossy(&r.body)
+                                .chars()
+                                .take(300)
+                                .collect::<String>()
+                        )
+                    },
+                );
+                findings.push(format!("GET {direct}: {why} (last answer: {answer})"));
+            }
+            if let Err(why) = read_the_extended_card(p.data, &bound, &[vendor, sut]) {
+                findings.push(format!("the extended card: {why}"));
+            }
+        }
+        Err(why) => findings.push(format!("connect and approve: {why}")),
+    }
 
     http::serve(
         shim,
@@ -839,32 +964,40 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
             corrupt_version: false,
         },
     );
+    let admitted = status(p.data, CARD, None);
     wait_until(
         "the credential front reproducing busbar's own answer",
         30,
         Some(&mut busbar),
-        || status(p.public, &direct, None) == admitted,
+        || status(p.public, CARD, None) == admitted,
     )?;
 
+    // The TCK starts at busbar's own card on the public base (the credential front), at every MUST,
+    // over every binding the card offers (JSON-RPC, HTTP+JSON, gRPC).
     let (code, report) = run_tck(
         i,
         &dir.join("tck"),
         &format!("http://127.0.0.1:{}", p.public),
-        &[],
+        &["--level", "must"],
     )?;
     busbar.alive()?;
     let tally = must_tally(&report);
-    if code == 0 {
-        return Ok(format!(
-            "the TCK passed busbar fronting the approved agent (fingerprint {fingerprint}): {tally}"
-        ));
-    }
     let failed: Vec<String> = failed_musts(&report)
         .into_iter()
         .map(|(id, _)| id)
         .collect();
+    let steps = if findings.is_empty() {
+        String::new()
+    } else {
+        format!("; operator steps busbar got wrong: {}", findings.join("; "))
+    };
+    if code == 0 && findings.is_empty() {
+        return Ok(format!(
+            "the TCK passed busbar fronting the approved agent: {tally}"
+        ));
+    }
     Err(format!(
-        "the TCK failed busbar (exit {code}); failed MUSTs: {}; {tally}",
+        "the TCK exited {code} against busbar; failed MUSTs: {}; {tally}{steps}",
         if failed.is_empty() {
             "none recorded".to_owned()
         } else {
