@@ -376,6 +376,8 @@ pub struct A2a {
     /// `agents.push.ca` as core bound it (its `$trust` handle): every delivery to a caller's webhook names it
     /// (PUSH_TRUST), so core trusts only that CA for it; None = the public roots.
     pub(crate) push_ca: Option<u32>,
+    /// The ids of the finished tasks this instance holds, oldest first; past 4096 the oldest record is deleted.
+    pub(crate) finished: std::sync::Mutex<std::collections::VecDeque<String>>,
 }
 
 #[derive(Debug)]
@@ -407,6 +409,7 @@ impl Open for A2a {
             resource_metadata: s.public_url.as_deref().and_then(card::protected_resource),
             converted,
             push_ca: s.push_ca,
+            finished: std::sync::Mutex::default(),
         })
     }
 
