@@ -306,6 +306,33 @@ pub(crate) struct Page {
     pub total_size: usize,
 }
 
+/// The page as the gRPC line's one `lf.a2a.v1.ListTasksResponse` message, built from the records directly: each task
+/// its id and state (A2A 1.0's `TaskState`, the 1.0 spelling being the gRPC line's), nothing else.
+pub(crate) fn message(page: &Page) -> Vec<u8> {
+    use crate::grpc_model::pb;
+    use prost::Message as _;
+    let tasks = page
+        .tasks
+        .iter()
+        .map(|t| pb::Task {
+            id: t.id.clone(),
+            status: Some(pb::TaskStatus {
+                state: pb::TaskState::from_str_name(spelled(t.state, true))
+                    .unwrap_or(pb::TaskState::Unspecified) as i32,
+                ..pb::TaskStatus::default()
+            }),
+            ..pb::Task::default()
+        })
+        .collect();
+    pb::ListTasksResponse {
+        tasks,
+        next_page_token: page.next_page_token.clone(),
+        page_size: i32::try_from(page.page_size).unwrap_or(i32::MAX),
+        total_size: i32::try_from(page.total_size).unwrap_or(i32::MAX),
+    }
+    .encode_to_vec()
+}
+
 /// The page `query` asks for of `tasks` (one caller's, on one agent).
 pub(crate) fn page(query: &Query, mut tasks: Vec<Listed>) -> Page {
     if let Some(status) = query.status {

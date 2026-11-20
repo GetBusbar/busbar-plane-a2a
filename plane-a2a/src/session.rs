@@ -2128,13 +2128,8 @@ fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
             list::render(&page, s.list.v1, Some(rpc_id.as_ref().unwrap_or(&null)))
         }
     };
-    let message = match s.binding {
-        Binding::Grpc => match grpc::answer(Op::ListTasks, &body) {
-            Ok(message) => Some(message),
-            Err(fail) => return refuse_list(s, out, &fail),
-        },
-        Binding::JsonRpc | Binding::Rest => None,
-    };
+    // The gRPC line's message is built from the page itself, never read back from the JSON spelling.
+    let message = (s.binding == Binding::Grpc).then(|| list::message(&page));
     wire::audit(
         out,
         plane::AUDIT_APPLIED,
