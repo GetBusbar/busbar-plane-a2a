@@ -331,7 +331,7 @@ impl Seen {
 /// served at the gate, its card `$card` fetched on exchange 0, sighted, served again, and the call sent on exchange
 /// 1. Evaluates to the session (the answer is fed next) and everything said so far.
 macro_rules! called {
-    ($port:expr, $req:expr, $body:expr, $held:expr, $card:expr) => {{
+    ($port:expr, $req:expr, $body:expr, $held:expr, $card:expr $(,)?) => {{
         let port = &$port;
         let held: Option<(&str, &str)> = $held;
         let card: &[u8] = $card;
@@ -432,7 +432,7 @@ macro_rules! called {
 
 /// The agent answers the call: `$head`, then each of `$pieces` (flags and bytes), then the end.
 macro_rules! answer {
-    ($port:expr, $session:expr, $seen:expr, $head:expr, $pieces:expr) => {{
+    ($port:expr, $session:expr, $seen:expr, $head:expr, $pieces:expr $(,)?) => {{
         let port = &$port;
         let head: &Reply = &$head;
         let pieces: &[(u32, &[u8])] = $pieces;
