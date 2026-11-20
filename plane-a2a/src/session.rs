@@ -1073,6 +1073,10 @@ mod push_tests;
 #[path = "tests/health_tests.rs"]
 mod health_tests;
 
+#[cfg(test)]
+#[path = "tests/trust_gate_tests.rs"]
+mod trust_gate_tests;
+
 fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::MSG,

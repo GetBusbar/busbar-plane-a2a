@@ -486,55 +486,52 @@ fn a_failed_fetch_or_an_unverifiable_card_refuses_the_call() {
 /// a sighted card counts as this instance's verification.
 #[test]
 fn a_sighting_probe_verifies_and_sights_the_card() {
-    let a2a = a2a("jws_issuer_key", "5s");
-    let mut s = Call {
+    let probing = || Call {
         agent: Some("vendor".to_owned()),
         now_ns: NOW,
         stage: Stage::Forwarded,
         look: Some(Look::probe(Mechanism::JwsIssuerKey)),
         ..Call::default()
     };
+    let plane = a2a("jws_issuer_key", "5s");
+    let mut s = probing();
     let fetch = encode(&mut s);
     assert_eq!(
         text_of(&fetch, generic::H_PATH).as_deref(),
         Some("/a2a/.well-known/agent-card.json")
     );
-    let asked = card_arrives(&a2a, &mut s, 200, SIGNED, &not_hashed);
+    let asked = card_arrives(&plane, &mut s, 200, SIGNED, &not_hashed);
     assert_eq!(trust_intent(&asked).1, plane::TRUST_VERIFY);
     let mut out = Reply::new();
-    a2a.core_answer(
-        &mut s,
-        plane::P_TRUST,
-        &trust(CHECK_VERIFY, plane::SIGNED_VERIFIED),
-        &mut out,
-        &reference,
-    )
-    .expect("answered");
+    plane
+        .core_answer(
+            &mut s,
+            plane::P_TRUST,
+            &trust(CHECK_VERIFY, plane::SIGNED_VERIFIED),
+            &mut out,
+            &reference,
+        )
+        .expect("answered");
     assert_eq!(tags(&out), vec![tag::SIGHT], "a probe sights and sends nothing");
-    assert_eq!(verified(&a2a), NOW);
+    assert_eq!(verified(&plane), NOW);
 
     // A probe whose card does not verify sights nothing and answers no one.
-    let a2a = crate::session::trust_gate_tests::a2a("jws_issuer_key", "5s");
-    let mut s = Call {
-        agent: Some("vendor".to_owned()),
-        now_ns: NOW,
-        stage: Stage::Forwarded,
-        look: Some(Look::probe(Mechanism::JwsIssuerKey)),
-        ..Call::default()
-    };
+    let plane = a2a("jws_issuer_key", "5s");
+    let mut s = probing();
     encode(&mut s);
-    card_arrives(&a2a, &mut s, 200, SIGNED, &not_hashed);
+    card_arrives(&plane, &mut s, 200, SIGNED, &not_hashed);
     let mut out = Reply::new();
-    a2a.core_answer(
-        &mut s,
-        plane::P_TRUST,
-        &trust(CHECK_VERIFY, plane::SIGNED_NOT_BY_ROOT),
-        &mut out,
-        &not_hashed,
-    )
-    .expect("answered");
+    plane
+        .core_answer(
+            &mut s,
+            plane::P_TRUST,
+            &trust(CHECK_VERIFY, plane::SIGNED_NOT_BY_ROOT),
+            &mut out,
+            &not_hashed,
+        )
+        .expect("answered");
     assert!(out.as_bytes().is_empty(), "{:?}", tags(&out));
-    assert_eq!(verified(&a2a), 0);
+    assert_eq!(verified(&plane), 0);
 }
 
 /// NEEDS 452: `connect` knows the agent's pin, and a SIGNED_VERIFIED verdict goes on to SIGHT and TRUST_STATE
@@ -582,7 +579,7 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
                 name_len: 4,
                 _r: 0,
             },
-            &item,
+            b"card",
         )
         .expect("fits");
     let mut state = Reply::new();
@@ -637,7 +634,6 @@ fn reverify_ttl_is_read_as_a_duration() {
     let agents = crate::registrations(&s.agents).expect("read");
     assert_eq!(agents["vendor"].reverify_ns, 5 * SECOND);
     let bag = br#"{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki", "reverify_ttl": "99999999999999999999d"}}}"#;
-    if let Ok(s) = crate::migrate::settle(bag) {
-        assert!(crate::registrations(&s.agents).is_err());
-    }
+    let s = crate::migrate::settle(bag).expect("settles: the cadence is the plane's to read");
+    assert!(crate::registrations(&s.agents).is_err());
 }
