@@ -23,19 +23,23 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::sync::atomic::Ordering;
 
 use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
-    self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, StoreRec, Target,
+    self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, SightRec,
+    StoreRec, Target, TrustAns, TrustRec, UpNew,
 };
-use busbar_plugin_abi::records::{tag as generic, Out, Records, U32Rec, Writer};
+use busbar_plugin_abi::records::{tag as generic, Out, Records, Reply, U32Rec, Writer};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
-use sonic_rs::Value;
+use sonic_rs::{JsonValueTrait, Value};
 
 use crate::attempt::{classify, Verdict};
+use crate::card_verify::{self, Asked};
 use crate::connect::{self, Connect};
+use crate::migrate::Mechanism;
 use crate::grpc;
 use crate::health::{self, Health};
 use crate::json::{self, Unread};
@@ -54,6 +58,24 @@ const TAIL_MAX: usize = 64 * 1024;
 const ERR_REWRITE_NOT_APPLIED: u16 = 7045;
 /// `a2a-hook-rewrite-unreadable`: a hook's rewrite is not a conversation's messages list.
 const ERR_REWRITE_UNREADABLE: u16 = 7046;
+/// The `check` words of the delegation path's trust intents: the gate before any FORWARD, the card's signature
+/// on a look, and the book's word on the card a look just sighted.
+const CHECK_GATE: u32 = 1;
+const CHECK_VERIFY: u32 = 2;
+const CHECK_RESIGHTED: u32 = 3;
+/// The upstream exchange a call goes out on once a look at the agent's card took exchange 0.
+const CALL_EXCHANGE: u32 = 1;
+/// The status of a call to an agent that is not serving (1.5.5's `UNTRUSTED_STATUS`).
+const NOT_SERVING: u16 = 403;
+/// The audit action of a call to an agent (`wire::forward`'s row).
+const CALL_ACTION: &str = "agent.call";
+/// Why a card that did not verify is a failed look, in the caller's refusal (the verdict is core's audit).
+const NOT_VERIFIED: &str = "its card no longer verifies against its pin";
+/// Why an unpinned agent's card is a failed look: it has no authenticity root to verify against.
+const UNPINNED: &str = "it is unpinned, so its card cannot be verified";
+
+/// The host's SHA-256 of a card (`connect::sha256`); a test hands in its own.
+type Sha256<'a> = &'a dyn Fn(&[u8]) -> Result<[u8; 32], Fail>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Stage {
@@ -66,7 +88,9 @@ enum Stage {
     Looking,
     /// Waiting on core's JUDGE answer for the push callback the request sets.
     Judging,
-    /// FORWARD answered; core drives upstream attempts.
+    /// Waiting on the trust book's word on the agent's card (TRUST_SERVES) before anything is dialled.
+    Trusting,
+    /// FORWARD answered; core drives upstream attempts (or a sighting probe's card fetch).
     Forwarded,
     /// The `connect` admin verb: the agent's card is being fetched, then the trust book asked.
     Connecting,
@@ -109,6 +133,13 @@ pub struct Call {
     health: Option<Health>,
     /// The `connect` in progress.
     connect: Option<Connect>,
+    /// The call's one monotonic clock reading (`h.mono_ns`), taken when it was read: what decides whether the
+    /// agent's card is due a look, and what a look that passes records.
+    now_ns: u64,
+    /// The look at the agent's card this call (or sighting probe) runs on exchange 0 before the call goes out.
+    look: Option<Look>,
+    /// The agent's base path core's target named, kept for the call a look sends on [`CALL_EXCHANGE`].
+    base: String,
     sent_bytes: u64,
     received_bytes: u64,
     grpc_pending: Vec<u8>,
@@ -140,6 +171,96 @@ impl Call {
             fail.http
         };
         wire::respond(out, status, "application/json", &body)
+    }
+}
+
+/// Where a look at an agent's card stands.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Exchange 0 is fetching the card.
+    #[default]
+    Fetching,
+    /// TRUST(TRUST_VERIFY) is stated; core's verdict on the card's signature is owed.
+    Verifying,
+    /// SIGHT and TRUST(TRUST_SERVES) are stated; the book's word on the card just sighted is owed.
+    Resighted,
+    /// The book serves the card: the call went out on [`CALL_EXCHANGE`].
+    Passed,
+    /// The look is over without a call (a failed look, or a sighting probe).
+    Done,
+}
+
+/// A look at an agent's card (docs/a2a.md "Re-verification is on the call"): exchange 0 fetches it, the agent's
+/// pin decides what it must prove (a signature against core's root, or the pinned connection it came over), it
+/// is sighted, and on a call the book is asked again before the call goes out. A fetch that fails or a card that
+/// does not verify is a failed look: nothing is sighted and the call is refused.
+#[derive(Debug)]
+struct Look {
+    pin: Mechanism,
+    /// Core's TGT_SIGHT probe: the look sights the card and asks nothing more; nobody is answered.
+    probe: bool,
+    status: u16,
+    card: Vec<u8>,
+    /// The card ran past [`connect::CARD_MAX`].
+    over: bool,
+    step: Step,
+}
+
+impl Look {
+    fn call(pin: Mechanism) -> Look {
+        Look {
+            pin,
+            probe: false,
+            status: 0,
+            card: Vec::new(),
+            over: false,
+            step: Step::Fetching,
+        }
+    }
+
+    fn probe(pin: Mechanism) -> Look {
+        Look {
+            probe: true,
+            ..Look::call(pin)
+        }
+    }
+
+    fn fetching(&self) -> bool {
+        self.step == Step::Fetching
+    }
+
+    /// Another attempt fetches the card afresh.
+    fn restart(&mut self) {
+        self.status = 0;
+        self.card.clear();
+        self.over = false;
+    }
+
+    /// One piece of the card, held up to [`connect::CARD_MAX`].
+    fn body(&mut self, bytes: &[u8]) {
+        let room = connect::CARD_MAX.saturating_sub(self.card.len());
+        if bytes.len() > room {
+            self.over = true;
+        }
+        self.card.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+
+    /// Why the card held is no card to verify; `None` when it is one.
+    fn unread(&self) -> Option<Cow<'static, str>> {
+        if !(200..300).contains(&self.status) {
+            return Some(Cow::Owned(format!(
+                "the agent answered its card with {}",
+                self.status
+            )));
+        }
+        if self.over {
+            return Some(Cow::Borrowed(
+                "the agent's card is larger than a card may be",
+            ));
+        }
+        crate::json::parse(&self.card)
+            .is_err()
+            .then_some(Cow::Borrowed(card_verify::NOT_JSON))
     }
 }
 
@@ -199,7 +320,7 @@ impl Plane for A2a {
 
     fn request(
         &self,
-        _h: &Host,
+        h: &Host,
         req: &PlaneReq<'_>,
         body: Bytes<'_>,
         out: &mut Out<'_>,
@@ -224,7 +345,7 @@ impl Plane for A2a {
                 .or_else(|| query_param(query, "agent"))
                 .or_else(|| {
                     (self.agents.len() == 1)
-                        .then(|| self.agents.first().cloned())
+                        .then(|| self.agents.keys().next().cloned())
                         .flatten()
                 }),
             ..Call::default()
@@ -242,14 +363,15 @@ impl Plane for A2a {
             // The operator names one registered agent; an unknown name is the admin envelope's 404
             // and nothing is dialled.
             let named = connect::agent_of(req.path.get()).unwrap_or_default();
-            if !self.agents.contains(named) {
+            let Some(registered) = self.agents.get(named) else {
                 call.stage = Stage::Answered;
                 call.responded = true;
                 wire::respond(out, 404, "application/json", &connect::unknown(named))?;
                 return Ok(call);
-            }
+            };
             call.agent = Some(named.to_owned());
-            call.connect = Some(Connect::start(out, named)?);
+            // The agent's pin decides what its card must prove before it is sighted.
+            call.connect = Some(Connect::start(out, named)?.pinned(registered.pin));
             call.stage = Stage::Connecting;
             return Ok(call);
         }
@@ -356,6 +478,8 @@ impl Plane for A2a {
             }
         }
 
+        // The call's one clock reading: whether the agent's card is due a look is decided on it.
+        call.now_ns = h.mono_ns();
         if let Some(task) = &call.task {
             // An existing task: only the caller's own record says which agent holds it. Its id is the
             // anonymous caller's caller reference (HANDLE): a foreign or guessed id finds no record.
@@ -375,7 +499,7 @@ impl Plane for A2a {
                 call.refuse(out, &fail)?;
                 return Ok(call);
             };
-            if !self.agents.contains(agent) {
+            if !self.agents.contains_key(agent) {
                 let fail = RpcFail::refused(404, &format!("no such agent: {agent}"));
                 call.refuse(out, &fail)?;
                 return Ok(call);
@@ -412,46 +536,7 @@ impl Plane for A2a {
             };
             return wire::attempt(out, declined, "not the agent this request names");
         }
-        let base = target.base_path.get();
-        if let Some(connect) = &s.connect {
-            return connect.encode(base, out);
-        }
-        match s.binding {
-            Binding::JsonRpc | Binding::Grpc => {
-                out.put_text(generic::H_METHOD, "POST")?;
-                out.put_text(generic::H_PATH, if base.is_empty() { "/" } else { base })?;
-            }
-            // The agent's base joined to the request's tail with exactly one `/` between, written in place.
-            Binding::Rest => {
-                out.put_text(generic::H_METHOD, s.http_method)?;
-                out.put_parts(
-                    generic::H_PATH,
-                    &[
-                        base.trim_end_matches('/').as_bytes(),
-                        b"/".as_slice(),
-                        s.tail.trim_start_matches('/').as_bytes(),
-                    ],
-                )?;
-            }
-        }
-        let accept = if s.op.streams() {
-            "text/event-stream"
-        } else {
-            "application/json"
-        };
-        out.put_pair(generic::PAIR, "accept", accept.as_bytes())?;
-        if !s.body.is_empty() {
-            out.put_pair(generic::PAIR, "content-type", b"application/json")?;
-        }
-        if let Some(version) = &s.version {
-            out.put_pair(generic::PAIR, "a2a-version", version)?;
-        }
-        if let Some(extensions) = &s.extensions {
-            out.put_pair(generic::PAIR, "a2a-extensions", extensions)?;
-        }
-        out.put(tag::UP_BODY, &s.body)?;
-        s.sent_bytes = s.sent_bytes.saturating_add(s.body.len() as u64);
-        Ok(())
+        exchange_zero(s, target.base_path.get(), out)
     }
 
     fn piece(
@@ -459,17 +544,46 @@ impl Plane for A2a {
         h: &Host,
         s: &mut Call,
         from: u32,
-        _exchange: u32,
+        exchange: u32,
         flags: u32,
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let bytes = bytes.get();
+        let sha256 = |card: &[u8]| connect::sha256(h, card);
         match from {
+            // Exchange 0 of a look is the agent's card, never the call.
+            plane::FROM_UPSTREAM if exchange == 0 && s.look.as_ref().is_some_and(Look::fetching) => {
+                self.look_upstream(s, flags, bytes, out, &sha256)
+            }
             plane::FROM_UPSTREAM => from_upstream(h, s, flags, bytes, out),
-            plane::FROM_CORE => self.core_answer(s, flags, bytes, out),
+            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
             _ => Ok(()),
         }
+    }
+
+    /// Core's sighting probe (TGT_SIGHT: the trust book says this agent is due): the same look as a call's, on
+    /// the probe's exchange 0, which sights the card and asks nothing more. Only a sighting probe is served.
+    fn probe(&self, h: &Host, target: &Target<'_>, out: &mut Out<'_>) -> Result<Call, Fail> {
+        if target.flags & plane::TGT_SIGHT == 0 {
+            return Err(Fail::unsupported());
+        }
+        let name = target.upstream.get();
+        let Some(agent) = self.agents.get(name) else {
+            return Err(Fail::refused_because(
+                refused::R_INVALID,
+                "the sighting probe names no agent this plane registers",
+            ));
+        };
+        let mut call = Call {
+            agent: Some(name.to_owned()),
+            now_ns: h.mono_ns(),
+            stage: Stage::Forwarded,
+            look: Some(Look::probe(agent.pin)),
+            ..Call::default()
+        };
+        exchange_zero(&mut call, target.base_path.get(), out)?;
+        Ok(call)
     }
 
     fn end(&self, _h: &Host, _s: Call, _out: &mut Out<'_>) -> Result<(), Fail> {
@@ -570,6 +684,67 @@ impl Plane for A2a {
         let body = proto::error_body(binding, None, &fail);
         wire::respond(out, status, "application/json", &body)
     }
+}
+
+/// Exchange 0 for the agent at `base`: a `connect`'s card fetch, a look's card fetch (afresh on each attempt), or
+/// the call itself.
+fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
+    if let Some(connect) = &s.connect {
+        return connect.encode(base, out);
+    }
+    if let Some(look) = s.look.as_mut().filter(|look| look.fetching()) {
+        look.restart();
+        base.clone_into(&mut s.base);
+        let mut path = String::with_capacity(base.len() + connect::CARD_PATH.len());
+        path.push_str(base.trim_end_matches('/'));
+        path.push_str(connect::CARD_PATH);
+        out.put_text(generic::H_METHOD, "GET")?;
+        out.put_text(generic::H_PATH, &path)?;
+        out.put_pair(generic::PAIR, "accept", b"application/json")?;
+        out.put(tag::UP_BODY, &[])?;
+        return Ok(());
+    }
+    encode_call(s, base, out)
+}
+
+/// The caller's call to the agent at `base`, as the request's binding spells it.
+fn encode_call<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
+    match s.binding {
+        Binding::JsonRpc | Binding::Grpc => {
+            out.put_text(generic::H_METHOD, "POST")?;
+            out.put_text(generic::H_PATH, if base.is_empty() { "/" } else { base })?;
+        }
+        // The agent's base joined to the request's tail with exactly one `/` between, written in place.
+        Binding::Rest => {
+            out.put_text(generic::H_METHOD, s.http_method)?;
+            out.put_parts(
+                generic::H_PATH,
+                &[
+                    base.trim_end_matches('/').as_bytes(),
+                    b"/".as_slice(),
+                    s.tail.trim_start_matches('/').as_bytes(),
+                ],
+            )?;
+        }
+    }
+    let accept = if s.op.streams() {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    out.put_pair(generic::PAIR, "accept", accept.as_bytes())?;
+    if !s.body.is_empty() {
+        out.put_pair(generic::PAIR, "content-type", b"application/json")?;
+    }
+    if let Some(version) = &s.version {
+        out.put_pair(generic::PAIR, "a2a-version", version)?;
+    }
+    if let Some(extensions) = &s.extensions {
+        out.put_pair(generic::PAIR, "a2a-extensions", extensions)?;
+    }
+    out.put(tag::UP_BODY, &s.body)?;
+    s.sent_bytes = s.sent_bytes.saturating_add(s.body.len() as u64);
+    Ok(())
 }
 
 /// The grant name core's entitlements are written in.
@@ -857,13 +1032,15 @@ fn store(
 }
 
 impl A2a {
-    /// Core's answers: lookup hits, entitlement answers, or its refusal after the walk gave up.
+    /// Core's answers: lookup hits, entitlement answers, the trust book's word, or its refusal after the walk gave
+    /// up. `sha256` hashes a card a verified signature lets be sighted.
     fn core_answer<W: Writer>(
         &self,
         s: &mut Call,
         flags: u32,
         bytes: &[u8],
         out: &mut W,
+        sha256: Sha256<'_>,
     ) -> Result<(), Fail> {
         if flags & plane::P_EXHAUSTED != 0 {
             let (status, text) = refusal_of(bytes);
@@ -900,11 +1077,11 @@ impl A2a {
         match s.stage {
             Stage::Looking if flags & plane::P_LOOKUP != 0 => match hit {
                 Some(agent)
-                    if self.agents.contains(&agent)
+                    if self.agents.contains_key(&agent)
                         && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
                 {
                     s.agent = Some(agent);
-                    go(s, out)
+                    admit(s, out)
                 }
                 _ => {
                     let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
@@ -913,7 +1090,7 @@ impl A2a {
             },
             Stage::Entitling if flags & plane::P_ENTITLE != 0 => {
                 if granted == Some(true) {
-                    return go(s, out);
+                    return admit(s, out);
                 }
                 let agent = s.agent.as_deref().unwrap_or_default();
                 let fail = RpcFail::refused(
@@ -922,17 +1099,41 @@ impl A2a {
                 );
                 s.refuse(out, &fail)
             }
+            Stage::Trusting if flags & plane::P_TRUST != 0 => {
+                let Some((verdict, _)) = trust_answer(bytes, CHECK_GATE) else {
+                    return Ok(());
+                };
+                if verdict != plane::DISTRUST_NONE {
+                    return not_serving(s, out, serving_state(verdict), None);
+                }
+                self.go(s, out)
+            }
+            Stage::Forwarded if flags & plane::P_TRUST != 0 => self.look_answer(s, bytes, out, sha256),
             Stage::Connecting if flags & plane::P_TRUST != 0 => {
-                let Some(report) = s.connect.as_ref().and_then(|c| c.trust(bytes)) else {
+                // A verified signature goes on to SIGHT and TRUST_STATE (no report yet); any other answer that
+                // ends the verb is its report.
+                let report = match s.connect.as_mut() {
+                    Some(connect) => connect.answer(out, bytes, |card| sha256(card))?,
+                    None => None,
+                };
+                let Some(report) = report else {
                     return Ok(());
                 };
                 let agent = s.connect.as_ref().map(|c| c.agent().to_owned());
                 s.stage = Stage::Answered;
                 s.responded = true;
                 wire::respond(out, 200, "application/json", &report)?;
+                // A card that failed verification is a failed sighting: the verb did not apply.
+                let failed = sonic_rs::get_from_slice(&report, ["state"])
+                    .ok()
+                    .is_some_and(|state| state.as_str() == Some("error"));
                 wire::audit(
                     out,
-                    plane::AUDIT_APPLIED,
+                    if failed {
+                        plane::AUDIT_REJECTED
+                    } else {
+                        plane::AUDIT_APPLIED
+                    },
                     connect::AUDIT_ACTION,
                     agent.as_deref().unwrap_or_default(),
                 )
