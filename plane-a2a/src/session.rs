@@ -166,7 +166,10 @@ impl Call {
             .and_then(|s| sonic_rs::from_str(s).ok())
     }
 
-    /// Write `fail` to the client in this call's binding.
+    /// Write `fail` to the client in this call's binding. Its HTTP status is the one docs/a2a.md "The error
+    /// vocabulary" binds to the error (each [`RpcFail`] constructor states its row; a refusal states core's or the
+    /// plane's own status), on JSON-RPC as on HTTP+JSON, never a `200`: a client tells a refusal from a served call
+    /// by its status. gRPC ends the call with its own status in the trailers.
     fn refuse<W: Writer>(&mut self, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
         self.stage = Stage::Answered;
         self.responded = true;
@@ -175,13 +178,7 @@ impl Call {
         }
         let id = fail.id.clone().or_else(|| self.rpc_id_value());
         let body = proto::error_body(self.binding, id.as_ref(), fail);
-        // JSON-RPC carries its errors in a 200 body; HTTP+JSON states the status.
-        let status = if self.binding == Binding::JsonRpc && fail.http < 500 {
-            200
-        } else {
-            fail.http
-        };
-        wire::respond(out, status, "application/json", &body)
+        wire::respond(out, fail.http, "application/json", &body)
     }
 }
 
@@ -785,9 +782,10 @@ fn encode_call<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), F
     Ok(())
 }
 
-/// The grant name core's entitlements are written in.
+/// The grant core's ENTITLE judges: `<kind>:<agent>`, under the one kind this plane declares
+/// ([`route::KIND_AGENT`]). Core refuses a kind the plane never declared for every caller.
 fn grant(agent: &str) -> String {
-    format!("a2a_agent:{agent}")
+    format!("{}:{agent}", route::KIND_AGENT)
 }
 
 /// On `RQ_PROJECT` (a hook on this route screens the request), the request answer's projection: the PJ_* size
