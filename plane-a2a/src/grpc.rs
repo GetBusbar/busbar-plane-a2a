@@ -156,7 +156,7 @@ pub(crate) fn method(path: &str) -> Option<&str> {
 /// flag, the message's length as four big-endian bytes, then the message. A unary or server-streaming A2A call
 /// sends exactly one; a body that is anything else, or a compressed message (no `grpc-encoding` is accepted), is
 /// INVALID_ARGUMENT and nothing is decoded.
-pub(crate) fn unframe(body: &[u8]) -> Result<&[u8], RpcFail> {
+pub(crate) fn unframe_request(body: &[u8]) -> Result<&[u8], RpcFail> {
     let Some((head, message)) = body.split_first_chunk::<5>() else {
         return Err(RpcFail::invalid_request(
             "a gRPC request carries one length-prefixed message",
@@ -180,7 +180,7 @@ pub(crate) fn compose(path: &str, body: &[u8]) -> Result<Vec<u8>, RpcFail> {
     use crate::grpc_model::pb;
     let method = method(path).ok_or_else(|| RpcFail::method_not_found(path))?;
     let op = crate::proto::op_of(method).ok_or_else(|| RpcFail::method_not_found(method))?;
-    let bytes = unframe(body)?;
+    let bytes = unframe_request(body)?;
     let params = match op {
         crate::proto::Op::Send | crate::proto::Op::Stream => {
             decode::<pb::SendMessageRequest>(bytes)

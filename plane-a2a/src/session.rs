@@ -162,6 +162,8 @@ pub struct Call {
     seen_tail: Vec<u8>,
     /// The state the caller's record held for the task this request names (None = none recorded, or a create).
     held_state: Option<&'static str>,
+    /// The context id the caller's record held for that task.
+    held_context: Option<String>,
     /// The task's id on each side (docs/a2a.md "Task ids"): busbar's minted for a create, or the one the caller
     /// named with the agent's from its record. Set, the agent's answer is held back until whole and leaves under
     /// busbar's id.
@@ -1293,7 +1295,8 @@ fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(),
         return s.refuse(out, &fail);
     };
     handle(out, &id)?;
-    let (key_len, record) = task::record(&id, &agent, Some(REJECTED), "");
+    let (key_len, record) =
+        task::record_stamped(&id, &agent, Some(REJECTED), "", Some((h.now_s(), &id)));
     store(
         out,
         plane::LK_CALLER,
@@ -1708,10 +1711,24 @@ fn record_task(
     handle(out, id)?;
     let moved = seen_state.filter(|state| Some(*state) != s.held_state);
     let state = seen_state.or(s.held_state);
+    // The task's context as the caller reads it: the agent's (busbar's id where it is the agent's task id), else
+    // the one the record held.
+    let context = seen
+        .context
+        .as_deref()
+        .map(|c| if c == far { id } else { c })
+        .map(str::to_owned)
+        .or_else(|| s.held_context.clone());
     if fresh || moved.is_some() {
         // Which agent holds the task, the last state seen and the agent's own id for it, with ttl 0 while it is
         // active and the terminal TTL once it has ended.
-        let (key_len, record) = task::record(id, agent, state, far);
+        let (key_len, record) = task::record_stamped(
+            id,
+            agent,
+            state,
+            far,
+            Some((h.now_s(), context.as_deref().unwrap_or_default())),
+        );
         store(
             out,
             plane::LK_CALLER,
@@ -1731,6 +1748,7 @@ fn record_task(
         chain(h, out, id, s.held_state, moved, context, agent)?;
     }
     s.held_state = state;
+    s.held_context = context;
     s.recorded |= fresh;
     Ok(())
 }
@@ -1914,6 +1932,7 @@ impl A2a {
                             .and_then(task::held);
                         if let Some(held) = held {
                             s.held_state = held.state;
+                            s.held_context.clone_from(&held.context);
                             hit = Some(held);
                         }
                     }
@@ -1935,6 +1954,7 @@ impl A2a {
                     agent,
                     state: Some(state),
                     far: None,
+                    ..
                 }) if s.op == Op::GetTask
                     && task::is_terminal(state)
                     && self.agents.contains_key(&agent)

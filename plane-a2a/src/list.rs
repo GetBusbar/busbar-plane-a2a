@@ -17,6 +17,7 @@ use sonic_rs::{JsonValueTrait, Value};
 
 use crate::proto::RpcFail;
 use crate::task;
+use crate::wkt::Timestamp;
 
 /// The audit action of a ListTasks: one rejected row per refusal, one applied row per answered list.
 pub(crate) const AUDIT_ACTION: &str = "a2a.list_tasks";
@@ -28,7 +29,7 @@ pub(crate) const PAGE_MAX: u32 = 100;
 /// A2A's `UnsupportedOperationError`.
 const CODE_UNSUPPORTED: i64 = -32004;
 /// The first byte of every page token this build issues (its format's version).
-const TOKEN_VERSION: u8 = 1;
+const TOKEN_VERSION: u8 = 2;
 /// The longest task id listed (the bound of a task id as a caller reference, `HANDLE`).
 const ID_MAX: usize = 128;
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -43,8 +44,13 @@ fn listable(id: &[u8]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Query {
     pub page_size: u32,
-    /// The last task id of the page before (the page token, read); None from the first task.
-    pub after: Option<String>,
+    /// The place after the last task of the page before (the page token, read): its status time and id; None from
+    /// the first task.
+    pub after: Option<(u64, String)>,
+    /// Only tasks of this context.
+    pub context: Option<String>,
+    /// Only tasks whose status moved after this instant (UNIX seconds, nanoseconds).
+    pub changed_after: Option<(i64, i32)>,
     /// Only tasks last seen in this state.
     pub status: Option<&'static str>,
     /// The request is A2A v1.0 (states are spelled `TASK_STATE_*`); else v0.3 (lowercase words).
@@ -56,6 +62,8 @@ impl Default for Query {
         Query {
             page_size: PAGE_DEFAULT,
             after: None,
+            context: None,
+            changed_after: None,
             status: None,
             v1: false,
         }
@@ -120,15 +128,45 @@ pub(crate) fn query_json(params: Option<&Value>) -> Result<Query, RpcFail> {
 /// The parameters of an HTTP+JSON ListTasks: its query (`a=b&c=d`). A name the list does not read (the
 /// mount's `agent`, say) is no parameter of it.
 pub(crate) fn query_rest(query: &str) -> Result<Query, RpcFail> {
+    let pairs: Vec<(String, String)> = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (unquery(k), unquery(v)))
+        .collect();
     judge(|name| {
-        query
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find_map(|(k, v)| (k == name).then_some(Param::Text(v)))
+        pairs
+            .iter()
+            .find_map(|(k, v)| (k == name).then_some(Param::Text(v.as_str())))
     })
 }
 
-/// Judge each parameter by name. A filter this list cannot apply is refused, naming it, never ignored.
+/// A query component, percent-decoded (`+` is a space); a malformed escape stays as written.
+fn unquery(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex = |at: usize| {
+        bytes
+            .get(at)
+            .and_then(|b| char::from(*b).to_digit(16))
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+            (b'+', ..) => out.push(b' '),
+            (b, ..) => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Judge each parameter by name.
 fn judge<'a>(get: impl Fn(&str) -> Option<Param<'a>>) -> Result<Query, RpcFail> {
     let set = |name| get(name).filter(|p| !p.unset());
     let page_size = match set("pageSize") {
@@ -153,21 +191,35 @@ fn judge<'a>(get: impl Fn(&str) -> Option<Param<'a>>) -> Result<Query, RpcFail> 
         None => None,
         Some(p) => status_of(p)?,
     };
-    // An empty contextId names no conversation.
-    if set("contextId").is_some_and(|p| p.text() != Some("")) {
-        return Err(unfiltered("contextId"));
-    }
-    if set("statusTimestampAfter").is_some() {
-        return Err(unfiltered("statusTimestampAfter"));
-    }
-    match set("includeArtifacts").map(Param::boolean) {
-        None | Some(Some(false)) => {}
-        Some(Some(true)) => return Err(unfiltered("includeArtifacts")),
-        Some(None) => {
-            return Err(RpcFail::invalid_params(
-                "includeArtifacts must be a boolean",
-            ))
+    // An empty contextId names no conversation: it filters nothing.
+    let context = match set("contextId") {
+        None => None,
+        Some(p) => Some(
+            p.text()
+                .ok_or_else(|| RpcFail::invalid_params("contextId must be a string"))?
+                .to_owned(),
+        )
+        .filter(|c| !c.is_empty()),
+    };
+    let changed_after = match set("statusTimestampAfter") {
+        None => None,
+        Some(p) => {
+            let at = p
+                .text()
+                .and_then(|t| t.parse::<Timestamp>().ok())
+                .ok_or_else(|| {
+                    RpcFail::invalid_params(
+                        "statusTimestampAfter must be an RFC 3339 timestamp, e.g. 2025-10-27T10:00:00Z",
+                    )
+                })?;
+            Some((at.seconds, at.nanos))
         }
+    };
+    // Busbar keeps no artifacts, so a list carries none either way; the flag is judged, not ignored.
+    if set("includeArtifacts").is_some_and(|p| p.boolean().is_none()) {
+        return Err(RpcFail::invalid_params(
+            "includeArtifacts must be a boolean",
+        ));
     }
     // No history is answered, so any historyLength is met; one that is not a count is malformed.
     if set("historyLength").is_some_and(|p| p.int().is_none_or(|n| n < 0)) {
@@ -178,17 +230,11 @@ fn judge<'a>(get: impl Fn(&str) -> Option<Param<'a>>) -> Result<Query, RpcFail> 
     Ok(Query {
         page_size,
         after,
+        context,
+        changed_after,
         status,
         v1: false,
     })
-}
-
-/// A filter Busbar's list cannot apply: refused, naming it, with where to read it instead.
-fn unfiltered(field: &str) -> RpcFail {
-    RpcFail::invalid_params(&format!(
-        "ListTasks here does not filter by {field}: Busbar lists only each task's id and last state; \
-         read a task whole with GetTask"
-    ))
 }
 
 /// The `status` filter: a state in either spelling (`TASK_STATE_WORKING`, `working`), or its ProtoJSON enum
@@ -240,6 +286,10 @@ pub(crate) fn ask<W: Writer>(out: &mut W) -> Result<(), Fail> {
 pub(crate) struct Listed {
     pub id: String,
     pub state: Option<&'static str>,
+    /// When the state last moved (UNIX seconds), when the record says.
+    pub at: Option<u64>,
+    /// The task's context id, when the record says.
+    pub context: Option<String>,
 }
 
 /// What core's LOOKUP answer holds for `agent`: every task the caller holds there, and how many task records the
@@ -275,6 +325,8 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
             tasks.push(Listed {
                 id: id.to_owned(),
                 state: held.state,
+                at: held.at,
+                context: held.context,
             });
         }
     }
@@ -316,7 +368,9 @@ pub(crate) fn message(page: &Page) -> Vec<u8> {
         .iter()
         .map(|t| pb::Task {
             id: t.id.clone(),
+            context_id: t.context.clone().unwrap_or_default(),
             status: Some(pb::TaskStatus {
+                timestamp: stamp(t.at),
                 state: pb::TaskState::from_str_name(spelled(t.state, true))
                     .unwrap_or(pb::TaskState::Unspecified) as i32,
                 ..pb::TaskStatus::default()
@@ -338,19 +392,29 @@ pub(crate) fn page(query: &Query, mut tasks: Vec<Listed>) -> Page {
     if let Some(status) = query.status {
         tasks.retain(|t| t.state == Some(status));
     }
-    tasks.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    if let Some(context) = query.context.as_deref() {
+        tasks.retain(|t| t.context.as_deref() == Some(context));
+    }
+    if let Some((secs, nanos)) = query.changed_after {
+        // A task whose record holds no status time cannot be shown to have moved after it.
+        let after = i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+        tasks.retain(|t| {
+            t.at.is_some_and(|at| i128::from(at) * 1_000_000_000 > after)
+        });
+    }
+    // Most recently moved first, as A2A 3.1.4 sorts; the id breaks a tie so the order is total.
+    tasks.sort_unstable_by(|a, b| order(a).cmp(&order(b)));
     tasks.dedup_by(|a, b| a.id == b.id);
     let total_size = tasks.len();
-    let start = query
-        .after
-        .as_deref()
-        .map_or(0, |after| tasks.partition_point(|t| t.id.as_str() <= after));
+    let start = query.after.as_ref().map_or(0, |(at, id)| {
+        tasks.partition_point(|t| order(t) <= (std::cmp::Reverse(*at), id.as_str()))
+    });
     let size = usize::try_from(query.page_size).unwrap_or(usize::MAX);
     let end = start.saturating_add(size).min(total_size);
     tasks.truncate(end);
     tasks.drain(..start.min(end));
     let next_page_token = match tasks.last() {
-        Some(last) if end < total_size => token(&last.id),
+        Some(last) if end < total_size => token(last.at.unwrap_or(0), &last.id),
         _ => String::new(),
     };
     Page {
@@ -361,11 +425,17 @@ pub(crate) fn page(query: &Query, mut tasks: Vec<Listed>) -> Page {
     }
 }
 
-/// A page token: the version byte then the last listed id, in unpadded base64url. It names a place in the
-/// caller's own list and grants nothing.
-fn token(id: &str) -> String {
-    let mut raw = Vec::with_capacity(1 + id.len());
+/// A task's place in the list: most recently moved first, then by id.
+fn order(t: &Listed) -> (std::cmp::Reverse<u64>, &str) {
+    (std::cmp::Reverse(t.at.unwrap_or(0)), t.id.as_str())
+}
+
+/// A page token: the version byte, the last listed task's status time (8 bytes, big-endian) then its id, in
+/// unpadded base64url. It names a place in the caller's own list and grants nothing.
+fn token(at: u64, id: &str) -> String {
+    let mut raw = Vec::with_capacity(9 + id.len());
     raw.push(TOKEN_VERSION);
+    raw.extend_from_slice(&at.to_be_bytes());
     raw.extend_from_slice(id.as_bytes());
     let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
     for chunk in raw.chunks(3) {
@@ -381,7 +451,7 @@ fn token(id: &str) -> String {
 
 /// The id a page token this build issued names; None for any other text (not canonical unpadded base64url, a
 /// version this build does not write, or no id a task can have).
-fn token_id(text: &str) -> Option<String> {
+fn token_id(text: &str) -> Option<(u64, String)> {
     let mut raw = Vec::with_capacity(text.len() * 3 / 4);
     let mut bits = 0u32;
     let mut held = 0u32;
@@ -398,11 +468,13 @@ fn token_id(text: &str) -> Option<String> {
     if held >= 6 || bits & ((1 << held) - 1) != 0 {
         return None;
     }
-    let (&version, id) = raw.split_first()?;
+    let (&version, rest) = raw.split_first()?;
+    let (at, id) = rest.split_at_checked(8)?;
     if version != TOKEN_VERSION || !listable(id) {
         return None;
     }
-    String::from_utf8(id.to_vec()).ok()
+    let at = u64::from_be_bytes(at.try_into().ok()?);
+    Some((at, String::from_utf8(id.to_vec()).ok()?))
 }
 
 /// A state as the request's protocol version spells it; the unknown state when none was seen.
@@ -437,16 +509,27 @@ struct Answer<'a> {
     total_size: usize,
 }
 
-/// A listed task: `{id, status: {state}}`, nothing else.
+/// A listed task: `{id, contextId, status: {state, timestamp}}`, nothing else (Busbar keeps no history, status
+/// message or artifacts: `GetTask` relays them).
 #[derive(Serialize)]
 struct TaskOut<'a> {
     id: &'a str,
+    #[serde(rename = "contextId", skip_serializing_if = "Option::is_none")]
+    context_id: Option<&'a str>,
     status: StatusOut,
 }
 
 #[derive(Serialize)]
 struct StatusOut {
     state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp: Option<Timestamp>,
+}
+
+/// A status time (UNIX seconds) as a protobuf timestamp.
+fn stamp(at: Option<u64>) -> Option<Timestamp> {
+    at.and_then(|s| i64::try_from(s).ok())
+        .map(|seconds| Timestamp { seconds, nanos: 0 })
 }
 
 /// A JSON-RPC 2.0 response carrying the answer.
@@ -466,8 +549,10 @@ pub(crate) fn render(page: &Page, v1: bool, rpc_id: Option<&Value>) -> Vec<u8> {
             .iter()
             .map(|t| TaskOut {
                 id: &t.id,
+                context_id: t.context.as_deref(),
                 status: StatusOut {
                     state: spelled(t.state, v1),
+                    timestamp: stamp(t.at),
                 },
             })
             .collect(),
@@ -493,11 +578,14 @@ mod tests {
     #[test]
     fn list_tasks_token_round_trips_and_refuses_what_it_did_not_issue() {
         let id = task::mint(&[9; task::MINT_BYTES]);
-        assert_eq!(token_id(&token(&id)).as_deref(), Some(id.as_str()));
+        assert_eq!(
+            token_id(&token(1_761_559_200, &id)),
+            Some((1_761_559_200, id.clone()))
+        );
         assert_eq!(token_id(&id), None, "a bare id is no token");
         assert_eq!(token_id(""), None);
         assert_eq!(token_id("not base64!"), None);
-        let issued = token(&id);
+        let issued = token(5, &id);
         let mut other_version = issued.clone();
         other_version.replace_range(..1, "B");
         assert_eq!(
