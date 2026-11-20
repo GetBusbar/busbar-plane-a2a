@@ -104,8 +104,8 @@ pub(crate) fn audit<W: Writer>(
 }
 
 /// One ATTEMPT record: what the agent's answer was, for core to decide on.
-pub(crate) fn attempt(
-    out: &mut Out<'_>,
+pub(crate) fn attempt<W: Writer>(
+    out: &mut W,
     verdict: crate::attempt::Verdict,
     reason: &str,
 ) -> Result<(), Fail> {

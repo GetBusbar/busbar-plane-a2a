@@ -230,16 +230,23 @@ pub(crate) fn to_agent(rpc: bool, body: &[u8], ours: &str, far: &str) -> Option<
     sonic_rs::to_vec(&root).ok()
 }
 
-/// An HTTP+JSON request's path (and query) as the agent is sent it: `/tasks/<ours>...` names `/tasks/<far>...`,
-/// the agent's id percent-encoded as one path segment. None: the path names no task by `ours`.
+/// An HTTP+JSON request's path (and query) as the agent is sent it: `/tasks/<ours>...` (A2A 0.3.0's
+/// `/v1/tasks/<ours>...` too) names `/tasks/<far>...`, the agent's id percent-encoded as one path segment. None: the
+/// path names no task by `ours`.
 pub(crate) fn tail_to_agent(tail: &str, ours: &str, far: &str) -> Option<String> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let (prefix, tail) = if crate::proto::rest_v03(tail) {
+        tail.split_at(crate::proto::REST_V03_PREFIX.len())
+    } else {
+        ("", tail)
+    };
     let rest = tail.strip_prefix("/tasks/")?;
     let (id, after) = rest.split_at(rest.find(['/', ':', '?']).unwrap_or(rest.len()));
     if id != ours {
         return None;
     }
-    let mut out = String::with_capacity(tail.len() + 3 * far.len());
+    let mut out = String::with_capacity(prefix.len() + tail.len() + 3 * far.len());
+    out.push_str(prefix);
     out.push_str("/tasks/");
     for b in far.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {

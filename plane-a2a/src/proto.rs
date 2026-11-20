@@ -163,6 +163,11 @@ impl RpcFail {
     pub(crate) fn push_not_supported(detail: &str) -> Self {
         Self::new(-32003, "PUSH_NOTIFICATION_NOT_SUPPORTED", 400, detail)
     }
+    /// VersionNotSupported (A2A 1.0 section 5.4: -32009, UNIMPLEMENTED, 400): the call names an A2A version the
+    /// binding it came on does not serve.
+    pub(crate) fn version_not_supported(detail: &str) -> Self {
+        Self::new(-32009, "VERSION_NOT_SUPPORTED", 400, detail)
+    }
     /// ExtendedAgentCardNotConfigured: no extended card is served.
     pub(crate) fn extended_card_not_configured(detail: &str) -> Self {
         Self::new(-32007, "EXTENDED_AGENT_CARD_NOT_CONFIGURED", 400, detail)
@@ -273,12 +278,35 @@ pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
     })
 }
 
-/// Parse one HTTP+JSON request: `rest` is the path after the mount (and agent), without its query.
+/// The prefix A2A 0.3.0's HTTP+JSON binding puts before every route (A2A 0.3.0 section 3.2: `/v1/message:send`,
+/// `/v1/tasks/{id}`, `/v1/card`); A2A 1.0's routes have none.
+pub(crate) const REST_V03_PREFIX: &str = "/v1";
+
+/// `rest` (the path after the mount and agent) is spelled on A2A 0.3.0's HTTP+JSON routes: under `/v1/`.
+pub(crate) fn rest_v03(rest: &str) -> bool {
+    rest.strip_prefix(REST_V03_PREFIX)
+        .is_some_and(|after| after.starts_with('/'))
+}
+
+/// Parse one HTTP+JSON request: `rest` is the path after the mount (and agent), without its query. A2A 0.3.0's
+/// spelling of each route (under [`REST_V03_PREFIX`], its authenticated card at `/v1/card`) is the same operation.
 ///
 /// # Errors
 /// 404 `METHOD_NOT_FOUND` for a route the binding does not have.
 pub(crate) fn parse_rest(method: &str, rest: &str) -> Result<Parsed, RpcFail> {
     let no_route = || RpcFail::method_not_found(&format!("{method} {rest}"));
+    let rest = if rest_v03(rest) {
+        if method == "GET" && rest == "/v1/card" {
+            return Ok(Parsed {
+                op: Op::ExtendedCard,
+                task: None,
+                rpc_id: None,
+            });
+        }
+        &rest[REST_V03_PREFIX.len()..]
+    } else {
+        rest
+    };
     let done = |op: Op, task: Option<&str>| {
         Ok(Parsed {
             op,
