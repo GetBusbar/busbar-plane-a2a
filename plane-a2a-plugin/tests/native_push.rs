@@ -120,6 +120,12 @@ impl Log {
                             d.extend_from_slice(b"body ");
                             d.extend_from_slice(rec.body);
                         }
+                        // busbar-plugin-abi PUSH_REF and PUSH_TRUST (PUSH-CORE; the ABI pin predates them).
+                        0x0167 => {
+                            d.extend_from_slice(b"ref ");
+                            d.extend_from_slice(rec.text().expect("a reference").as_bytes());
+                        }
+                        0x0166 => d.extend_from_slice(b"pinned"),
                         other => panic!("a push carries record {other:#x}"),
                     }
                     d.push(b'\n');
@@ -600,6 +606,14 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
     let onward = &queued[0];
     assert!(onward.contains("method POST\n"), "{onward}");
     assert!(onward.contains(&format!("url {HOOK}\n")), "{onward}");
+    assert!(
+        onward.contains("ref t1\n"),
+        "the outcome is reported under Busbar's own task id: {onward}"
+    );
+    assert!(
+        !onward.contains("pinned"),
+        "no CA configured: the public roots: {onward}"
+    );
     assert!(
         onward.contains(&format!(
             "header authorization: Bearer {}\n",
