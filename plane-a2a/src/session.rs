@@ -369,7 +369,7 @@ impl Plane for A2a {
         let mut call = Call {
             binding: if is_grpc {
                 Binding::Grpc
-            } else if matches!(req.route, route::AGENT_RPC | route::ROOT_RPC) {
+            } else if route::is_json_rpc(req.route) {
                 Binding::JsonRpc
             } else {
                 Binding::Rest
@@ -450,7 +450,7 @@ impl Plane for A2a {
         let root = OnceCell::new();
         let read = || root.get_or_init(|| json::parse(text));
         let parsed: Result<Parsed, RpcFail> = match (call.binding, req.route) {
-            (Binding::Rest, route::CARD | route::CARD_ROOT) => Ok(Parsed {
+            (Binding::Rest, card) if route::is_card(card) => Ok(Parsed {
                 op: Op::Card,
                 task: None,
                 rpc_id: None,
@@ -584,7 +584,7 @@ impl Plane for A2a {
             call.stage = Stage::Looking;
         } else {
             let Some(agent) = &call.agent else {
-                let fail = RpcFail::invalid_params("name the agent: /agents/{agent} (or ?agent=)");
+                let fail = RpcFail::invalid_params("name the agent: /a2a/agents/{agent} (or ?agent=)");
                 call.refuse(out, &fail)?;
                 return Ok(call);
             };
@@ -784,7 +784,7 @@ impl Plane for A2a {
         if grpc::method(req.path.get()).is_some() {
             return grpc::refuse(out, &fail);
         }
-        let binding = if matches!(req.route, route::AGENT_RPC | route::ROOT_RPC) {
+        let binding = if route::is_json_rpc(req.route) {
             Binding::JsonRpc
         } else {
             Binding::Rest
@@ -1443,7 +1443,7 @@ impl A2a {
     /// nothing is dialled, now or later.
     fn list_entitle<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
         let Some(agent) = s.agent.as_deref() else {
-            let fail = RpcFail::invalid_params("name the agent: /agents/{agent} (or ?agent=)");
+            let fail = RpcFail::invalid_params("name the agent: /a2a/agents/{agent} (or ?agent=)");
             return refuse_list(s, out, &fail);
         };
         if !self.agents.contains_key(agent) {

@@ -176,12 +176,19 @@ fn the_http_json_routes_map_to_operations() {
 
 #[test]
 fn a_path_names_its_agent_and_the_rest_after_the_mount() {
-    let l = locate("/agents/foo/.well-known/agent-card.json");
+    let l = locate("/a2a/agents/foo/.well-known/agent-card.json");
     assert_eq!(l.agent, Some("foo"));
-    let l = locate("/agents/foo");
+    let l = locate("/a2a/agents/foo");
     assert_eq!((l.agent, l.rest), (Some("foo"), ""));
-    let l = locate("/agents/foo/message:send");
+    let l = locate("/a2a/agents/foo/");
+    assert_eq!((l.agent, l.rest), (Some("foo"), "/"));
+    let l = locate("/a2a/agents/foo/message:send");
     assert_eq!((l.agent, l.rest), (Some("foo"), "/message:send"));
+    // The per-agent endpoint is under the mount only, and an empty name names no agent.
+    let l = locate("/agents/foo");
+    assert_eq!((l.agent, l.rest), (None, ""));
+    let l = locate("/a2a/agents/");
+    assert_eq!((l.agent, l.rest), (None, "/agents/"));
     let l = locate("/a2a/tasks/1");
     assert_eq!((l.agent, l.rest), (None, "/tasks/1"));
     let l = locate("/a2a");

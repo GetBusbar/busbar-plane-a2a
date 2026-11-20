@@ -347,22 +347,21 @@ pub(crate) struct Located<'a> {
     pub rest: &'a str,
 }
 
-/// Locate `path` under the plane's mounts: `/agents/{agent}[/...]` and `/a2a[/...]`.
+/// Locate `path` under the plane's mount: `/a2a/agents/{agent}[/...]` names one agent, any other `/a2a[/...]`
+/// none; a path outside the mount is neither.
 pub(crate) fn locate(path: &str) -> Located<'_> {
-    if let Some(under) = path.strip_prefix("/agents/") {
-        let id = under.split('/').next().unwrap_or("");
-        return Located {
-            agent: nonempty(id),
-            rest: &under[id.len()..],
-        };
-    }
     let rest = path
         .strip_prefix("/a2a")
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
-    Located {
-        agent: None,
-        rest: rest.unwrap_or(""),
-    }
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .unwrap_or("");
+    let named = rest.strip_prefix("/agents/").and_then(|under| {
+        let id = nonempty(under.split('/').next().unwrap_or(""))?;
+        Some(Located {
+            agent: Some(id),
+            rest: &under[id.len()..],
+        })
+    });
+    named.unwrap_or(Located { agent: None, rest })
 }
 
 /// The body of an error in the binding's own shape.
