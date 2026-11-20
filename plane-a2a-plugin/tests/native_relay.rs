@@ -5,13 +5,17 @@
 //! the upstream's answers as ABI records; they do not stand in for core authentication, trust,
 //! record isolation, retry policy or a published-binary deployment conformance run.
 
+#[macro_use]
+#[path = "support/gate.rs"]
+mod gate;
 #[path = "support/observed.rs"]
 mod observed;
 mod support;
 
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
-use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, Writer};
+use busbar_plugin_abi::records::{Reply, Writer};
 use busbar_plugin_test::PlaneOut;
+use gate::{ask, head, Ask, Book, FarEnd, CALL_EXCHANGE, GATE};
 use observed::Observed;
 use support::{harness, request, CANONICAL};
 
@@ -37,11 +41,25 @@ struct Relay {
     usage: Vec<(String, u64, u32, u32)>,
     attempts: Vec<(u32, u32, u64, String)>,
     audits: Vec<(u32, String, String)>,
+    asks: Vec<Ask>,
+    handles: Vec<String>,
 }
 
 impl Relay {
     fn take(&mut self, item: PlaneOut<'_>) {
         match item {
+            PlaneOut::Handle(id) => self.handles.push(id.to_owned()),
+            PlaneOut::Trust {
+                check,
+                op,
+                party,
+                item,
+            } => self.asks.push((
+                check,
+                op,
+                party.to_owned(),
+                item.map(|(name, digest)| (name.to_owned(), digest)),
+            )),
             PlaneOut::Respond { status } => self.statuses.push(status),
             PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
             PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
@@ -171,21 +189,37 @@ fn task_hit(id: &str, value: &str) -> Reply {
     answer
 }
 
-fn head(status: u32, content_type: &str) -> Reply {
-    let mut answer = Reply::new();
-    answer
-        .put_pod(
-            generic::H_STATUS,
-            &U32Rec {
-                value: status,
-                _r: 0,
-            },
-        )
-        .expect("status");
-    answer
-        .put_pair(generic::PAIR, "content-type", content_type.as_bytes())
-        .expect("content type");
-    answer
+/// Core's gate on an admitted call (the grant or the caller's record answered): the plane asks the trust book
+/// about the agent's card before anything is forwarded, and `DISTRUST_NONE` is what lets the FORWARD out.
+macro_rules! admitted {
+    ($port:expr, $session:expr, $out:expr, $stream:expr) => {{
+        assert_eq!(
+            $out.asks,
+            [ask(GATE)],
+            "the trust book is asked before anything is forwarded"
+        );
+        $out.asks.clear();
+        assert!($out.forwards.is_empty(), "nothing is forwarded before the book answers");
+        gate!($port, $session, Book::Approved, &mut |item| $out.take(item));
+        $out.forwarded($stream);
+    }};
+}
+
+/// Core dials the agent: the card look on exchange 0, the book's second word, and the call on its own exchange.
+macro_rules! dialed {
+    ($port:expr, $session:expr) => {{
+        let mut far = FarEnd::default();
+        look!($port, $session, "/peer", Book::Approved, far);
+        assert!(far.call().body.is_some(), "the call reaches the far end");
+    }};
+}
+
+/// An admitted call, gated and dialed.
+macro_rules! gated {
+    ($port:expr, $session:expr, $out:expr, $stream:expr) => {{
+        admitted!($port, $session, $out, $stream);
+        dialed!($port, $session);
+    }};
 }
 
 #[test]
@@ -208,7 +242,7 @@ fn auth_required_task_and_its_explanation_survive_both_bindings() {
                 out.take(item)
             })
             .expect("request");
-        assert_eq!(out.grants, [(1, "a2a_agent:vendor".to_owned())]);
+        assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
         out.grants.clear();
         port.piece(
             &mut session,
@@ -219,7 +253,7 @@ fn auth_required_task_and_its_explanation_survive_both_bindings() {
             &mut |item| out.take(item),
         )
         .expect("grant");
-        out.forwarded(false);
+        gated!(port, session, out, false);
         let task = serde_json::json!({"id":"task-auth", "contextId":"ctx-auth", "status":{"state":"TASK_STATE_AUTH_REQUIRED", "timestamp":"2026-11-16T12:00:00Z", "message":{"messageId":"auth-explanation", "role":"ROLE_AGENT", "parts":[{"text":"Authorize access to the calendar out of band."}]} }});
         let payload = serde_json::json!({"task":task});
         let reply = if rpc {
@@ -231,7 +265,7 @@ fn auth_required_task_and_its_explanation_survive_both_bindings() {
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_HEAD,
             head(200, "application/json").as_bytes(),
             &mut |item| out.take(item),
@@ -241,7 +275,7 @@ fn auth_required_task_and_its_explanation_survive_both_bindings() {
             port.piece(
                 &mut session,
                 plane::FROM_UPSTREAM,
-                0,
+                CALL_EXCHANGE,
                 plane::P_BODY,
                 chunk,
                 &mut |item| out.take(item),
@@ -251,7 +285,7 @@ fn auth_required_task_and_its_explanation_survive_both_bindings() {
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_END,
             &[],
             &mut |item| out.take(item),
@@ -308,7 +342,9 @@ fn cancel_roundtrip_records_terminal_state_once_on_both_bindings() {
                 &mut |item| out.take(item),
             )
             .expect("task owner");
-            out.forwarded(false);
+            assert_eq!(out.handles, ["t1"], "the caller's record is keyed by the task");
+            out.handles.clear();
+            gated!(port, session, out, false);
             let task = serde_json::json!({"id":"t1", "contextId":"c1", "status":{"state":"TASK_STATE_CANCELED", "timestamp":"2026-11-16T12:00:01Z"}});
             let reply = if rpc {
                 serde_json::json!({"jsonrpc":"2.0", "id":7, "result":task})
@@ -319,7 +355,7 @@ fn cancel_roundtrip_records_terminal_state_once_on_both_bindings() {
             port.piece(
                 &mut session,
                 plane::FROM_UPSTREAM,
-                0,
+                CALL_EXCHANGE,
                 plane::P_HEAD,
                 head(200, "application/json").as_bytes(),
                 &mut |item| out.take(item),
@@ -328,7 +364,7 @@ fn cancel_roundtrip_records_terminal_state_once_on_both_bindings() {
             port.piece(
                 &mut session,
                 plane::FROM_UPSTREAM,
-                0,
+                CALL_EXCHANGE,
                 plane::P_BODY | plane::P_END,
                 &bytes,
                 &mut |item| out.take(item),
@@ -371,7 +407,7 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
         let mut session = port
             .request(&req, body, &mut |item| out.take(item))
             .expect("stream request");
-        assert_eq!(out.grants, [(1, "a2a_agent:vendor".to_owned())]);
+        assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
         out.grants.clear();
         port.piece(
             &mut session,
@@ -382,7 +418,7 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
             &mut |item| out.take(item),
         )
         .expect("grant");
-        out.forwarded(true);
+        gated!(port, session, out, true);
         let frames = [
             serde_json::json!({"task":{"id":"stream-task", "contextId":"stream-context", "status":{"state":"TASK_STATE_WORKING"}}}),
             serde_json::json!({"artifactUpdate":{"taskId":"stream-task", "contextId":"stream-context", "artifact":{"artifactId":"a1", "parts":[{"text":"artifact ☃\nfinal"}]}, "lastChunk":true}}),
@@ -402,7 +438,7 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_HEAD,
             head(200, "text/event-stream").as_bytes(),
             &mut |item| out.take(item),
@@ -412,7 +448,7 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
             port.piece(
                 &mut session,
                 plane::FROM_UPSTREAM,
-                0,
+                CALL_EXCHANGE,
                 plane::P_BODY,
                 chunk,
                 &mut |item| out.take(item),
@@ -427,7 +463,7 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_END,
             &[],
             &mut |item| out.take(item),
@@ -473,7 +509,7 @@ fn denied_agent_grants_never_forward_send_or_list_on_either_binding() {
                 out.take(item)
             })
             .expect("request");
-        assert_eq!(out.grants, [(1, "a2a_agent:vendor".to_owned())]);
+        assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
         out.grants.clear();
         port.piece(
             &mut session,
@@ -486,7 +522,9 @@ fn denied_agent_grants_never_forward_send_or_list_on_either_binding() {
         .expect("denied");
         port.end(session, &mut |item| out.take(item)).expect("end");
         let rpc = route == ROOT_RPC;
-        let answer = out.json(if rpc { 200 } else { 403 });
+        // A refusal is a 403 on JSON-RPC as on HTTP+JSON, never a 200 (docs/a2a.md "The error vocabulary"); the
+        // trust book is never asked about an agent the caller may not reach (`Observed` fails on a TRUST).
+        let answer = out.json(403);
         assert_eq!(answer["error"]["code"], if rpc { -32000 } else { 403 });
         assert_eq!(
             answer["error"][if rpc { "data" } else { "details" }][0]["reason"],
@@ -513,6 +551,7 @@ fn a_task_record_cannot_override_the_named_agent() {
             .expect("request");
         assert_eq!(out.lookups, [(plane::LK_CALLER, 1, b"task/t1".to_vec())]);
         out.lookups.clear();
+        assert_eq!(out.handles, ["t1"]);
         let answer = owner.map_or_else(Reply::new, |value| task_hit("t1", value));
         port.piece(
             &mut session,
@@ -574,11 +613,11 @@ fn refused_upstream_credentials_are_hard_failures_without_client_bytes() {
             &mut |item| out.take(item),
         )
         .expect("grant");
-        out.forwarded(false);
+        gated!(port, session, out, false);
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_HEAD,
             head(status, "application/json").as_bytes(),
             &mut |item| out.take(item),
@@ -587,7 +626,7 @@ fn refused_upstream_credentials_are_hard_failures_without_client_bytes() {
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_BODY | plane::P_END,
             b"upstream-only-credential-detail",
             &mut |item| out.take(item),
@@ -654,12 +693,12 @@ fn malformed_and_future_state_peer_answers_leave_the_instance_usable() {
     ] {
         let mut out = Relay::default();
         let mut session = port.request(&request(ROOT_REST, "POST", "/a2a/message:send"), MESSAGE, &mut |item| out.take(item)).expect("next request");
-        assert_eq!(out.grants, [(1, "a2a_agent:vendor".to_owned())]);
+        assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
         out.grants.clear();
         port.piece(&mut session, plane::FROM_CORE, 0, plane::P_ENTITLE, entitlement(1).as_bytes(), &mut |item| out.take(item)).expect("grant");
-        out.forwarded(false);
-        port.piece(&mut session, plane::FROM_UPSTREAM, 0, plane::P_HEAD, head(200, "application/json").as_bytes(), &mut |item| out.take(item)).expect("peer head");
-        port.piece(&mut session, plane::FROM_UPSTREAM, 0, plane::P_BODY | plane::P_END, bytes, &mut |item| out.take(item)).expect("peer response does not fault the instance");
+        gated!(port, session, out, false);
+        port.piece(&mut session, plane::FROM_UPSTREAM, CALL_EXCHANGE, plane::P_HEAD, head(200, "application/json").as_bytes(), &mut |item| out.take(item)).expect("peer head");
+        port.piece(&mut session, plane::FROM_UPSTREAM, CALL_EXCHANGE, plane::P_BODY | plane::P_END, bytes, &mut |item| out.take(item)).expect("peer response does not fault the instance");
         port.end(session, &mut |item| out.take(item)).expect("end");
         out.response(200, "application/json", bytes);
         assert!(out.attempts.is_empty());
@@ -672,9 +711,10 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// One granted Send relayed to `vendor`; evaluates to the session, ready for the agent's answer.
+/// One granted Send relayed to `vendor`; evaluates to the session, ready for the agent's answer. `$dial` is
+/// whether core reaches the agent (a tripped agent is refused by core's walk before any socket: no look, no call).
 macro_rules! granted_send {
-    ($port:expr, $rpc:expr, $out:expr) => {{
+    ($port:expr, $rpc:expr, $out:expr, $dial:expr) => {{
         let (port, rpc, out) = (&$port, $rpc, &mut $out);
         let req = if rpc {
             request(ROOT_RPC, "POST", "/a2a")
@@ -686,7 +726,7 @@ macro_rules! granted_send {
                 out.take(item)
             })
             .expect("request");
-        assert_eq!(out.grants, [(1, "a2a_agent:vendor".to_owned())]);
+        assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
         out.grants.clear();
         port.piece(
             &mut session,
@@ -697,7 +737,10 @@ macro_rules! granted_send {
             &mut |item| out.take(item),
         )
         .expect("grant");
-        out.forwarded(false);
+        admitted!(port, session, out, false);
+        if $dial {
+            dialed!(port, session);
+        }
         session
     }};
 }
@@ -787,7 +830,7 @@ fn every_operation_asks_core_before_any_agent_on_both_bindings() {
         let (flags, answer, reason, rest_status) = if grant {
             assert_eq!(
                 out.grants,
-                [(1, "a2a_agent:vendor".to_owned())],
+                [(1, "agent:vendor".to_owned())],
                 "{method} {path}"
             );
             assert!(out.lookups.is_empty(), "{method} {path}");
@@ -805,6 +848,7 @@ fn every_operation_asks_core_before_any_agent_on_both_bindings() {
                 "{method} {path}"
             );
             assert!(out.grants.is_empty(), "{method} {path}");
+            assert_eq!(out.handles, ["t1"], "{method} {path}");
             out.lookups.clear();
             (
                 plane::P_LOOKUP,
@@ -823,8 +867,8 @@ fn every_operation_asks_core_before_any_agent_on_both_bindings() {
         )
         .expect("core's refusal is answered, not a fault");
         port.end(session, &mut |item| out.take(item)).expect("end");
-        let status = if route == ROOT_RPC { 200 } else { rest_status };
-        assert_eq!(out.statuses, [status], "{method} {path}");
+        // A refusal is the status the error vocabulary binds to it on either binding, never a 200.
+        assert_eq!(out.statuses, [rest_status], "{method} {path}");
         assert_eq!(out.ends, 1, "{method} {path}");
         assert!(contains(&out.body, reason), "{method} {path}");
         assert!(out.grants.is_empty() && out.lookups.is_empty());
@@ -846,7 +890,7 @@ fn hostile_peer_text_and_media_type_lies_are_relayed_as_sent_on_both_bindings() 
             .open_plane("native-hostile-peer", CANONICAL)
             .expect("open");
         let mut out = Relay::default();
-        let mut session = granted_send!(port, rpc, out);
+        let mut session = granted_send!(port, rpc, out, true);
         let bytes = if rpc {
             format!(r#"{{"jsonrpc":"2.0","id":7,"result":{TASK}}}"#).into_bytes()
         } else {
@@ -855,7 +899,7 @@ fn hostile_peer_text_and_media_type_lies_are_relayed_as_sent_on_both_bindings() 
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_HEAD,
             head(200, "application/json").as_bytes(),
             &mut |item| out.take(item),
@@ -865,7 +909,7 @@ fn hostile_peer_text_and_media_type_lies_are_relayed_as_sent_on_both_bindings() 
             port.piece(
                 &mut session,
                 plane::FROM_UPSTREAM,
-                0,
+                CALL_EXCHANGE,
                 plane::P_BODY,
                 chunk,
                 &mut |item| out.take(item),
@@ -875,7 +919,7 @@ fn hostile_peer_text_and_media_type_lies_are_relayed_as_sent_on_both_bindings() 
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_END,
             &[],
             &mut |item| out.take(item),
@@ -917,7 +961,7 @@ fn a_peer_reusing_one_task_id_only_ever_writes_the_callers_own_record() {
         .expect("open");
     for context in ["c-first", "c-second"] {
         let mut out = Relay::default();
-        let mut session = granted_send!(port, false, out);
+        let mut session = granted_send!(port, false, out, true);
         let bytes = format!(
             r#"{{"task":{{"id":"dup","contextId":"{context}","status":{{"state":"TASK_STATE_WORKING"}}}}}}"#
         )
@@ -925,7 +969,7 @@ fn a_peer_reusing_one_task_id_only_ever_writes_the_callers_own_record() {
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_HEAD,
             head(200, "application/json").as_bytes(),
             &mut |item| out.take(item),
@@ -934,7 +978,7 @@ fn a_peer_reusing_one_task_id_only_ever_writes_the_callers_own_record() {
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_BODY | plane::P_END,
             &bytes,
             &mut |item| out.take(item),
@@ -961,14 +1005,14 @@ fn an_oversized_peer_answer_streams_through_without_being_buffered() {
         .open_plane("native-oversized", CANONICAL)
         .expect("open");
     let mut out = Relay::default();
-    let mut session = granted_send!(port, false, out);
+    let mut session = granted_send!(port, false, out, true);
     let mut bytes = br#"{"task":{"id":"big","contextId":"c-big","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"a-big","parts":[{"text":""#.to_vec();
     bytes.resize(bytes.len() + 64 * PIECE, b'x');
     bytes.extend_from_slice(br#""}]}]}}"#);
     port.piece(
         &mut session,
         plane::FROM_UPSTREAM,
-        0,
+        CALL_EXCHANGE,
         plane::P_HEAD,
         head(200, "application/json").as_bytes(),
         &mut |item| out.take(item),
@@ -979,7 +1023,7 @@ fn an_oversized_peer_answer_streams_through_without_being_buffered() {
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
-            0,
+            CALL_EXCHANGE,
             plane::P_BODY,
             chunk,
             &mut |item| out.take(item),
@@ -996,7 +1040,7 @@ fn an_oversized_peer_answer_streams_through_without_being_buffered() {
     port.piece(
         &mut session,
         plane::FROM_UPSTREAM,
-        0,
+        CALL_EXCHANGE,
         plane::P_END,
         &[],
         &mut |item| out.take(item),
@@ -1031,7 +1075,7 @@ fn g2_a_tripped_agent_refuses_a_fresh_submission_with_core_s_503_and_creates_no_
             .open_plane("native-tripped-agent", CANONICAL)
             .expect("open");
         let mut out = Relay::default();
-        let mut session = granted_send!(port, rpc, out);
+        let mut session = granted_send!(port, rpc, out, false);
         let mut refusal = Reply::new();
         refusal
             .put_pod_tail(
@@ -1071,5 +1115,112 @@ fn g2_a_tripped_agent_refuses_a_fresh_submission_with_core_s_503_and_creates_no_
             "no task in the refusal"
         );
         host.assert_needs_declared("native-tripped-agent");
+    }
+}
+
+/// A2T-CALLGATE, the negative every positive above lacked: with the trust book answering pending or
+/// quarantined, no byte of the call reaches the agent. At the gate (check 1) the far end receives nothing at all;
+/// when the gate passed but the card just looked at is distrusted (check 3: a card that drifted), the far end
+/// received exactly the one card look and never the call. The caller reads the agent's state, on both bindings.
+#[test]
+fn a_distrusted_agent_receives_no_call_byte_beyond_the_card_look_on_both_bindings() {
+    for book in Book::refused() {
+        for rpc in [false, true] {
+            for at_gate in [true, false] {
+                let host = harness();
+                let port = host
+                    .open_plane("native-distrusted", CANONICAL)
+                    .expect("open");
+                let mut out = Relay::default();
+                let req = if rpc {
+                    request(ROOT_RPC, "POST", "/a2a")
+                } else {
+                    request(ROOT_REST, "POST", "/a2a/message:send")
+                };
+                let mut session = port
+                    .request(&req, if rpc { SEND_RPC } else { MESSAGE }, &mut |item| {
+                        out.take(item)
+                    })
+                    .expect("request");
+                assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
+                out.grants.clear();
+                port.piece(
+                    &mut session,
+                    plane::FROM_CORE,
+                    0,
+                    plane::P_ENTITLE,
+                    entitlement(1).as_bytes(),
+                    &mut |item| out.take(item),
+                )
+                .expect("grant");
+                let mut far = FarEnd::default();
+                if at_gate {
+                    assert_eq!(out.asks, [ask(GATE)]);
+                    gate!(port, session, book, &mut |item| far.take(item));
+                    port.end(session, &mut |item| far.take(item)).expect("end");
+                    far.assert_refused(book.state(), 0);
+                    assert!(out.forwards.is_empty(), "nothing is forwarded to {book:?}");
+                } else {
+                    admitted!(port, session, out, false);
+                    look!(port, session, "/peer", book, far);
+                    port.end(session, &mut |item| far.take(item)).expect("end");
+                    far.assert_refused(book.state(), 1);
+                    assert_eq!(
+                        far.exchanges[0].path.as_deref(),
+                        Some("/peer/.well-known/agent-card.json"),
+                        "the one request the far end saw is the card look"
+                    );
+                }
+                assert!(out.stores.is_empty() && out.facts.is_empty());
+                assert!(out.usage.is_empty(), "a call that never left is not metered");
+                host.assert_needs_declared("native-distrusted");
+            }
+        }
+    }
+}
+
+/// The verbs that name a held task reach the agent through the same gate: the caller's record admits the call,
+/// and a pending or quarantined card still stops it before the far end hears of it.
+#[test]
+fn a_held_task_of_a_distrusted_agent_is_not_reached_on_both_bindings() {
+    for book in Book::refused() {
+        for rpc in [false, true] {
+            let host = harness();
+            let port = host
+                .open_plane("native-distrusted-task", CANONICAL)
+                .expect("open");
+            let mut out = Relay::default();
+            let req = if rpc {
+                request(ROOT_RPC, "POST", "/a2a")
+            } else {
+                request(ROOT_REST, "POST", "/a2a/tasks/t1:cancel")
+            };
+            let body = if rpc {
+                &br#"{"jsonrpc":"2.0","id":7,"method":"CancelTask","params":{"id":"t1"}}"#[..]
+            } else {
+                b""
+            };
+            let mut session = port
+                .request(&req, body, &mut |item| out.take(item))
+                .expect("cancel request");
+            assert_eq!(out.lookups, [(plane::LK_CALLER, 1, b"task/t1".to_vec())]);
+            out.lookups.clear();
+            port.piece(
+                &mut session,
+                plane::FROM_CORE,
+                0,
+                plane::P_LOOKUP,
+                task_hit("t1", "vendor\nworking").as_bytes(),
+                &mut |item| out.take(item),
+            )
+            .expect("task owner");
+            assert_eq!(out.asks, [ask(GATE)]);
+            let mut far = FarEnd::default();
+            gate!(port, session, book, &mut |item| far.take(item));
+            port.end(session, &mut |item| far.take(item)).expect("end");
+            far.assert_refused(book.state(), 0);
+            assert!(out.forwards.is_empty() && out.stores.is_empty());
+            host.assert_needs_declared("native-distrusted-task");
+        }
     }
 }

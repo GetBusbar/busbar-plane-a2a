@@ -7,12 +7,16 @@
 //! hook's own status; a hook's rewrite replaces the params the agent is sent, or is refused R_INVALID and core
 //! keeps the original (IF 8.6 `rewrite`). The facts' values are `projection_tests`'.
 
+#[macro_use]
+#[path = "support/gate.rs"]
+mod gate;
 mod support;
 
 use busbar_plugin_abi::fail::{fact, refused};
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
 use busbar_plugin_abi::records::{Reply, Writer};
-use busbar_plugin_test::{PlaneOut, PortError, TargetIn};
+use busbar_plugin_test::{PlaneOut, PortError};
+use gate::{ask, Book, FarEnd};
 use support::{harness, request, CANONICAL};
 
 const AGENT_RPC: u32 = 3;
@@ -57,11 +61,13 @@ struct Answer {
     lookups: usize,
     facts: Vec<u32>,
     conversations: Vec<Vec<u8>>,
+    handles: Vec<String>,
 }
 
 impl Answer {
     fn take(&mut self, out: PlaneOut<'_>) {
         match out {
+            PlaneOut::Handle(id) => self.handles.push(id.to_owned()),
             PlaneOut::Entitle { grant, .. } => self.grants.push(grant.to_owned()),
             PlaneOut::Lookup { .. } => self.lookups += 1,
             PlaneOut::Fact(key, _) => self.facts.push(key),
@@ -106,24 +112,11 @@ fn held_task() -> Reply {
     answer
 }
 
-fn target(upstream: &str) -> TargetIn<'_> {
-    TargetIn {
-        attempt: 0,
-        flags: 0,
-        dialect: "a2a",
-        model: "",
-        base_path: "/peer",
-        upstream,
-        provider: "",
-        params: &[],
-        admission: &[],
-    }
-}
-
-/// Core's FROM_CORE `$answer` (with `$flags`) forwards `$session` (FORWARD + W_UPSTREAM + the applied audit).
+/// Core's FROM_CORE `$answer` (with `$flags`) admits `$session`: the plane asks the trust book about the agent's
+/// card (and nothing else); the book's `DISTRUST_NONE` forwards it (FORWARD + W_UPSTREAM + the applied audit).
 macro_rules! forward {
     ($port:expr, $session:expr, $flags:expr, $answer:expr) => {{
-        let mut forwards = 0;
+        let mut asked = Vec::new();
         $port
             .piece(
                 &mut $session,
@@ -132,29 +125,43 @@ macro_rules! forward {
                 $flags,
                 $answer.as_bytes(),
                 &mut |item| match item {
-                    PlaneOut::Forward { .. } => forwards += 1,
-                    PlaneOut::Want(..) | PlaneOut::Audit { .. } => {}
-                    _ => panic!("core's answer forwards the request and does nothing else"),
+                    PlaneOut::Trust {
+                        check,
+                        op,
+                        party,
+                        item,
+                    } => asked.push((
+                        check,
+                        op,
+                        party.to_owned(),
+                        item.map(|(name, digest)| (name.to_owned(), digest)),
+                    )),
+                    _ => panic!("core's answer admits the call and asks the trust book, nothing else"),
                 },
             )
-            .expect("forward");
+            .expect("admitted");
+        assert_eq!(
+            asked,
+            [ask(gate::GATE)],
+            "the trust book is asked before anything is forwarded"
+        );
+        let mut forwards = 0;
+        gate!($port, $session, Book::Approved, &mut |item| match item {
+            PlaneOut::Forward { .. } => forwards += 1,
+            PlaneOut::Want(..) | PlaneOut::Audit { .. } => {}
+            _ => panic!("the book's word forwards the request and does nothing else"),
+        });
         assert_eq!(forwards, 1, "the request is forwarded");
     }};
 }
 
-/// The body `$session` sends the agent on its next attempt.
+/// The body `$session` sends the agent: core dials, the card is looked at on exchange 0, and the call goes out on
+/// its own exchange once the book serves the card it just sighted.
 macro_rules! sent {
     ($port:expr, $session:expr) => {{
-        let mut bodies: Vec<Vec<u8>> = Vec::new();
-        $port
-            .upstream(&mut $session, &target("vendor"), &mut |item| {
-                if let PlaneOut::UpBody(body) = item {
-                    bodies.push(body.to_vec());
-                }
-            })
-            .expect("upstream");
-        assert_eq!(bodies.len(), 1);
-        bodies.remove(0)
+        let mut far = FarEnd::default();
+        look!($port, $session, "/peer", Book::Approved, far);
+        far.call().body.clone().expect("the call carries a body")
     }};
 }
 
@@ -176,7 +183,7 @@ macro_rules! asked {
 macro_rules! forwarded_send {
     ($port:expr, $flags:expr, $body:expr) => {{
         let (mut session, answer) = asked!($port, AGENT_RPC, "/agents/vendor", $flags, $body);
-        assert_eq!(answer.grants, ["a2a_agent:vendor"]);
+        assert_eq!(answer.grants, ["agent:vendor"]);
         forward!($port, session, plane::P_ENTITLE, granted());
         (session, answer)
     }};
@@ -249,7 +256,7 @@ fn a_prompt_granted_gate_screens_message_parts() {
         plane::RQ_PROJECT,
         PARAMS.as_bytes()
     );
-    assert_eq!(answer.grants, ["a2a_agent:vendor"]);
+    assert_eq!(answer.grants, ["agent:vendor"]);
     answer.sized();
     assert_eq!(answer.conversations, [conversation_of(PARAMS)]);
     port.end(session, &mut |_| {}).expect("end");
@@ -519,4 +526,86 @@ fn rewrite_applies_or_refuses_r_invalid() {
     );
     port.end(session, &mut |_| {}).expect("end");
     host.assert_needs_declared("hooks-rewrite");
+}
+
+/// A2T-CALLGATE, the negative the hook suite lacked: a hook's verdict on the params (here a redaction that
+/// applies) never reaches an agent whose card the trust book does not serve. Not served at the gate: the caller is
+/// refused with nothing sent, and the request, answered, can no longer be rewritten. Served at the gate but the
+/// card just looked at is distrusted (check 3): the far end received the one card look and none of the hook's
+/// params, redacted or not.
+#[test]
+fn a_hook_rewrite_never_reaches_a_distrusted_agent() {
+    let redacted =
+        r#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"call [phone] ☃"}]}}"#;
+    let body = rpc_body("SendMessage", PARAMS);
+    for book in Book::refused() {
+        // Not served at the gate.
+        let host = harness();
+        let port = host
+            .open_plane("hooks-distrusted-gate", CANONICAL)
+            .expect("open");
+        let (mut session, answer) = asked!(
+            port,
+            AGENT_RPC,
+            "/agents/vendor",
+            plane::RQ_PROJECT,
+            body.as_bytes()
+        );
+        assert_eq!(answer.grants, ["agent:vendor"]);
+        let mut asked = 0;
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_ENTITLE,
+            granted().as_bytes(),
+            &mut |item| match item {
+                PlaneOut::Trust { check, .. } => {
+                    assert_eq!(check, gate::GATE);
+                    asked += 1;
+                }
+                _ => panic!("the grant asks the trust book and nothing else"),
+            },
+        )
+        .expect("admitted");
+        assert_eq!(asked, 1);
+        let mut far = FarEnd::default();
+        gate!(port, session, book, &mut |item| far.take(item));
+        let err = port
+            .rewrite(&mut session, &conversation_of(redacted), &mut |_| {
+                panic!("a refused call answers no rewrite")
+            })
+            .expect_err("an answered request holds no submission to rewrite");
+        assert!(
+            matches!(err, PortError::Refused { code, .. } if code == refused::R_INVALID),
+            "{err:?}"
+        );
+        port.end(session, &mut |item| far.take(item)).expect("end");
+        far.assert_refused(book.state(), 0);
+        host.assert_needs_declared("hooks-distrusted-gate");
+
+        // Served at the gate, distrusted once the card was looked at.
+        let host = harness();
+        let port = host
+            .open_plane("hooks-distrusted-look", CANONICAL)
+            .expect("open");
+        let (mut session, _) = forwarded_send!(port, plane::RQ_PROJECT, body.as_bytes());
+        let mut facts = Answer::default();
+        port.rewrite(&mut session, &conversation_of(redacted), &mut |item| {
+            facts.take(item)
+        })
+        .expect("the rewrite applies while the call is forwarded");
+        facts.sized();
+        let mut far = FarEnd::default();
+        look!(port, session, "/peer", book, far);
+        port.end(session, &mut |item| far.take(item)).expect("end");
+        far.assert_refused(book.state(), 1);
+        assert!(
+            far.exchanges
+                .iter()
+                .all(|exchange| exchange.body.as_deref() == Some(&[][..])),
+            "no byte of the params, original or redacted, reached the far end"
+        );
+        host.assert_needs_declared("hooks-distrusted-look");
+    }
 }

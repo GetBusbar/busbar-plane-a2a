@@ -16,6 +16,7 @@ use busbar_plugin_abi::records::{Records, Reply, Writer};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use super::{unhashed, Call, Stage, CHECK_GATE};
+use crate::list;
 use crate::proto::{Binding, Op};
 use crate::{task, A2a};
 
@@ -456,5 +457,302 @@ fn list_tasks_anonymous_caller_lists_nothing_and_never_the_agents_list() {
     assert_eq!(
         result.get("nextPageToken").and_then(|v| v.as_str()),
         Some("")
+    );
+}
+
+/// The JSON-RPC code of a refusal.
+fn code(fail: &crate::proto::RpcFail) -> i64 {
+    fail.code
+}
+
+/// (d) Paging resumes after its token: the second page is the rest, in id order, and its token is empty.
+#[test]
+fn list_tasks_resumes_after_its_own_token() {
+    let a2a = a2a();
+    let mut core = Core::default();
+    let mut ids: Vec<String> = (10..70).map(ours).collect();
+    for id in &ids {
+        core.holds("alice", id, "billing", Some("working"), "far");
+    }
+    ids.sort();
+    let mut s = listing(Binding::Rest, "billing");
+    let first = body(&drive(&a2a, &mut s, &core, Some("alice")));
+    let token = first
+        .get("nextPageToken")
+        .and_then(|v| v.as_str())
+        .expect("a token")
+        .to_owned();
+    let mut s = listing(Binding::Rest, "billing");
+    s.list = list::query_rest(&format!("pageToken={token}&agent=billing")).expect("issued");
+    let second = body(&drive(&a2a, &mut s, &core, Some("alice")));
+    let page: Vec<String> = listed(&second).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(page, ids[50..]);
+    assert_eq!(second.get("totalSize").and_then(|v| v.as_u64()), Some(60));
+    assert_eq!(
+        second.get("nextPageToken").and_then(|v| v.as_str()),
+        Some("")
+    );
+    // A smaller page: exactly that many, and a token while tasks remain.
+    let mut s = listing(Binding::Rest, "billing");
+    s.list = list::query_rest("pageSize=7").expect("in range");
+    let small = body(&drive(&a2a, &mut s, &core, Some("alice")));
+    let page: Vec<String> = listed(&small).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(page, ids[..7]);
+    assert_eq!(small.get("pageSize").and_then(|v| v.as_u64()), Some(7));
+    assert_ne!(
+        small.get("nextPageToken").and_then(|v| v.as_str()),
+        Some("")
+    );
+}
+
+/// (d) `pageSize` is 1 to 100, default 50; anything else is INVALID_PARAMS.
+#[test]
+fn list_tasks_page_size_is_one_to_one_hundred() {
+    for ok in ["pageSize=1", "pageSize=100", "", "pageSize="] {
+        assert!(list::query_rest(ok).is_ok(), "{ok}");
+    }
+    assert_eq!(list::query_rest("").map(|q| q.page_size), Ok(50));
+    for bad in ["pageSize=0", "pageSize=101", "pageSize=-1", "pageSize=ten"] {
+        let fail = list::query_rest(bad).expect_err(bad);
+        assert_eq!(code(&fail), -32602, "{bad}");
+        assert!(fail.message.contains("pageSize"), "{bad}");
+    }
+    for bad in [
+        r#"{"pageSize":0}"#,
+        r#"{"pageSize":2.5}"#,
+        r#"{"pageSize":true}"#,
+    ] {
+        let params: Value = sonic_rs::from_str(bad).expect("json");
+        assert_eq!(
+            list::query_json(Some(&params)).map_err(|f| f.code),
+            Err(-32602),
+            "{bad}"
+        );
+    }
+    let params: Value = sonic_rs::from_str(r#"{"pageSize":100}"#).expect("json");
+    assert_eq!(
+        list::query_json(Some(&params)).map(|q| q.page_size),
+        Ok(100)
+    );
+    let not_object: Value = sonic_rs::from_str("[1]").expect("json");
+    assert_eq!(
+        list::query_json(Some(&not_object)).map_err(|f| f.code),
+        Err(-32602)
+    );
+}
+
+/// (d) A `pageToken` Busbar did not issue is INVALID_PARAMS: a bare task id, other text, or not a string.
+#[test]
+fn list_tasks_a_page_token_busbar_did_not_issue_is_refused() {
+    let id = ours(1);
+    for bad in [format!("pageToken={id}"), "pageToken=%%%".to_owned()] {
+        let fail = list::query_rest(&bad).expect_err(&bad);
+        assert_eq!(code(&fail), -32602, "{bad}");
+        assert!(fail.message.contains("pageToken"), "{bad}");
+    }
+    let params: Value = sonic_rs::from_str(r#"{"pageToken":7}"#).expect("json");
+    assert_eq!(
+        list::query_json(Some(&params)).map_err(|f| f.code),
+        Err(-32602)
+    );
+    // An empty token is the first page.
+    assert_eq!(list::query_rest("pageToken=").map(|q| q.after), Ok(None));
+}
+
+/// (d) A filter the list cannot apply is refused naming the field and pointing to GetTask, never ignored; what it
+/// can meet is met.
+#[test]
+fn list_tasks_refuses_each_filter_it_cannot_apply_naming_it() {
+    for (query, field) in [
+        ("contextId=ctx-1", "contextId"),
+        (
+            "statusTimestampAfter=2025-10-27T10:00:00Z",
+            "statusTimestampAfter",
+        ),
+        ("includeArtifacts=true", "includeArtifacts"),
+    ] {
+        let fail = list::query_rest(query).expect_err(query);
+        assert_eq!(code(&fail), -32602, "{query}");
+        assert!(fail.message.contains(field), "{query}: {}", fail.message);
+        assert!(
+            fail.message.contains("GetTask"),
+            "{query}: {}",
+            fail.message
+        );
+    }
+    for (json, field) in [
+        (r#"{"contextId":"ctx-1"}"#, "contextId"),
+        (
+            r#"{"statusTimestampAfter":"2025-10-27T10:00:00Z"}"#,
+            "statusTimestampAfter",
+        ),
+        (r#"{"includeArtifacts":true}"#, "includeArtifacts"),
+    ] {
+        let params: Value = sonic_rs::from_str(json).expect("json");
+        let fail = list::query_json(Some(&params)).expect_err(json);
+        assert_eq!(code(&fail), -32602, "{json}");
+        assert!(fail.message.contains(field), "{json}");
+    }
+    for fine in [
+        r#"{"contextId":""}"#,
+        r#"{"includeArtifacts":false}"#,
+        r#"{"historyLength":3}"#,
+        r#"{"contextId":null,"statusTimestampAfter":null}"#,
+    ] {
+        let params: Value = sonic_rs::from_str(fine).expect("json");
+        assert!(list::query_json(Some(&params)).is_ok(), "{fine}");
+    }
+    for bad in [
+        "historyLength=-1",
+        "historyLength=x",
+        "includeArtifacts=yes",
+    ] {
+        assert_eq!(
+            list::query_rest(bad).map_err(|f| f.code),
+            Err(-32602),
+            "{bad}"
+        );
+    }
+}
+
+/// (d) `status` is applied: only tasks last seen in that state, in either spelling; the unspecified state filters
+/// nothing, and a word that names no state is refused.
+#[test]
+fn list_tasks_applies_the_status_filter() {
+    let a2a = a2a();
+    let (done, busy, unseen) = (ours(20), ours(21), ours(22));
+    let mut core = Core::default();
+    core.holds("alice", &done, "billing", Some("completed"), "f1");
+    core.holds("alice", &busy, "billing", Some("working"), "f2");
+    core.holds("alice", &unseen, "billing", None, "f3");
+    for query in ["status=TASK_STATE_COMPLETED", "status=completed"] {
+        let mut s = listing(Binding::Rest, "billing");
+        s.list = list::query_rest(query).expect(query);
+        let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
+        assert_eq!(listed(&answer), [(done.clone(), "completed".to_owned())]);
+        assert_eq!(answer.get("totalSize").and_then(|v| v.as_u64()), Some(1));
+    }
+    let params: Value = sonic_rs::from_str(r#"{"status":"TASK_STATE_WORKING"}"#).expect("json");
+    let mut s = listing(Binding::JsonRpc, "billing");
+    s.list = list::query_json(Some(&params)).expect("a state");
+    let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
+    let result = answer.get("result").expect("a result");
+    assert_eq!(listed(result), [(busy, "working".to_owned())]);
+    assert_eq!(
+        list::query_rest("status=TASK_STATE_UNSPECIFIED").map(|q| q.status),
+        Ok(None)
+    );
+    assert_eq!(
+        list::query_rest("status=bogus").map_err(|f| f.code),
+        Err(-32602)
+    );
+}
+
+/// A refused parameter is judged after the grant: without the grant the caller reads the usual 403; with it, the
+/// refusal, one rejected row first, and nothing looked up.
+#[test]
+fn list_tasks_judges_its_parameters_after_the_grant() {
+    let a2a = a2a();
+    let refused = list::query_rest("contextId=ctx-1").expect_err("refused");
+    let mut s = listing(Binding::JsonRpc, "billing");
+    s.list_refused = Some(refused.clone());
+    let mut out = Reply::new();
+    a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(0), &mut out, &unhashed)
+        .expect("answered");
+    assert_eq!(status(out.as_bytes()), Some(403));
+
+    let mut s = listing(Binding::JsonRpc, "billing");
+    s.list_refused = Some(refused);
+    let mut out = Reply::new();
+    a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(1), &mut out, &unhashed)
+        .expect("answered");
+    let out = out.as_bytes();
+    assert_eq!(status(out), Some(400));
+    assert_eq!(count(out, tag::LOOKUP), 0);
+    let answer = body(out);
+    assert_eq!(
+        answer
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|v| v.as_i64()),
+        Some(-32602)
+    );
+    assert_eq!(
+        audits(out),
+        [(
+            plane::AUDIT_REJECTED,
+            ACTION.to_owned(),
+            "billing".to_owned()
+        )]
+    );
+}
+
+/// A v1.0 request reads its states in v1.0's spelling, `TASK_STATE_UNSPECIFIED` for one Busbar has seen none of.
+#[test]
+fn list_tasks_spells_states_as_the_request_version_does() {
+    let a2a = a2a();
+    let (busy, unseen) = (ours(30), ours(31));
+    let mut core = Core::default();
+    core.holds("alice", &busy, "billing", Some("input-required"), "f1");
+    core.holds("alice", &unseen, "billing", None, "f2");
+    let mut s = listing(Binding::Rest, "billing");
+    s.list.v1 = true;
+    let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
+    let mut expected = vec![
+        (busy, "TASK_STATE_INPUT_REQUIRED".to_owned()),
+        (unseen, "TASK_STATE_UNSPECIFIED".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(listed(&answer), expected);
+}
+
+/// On the gRPC line the list is one `ListTasksResponse` message and an OK status, built from the records as on
+/// the other lines.
+#[test]
+fn list_tasks_on_grpc_is_one_message_and_an_ok_status() {
+    use crate::grpc_model::pb;
+    use busbar_plugin_abi::plane::MsgRec;
+    use busbar_plugin_abi::records::tag as generic;
+
+    let a2a = a2a();
+    let (mine, theirs) = (ours(40), ours(41));
+    let mut core = Core::default();
+    core.holds("alice", &mine, "billing", Some("completed"), "far-A");
+    core.holds("bob", &theirs, "billing", Some("working"), "far-B");
+    let mut s = listing(Binding::Grpc, "billing");
+    s.list.v1 = true;
+    let all = drive(&a2a, &mut s, &core, Some("alice"));
+    assert_eq!(status(&all), Some(200));
+    let message = Records::new(&all)
+        .flatten()
+        .find(|r| r.tag == tag::MSG)
+        .and_then(|r| r.pod_tail::<MsgRec>().ok().map(|(_, m)| m.to_vec()))
+        .expect("one message");
+    assert_eq!(count(&all, tag::MSG), 1);
+    let answer = <pb::ListTasksResponse as prost::Message>::decode(message.as_slice())
+        .expect("a ListTasksResponse");
+    assert_eq!(answer.tasks.len(), 1);
+    assert_eq!(answer.tasks[0].id, mine);
+    assert_eq!(
+        answer.tasks[0].status.as_ref().map(|st| st.state),
+        Some(pb::TaskState::Completed as i32)
+    );
+    assert_eq!(answer.total_size, 1);
+    assert!(!message
+        .windows(theirs.len())
+        .any(|w| w == theirs.as_bytes()));
+    let ok = Records::new(&all)
+        .flatten()
+        .filter(|r| r.tag == generic::PAIR)
+        .filter_map(|r| r.pair().ok())
+        .any(|(name, value)| name == "grpc-status" && value == b"0");
+    assert!(ok, "an OK status");
+    assert_eq!(
+        audits(&all),
+        [(
+            plane::AUDIT_APPLIED,
+            ACTION.to_owned(),
+            "billing".to_owned()
+        )]
     );
 }

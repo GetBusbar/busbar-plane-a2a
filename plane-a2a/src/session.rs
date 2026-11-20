@@ -6,7 +6,9 @@
 //! 1. `request` classifies the request (route, path, body). A malformed one is answered here, in A2A's own error
 //!    shape. Busbar's own card is answered here ([`crate::card`]). An agent's card fetch, the extended card and
 //!    the push-config reads are refused here and never relayed (#19, #20): the agent's own card names its
-//!    addresses, not busbar's. A request naming an existing task
+//!    addresses, not busbar's. `ListTasks` is never relayed either (an agent's own list names every caller's
+//!    tasks): once core grants the caller the agent, it is answered from the caller's own task records
+//!    ([`crate::list`]). A request naming an existing task
 //!    (`tasks/get`, `tasks/cancel`, a message continuing a task, a push-config set) asks core to `LOOKUP` the
 //!    caller's record of which agent created it; any other asks core whether the caller holds the agent's grant
 //!    (`ENTITLE`). When a hook on the route screens it (`RQ_PROJECT`), the answer also carries its projection
@@ -45,6 +47,7 @@ use crate::connect::{self, Connect};
 use crate::grpc;
 use crate::health::{self, Health};
 use crate::json::{self, Unread};
+use crate::list;
 use crate::migrate::Mechanism;
 use crate::projection::{self, Projection, Unfit};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
@@ -89,6 +92,8 @@ enum Stage {
     Entitling,
     /// Waiting on core's LOOKUP answer.
     Looking,
+    /// A granted `ListTasks`: waiting on core's LOOKUP of the caller's task records.
+    Listing,
     /// Waiting on core's JUDGE answer for the push callback the request sets.
     Judging,
     /// Waiting on the trust book's word on the agent's card (TRUST_SERVES) before anything is dialled.
@@ -144,6 +149,10 @@ pub struct Call {
     health: Option<Health>,
     /// The `connect` in progress.
     connect: Option<Connect>,
+    /// A `ListTasks`' parameters, read with the request.
+    list: list::Query,
+    /// Why a `ListTasks`' parameters are refused: judged after the grant, which is asked first.
+    list_refused: Option<RpcFail>,
     /// The call's one monotonic clock reading (`h.mono_ns`), taken when it was read: what decides whether the
     /// agent's card is due a look, and what a look that passes records.
     now_ns: u64,
@@ -469,6 +478,37 @@ impl Plane for A2a {
 
         if let Some(fail) = answered_here(call.op) {
             call.refuse(out, &fail)?;
+            return Ok(call);
+        }
+        if call.op == Op::ListTasks {
+            // Never relayed (docs/a2a.md "ListTasks"): its parameters are read now and judged once the grant is
+            // answered; nothing is sent to the agent, so no body is kept.
+            let parsed = match call.binding {
+                Binding::Rest => list::query_rest(query),
+                Binding::JsonRpc | Binding::Grpc => match read() {
+                    Ok(root) => list::query_json(root.get("params")),
+                    Err(why) => Err(RpcFail::unread(why)),
+                },
+            };
+            // A request is A2A v1.0 on the gRPC line, when it names a 1.x version, or when it spells the method
+            // the v1.0 way; any other is v0.3 (docs/a2a.md).
+            let v1 = call.binding == Binding::Grpc
+                || call
+                    .version
+                    .as_deref()
+                    .is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
+                || (call.binding == Binding::JsonRpc
+                    && read()
+                        .as_ref()
+                        .ok()
+                        .and_then(|root| root.get("method"))
+                        .and_then(|m| m.as_str())
+                        == Some("ListTasks"));
+            match parsed {
+                Ok(query) => call.list = list::Query { v1, ..query },
+                Err(fail) => call.list_refused = Some(fail),
+            }
+            self.list_entitle(&mut call, out)?;
             return Ok(call);
         }
         match push::callback(call.op, call.binding, read) {
@@ -1180,6 +1220,9 @@ impl A2a {
                 }
             },
             Stage::Entitling if flags & plane::P_ENTITLE != 0 => {
+                if s.op == Op::ListTasks {
+                    return list_granted(s, granted == Some(true), out);
+                }
                 if granted == Some(true) {
                     return admit(s, out);
                 }
@@ -1190,6 +1233,7 @@ impl A2a {
                 );
                 s.refuse(out, &fail)
             }
+            Stage::Listing if flags & plane::P_LOOKUP != 0 => list_answer(s, bytes, out),
             Stage::Trusting if flags & plane::P_TRUST != 0 => {
                 let Some(verdict) = trust_verdict(bytes, CHECK_GATE) else {
                     return Ok(());
@@ -1265,6 +1309,8 @@ impl A2a {
 /// What the plane refuses before asking core or any agent anything (#19, #20): a card (the agent's own card names
 /// its addresses and security schemes, not busbar's; busbar's own card is answered in `request`, and only where
 /// core bound a `public_url`) and the push-config reads (busbar holds no push config, and relays none).
+/// `ListTasks` is answered here too, but never refused outright: the caller's grant is asked first, and the list
+/// is built from the caller's own task records ([`A2a::list_entitle`]).
 fn answered_here(op: Op) -> Option<RpcFail> {
     match op {
         Op::Card => Some(RpcFail::refused(
@@ -1278,6 +1324,109 @@ fn answered_here(op: Op) -> Option<RpcFail> {
         Op::PushGet | Op::PushList | Op::PushDelete => Some(push::not_served()),
         _ => None,
     }
+}
+
+impl A2a {
+    /// A `ListTasks` (docs/a2a.md "ListTasks"): the agent it names must be one this plane registers, and the
+    /// caller's grant for it is asked first, by the same ENTITLE every verb asks. No upstream is selected and
+    /// nothing is dialled, now or later.
+    fn list_entitle<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        let Some(agent) = s.agent.as_deref() else {
+            let fail = RpcFail::invalid_params("name the agent: /agents/{agent} (or ?agent=)");
+            return refuse_list(s, out, &fail);
+        };
+        if !self.agents.contains_key(agent) {
+            let fail = RpcFail::refused(404, &format!("no such agent: {agent}"));
+            return refuse_list(s, out, &fail);
+        }
+        out.put_pod_tail(
+            tag::ENTITLE,
+            &EntitleRec { check: 1, _r: 0 },
+            grant(agent).as_bytes(),
+        )?;
+        s.stage = Stage::Entitling;
+        Ok(())
+    }
+}
+
+/// Core answered a `ListTasks`' grant. Refused: the usual 403, nothing looked up. Granted: parameters the list
+/// cannot answer are refused now; else core LOOKUPs the caller's task records ([`list::ask`]).
+fn list_granted<W: Writer>(s: &mut Call, granted: bool, out: &mut W) -> Result<(), Fail> {
+    if !granted {
+        let agent = s.agent.as_deref().unwrap_or_default();
+        let fail = RpcFail::refused(
+            403,
+            &format!("the caller does not hold the grant {}", grant(agent)),
+        );
+        return refuse_list(s, out, &fail);
+    }
+    if let Some(fail) = s.list_refused.take() {
+        return refuse_list(s, out, &fail);
+    }
+    list::ask(out)?;
+    s.stage = Stage::Listing;
+    Ok(())
+}
+
+/// Core's LOOKUP of the caller's task records: more than [`list::HELD_MAX`] across all agents is refused, never
+/// answered truncated; else the page the request asks for of the tasks on the agent it names, under Busbar's ids.
+/// One applied `a2a.list_tasks` row, then the answer.
+fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
+    let (held, tasks) = list::held(bytes, s.agent.as_deref().unwrap_or_default());
+    if held > list::HELD_MAX as usize {
+        return refuse_list(s, out, &list::over_bound());
+    }
+    let page = list::page(&s.list, tasks);
+    let rpc_id = s.rpc_id_value();
+    let null = Value::default();
+    let body = match s.binding {
+        Binding::Rest => list::render(&page, s.list.v1, None),
+        Binding::JsonRpc | Binding::Grpc => {
+            list::render(&page, s.list.v1, Some(rpc_id.as_ref().unwrap_or(&null)))
+        }
+    };
+    let message = match s.binding {
+        Binding::Grpc => match grpc::answer(Op::ListTasks, &body) {
+            Ok(message) => Some(message),
+            Err(fail) => return refuse_list(s, out, &fail),
+        },
+        Binding::JsonRpc | Binding::Rest => None,
+    };
+    wire::audit(
+        out,
+        plane::AUDIT_APPLIED,
+        list::AUDIT_ACTION,
+        s.agent.as_deref().unwrap_or_default(),
+    )?;
+    s.stage = Stage::Answered;
+    s.responded = true;
+    let Some(message) = message else {
+        return wire::respond(out, 200, "application/json", &body);
+    };
+    out.put_pod(
+        tag::RESPOND,
+        &plane::Respond {
+            status: 200,
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
+    grpc_message(out, &message)?;
+    out.put(tag::TRAILERS, &[])?;
+    out.put_pair(generic::PAIR, "grpc-status", b"0")?;
+    out.put(tag::END, &[])?;
+    Ok(())
+}
+
+/// Refuse a `ListTasks`: one rejected `a2a.list_tasks` row before the answer (docs/a2a.md "ListTasks", "Audit").
+fn refuse_list<W: Writer>(s: &mut Call, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+    wire::audit(
+        out,
+        plane::AUDIT_REJECTED,
+        list::AUDIT_ACTION,
+        s.agent.as_deref().unwrap_or_default(),
+    )?;
+    s.refuse(out, fail)
 }
 
 /// The caller may reach the agent `s` names (its grant, or its record of the task). A request that sets a push

@@ -35,6 +35,7 @@ mod grpc;
 mod grpc_model;
 mod health;
 mod json;
+mod list;
 mod wkt;
 
 mod migrate;

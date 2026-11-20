@@ -4,6 +4,9 @@
 //! Historical client/version/history probes at the actual native upstream boundary. Version
 //! custody is asserted here; card-driven version negotiation remains #21 producer work.
 
+#[macro_use]
+#[path = "support/gate.rs"]
+mod gate;
 #[path = "support/observed.rs"]
 mod observed;
 mod support;
@@ -12,6 +15,7 @@ use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit};
 use busbar_plugin_abi::records::{Reply, Writer};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::{PlaneOut, TargetIn};
+use gate::{ask, Ask, Book, FarEnd, GATE};
 use observed::Observed;
 use support::{harness, request, CANONICAL};
 
@@ -23,11 +27,23 @@ struct Forwarded {
     streams: Vec<bool>,
     wants: Vec<u32>,
     audits: Vec<(u32, String, String)>,
+    asks: Vec<Ask>,
 }
 
 impl Forwarded {
     fn take(&mut self, item: PlaneOut<'_>) {
         match item {
+            PlaneOut::Trust {
+                check,
+                op,
+                party,
+                item,
+            } => self.asks.push((
+                check,
+                op,
+                party.to_owned(),
+                item.map(|(name, digest)| (name.to_owned(), digest)),
+            )),
             PlaneOut::Forward { stream } => self.streams.push(stream),
             PlaneOut::Want(key, _) => self.wants.push(key),
             PlaneOut::Audit {
@@ -134,6 +150,23 @@ fn held_task() -> Reply {
     answer
 }
 
+/// Core's gate on the admitted call (the grant or the caller's record answered into `$forwarded`): the plane asked
+/// the trust book about the agent's card, and only its `DISTRUST_NONE` lets the call be forwarded.
+macro_rules! gated {
+    ($port:expr, $session:expr, $forwarded:expr, $stream:expr) => {{
+        assert_eq!(
+            $forwarded.asks,
+            [ask(GATE)],
+            "the trust book is asked before anything is forwarded"
+        );
+        $forwarded.asks.clear();
+        assert!($forwarded.streams.is_empty());
+        gate!($port, $session, Book::Approved, &mut |item| $forwarded
+            .take(item));
+        $forwarded.check($stream);
+    }};
+}
+
 #[test]
 fn rpc_preserves_version_extensions_and_message_without_caller_credentials() {
     // client.sends_version_header / VER-CLIENT-001/002 and client.sends_wellformed_messages:
@@ -168,7 +201,7 @@ fn rpc_preserves_version_extensions_and_message_without_caller_credentials() {
         let mut session = port
             .request(&req, body, &mut |item| observed.take(item))
             .expect("request");
-        assert_eq!(observed.grants, [(1, "a2a_agent:vendor".to_owned())]);
+        assert_eq!(observed.grants, [(1, "agent:vendor".to_owned())]);
         observed.grants.clear();
         let mut forwarded = Forwarded::default();
         port.piece(
@@ -180,7 +213,7 @@ fn rpc_preserves_version_extensions_and_message_without_caller_credentials() {
             &mut |item| forwarded.take(item),
         )
         .expect("grant");
-        forwarded.check(false);
+        gated!(port, session, forwarded, false);
         let mut wrong = Upstream::default();
         port.upstream(&mut session, &target("other", "/wrong"), &mut |item| {
             wrong.take(item)
@@ -199,14 +232,14 @@ fn rpc_preserves_version_extensions_and_message_without_caller_credentials() {
         assert!(wrong.paths.is_empty());
         assert!(wrong.headers.is_empty());
         assert!(wrong.bodies.is_empty());
-        let mut upstream = Upstream::default();
-        port.upstream(&mut session, &target("vendor", "/peer/rpc"), &mut |item| {
-            upstream.take(item)
-        })
-        .expect("selected upstream");
-        assert_eq!(upstream.methods, ["POST"]);
-        assert_eq!(upstream.paths, ["/peer/rpc"]);
-        assert_eq!(upstream.bodies, [body.to_vec()]);
+        // Core dials the selected member: exchange 0 is the card look (asserted in `look!`: it carries none of the
+        // caller's headers), and the call goes out on its own exchange once the book serves the sighted card.
+        let mut far = FarEnd::default();
+        look!(port, session, "/peer/rpc", Book::Approved, far);
+        let upstream = far.call();
+        assert_eq!(upstream.method.as_deref(), Some("POST"));
+        assert_eq!(upstream.path.as_deref(), Some("/peer/rpc"));
+        assert_eq!(upstream.body.as_deref(), Some(body));
         let mut expected = vec![
             ("accept".to_owned(), b"application/json".to_vec()),
             ("content-type".to_owned(), b"application/json".to_vec()),
@@ -222,7 +255,7 @@ fn rpc_preserves_version_extensions_and_message_without_caller_credentials() {
             upstream.headers, expected,
             "only the protocol headers enter the upstream request"
         );
-        assert!(upstream.attempts.is_empty());
+        assert!(far.attempts.is_empty());
         port.end(session, &mut |item| observed.take(item))
             .expect("end");
         assert!(observed.statuses.is_empty());
@@ -265,20 +298,21 @@ fn rest_get_preserves_zero_positive_and_absent_history_limits_and_version_parame
             &mut |item| forwarded.take(item),
         )
         .expect("caller record");
-        forwarded.check(false);
-        let mut upstream = Upstream::default();
-        port.upstream(&mut session, &target("vendor", "/peer/api/"), &mut |item| {
-            upstream.take(item)
-        })
-        .expect("get task upstream");
-        assert_eq!(upstream.methods, ["GET"]);
-        assert_eq!(upstream.paths, [format!("/peer/api/tasks/t1?{query}")]);
+        gated!(port, session, forwarded, false);
+        let mut far = FarEnd::default();
+        look!(port, session, "/peer/api/", Book::Approved, far);
+        let upstream = far.call();
+        assert_eq!(upstream.method.as_deref(), Some("GET"));
+        assert_eq!(
+            upstream.path.as_deref(),
+            Some(format!("/peer/api/tasks/t1?{query}").as_str())
+        );
         assert_eq!(
             upstream.headers,
             [("accept".to_owned(), b"application/json".to_vec())]
         );
-        assert_eq!(upstream.bodies, [Vec::<u8>::new()]);
-        assert!(upstream.attempts.is_empty());
+        assert_eq!(upstream.body.as_deref(), Some(&[][..]));
+        assert!(far.attempts.is_empty());
         port.end(session, &mut |item| observed.take(item))
             .expect("end");
         host.assert_needs_declared("native-upstream-history");
@@ -302,7 +336,7 @@ fn streaming_rest_keeps_its_declared_path_and_accept_without_inventing_rpc() {
         let mut session = port
             .request(&req, body, &mut |item| observed.take(item))
             .expect("stream request");
-        assert_eq!(observed.grants, [(1, "a2a_agent:vendor".to_owned())]);
+        assert_eq!(observed.grants, [(1, "agent:vendor".to_owned())]);
         observed.grants.clear();
         let mut forwarded = Forwarded::default();
         port.piece(
@@ -314,22 +348,20 @@ fn streaming_rest_keeps_its_declared_path_and_accept_without_inventing_rpc() {
             &mut |item| forwarded.take(item),
         )
         .expect("grant");
-        forwarded.check(true);
-        let mut upstream = Upstream::default();
-        port.upstream(&mut session, &target("vendor", base), &mut |item| {
-            upstream.take(item)
-        })
-        .expect("REST stream upstream");
-        assert_eq!(upstream.methods, ["POST"]);
+        gated!(port, session, forwarded, true);
+        let mut far = FarEnd::default();
+        look!(port, session, base, Book::Approved, far);
+        let upstream = far.call();
+        assert_eq!(upstream.method.as_deref(), Some("POST"));
         assert_eq!(
-            upstream.paths,
-            [if base.is_empty() || base == "/" {
+            upstream.path.as_deref(),
+            Some(if base.is_empty() || base == "/" {
                 "/message:stream"
             } else {
                 "/peer/api/message:stream"
-            }]
+            })
         );
-        assert_eq!(upstream.bodies, [body.to_vec()]);
+        assert_eq!(upstream.body.as_deref(), Some(&body[..]));
         assert_eq!(
             upstream.headers,
             [
@@ -338,7 +370,7 @@ fn streaming_rest_keeps_its_declared_path_and_accept_without_inventing_rpc() {
                 ("a2a-version".to_owned(), b"1.0".to_vec())
             ]
         );
-        assert!(upstream.attempts.is_empty());
+        assert!(far.attempts.is_empty());
         port.end(session, &mut |item| observed.take(item))
             .expect("end");
         host.assert_needs_declared("native-upstream-stream");

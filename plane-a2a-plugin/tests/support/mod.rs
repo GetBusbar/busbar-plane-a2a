@@ -6,8 +6,10 @@
 use busbar_plugin_test::suites::{harness::Harness, PlaneIn};
 use busbar_plugin_test::FakeNeeds;
 
+/// One pinned registration whose card is looked at before every call (`reverify_ttl: 0s`, docs/a2a.md
+/// "Re-verification is on the call"): every call walks the whole gate, so no test depends on a clock.
 pub const CANONICAL: &[u8] =
-    br#"{"format":2,"public_url":null,"agents":{"vendor":{"pin":"cert_spki"}}}"#;
+    br#"{"format":2,"public_url":null,"agents":{"vendor":{"pin":"cert_spki","reverify_ttl":"0s"}}}"#;
 pub const ADMIN_HEALTH: u32 = 8;
 const SUBJECT: &[u8] = &[
     0x50, 0, 0, 0, 5, 0, 0, 0, b'a', b'l', b'i', b'c', b'e', 0, 0, 0,

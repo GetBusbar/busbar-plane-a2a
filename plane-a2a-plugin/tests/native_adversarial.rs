@@ -201,7 +201,7 @@ fn deeply_nested_rpc_is_refused_on_a_two_mib_native_stack_and_the_next_request_s
         assert!(next.statuses.is_empty());
         assert!(next.body.is_empty());
         assert_eq!(next.grants.len(), 1);
-        assert_eq!(next.grants[0].1, "a2a_agent:vendor");
+        assert_eq!(next.grants[0].1, "agent:vendor");
         port.end(session, &mut |item| next.take(item)).expect("end next");
         host.assert_needs_declared("native-depth");
     }).expect("start bounded native stack").join().expect("native stack test");

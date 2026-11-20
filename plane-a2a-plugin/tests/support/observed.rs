@@ -14,11 +14,14 @@ pub struct Observed {
     pub lookups: Vec<(u32, u32, Vec<u8>)>,
     pub grants: Vec<(u32, String)>,
     pub audits: Vec<(u32, String, String)>,
+    /// The caller references a request names (a task id, for an anonymous caller's record).
+    pub handles: Vec<String>,
 }
 
 impl Observed {
     pub fn take(&mut self, out: PlaneOut<'_>) {
         match out {
+            PlaneOut::Handle(id) => self.handles.push(id.to_owned()),
             PlaneOut::Respond { status } => self.statuses.push(status),
             PlaneOut::Header(name, value) => {
                 assert_eq!(name, "content-type");
