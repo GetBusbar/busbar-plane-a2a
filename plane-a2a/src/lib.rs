@@ -54,6 +54,9 @@ mod attempt_tests;
 #[path = "tests/card_tests.rs"]
 mod card_tests;
 #[cfg(test)]
+#[path = "tests/describe_terms.rs"]
+mod describe_terms;
+#[cfg(test)]
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
 #[cfg(test)]
@@ -85,6 +88,9 @@ pub const ERRORS: &[u16] = &[
 
 /// D_ADMIN_OPENAPI: the OpenAPI fragment of the admin verbs, keyed by their patterns.
 pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
+
+/// D_ROOT_TERM: the one root config key this plane owns; core hands the whole `agents:` block to it.
+pub(crate) const ROOT_TERM: &str = "agents";
 
 /// The billable class of the request body bytes an agent was sent.
 pub(crate) const CLASS_REQUEST_BYTES: &str = "a2a.request_bytes";
@@ -124,6 +130,16 @@ pub(crate) mod route {
         (ADMIN_HEALTH, GET, "/health"),
         (ADMIN_CONNECT, POST, "/agents/{name}/connect"),
     ];
+
+    /// The caller class a route's auth mask states: a public route admits anyone, every other route a
+    /// credential holder.
+    pub(crate) const fn caller_class(auth: u32) -> u32 {
+        if auth == super::plane::AUTH_PUBLIC {
+            super::plane::CALLER_ANYONE
+        } else {
+            super::plane::CALLER_HOLDER
+        }
+    }
 
     /// The scope kind an agent's name is judged under: a key granted `agent: [billing]` reaches
     /// that agent and no other (`docs/a2a.md`).
@@ -274,6 +290,21 @@ impl Open for A2a {
                 d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
             }
         }
+        // The caller class of every route: core binds auth to a route from its own config; the plane states
+        // only who the route admits.
+        for (id, _, auth, _) in route::TABLE {
+            d.item(
+                tag::D_ROUTE_CALLER,
+                &wire::route_caller_body(*id, route::caller_class(*auth)),
+            );
+        }
+        for (id, ..) in route::ADMIN {
+            d.item(
+                tag::D_ROUTE_CALLER,
+                &wire::route_caller_body(*id, plane::CALLER_HOLDER),
+            );
+        }
+        d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
         for class in [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES] {
             d.item(

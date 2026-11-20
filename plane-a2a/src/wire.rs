@@ -134,3 +134,12 @@ pub(crate) fn usage(out: &mut Out<'_>, class: &str, amount: u64) -> Result<(), F
     )?;
     Ok(())
 }
+
+/// A D_ROUTE_CALLER body: `RouteCallerRec { route, class }` (two little-endian u32), no tail.
+pub(crate) fn route_caller_body(route: u32, class: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8);
+    for word in [route, class] {
+        body.extend_from_slice(&word.to_le_bytes());
+    }
+    body
+}
