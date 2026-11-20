@@ -511,7 +511,12 @@ fn list_tasks_page_size_is_one_to_one_hundred() {
     for ok in ["pageSize=1", "pageSize=100", "", "pageSize="] {
         assert!(list::query_rest(ok).is_ok(), "{ok}");
     }
-    assert_eq!(list::query_rest("").map(|q| q.page_size), Ok(50));
+    assert_eq!(
+        list::query_rest("")
+            .map(|q| q.page_size)
+            .map_err(|f| f.code),
+        Ok(50)
+    );
     for bad in ["pageSize=0", "pageSize=101", "pageSize=-1", "pageSize=ten"] {
         let fail = list::query_rest(bad).expect_err(bad);
         assert_eq!(code(&fail), -32602, "{bad}");
@@ -531,7 +536,9 @@ fn list_tasks_page_size_is_one_to_one_hundred() {
     }
     let params: Value = sonic_rs::from_str(r#"{"pageSize":100}"#).expect("json");
     assert_eq!(
-        list::query_json(Some(&params)).map(|q| q.page_size),
+        list::query_json(Some(&params))
+            .map(|q| q.page_size)
+            .map_err(|f| f.code),
         Ok(100)
     );
     let not_object: Value = sonic_rs::from_str("[1]").expect("json");
@@ -556,7 +563,12 @@ fn list_tasks_a_page_token_busbar_did_not_issue_is_refused() {
         Err(-32602)
     );
     // An empty token is the first page.
-    assert_eq!(list::query_rest("pageToken=").map(|q| q.after), Ok(None));
+    assert_eq!(
+        list::query_rest("pageToken=")
+            .map(|q| q.after)
+            .map_err(|f| f.code),
+        Ok(None)
+    );
 }
 
 /// (d) A filter the list cannot apply is refused naming the field and pointing to GetTask, never ignored; what it
@@ -639,7 +651,9 @@ fn list_tasks_applies_the_status_filter() {
     let result = answer.get("result").expect("a result");
     assert_eq!(listed(result), [(busy, "working".to_owned())]);
     assert_eq!(
-        list::query_rest("status=TASK_STATE_UNSPECIFIED").map(|q| q.status),
+        list::query_rest("status=TASK_STATE_UNSPECIFIED")
+            .map(|q| q.status)
+            .map_err(|f| f.code),
         Ok(None)
     );
     assert_eq!(

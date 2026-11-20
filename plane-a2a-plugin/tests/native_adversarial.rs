@@ -15,7 +15,8 @@ use support::{harness, request, CANONICAL};
 const ROOT_RPC: u32 = 5;
 const ROOT_REST: u32 = 6;
 
-fn error(body: &[u8]) -> serde_json::Value {
+/// The answer to `body`: a refusal is the status the error vocabulary binds to its code (docs/a2a.md), never a 200.
+fn error(body: &[u8], status: u16) -> serde_json::Value {
     let host = harness();
     let port = host
         .open_plane("native-adversarial", CANONICAL)
@@ -28,7 +29,7 @@ fn error(body: &[u8]) -> serde_json::Value {
         .expect("the malformed request is answered, not a host fault");
     port.end(session, &mut |item| out.take(item)).expect("end");
     host.assert_needs_declared("native-adversarial");
-    out.json(200)
+    out.json(status)
 }
 
 #[test]
@@ -38,7 +39,7 @@ fn empty_and_truncated_json_keep_the_parse_error_and_null_id() {
         b"{not json",
         br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":["#,
     ] {
-        let answer = error(body);
+        let answer = error(body, 400);
         assert_eq!(answer["jsonrpc"], "2.0");
         assert_eq!(answer["error"]["code"], -32700);
         assert!(answer["id"].is_null());
@@ -55,7 +56,7 @@ fn batches_scalars_and_null_keep_invalid_request() {
         b"null",
         b"true",
     ] {
-        let answer = error(body);
+        let answer = error(body, 400);
         assert_eq!(answer["error"]["code"], -32600);
         assert_eq!(answer["error"]["data"][0]["reason"], "INVALID_REQUEST");
     }
@@ -69,7 +70,7 @@ fn missing_or_nonstring_methods_echo_the_request_id() {
         br#"{"jsonrpc":"2.0","id":"abc","method":null}"#,
         br#"{"jsonrpc":"2.0","id":"abc","method":["SendMessage"]}"#,
     ] {
-        let answer = error(body);
+        let answer = error(body, 400);
         assert_eq!(answer["error"]["code"], -32600);
         assert_eq!(answer["id"], "abc");
     }
@@ -80,7 +81,7 @@ fn unknown_methods_echo_every_existing_id_shape() {
     for id in [r#""s-1""#, "0", "-5", "1.5", "null", r#""""#] {
         let body =
             format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tasks/launch","params":{{}}}}"#);
-        let answer = error(body.as_bytes());
+        let answer = error(body.as_bytes(), 404);
         assert_eq!(answer["jsonrpc"], "2.0");
         assert_eq!(answer["error"]["code"], -32601);
         assert_eq!(
@@ -88,7 +89,7 @@ fn unknown_methods_echo_every_existing_id_shape() {
             serde_json::from_str::<serde_json::Value>(id).unwrap()
         );
     }
-    assert!(error(br#"{"jsonrpc":"2.0","method":"tasks/launch"}"#)["id"].is_null());
+    assert!(error(br#"{"jsonrpc":"2.0","method":"tasks/launch"}"#, 404)["id"].is_null());
 }
 
 #[test]
@@ -106,7 +107,7 @@ fn method_case_and_whitespace_are_not_silent_aliases() {
     ] {
         let body =
             format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{{"id":"t"}}}}"#);
-        let answer = error(body.as_bytes());
+        let answer = error(body.as_bytes(), 404);
         assert_eq!(answer["error"]["code"], -32601, "{method:?}");
         assert_eq!(answer["id"], 7, "{method:?}");
     }
@@ -154,7 +155,7 @@ fn missing_task_lookups_are_caller_scoped_on_both_bindings() {
             )
             .expect("lookup miss");
             port.end(session, &mut |item| out.take(item)).expect("end");
-            let answer = out.json(if is_rpc { 200 } else { 404 });
+            let answer = out.json(404);
             assert_eq!(answer["error"]["code"], if is_rpc { -32001 } else { 404 });
             normalized.push(
                 serde_json::to_string(&answer)
@@ -195,7 +196,7 @@ fn deeply_nested_rpc_is_refused_on_a_two_mib_native_stack_and_the_next_request_s
         let mut out = Observed::default();
         let session = port.request(&req, body.as_bytes(), &mut |item| out.take(item)).expect("depth refusal");
         port.end(session, &mut |item| out.take(item)).expect("end");
-        assert_eq!(out.json(200)["error"]["code"], -32700);
+        assert_eq!(out.json(400)["error"]["code"], -32700);
         let mut next = Observed::default();
         let session = port.request(&req, br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{}}"#, &mut |item| next.take(item)).expect("next request survives");
         assert!(next.statuses.is_empty());

@@ -401,3 +401,66 @@ fn an_unknown_agent_is_a_complete_local_refusal_before_upstream_composition() {
     assert_eq!(answer["error"]["details"][0]["domain"], "a2a-protocol.org");
     host.assert_needs_declared("native-upstream-unknown");
 }
+
+/// A2T-CALLGATE, the negative this suite lacked: with the trust book answering pending or quarantined, nothing the
+/// caller sent (its message, its credentials, its version and extension headers) reaches the agent. Not served at
+/// the gate: the far end receives no request at all. Served at the gate but the card just looked at is distrusted
+/// (check 3): it received exactly the card look, whose headers are busbar's own (`look!` asserts them), and never
+/// the call.
+#[test]
+fn a_distrusted_agent_receives_nothing_the_caller_sent() {
+    let headers = [
+        pair("A2A-Extensions", b"https://example.invalid/ext/a"),
+        pair("A2A-Version", b"1.0"),
+        pair("Authorization", b"Bearer caller-only"),
+        pair("X-Caller-Secret", b"caller-only"),
+    ];
+    let body = br#"{"jsonrpc":"2.0","id":"caller-id","method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"caller-only text"}]}}}"#;
+    for book in Book::refused() {
+        for at_gate in [true, false] {
+            let host = harness();
+            let port = host
+                .open_plane("native-upstream-distrusted", CANONICAL)
+                .expect("open");
+            let mut req = request(AGENT_RPC, "POST", "/agents/vendor");
+            req.headers = &headers;
+            let mut observed = Observed::default();
+            let mut session = port
+                .request(&req, body, &mut |item| observed.take(item))
+                .expect("request");
+            assert_eq!(observed.grants, [(1, "agent:vendor".to_owned())]);
+            let mut forwarded = Forwarded::default();
+            port.piece(
+                &mut session,
+                plane::FROM_CORE,
+                0,
+                plane::P_ENTITLE,
+                granted().as_bytes(),
+                &mut |item| forwarded.take(item),
+            )
+            .expect("grant");
+            let mut far = FarEnd::default();
+            if at_gate {
+                assert_eq!(forwarded.asks, [ask(GATE)]);
+                gate!(port, session, book, &mut |item| far.take(item));
+                port.end(session, &mut |item| far.take(item)).expect("end");
+                                far.assert_refused(book.state(), 0);
+                assert!(forwarded.streams.is_empty(), "nothing is forwarded to {book:?}");
+            } else {
+                gated!(port, session, forwarded, false);
+                look!(port, session, "/peer/rpc", book, far);
+                port.end(session, &mut |item| far.take(item)).expect("end");
+                far.assert_refused(book.state(), 1);
+                assert!(
+                    far.exchanges.iter().flat_map(|e| &e.headers).all(|(name, value)| {
+                        name != "authorization"
+                            && name != "x-caller-secret"
+                            && !value.windows(11).any(|w| w == b"caller-only")
+                    }),
+                    "no caller credential reached the far end"
+                );
+            }
+            host.assert_needs_declared("native-upstream-distrusted");
+        }
+    }
+}
