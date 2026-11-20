@@ -13,7 +13,7 @@
 //!   verb reports, so the fingerprint the operator reviews is the one core compares;
 //! - its admin OpenAPI fragment states no `security` anywhere: core injects the admin scheme into every operation.
 
-use sonic_rs::{JsonType, JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 
 use crate::route;
 
