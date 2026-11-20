@@ -44,6 +44,7 @@ agents:
 ```
 
 Canonical format 2 keeps registrations under `agents`. This image declares `/agents/*` to core.
+A registration names a `providers:` library entry (`provider: <entry>`, protocol `a2a` or none) or writes the connection inline; `pin`, cadence and `hooks` stay on the registration, while `url`, `tls`, `auth`, `upstream_credentials`, `allow_private` and `insecure_transport` are the connection's.
 Each authored registration carries its `url`, `tls`, `auth`, `upstream_credentials`, and optional boolean
 `allow_private` (absent = false) alongside the plane's `pin` word, cadence and hooks. Core consumes its
 fields before plane schema validation, check and open. No core `upstreams:` section is used.

@@ -97,6 +97,31 @@ agents:
     hooks: [planner-audit]
 ```
 
+#### Registering an agent
+
+A registration states where the agent is in one of two forms. Both are judged by core's one connection resolver, and the plane's own bag holds the same thing either way: this plane's keys, never a url, `auth` or `tls`.
+
+The library form names an entry of the top-level `providers:` library. The entry belongs to this plane when its `protocol` is `a2a` (the one upstream dialect word this plane declares) or when it states no protocol, since this is a single-word plane. It carries the connection (`url`, `tls`, `auth`, `upstream_credentials`, `allow_private`, `insecure_transport`); core refuses a reference to an entry whose protocol is another plane's, naming the entry, its protocol and both blocks. The entry says only that the endpoint is an A2A agent: which of the three bindings is used is negotiated from the agent's card.
+
+```yaml
+providers:
+  planner-a2a:
+    protocol: a2a
+    url: https://planner.vendor.example/a2a
+    auth: planner-outbound
+
+agents:
+  planner:
+    provider: planner-a2a                  # the connection comes from the entry
+    pin: { mechanism: jws_issuer_key, key: "MCowBQYDK2Vw…" }   # stays on the registration
+    reverify_ttl: 5s                       # stays on the registration
+    hooks: [planner-audit]                 # stays on the registration
+```
+
+The inline form writes the same connection keys in the registration, as the example above the refusals table does. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
+
+`pin`, the cadence (`reverify_ttl`, `recovery_backoff`) and `hooks` stay on the registration: they say what this deployment trusts and when it looks again, not how to reach the agent. `url`, `tls`, `auth`, `upstream_credentials`, `allow_private` and `insecure_transport` are the connection's, whichever form carries them.
+
 ### Boot refusals: the `agents:` section
 
 `validate_agent` is called both when the section is read from the config file and from the host's admin write path, so the API refuses exactly what the file refuses. The pin and the two cadence durations are kernel-owned trust keys and are judged by the kernel before the section reaches the validator.

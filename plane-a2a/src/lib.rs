@@ -442,6 +442,11 @@ impl Open for A2a {
             .public_url_path("/public_url")
             .errors(ERRORS);
         d.upstream_path("/agents/*");
+        // The one upstream dialect word: a `providers:` entry with `protocol: a2a` is this plane's, and an entry
+        // stating no protocol is taken by it (a single-word plane). The three bindings are negotiated from the
+        // agent's card and stay the plane's business; the plane names no auth concept (the entry's `auth` is
+        // core's), so no credential presentation row is declared.
+        d.item_text(plane::tag::D_DIALECT, UPSTREAM_DIALECT);
         // `agents.push.ca`: the operator CA push deliveries are pinned to. Core binds the PEM (`{"$trust": n}`).
         d.trust_path("/push/ca");
         for (id, methods, auth, pattern) in route::TABLE {
@@ -493,6 +498,9 @@ impl Open for A2a {
         }
     }
 }
+
+/// `D_DIALECT`: the one upstream dialect word this plane declares, the `protocol` of a library entry it owns.
+pub(crate) const UPSTREAM_DIALECT: &str = "a2a";
 
 busbar_plugin_abi::plugin!(Plane, A2a, former_names: "a2a");
 
