@@ -60,6 +60,9 @@ mod describe_terms;
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
 #[cfg(test)]
+#[path = "tests/no_approve_route.rs"]
+mod no_approve_route;
+#[cfg(test)]
 #[path = "tests/projection_tests.rs"]
 mod projection_tests;
 #[cfg(test)]
