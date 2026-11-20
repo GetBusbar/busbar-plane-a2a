@@ -17,9 +17,10 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::host::Host;
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{self, tag, REQUIRED};
@@ -210,10 +211,79 @@ pub(crate) mod route {
     ];
 }
 
-/// The A2A plane: the names of the registrations it serves (urls, pins and credentials are core's).
+/// `reverify_ttl` when a registration names none (docs/a2a.md: default `5s`), in nanoseconds.
+const REVERIFY_DEFAULT_NS: u64 = 5_000_000_000;
+
+/// One registration as the plane serves it: what its card must prove, how long one verification of the card is
+/// reused on the delegation path, and when this instance last verified it. Its url, pin key and credential are
+/// core's.
+#[derive(Debug)]
+pub(crate) struct Agent {
+    /// The pin mechanism: what the card must prove before it is sighted.
+    pub(crate) pin: migrate::Mechanism,
+    /// `reverify_ttl` in nanoseconds; 0 = the card is looked at before every call.
+    pub(crate) reverify_ns: u64,
+    /// The monotonic reading (`h.mono_ns`) of the call or probe whose look last verified the card and was
+    /// served; 0 = never (a reading of 0 is a failed clock read and is never recorded).
+    pub(crate) verified: AtomicU64,
+}
+
+impl Agent {
+    /// The registration `name` as `cfg` states it; an unreadable `reverify_ttl` refuses the config.
+    fn of(name: &str, cfg: &migrate::AgentCfg) -> Result<Agent, Fail> {
+        let reverify_ns = match cfg.reverify_ttl.as_deref() {
+            None => REVERIFY_DEFAULT_NS,
+            Some(text) => duration_ns(text).ok_or_else(|| {
+                Fail::refused_because(
+                    refused::R_CONFIG,
+                    format!(
+                        "agents.{name}.reverify_ttl `{text}` is not a duration `<n><s|m|h|d>` this build can hold"
+                    ),
+                )
+            })?,
+        };
+        Ok(Agent {
+            pin: cfg.pin,
+            reverify_ns,
+            verified: AtomicU64::new(0),
+        })
+    }
+}
+
+/// `<n><s|m|h|d>` (a bare `<n>` is seconds) in nanoseconds; `None` when it is not one or does not fit.
+fn duration_ns(text: &str) -> Option<u64> {
+    let (digits, unit_s) = match text.as_bytes().last()? {
+        b's' => (&text[..text.len() - 1], 1),
+        b'm' => (&text[..text.len() - 1], 60),
+        b'h' => (&text[..text.len() - 1], 3_600),
+        b'd' => (&text[..text.len() - 1], 86_400),
+        _ => (text, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(unit_s)?
+        .checked_mul(1_000_000_000)
+}
+
+/// The registrations a settled bag names, each with its pin and re-verification cadence.
+pub(crate) fn registrations(
+    agents: &BTreeMap<String, migrate::AgentCfg>,
+) -> Result<BTreeMap<String, Agent>, Fail> {
+    let mut out = BTreeMap::new();
+    for (name, cfg) in agents {
+        out.insert(name.clone(), Agent::of(name, cfg)?);
+    }
+    Ok(out)
+}
+
+/// The A2A plane: the registrations it serves, by name (urls, pin keys and credentials are core's).
 #[derive(Debug)]
 pub struct A2a {
-    pub(crate) agents: BTreeSet<String>,
+    pub(crate) agents: BTreeMap<String, Agent>,
     /// Busbar's own agent card for `/.well-known/agent-card.json`, built once from core's `public_url`; `None`
     /// when core bound no usable `public_url` (the card route then stays 404).
     pub(crate) card: Option<Vec<u8>>,
@@ -239,7 +309,7 @@ impl Open for A2a {
             approvals: s.approvals,
         });
         Ok(A2a {
-            agents: s.agents.into_keys().collect(),
+            agents: registrations(&s.agents)?,
             card: s.public_url.as_deref().and_then(card::own),
             converted,
         })
@@ -260,11 +330,15 @@ impl Open for A2a {
     /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (an agent's url is core's
     /// `upstreams:` entry and core's connector dials it).
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        migrate::settle(config).map(|_| ())
+        registrations(&migrate::settle(config)?.agents).map(|_| ())
     }
 
+    /// No `D_SESSION_CEILING_S` is stated: the A2A specification bounds no stream or task by a duration, so
+    /// the plane is silent and states none (absent = none).
     fn describe(d: &mut Describe<'_>) {
-        d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER)
+        // M_PROBE: core's sighting probe (TGT_SIGHT) of an agent the trust book says is due. No FB_PROBES:
+        // the plane runs no health probe.
+        d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER | plane::M_PROBE)
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url")
             .errors(ERRORS);
