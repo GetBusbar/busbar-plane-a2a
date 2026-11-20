@@ -1228,19 +1228,33 @@ fn refusal_of(bytes: &[u8]) -> (u16, String) {
 
 /// Core's walk gave up on a fresh submission before any request reached the agent: the plane never sent the call
 /// (an open breaker offers no member to send it to), or core states that no attempt sent it
-/// ([`fact::FACT_UNSENT`]). The work was never accepted (docs/a2a.md "What a tripped agent returns").
+/// ([`fact::FACT_UNSENT`]). The work was never accepted (docs/a2a.md "What a tripped agent returns"). A refusal of
+/// core's own admission (a spend budget, a rate or quota policy) is not the walk giving up: an over-budget call never
+/// starts a task, so it leaves no record (C53).
 fn unaccepted(s: &Call, bytes: &[u8]) -> bool {
-    let unsent = Records::new(bytes).flatten().any(|rec| {
-        rec.tag == generic::FACT
+    let mut code = None;
+    let mut unsent = false;
+    for rec in Records::new(bytes).flatten() {
+        if rec.tag == tag::REFUSAL {
+            if let Ok((head, _)) = rec.pod_tail::<RefusalRec>() {
+                code.get_or_insert(head.code);
+            }
+        } else if rec.tag == generic::FACT
             && rec
                 .pod::<FactRec>()
                 .is_ok_and(|f| f.key == fact::FACT_UNSENT)
-    });
+        {
+            unsent = true;
+        }
+    }
+    let admission = matches!(code, Some(refused::R_BUDGET | refused::R_RATE_LIMITED));
+    let walk_gave_up = (code == Some(refused::R_NO_ROUTE) && !s.dialled) || unsent;
     s.mirror.is_none()
         && s.op.creates_task()
         && s.task.is_none()
         && s.ids.as_ref().is_some_and(|ids| ids.far.is_none())
-        && (!s.dialled || unsent)
+        && walk_gave_up
+        && !admission
 }
 
 /// Answer an [`unaccepted`] submission: core's status and text (an open breaker's 503, to which core adds the
