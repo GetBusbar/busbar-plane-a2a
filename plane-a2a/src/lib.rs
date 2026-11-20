@@ -134,6 +134,18 @@ pub(crate) mod route {
     /// Busbar's own push callback endpoint (docs/a2a.md "Busbar's callback endpoint"): the agent presents the
     /// per-task token busbar registered with it; no busbar key is taken, so the route is public and moves no money.
     pub(crate) const PUSH_IN: u32 = 11;
+    /// One agent's card at its endpoint itself, `GET /a2a/agents/{agent_id}` (docs/a2a.md "The three bindings").
+    pub(crate) const AGENT_CARD: u32 = 12;
+
+    /// The routes that ask for an agent card: busbar's own, and one fronted agent's at either of its two paths.
+    pub(crate) const fn is_card(route: u32) -> bool {
+        matches!(route, CARD_ROOT | CARD | AGENT_CARD)
+    }
+
+    /// The routes whose body is a JSON-RPC request: the mount's endpoint and one agent's (docs/a2a.md).
+    pub(crate) const fn is_json_rpc(route: u32) -> bool {
+        matches!(route, AGENT_RPC | ROOT_RPC)
+    }
 
     /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with auth exactly AUTH_OPERATOR, the pattern
     /// relative to the instance's admin ops mount.
@@ -167,6 +179,7 @@ pub(crate) mod route {
         (GRPC, CALL),
         (CARD_ROOT, Admission::free()),
         (CARD, Admission::free()),
+        (AGENT_CARD, Admission::free()),
         (AGENT_RPC, CALL),
         (AGENT_REST, CALL),
         (ROOT_RPC, CALL),
@@ -176,7 +189,10 @@ pub(crate) mod route {
         (PUSH_IN, Admission::free()),
     ];
 
-    /// `(id, methods, auth, pattern)`.
+    /// `(id, methods, auth, pattern)`. One agent's endpoint is `/a2a/agents/{agent_id}` under the mount (docs/a2a.md
+    /// "The three bindings, and what is mounted"); core puts a request on the most specific route that matches it,
+    /// so `POST` there is the agent's JSON-RPC endpoint and `GET` its card, never a row of `/a2a/{*rest}`. A
+    /// pattern matches its `/` spelling too.
     pub(crate) const TABLE: &[(u32, u32, u32, &str)] = &[
         (
             GRPC,
@@ -194,19 +210,25 @@ pub(crate) mod route {
             CARD,
             GET,
             super::plane::AUTH_PUBLIC,
-            "/agents/{agent_id}/.well-known/agent-card.json",
+            "/a2a/agents/{agent_id}/.well-known/agent-card.json",
+        ),
+        (
+            AGENT_CARD,
+            GET,
+            super::plane::AUTH_PUBLIC,
+            "/a2a/agents/{agent_id}",
         ),
         (
             AGENT_RPC,
             POST,
             super::plane::AUTH_PRINCIPAL,
-            "/agents/{agent_id}",
+            "/a2a/agents/{agent_id}",
         ),
         (
             AGENT_REST,
             GET | POST,
             super::plane::AUTH_PRINCIPAL,
-            "/agents/{agent_id}/{*rest}",
+            "/a2a/agents/{agent_id}/{*rest}",
         ),
         (ROOT_RPC, POST, super::plane::AUTH_PRINCIPAL, "/a2a"),
         (
