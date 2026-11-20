@@ -56,6 +56,10 @@ use serde_json::{json, Value};
 /// "conformant" means here, so a silent upgrade would silently change the answer.
 const TCK_REF: &str = "5996b79f9cefa6fc390980e383e358a66fb9e49e";
 
+/// `a2aproject/a2a-tck` tag `0.3.0.beta6` (the A2A 0.3 line), by commit. `1.0.0.alpha3` is the tag that
+/// contains [`TCK_REF`]; the two kits are different generations of the instrument.
+const TCK03_REF: &str = "917352a0f63e8c1ed728507e7d2e0d0f8d291b04";
+
 /// Where the CI image provisions the pinned instrument (`A2A_CONFORMANCE_HOME` overrides it).
 const INSTRUMENT_HOME: &str = "/opt/busbar-conformance/a2a";
 
@@ -82,6 +86,9 @@ struct Instrument {
     tck: PathBuf,
     python: PathBuf,
     sut_python: PathBuf,
+    /// The 0.3 kit (tag 0.3.0.beta6): its own tree and venv.
+    tck03: PathBuf,
+    python03: PathBuf,
 }
 
 impl Instrument {
@@ -100,10 +107,24 @@ impl Instrument {
                 stated.trim()
             ));
         }
+        let stated03 = std::fs::read_to_string(home.join("tck03-ref")).map_err(|e| {
+            format!(
+                "the pinned a2a-tck 0.3 (tag 0.3.0.beta6) is not provisioned at {} ({e}); the CI image provides it",
+                home.display()
+            )
+        })?;
+        if stated03.trim() != TCK03_REF {
+            return Err(format!(
+                "the image provides a2a-tck 0.3 {}, this suite pins {TCK03_REF}",
+                stated03.trim()
+            ));
+        }
         let i = Self {
             tck: home.join("tck"),
             python: home.join("venv/bin/python"),
             sut_python: home.join("sut-venv/bin/python"),
+            tck03: home.join("tck03"),
+            python03: home.join("venv03/bin/python"),
         };
         for needed in [
             i.tck.join("run_tck.py"),
@@ -111,6 +132,9 @@ impl Instrument {
             i.tck.join("sut/a2a-python/sut_agent.py"),
             i.python.clone(),
             i.sut_python.clone(),
+            i.tck03.join("run_tck.py"),
+            i.tck03.join("tests"),
+            i.python03.clone(),
         ] {
             if !needed.exists() {
                 return Err(format!(
@@ -412,6 +436,18 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// One TCK run against `sut_host` from a private copy of the pinned tree (the suite writes its
 /// reports beside itself): its exit code and its fresh compatibility report.
 fn run_tck(i: &Instrument, dir: &Path, sut_host: &str, args: &[&str]) -> Res<(i32, Value)> {
+    run_tck_as(i, dir, sut_host, args, true)
+}
+
+/// [`run_tck`]; with `strict` false a report whose requirements all skipped, or whose statuses the
+/// instrument words differently (SHOULD rows are expected-failures there), is still returned and counted.
+fn run_tck_as(
+    i: &Instrument,
+    dir: &Path,
+    sut_host: &str,
+    args: &[&str],
+    strict: bool,
+) -> Res<(i32, Value)> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("no TCK work directory at {}: {e}", dir.display()))?;
     let tree = dir.join("a2a-tck");
@@ -462,6 +498,7 @@ fn run_tck(i: &Instrument, dir: &Path, sut_host: &str, args: &[&str]) -> Res<(i3
         match row.get("status").and_then(Value::as_str) {
             Some("PASS" | "FAIL") => executed = true,
             Some("SKIPPED" | "NOT TESTED") => {}
+            _ if !strict => {}
             other => {
                 return Err(format!(
                     "requirement {id} has the malformed verdict {other:?}"
@@ -469,7 +506,7 @@ fn run_tck(i: &Instrument, dir: &Path, sut_host: &str, args: &[&str]) -> Res<(i3
             }
         }
     }
-    if !executed {
+    if strict && !executed {
         return Err("the compatibility report records no executed requirement".to_owned());
     }
     Ok((code, report))
@@ -517,6 +554,142 @@ fn must_tally(report: &Value) -> String {
     }
     let parts: Vec<String> = tally.iter().map(|(s, n)| format!("{n} {s}")).collect();
     format!("MUST: {}", parts.join(", "))
+}
+
+/// One level's true counts from a compatibility report: the requirement rows of that level by
+/// status (and the failed ids), and the instrument's own per-binding test counts. `exit` is the
+/// kit's exit status. An instrument that did not report is `{"error": ...}`: never a zero count.
+fn counted(run: Res<(i32, Value)>, level: &str) -> Value {
+    let (exit, report) = match run {
+        Ok(done) => done,
+        Err(why) => return json!({ "error": why }),
+    };
+    let mut rows: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut failed = Vec::new();
+    if let Some(per) = report.get("per_requirement").and_then(Value::as_object) {
+        for (id, row) in per {
+            if row.get("level").and_then(Value::as_str) == Some(level) {
+                let status = row.get("status").and_then(Value::as_str).unwrap_or("?");
+                *rows.entry(status.to_owned()).or_default() += 1;
+                if status == "FAIL" {
+                    failed.push(id.clone());
+                }
+            }
+        }
+    }
+    json!({
+        "exit": exit,
+        "level": level,
+        "requirements": rows,
+        "failed": failed,
+        "per_binding": report.get("per_transport").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// Keep the counts as an artifact (`$CONFORMANCE_OUT/counts.json`) after every step, so a run that
+/// stops early still shows what it counted.
+fn write_counts(counts: &serde_json::Map<String, Value>) {
+    if let Some(out) = std::env::var_os("CONFORMANCE_OUT") {
+        let text = serde_json::to_string_pretty(&Value::Object(counts.clone())).unwrap_or_default();
+        let _ = std::fs::write(PathBuf::from(out).join("counts.json"), text);
+    }
+}
+
+/// The 0.3 kit's budget (it runs every category once per binding, then the equivalence category).
+const TCK03_BUDGET: Duration = Duration::from_secs(30 * 60);
+
+/// The 0.3 kit (tag 0.3.0.beta6) once, by its own entry command, over JSON-RPC and HTTP+JSON:
+/// `run_tck.py --sut-url <base> --category all --transports jsonrpc,rest`. Its exit status and the
+/// kit's own per-category, per-binding pytest summaries (`reports/*_results.json`) are the result;
+/// nothing is excluded. gRPC is not armed: A2A 0.3 over gRPC is not spoken (the plane's gRPC is the
+/// lf.a2a.v1 service only).
+fn run_tck03(i: &Instrument, dir: &Path, sut_url: &str) -> Res<(i32, Value)> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("no 0.3 TCK work directory at {}: {e}", dir.display()))?;
+    let tree = dir.join("a2a-tck03");
+    let _ = std::fs::remove_dir_all(&tree);
+    copy_tree(&i.tck03, &tree)
+        .map_err(|e| format!("the pinned a2a-tck 0.3 could not be staged: {e}"))?;
+    let _ = std::fs::remove_dir_all(tree.join("reports"));
+    let mut cmd = Command::new(&i.python03);
+    cmd.arg("run_tck.py")
+        .arg("--sut-url")
+        .arg(sut_url)
+        .args(["--category", "all", "--transports", "jsonrpc,rest"])
+        .args(["--compliance-report", "compliance.json"])
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .current_dir(&tree);
+    let log = dir.join("tck03.txt");
+    let mut tck = Proc::spawn(cmd, "a2a-tck 0.3", log.clone())?;
+    let deadline = Instant::now() + TCK03_BUDGET;
+    let code = loop {
+        match tck.child.try_wait() {
+            Ok(Some(s)) => break s.code().unwrap_or(-1),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(500)),
+            Ok(None) => return Err(format!("a2a-tck 0.3 ran past {}s", TCK03_BUDGET.as_secs())),
+            Err(e) => return Err(format!("a2a-tck 0.3 could not be polled: {e}")),
+        }
+    };
+    eprintln!(
+        "a2a: TCK 0.3 against {sut_url} exited {code}:\n{}",
+        tail(&log)
+    );
+    let kept = dir.join("reports");
+    let _ = std::fs::create_dir_all(&kept);
+    let mut summaries = serde_json::Map::new();
+    let mut failed = Vec::new();
+    let entries = std::fs::read_dir(tree.join("reports"))
+        .map_err(|e| format!("a2a-tck 0.3 (exit {code}) wrote no reports directory: {e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let _ = std::fs::copy(&path, kept.join(&name));
+        let Some(stem) = name.strip_suffix("_results.json") else {
+            continue;
+        };
+        let Ok(report) = std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()))
+        else {
+            summaries.insert(stem.to_owned(), json!({ "error": "unreadable report" }));
+            continue;
+        };
+        summaries.insert(
+            stem.to_owned(),
+            report.get("summary").cloned().unwrap_or(Value::Null),
+        );
+        for t in report
+            .get("tests")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if matches!(
+                t.get("outcome").and_then(Value::as_str),
+                Some("failed" | "error")
+            ) {
+                if let Some(id) = t.get("nodeid").and_then(Value::as_str) {
+                    failed.push(format!("{stem}: {id}"));
+                }
+            }
+        }
+    }
+    if summaries.is_empty() {
+        return Err(format!(
+            "a2a-tck 0.3 (exit {code}) wrote no per-category summary: {}",
+            tail(&log)
+        ));
+    }
+    Ok((
+        code,
+        json!({
+            "exit": code,
+            "kit": "a2aproject/a2a-tck tag 0.3.0.beta6",
+            "bindings": "jsonrpc, rest (HTTP+JSON); grpc not armed: A2A 0.3 over gRPC is not spoken",
+            "per_category_and_binding": summaries,
+            "failed": failed,
+        }),
+    ))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1067,15 +1240,60 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         || status(p.public, CARD, None) == admitted,
     )?;
 
-    // The TCK starts at busbar's own card on the public base (the credential front), at every MUST,
-    // over every binding the card offers (JSON-RPC, HTTP+JSON, gRPC).
-    let (code, report) = run_tck(
+    // The TCK starts at busbar's own card on the public base (the credential front), over every
+    // binding the card offers (JSON-RPC, HTTP+JSON, gRPC). The 1.0 kit runs once at each level:
+    // MUST decides the verdict; SHOULD and MAY are published as they are. The raw row (no
+    // credential, straight at the data port) is kept beside the proxied one. Then the 0.3 kit runs
+    // once over JSON-RPC and HTTP+JSON. Every count is the instrument's own.
+    let base = format!("http://127.0.0.1:{}", p.public);
+    let bindings = "jsonrpc,http_json,grpc";
+    let mut counts = serde_json::Map::new();
+    let raw = run_tck_as(
         i,
-        &dir.join("tck"),
-        &format!("http://127.0.0.1:{}", p.public),
-        &["--level", "must"],
-    )?;
+        &dir.join("tck-raw"),
+        &format!("http://127.0.0.1:{}", p.data),
+        &["--transport", bindings, "--level", "must"],
+        false,
+    );
+    counts.insert(
+        "v1_0_must_raw_no_credential".to_owned(),
+        counted(raw, "MUST"),
+    );
+    write_counts(&counts);
+    let mut must: Option<(i32, Value)> = None;
+    for level in ["must", "should", "may"] {
+        let run = run_tck_as(
+            i,
+            &dir.join(format!("tck-{level}")),
+            &base,
+            &["--transport", bindings, "--level", level],
+            level == "must",
+        );
+        busbar.alive()?;
+        counts.insert(
+            format!("v1_0_{level}"),
+            counted(run.clone(), &level.to_uppercase()),
+        );
+        write_counts(&counts);
+        if level == "must" {
+            must = Some(run?);
+        }
+    }
+    let (code, report) = must.ok_or("the MUST run did not happen")?;
+    let r03 = run_tck03(i, &dir.join("tck03"), &base);
     busbar.alive()?;
+    let note03 = match &r03 {
+        Ok((code03, summary)) => {
+            counts.insert("v0_3".to_owned(), summary.clone());
+            format!("the 0.3 kit (tag 0.3.0.beta6) exited {code03}")
+        }
+        Err(why) => {
+            counts.insert("v0_3".to_owned(), json!({ "error": why }));
+            format!("the 0.3 kit (tag 0.3.0.beta6) did not report: {why}")
+        }
+    };
+    write_counts(&counts);
+    let code03 = r03.as_ref().map_or(-1, |(c, _)| *c);
     let tally = must_tally(&report);
     let failed: Vec<String> = failed_musts(&report)
         .into_iter()
@@ -1086,13 +1304,13 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     } else {
         format!("; operator steps busbar got wrong: {}", findings.join("; "))
     };
-    if code == 0 && findings.is_empty() {
+    if code == 0 && code03 == 0 && findings.is_empty() {
         return Ok(format!(
-            "the TCK passed busbar fronting the approved agent: {tally}"
+            "the 1.0 TCK passed busbar fronting the approved agent: {tally}; {note03}"
         ));
     }
     Err(format!(
-        "the TCK exited {code} against busbar; failed MUSTs: {}; {tally}{steps}",
+        "the 1.0 TCK exited {code} against busbar; failed MUSTs: {}; {tally}; {note03}{steps}",
         if failed.is_empty() {
             "none recorded".to_owned()
         } else {
@@ -1164,7 +1382,7 @@ fn main() -> ExitCode {
         "armed": true,
         "standard": "Agent2Agent (A2A) protocol, specification v1.0",
         "plan": format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red"),
-        "spec_version": format!("a2a-tck@{TCK_REF}"),
+        "spec_version": format!("a2a-tck@{TCK_REF} (A2A 1.0, tag 1.0.0.alpha3); a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)"),
         "reason": reason,
     });
     let text = serde_json::to_string_pretty(&verdict).unwrap_or_default();
