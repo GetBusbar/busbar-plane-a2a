@@ -739,11 +739,17 @@ fn list_tasks_on_grpc_is_one_message_and_an_ok_status() {
     s.list.v1 = true;
     let all = drive(&a2a, &mut s, &core, Some("alice"));
     assert_eq!(status(&all), Some(200));
+    let trailers: Vec<(String, String)> = Records::new(&all)
+        .flatten()
+        .filter(|r| r.tag == generic::PAIR)
+        .filter_map(|r| r.pair().ok())
+        .map(|(name, value)| (name.to_owned(), String::from_utf8_lossy(value).into_owned()))
+        .collect();
     let message = Records::new(&all)
         .flatten()
         .find(|r| r.tag == tag::MSG)
         .and_then(|r| r.pod_tail::<MsgRec>().ok().map(|(_, m)| m.to_vec()))
-        .expect("one message");
+        .unwrap_or_else(|| panic!("one message; the caller was answered {trailers:?}"));
     assert_eq!(count(&all, tag::MSG), 1);
     let answer = <pb::ListTasksResponse as prost::Message>::decode(message.as_slice())
         .expect("a ListTasksResponse");

@@ -125,7 +125,8 @@ fn case<'a>(
 
 /// What the plane answers on its own, before any agent is dialled:
 /// - `adv.malformed_json`, `adv.empty_body`, `adv.wrong_jsonrpc_envelope`: JSON-RPC carries its protocol errors
-///   (-32700, -32600, -32601) in a 200 body, never a 5xx;
+///   (-32700, -32600, -32601) with the status A2A section 5.4 binds to each (docs/a2a.md "The error vocabulary":
+///   400, 400, 404), never a 5xx;
 /// - `BIND-EQUIV-001`: a route the HTTP+JSON binding does not have is 404;
 /// - an agent the deployment does not register is 404 on HTTP+JSON;
 /// - `h2-verify-refusal`: a caller without the agent's grant is refused 403 on HTTP+JSON, before any FORWARD.
@@ -136,22 +137,22 @@ fn the_plane_answers_hostile_requests_itself() {
         CANONICAL,
         FakeNeeds::new(),
         &[
-            case(ROOT_RPC, "POST", "/a2a", b"{not json", 200),
-            case(ROOT_RPC, "POST", "/a2a", b"", 200),
-            case(ROOT_RPC, "POST", "/a2a", b"[]", 200),
+            case(ROOT_RPC, "POST", "/a2a", b"{not json", 400),
+            case(ROOT_RPC, "POST", "/a2a", b"", 400),
+            case(ROOT_RPC, "POST", "/a2a", b"[]", 400),
             case(
                 ROOT_RPC,
                 "POST",
                 "/a2a",
                 br#"{"jsonrpc":"2.0","id":1,"method":"tasks/launch","params":{}}"#,
-                200,
+                404,
             ),
             case(
                 ROOT_RPC,
                 "POST",
                 "/a2a",
                 br#"{"jsonrpc":"2.0","id":1,"method":"sendMessage","params":{}}"#,
-                200,
+                404,
             ),
             case(ROOT_REST, "GET", "/a2a/nothing", b"", 404),
             case(ROOT_REST, "DELETE", "/a2a/tasks/t1", b"", 404),
@@ -192,7 +193,7 @@ const PLAIN: &[u8] = br#"{"message":{"messageId":"m1","role":"user","parts":[]}}
 #[test]
 fn the_plane_never_relays_a_card_or_a_client_set_push_callback() {
     let mut needs = FakeNeeds::new();
-    needs.grant("alice", "a2a_agent:vendor");
+    needs.grant("alice", "agent:vendor");
     suites::plane(
         &busbar_plane_a2a::PLUGIN,
         CANONICAL,
