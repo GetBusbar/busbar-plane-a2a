@@ -33,19 +33,11 @@ fn the_caller_record_is_route_then_class() {
     assert_eq!(body[4..], plane::CALLER_HOLDER.to_le_bytes());
 }
 
-/// The plane states no session ceiling: the A2A specification (v0.3, "Streaming and asynchronous operations"
-/// and "Task lifecycle") bounds no stream or task by a duration, so the plane is silent and core applies none
-/// from the plane (`D_SESSION_CEILING_S`, tag 0x019C, absent = none). A stated number would be invented.
+/// The plane states its stream ceiling, 600 seconds (`task::STREAM_CEILING_S`: predev's `RELAY_STREAM_TIMEOUT`,
+/// the site's "A stream runs at most 600 seconds"). Unstated, core would cut an A2A stream at the deployment's
+/// upstream request timeout instead, a number that is not the plane's. The behaviour is proven at the plugin
+/// boundary (`plane-a2a-plugin/tests/native_stream_and_breaker.rs`).
 #[test]
-fn session_ceiling_is_not_stated() {
-    let source = include_str!("../lib.rs");
-    let start = source
-        .find("fn describe(d: &mut Describe")
-        .expect("describe");
-    let end = source[start..]
-        .find("busbar_plugin_abi::plugin!")
-        .expect("end");
-    let body = &source[start..start + end];
-    assert!(!body.contains("SESSION_CEILING"));
-    assert!(!body.contains("0x019C") && !body.contains("0x019c"));
+fn the_stream_ceiling_is_600_seconds() {
+    assert_eq!(crate::task::STREAM_CEILING_S, 600);
 }

@@ -89,7 +89,34 @@ pub(crate) fn refuse<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fail>
     out.put(tag::END, &[]).map_err(Fail::from)
 }
 
+/// [`refuse`], the status details naming busbar's task `task` as a `google.rpc.ResourceInfo` after the
+/// `ErrorInfo` (docs/a2a.md "What a tripped agent returns": a submission ended `rejected` names its task).
+pub(crate) fn refuse_about<W: Writer>(out: &mut W, fail: &RpcFail, task: &str) -> Result<(), Fail> {
+    let mut info = Vec::new();
+    field(&mut info, 1, crate::task::RESOURCE_TYPE.as_bytes());
+    field(&mut info, 2, task.as_bytes());
+    field(&mut info, 4, crate::task::ABOUT_TASK.as_bytes());
+    let mut any = Vec::new();
+    field(&mut any, 1, b"type.googleapis.com/google.rpc.ResourceInfo");
+    field(&mut any, 2, &info);
+    out.put_pod(
+        tag::RESPOND,
+        &Respond {
+            status: 200,
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
+    status_trailers(out, fail, &any)?;
+    out.put(tag::END, &[]).map_err(Fail::from)
+}
+
 pub(crate) fn trailers<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+    status_trailers(out, fail, &[])
+}
+
+/// The status trailers of `fail`: its `ErrorInfo`, then `more` (one encoded `Any`) when it is not empty.
+fn status_trailers<W: Writer>(out: &mut W, fail: &RpcFail, more: &[u8]) -> Result<(), Fail> {
     let code = code(fail);
     let mut info = Vec::new();
     field(&mut info, 1, fail.reason.as_bytes());
@@ -100,6 +127,9 @@ pub(crate) fn trailers<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fai
     let mut status = vec![8, code as u8];
     field(&mut status, 2, fail.message.as_bytes());
     field(&mut status, 3, &any);
+    if !more.is_empty() {
+        field(&mut status, 3, more);
+    }
     out.put(tag::TRAILERS, &[])?;
     out.put_pair(generic::PAIR, "grpc-status", code.to_string().as_bytes())?;
     out.put_pair(
