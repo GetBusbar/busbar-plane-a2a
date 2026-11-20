@@ -237,6 +237,49 @@ impl Relay {
             "one task record and one state transition"
         );
     }
+
+    /// A streamed task's records (docs/a2a.md "Task ids"): written at the first event that names it, in that
+    /// event's state with no expiry (the caller holds its id from then on, so a restart finds it), then once
+    /// more in its `last` state with the terminal TTL; one chain entry for each.
+    fn streamed_task(&self, id: &str, far: &str, first: &str, last: &str) {
+        let key = format!("task/{id}").into_bytes();
+        let records: Vec<_> = self
+            .stores
+            .iter()
+            .filter(|(_, _, k, _)| *k == key)
+            .map(|(flags, ttl, _, value)| (*flags, *ttl, value.clone()))
+            .collect();
+        assert_eq!(
+            records,
+            [
+                (
+                    plane::LK_CALLER,
+                    0,
+                    format!("vendor\n{first}\n{far}").into_bytes()
+                ),
+                (
+                    plane::LK_CALLER,
+                    300,
+                    format!("vendor\n{last}\n{far}").into_bytes()
+                ),
+            ]
+        );
+        let chain = format!("task_event/{id}").into_bytes();
+        assert_eq!(
+            self.stores
+                .iter()
+                .filter(
+                    |(flags, ttl, k, v)| *flags == plane::LK_CALLER | plane::LK_CHAIN
+                        && *ttl == 0
+                        && *k == chain
+                        && !v.is_empty()
+                )
+                .count(),
+            2,
+            "one state transition at each record"
+        );
+        assert_eq!(self.stores.len(), 4);
+    }
 }
 
 /// The agent's answer as its caller reads it: the agent's own task id `far` is busbar's `ours` (docs/a2a.md
@@ -563,9 +606,11 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
             .expect("split SSE");
         }
         assert_eq!(out.ends, 0, "no premature end between event fragments");
-        assert!(
-            out.stores.is_empty(),
-            "partial fragments do not create task records"
+        assert_eq!(
+            out.stores.len(),
+            2,
+            "the task is recorded once mid-stream, at its first whole event (never from a fragment): its record \
+             and one chain entry"
         );
         port.piece(
             &mut session,
@@ -579,7 +624,7 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
         port.end(session, &mut |item| out.take(item)).expect("end");
         let ours = out.minted("stream-task");
         out.answered_events(&bytes, "stream-task", &ours);
-        out.task(&ours, "stream-task", "completed", 300);
+        out.streamed_task(&ours, "stream-task", "working", "completed");
         assert_eq!(out.facts, [plane::F_TASK_ID]);
         assert!(out.attempts.is_empty());
         assert_eq!(
@@ -1233,7 +1278,7 @@ fn an_oversized_streamed_answer_is_relayed_event_by_event_without_being_held_who
     port.end(session, &mut |item| out.take(item)).expect("end");
     let ours = out.minted("big");
     out.answered_events(&bytes, "big", &ours);
-    out.task(&ours, "big", "completed", 300);
+    out.streamed_task(&ours, "big", "working", "completed");
     assert!(out.attempts.is_empty());
     assert_eq!(
         out.usage
@@ -1244,62 +1289,6 @@ fn an_oversized_streamed_answer_is_relayed_event_by_event_without_being_held_who
         u64::try_from(bytes.len()).unwrap()
     );
     host.assert_needs_declared("native-oversized");
-}
-
-/// #389 G2 (DES-breaker-refusal-rendering r3 §4): a fresh submission to a tripped agent. Core's walk refuses
-/// before any socket (no upstream piece), and the plane answers core's `503` with core's text in the binding's
-/// error shape. No task is created: nothing is stored (no task row, no task event) and no task id is stated.
-/// Core stamps `Retry-After` onto that head (core: `an_exhausted_walk_s_wait_rides_on_the_refusal_the_client_gets`).
-#[test]
-fn g2_a_tripped_agent_refuses_a_fresh_submission_with_core_s_503_and_creates_no_task() {
-    const TEXT: &str = "no upstream is available for this request";
-    for rpc in [true, false] {
-        let host = harness();
-        let port = host
-            .open_plane("native-tripped-agent", CANONICAL)
-            .expect("open");
-        let mut out = Relay::default();
-        let mut session = granted_send!(port, rpc, out, false);
-        let mut refusal = Reply::new();
-        refusal
-            .put_pod_tail(
-                tag::REFUSAL,
-                &RefusalRec {
-                    status: 503,
-                    code: busbar_plugin_abi::fail::refused::R_NO_ROUTE,
-                },
-                TEXT.as_bytes(),
-            )
-            .expect("exhausted");
-        port.piece(
-            &mut session,
-            plane::FROM_CORE,
-            0,
-            plane::P_EXHAUSTED,
-            refusal.as_bytes(),
-            &mut |item| out.take(item),
-        )
-        .expect("core exhaustion");
-        port.end(session, &mut |item| out.take(item)).expect("end");
-        assert_eq!(out.statuses, [503], "core's status is the client's");
-        assert_eq!(out.ends, 1);
-        let body: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
-        assert_eq!(body["error"]["message"], TEXT);
-        if rpc {
-            assert_eq!(body["error"]["code"], -32000);
-            assert!(body.get("result").is_none(), "no result member: {body}");
-        } else {
-            assert_eq!(body["error"]["details"][0]["reason"], "UNAVAILABLE");
-        }
-        assert!(out.stores.is_empty(), "no task row and no task event");
-        assert!(out.facts.is_empty(), "no task id is stated");
-        assert!(out.attempts.is_empty(), "nothing was dispatched");
-        assert!(
-            !contains(&out.body, b"\"taskId\"") && !contains(&out.body, b"TASK_STATE_REJECTED"),
-            "no task in the refusal"
-        );
-        host.assert_needs_declared("native-tripped-agent");
-    }
 }
 
 /// A2T-CALLGATE, the negative every positive above lacked: with the trust book answering pending or

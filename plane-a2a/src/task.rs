@@ -19,8 +19,65 @@ use sonic_rs::{JsonValueMutTrait, JsonValueTrait, Value};
 /// How long a terminal task stays readable after the plane saw it end (1.5.5's `TERMINAL_TTL_SECS`).
 pub(crate) const TERMINAL_TTL_S: u64 = 300;
 
+/// The longest a streamed answer runs, in seconds (predev's `RELAY_STREAM_TIMEOUT`, 600 s, which the plane's
+/// STREAM-CEILING ruling of 2026-10-07 carried as `STREAM_CEILING_SECS`; the site's "A stream runs at most 600
+/// seconds"). Stated to core as `D_SESSION_CEILING_S`; core cuts the stream there and the plane ends its task.
+pub(crate) const STREAM_CEILING_S: u64 = 600;
+
 /// The bytes of host randomness one task id carries (docs/a2a.md "Task ids").
 pub(crate) const MINT_BYTES: usize = 16;
+
+/// The `resourceType` of the `google.rpc.ResourceInfo` a refusal that ended a task carries (docs/a2a.md "What a
+/// tripped agent returns"), and its `description`.
+pub(crate) const RESOURCE_TYPE: &str = "a2a.busbar/task";
+pub(crate) const ABOUT_TASK: &str = "about_task";
+
+/// A refusal's error body (JSON-RPC's `error.data`, HTTP+JSON's `error.details`) with one more detail: a
+/// `google.rpc.ResourceInfo` naming busbar's task `ours`, the task the refusal ended. JSON-RPC 2.0 section 5
+/// admits only `code`, `message` and `data` in an error, so the task rides in `data`, never as a member of its
+/// own. A body that is not one is returned as it came.
+pub(crate) fn about(body: &[u8], ours: &str) -> Vec<u8> {
+    let Ok(mut root) = crate::json::parse(body) else {
+        return body.to_vec();
+    };
+    let info = sonic_rs::json!({
+        "@type": "type.googleapis.com/google.rpc.ResourceInfo",
+        "resourceType": RESOURCE_TYPE,
+        "resourceName": ours,
+        "description": ABOUT_TASK,
+    });
+    let Some(error) = root.get_mut("error") else {
+        return body.to_vec();
+    };
+    let member = if error.get("data").is_some() {
+        "data"
+    } else {
+        "details"
+    };
+    let Some(list) = error
+        .get_mut(member)
+        .and_then(JsonValueMutTrait::as_array_mut)
+    else {
+        return body.to_vec();
+    };
+    list.push(info);
+    sonic_rs::to_vec(&root).unwrap_or_else(|_| body.to_vec())
+}
+
+/// A finished task busbar holds no agent's id for (one a refusal ended before any request reached the agent), as
+/// its caller reads it: its id, its state, nothing else known. A rejected task is its own context. `v1`: A2A
+/// v1.0's shape (the ProtoJSON state token); else v0.3's `Task` (`kind: task`, the lower-case word).
+pub(crate) fn unreached(ours: &str, state: &str, v1: bool) -> Value {
+    if v1 {
+        let token = format!(
+            "TASK_STATE_{}",
+            state.replace('-', "_").to_ascii_uppercase()
+        );
+        sonic_rs::json!({"id": ours, "contextId": ours, "status": {"state": token}})
+    } else {
+        sonic_rs::json!({"kind": "task", "id": ours, "contextId": ours, "status": {"state": state}})
+    }
+}
 
 /// The record key of one task.
 pub(crate) fn record_key(task: &str) -> String {

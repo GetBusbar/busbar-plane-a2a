@@ -410,9 +410,13 @@ impl Open for A2a {
         registrations(&migrate::settle(config)?.agents).map(|_| ())
     }
 
-    /// No `D_SESSION_CEILING_S` is stated: the A2A specification bounds no stream or task by a duration, so
-    /// the plane is silent and states none (absent = none).
+    /// `D_SESSION_CEILING_S` is [`task::STREAM_CEILING_S`]: core ends a streamed answer that runs past it, and
+    /// the plane ends the stream and its task (`session::cut`).
     fn describe(d: &mut Describe<'_>) {
+        d.item(
+            tag::D_SESSION_CEILING_S,
+            &task::STREAM_CEILING_S.to_le_bytes(),
+        );
         // M_PROBE: core's sighting probe (TGT_SIGHT) of an agent the trust book says is due. No FB_PROBES:
         // the plane runs no health probe.
         d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER | plane::M_PROBE)

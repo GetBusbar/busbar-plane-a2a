@@ -36,7 +36,7 @@ use busbar_plugin_abi::plane::{
     self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, SightRec,
     StoreRec, Target, TrustAns, TrustRec, UpNew,
 };
-use busbar_plugin_abi::records::{tag as generic, Out, Records, Reply, U32Rec, Writer};
+use busbar_plugin_abi::records::{tag as generic, FactRec, Out, Records, Reply, U32Rec, Writer};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
 use sonic_rs::{JsonValueTrait, Value};
@@ -135,6 +135,16 @@ pub struct Call {
     /// The attempt in progress was classified RETRY or HARD: no client record may follow it.
     failed: bool,
     responded: bool,
+    /// A streamed answer's head (status, content type), held until its first bytes are relayed: the caller's
+    /// answer is committed to a stream at the first event, so a hop that fails before it is still a failed
+    /// attempt (docs/a2a.md "Delegating work").
+    held_head: Option<(u16, String)>,
+    /// The call itself went out to the agent (not only a look at its card).
+    dialled: bool,
+    /// The agent's answer was cut after the caller's answer began: the stream is ended, nothing more is relayed.
+    cut: bool,
+    /// A fresh task's record and its id fact were stated.
+    recorded: bool,
     /// The head of the answer (up to CAPTURE_MAX), read for the task it names.
     captured: Vec<u8>,
     /// The latest bytes past the head (TAIL_MAX of them are read, up to twice that held), for the task's last
@@ -645,6 +655,7 @@ impl Plane for A2a {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         s.failed = false;
+        s.held_head = None;
         if s.agent.as_deref() != Some(target.upstream.get()) {
             // Not the agent this request names: core's walk moves on without dialling.
             let declined = Verdict {
@@ -682,6 +693,9 @@ impl Plane for A2a {
                     self.push_observe(s);
                 }
                 Ok(())
+            }
+            plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
+                reject(h, s, bytes, out)
             }
             plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
             _ => Ok(()),
@@ -836,6 +850,7 @@ fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(),
 /// The caller's call to the agent at `base`, as the request's binding spells it (exchange 0, or the call
 /// exchange a look's UP_NEW opened).
 fn encode_call<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
+    s.dialled = true;
     // A task the caller names by busbar's id reaches the agent under the agent's own id (docs/a2a.md "Task ids").
     let named = s
         .ids
@@ -976,6 +991,123 @@ fn refusal_of(bytes: &[u8]) -> (u16, String) {
     (503, "the request could not be served".to_owned())
 }
 
+/// Core's walk gave up on a fresh submission before any request reached the agent: the plane never sent the call
+/// (an open breaker offers no member to send it to), or core states that no attempt sent it
+/// ([`fact::FACT_UNSENT`]). The work was never accepted (docs/a2a.md "What a tripped agent returns").
+fn unaccepted(s: &Call, bytes: &[u8]) -> bool {
+    let unsent = Records::new(bytes).flatten().any(|rec| {
+        rec.tag == generic::FACT
+            && rec
+                .pod::<FactRec>()
+                .is_ok_and(|f| f.key == fact::FACT_UNSENT)
+    });
+    s.mirror.is_none()
+        && s.op.creates_task()
+        && s.task.is_none()
+        && s.ids.as_ref().is_some_and(|ids| ids.far.is_none())
+        && (!s.dialled || unsent)
+}
+
+/// Answer an [`unaccepted`] submission: core's status and text (an open breaker's 503, to which core adds the
+/// `Retry-After` of the remaining cooldown) as the implementation-defined server error
+/// [`proto::CODE_REFUSED`], naming busbar's task as a `google.rpc.ResourceInfo` in the error's details. The task
+/// ends `rejected`, not `failed`: its record (no agent's id: nothing reached the agent) is kept for the terminal
+/// TTL like any finished task, its chain says so, and its id is stated, so the caller has a task to read.
+fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    const REJECTED: &str = "rejected";
+    let (status, text) = refusal_of(bytes);
+    let fail = RpcFail::refused(status, &text);
+    let (Some(agent), Some(id)) = (s.agent.clone(), s.ids.as_ref().map(|ids| ids.ours.clone()))
+    else {
+        return s.refuse(out, &fail);
+    };
+    handle(out, &id)?;
+    let (key_len, record) = task::record(&id, &agent, Some(REJECTED), "");
+    store(
+        out,
+        plane::LK_CALLER,
+        key_len,
+        task::ttl_for(Some(REJECTED)),
+        &record,
+    )?;
+    chain(h, out, &id, None, REJECTED, "", &agent)?;
+    out.put_fact_text(plane::F_TASK_ID, &id)?;
+    s.recorded = true;
+    s.held_state = Some(REJECTED);
+    s.stage = Stage::Answered;
+    s.responded = true;
+    if s.binding == Binding::Grpc {
+        return grpc::refuse_about(out, &fail, &id);
+    }
+    let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), &fail);
+    wire::respond(out, fail.http, "application/json", &task::about(&body, &id))
+}
+
+/// A `GetTask` of a finished task the caller holds that never reached an agent ([`reject`]): answered by busbar
+/// from the caller's own record, in the version the request is spelled in; nothing is sent to any agent.
+fn answer_unreached<W: Writer>(s: &mut Call, state: &str, out: &mut W) -> Result<(), Fail> {
+    let ours = s.task.clone().unwrap_or_default();
+    let v1 = s.binding == Binding::Grpc
+        || s.version
+            .as_deref()
+            .is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
+        || (s.binding == Binding::JsonRpc
+            && json::parse(&s.body)
+                .ok()
+                .and_then(|root| {
+                    root.get("method")
+                        .and_then(|m| m.as_str().map(str::to_owned))
+                })
+                .as_deref()
+                == Some("GetTask"));
+    let task =
+        sonic_rs::to_vec(&task::unreached(&ours, state, v1)).map_err(|_| Fail::unsupported())?;
+    let body = match s.binding {
+        Binding::Rest => task,
+        Binding::JsonRpc | Binding::Grpc => {
+            let null = Value::default();
+            let rpc_id = s.rpc_id_value();
+            let id = sonic_rs::to_vec(rpc_id.as_ref().unwrap_or(&null))
+                .map_err(|_| Fail::unsupported())?;
+            let mut body = Vec::with_capacity(task.len() + id.len() + 32);
+            body.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+            body.extend_from_slice(&id);
+            body.extend_from_slice(br#","result":"#);
+            body.extend_from_slice(&task);
+            body.push(b'}');
+            body
+        }
+    };
+    wire::audit(
+        out,
+        plane::AUDIT_APPLIED,
+        CALL_ACTION,
+        s.agent.as_deref().unwrap_or_default(),
+    )?;
+    s.stage = Stage::Answered;
+    s.responded = true;
+    if s.binding != Binding::Grpc {
+        return wire::respond(out, 200, "application/json", &body);
+    }
+    let message = match grpc::answer(Op::GetTask, &body) {
+        Ok(message) => message,
+        Err(fail) => return s.refuse(out, &fail),
+    };
+    out.put_pod(
+        tag::RESPOND,
+        &plane::Respond {
+            status: 200,
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
+    grpc_message(out, &message)?;
+    out.put(tag::TRAILERS, &[])?;
+    out.put_pair(generic::PAIR, "grpc-status", b"0")?;
+    out.put(tag::END, &[])?;
+    Ok(())
+}
+
 /// The agent's answer, piece by piece (IF 8.6 attempt rule).
 fn from_upstream(
     h: &Host,
@@ -1013,20 +1145,24 @@ fn from_upstream(
                 return Ok(());
             }
         }
-        s.responded = true;
-        out.put_pod(
-            tag::RESPOND,
-            &plane::Respond {
-                status: u32::from(status),
-                flags: 0,
-            },
-        )?;
-        let content_type = if s.binding == Binding::Grpc {
-            "application/grpc"
-        } else {
-            content_type.as_deref().unwrap_or("application/json")
-        };
-        out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
+        if s.binding == Binding::Grpc {
+            s.responded = true;
+            out.put_pod(
+                tag::RESPOND,
+                &plane::Respond {
+                    status: u32::from(status),
+                    flags: 0,
+                },
+            )?;
+            out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
+            return Ok(());
+        }
+        let content_type = content_type.as_deref().unwrap_or("application/json");
+        s.held_head = Some((status, content_type.to_owned()));
+        if !s.op.streams() {
+            // Only a stream is held to its first event; any other answer's head is the caller's now.
+            commit(&mut s.held_head, &mut s.responded, out)?;
+        }
         return Ok(());
     }
     if s.binding == Binding::Grpc && flags & plane::P_ERROR != 0 && s.responded {
@@ -1037,6 +1173,7 @@ fn from_upstream(
     }
     if flags & plane::P_ERROR != 0 && !s.responded {
         s.failed = true;
+        s.held_head = None;
         let v = Verdict {
             verdict: plane::ATT_RETRY,
             class: plane::FC_SERVER,
@@ -1044,7 +1181,10 @@ fn from_upstream(
         };
         return wire::attempt(out, v, "the exchange with the agent failed");
     }
-    if s.failed || s.grpc_ended {
+    if flags & plane::P_ERROR != 0 && !s.grpc_ended {
+        return cut(h, s, bytes, out);
+    }
+    if s.failed || s.grpc_ended || s.cut {
         return Ok(());
     }
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
@@ -1061,6 +1201,7 @@ fn from_upstream(
                 relay_events(s, out)?;
             }
         } else {
+            commit(&mut s.held_head, &mut s.responded, out)?;
             out.put(tag::BODY, bytes)?;
         }
         s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
@@ -1076,6 +1217,12 @@ fn from_upstream(
                 let over = s.seen_tail.len() - TAIL_MAX;
                 s.seen_tail.drain(..over);
             }
+        }
+        // A fresh task streamed to its caller is recorded at the first event that names it: from then on the
+        // caller holds its id, so a GetTask (after a restart too) finds it in flight (docs/a2a.md "Task ids").
+        let named = s.ids.as_ref().is_some_and(|ids| ids.far.is_some());
+        if s.op.streams() && s.op.creates_task() && s.task.is_none() && !s.recorded && named {
+            record_task(h, s, out, None)?;
         }
     }
     if flags & plane::P_END != 0 {
@@ -1108,13 +1255,14 @@ fn from_upstream(
             }
         }
         if !s.grpc_ended {
+            commit(&mut s.held_head, &mut s.responded, out)?;
             relay_withheld(s, out)?;
             out.put(tag::END, &[])?;
         }
 
         wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
         wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
-        record_task(h, s, out)?;
+        record_task(h, s, out, None)?;
     }
     Ok(())
 }
@@ -1130,8 +1278,16 @@ const fn tracks(op: Op) -> bool {
 
 /// WBS P r12 (d): what the relayed answer said about its task. A fresh task's record names its agent; the record
 /// keeps the last state seen, with ttl 0 while the task is active and the terminal TTL once it has ended; each
-/// state seen that the record did not hold is one entry of the task's event chain.
-fn record_task(h: &Host, s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+/// state seen that the record did not hold is one entry of the task's event chain. A stream's task is recorded
+/// at the first event that names it (the caller holds its id from then on, so a restart finds it) and again at
+/// each later state; `ended` is the state the plane ends the task in whatever the agent said (`failed`, a hop
+/// that broke after the caller's answer began).
+fn record_task(
+    h: &Host,
+    s: &mut Call,
+    out: &mut Out<'_>,
+    ended: Option<&'static str>,
+) -> Result<(), Fail> {
     let (true, Some(agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
         return Ok(());
     };
@@ -1148,15 +1304,22 @@ fn record_task(h: &Host, s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
         .position(|b| *b == b'\n')
         .map_or(tail.len(), |i| i + 1);
     let (seen, _) = task::heard(&s.captured, &tail[from..]);
-    let fresh = s.op.creates_task() && s.task.is_none();
+    // A task the agent already ended keeps the agent's word; any other ends as `ended` says.
+    let agent_said = seen.state.or(s.held_state);
+    let seen_state = match ended {
+        Some(_) if agent_said.is_some_and(task::is_terminal) => agent_said,
+        Some(end) => Some(end),
+        None => seen.state,
+    };
+    let fresh = s.op.creates_task() && s.task.is_none() && !s.recorded;
     // The task id is the anonymous caller's caller reference (HANDLE): its records are made under it,
     // and reached only by presenting it. Nothing for a verified caller.
     handle(out, id)?;
-    let moved = seen.state.filter(|state| Some(*state) != s.held_state);
+    let moved = seen_state.filter(|state| Some(*state) != s.held_state);
+    let state = seen_state.or(s.held_state);
     if fresh || moved.is_some() {
         // Which agent holds the task, the last state seen and the agent's own id for it, with ttl 0 while it is
         // active and the terminal TTL once it has ended.
-        let state = seen.state.or(s.held_state);
         let (key_len, record) = task::record(id, agent, state, far);
         store(
             out,
@@ -1169,23 +1332,89 @@ fn record_task(h: &Host, s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
     if fresh {
         out.put_fact_text(plane::F_TASK_ID, id)?;
     }
-    if let Some(state) = moved {
+    if let Some(moved) = moved {
         // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
         // that is the agent's task id is busbar's, as the caller read it.
         let context = seen.context.as_deref().unwrap_or_default();
         let context = if context == far { id } else { context };
-        let mut entry = task::chain_key(id).into_bytes();
-        let key_len = entry.len();
-        entry.extend_from_slice(&task::event_entry(
-            h.now_s(),
-            task::event_kind(s.held_state, state),
-            context,
-            agent,
-            state,
-        ));
-        store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)?;
+        chain(h, out, id, s.held_state, moved, context, agent)?;
     }
+    s.held_state = state;
+    s.recorded |= fresh;
     Ok(())
+}
+
+/// One entry of task `id`'s event chain: it moved `from` (None = first sight) to `state`.
+fn chain<W: Writer>(
+    h: &Host,
+    out: &mut W,
+    id: &str,
+    from: Option<&str>,
+    state: &str,
+    context: &str,
+    agent: &str,
+) -> Result<(), Fail> {
+    let mut entry = task::chain_key(id).into_bytes();
+    let key_len = entry.len();
+    entry.extend_from_slice(&task::event_entry(
+        h.now_s(),
+        task::event_kind(from, state),
+        context,
+        agent,
+        state,
+    ));
+    store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)
+}
+
+/// The held head of a streamed answer, written as the caller's once the stream's first bytes are relayed (or it
+/// ends): from then on the caller's answer is committed to the stream.
+fn commit<W: Writer>(
+    held: &mut Option<(u16, String)>,
+    responded: &mut bool,
+    out: &mut W,
+) -> Result<(), Fail> {
+    let Some((status, content_type)) = held.take() else {
+        return Ok(());
+    };
+    *responded = true;
+    out.put_pod(
+        tag::RESPOND,
+        &plane::Respond {
+            status: u32::from(status),
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
+    Ok(())
+}
+
+/// The agent's answer broke after the caller's answer began (core's `P_ERROR`: the hop failed mid-answer, or core
+/// cut it at the plane's stream ceiling, [`task::STREAM_CEILING_S`]). What was held of an unfinished event is
+/// dropped; a stream ends with one event stating the failure in the binding's error shape; the answer ends; and a
+/// submission's task ends `failed` rather than being left in its last state (docs/a2a.md "Delegating work").
+fn cut(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    if s.cut {
+        return Ok(());
+    }
+    s.cut = true;
+    s.withheld.clear();
+    s.withheld_searched = 0;
+    commit(&mut s.held_head, &mut s.responded, out)?;
+    if s.op.streams() {
+        let (status, text) = refusal_of(bytes);
+        let fail = RpcFail::refused(status, &text);
+        let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), &fail);
+        let mut event = Vec::with_capacity(body.len() + 8);
+        event.extend_from_slice(b"data: ");
+        event.extend_from_slice(&body);
+        event.extend_from_slice(b"\n\n");
+        out.put(tag::BODY, &event)?;
+    }
+    out.put(tag::END, &[])?;
+    wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
+    wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
+    let ended = s.op.creates_task().then_some("failed");
+    record_task(h, s, out, ended)
 }
 
 /// Relay every whole event of the agent's stream held so far, each under busbar's task id
@@ -1198,6 +1427,7 @@ fn relay_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
     let mut done = 0;
     let mut searched = s.withheld_searched;
     while let Some(len) = event_len(&s.withheld[done..], searched) {
+        commit(&mut s.held_head, &mut s.responded, out)?;
         out.put(
             tag::BODY,
             &task::event_to_caller(&s.withheld[done..done + len], ids),
@@ -1241,8 +1471,8 @@ fn handle<W: Writer>(out: &mut W, id: &str) -> Result<(), Fail> {
 }
 
 /// One STORE in the caller's scope: `tail` is the key (its first `key_len` bytes) then the value.
-fn store(
-    out: &mut Out<'_>,
+fn store<W: Writer>(
+    out: &mut W,
     flags: u32,
     key_len: usize,
     ttl_s: u64,
@@ -1309,6 +1539,19 @@ impl A2a {
             // A record that names no agent's id holds a task nothing may be sent to the agent about: only a
             // request that is never relayed (one setting a push callback) is admitted on it.
             Stage::Looking if flags & plane::P_LOOKUP != 0 => match hit {
+                // A finished task that never reached an agent is read from the caller's own record.
+                Some(task::Held {
+                    agent,
+                    state: Some(state),
+                    far: None,
+                }) if s.op == Op::GetTask
+                    && task::is_terminal(state)
+                    && self.agents.contains_key(&agent)
+                    && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
+                {
+                    s.agent = Some(agent);
+                    answer_unreached(s, state, out)
+                }
                 Some(held)
                     if self.agents.contains_key(&held.agent)
                         && s.agent.as_deref().is_none_or(|hint| hint == held.agent)
