@@ -737,8 +737,6 @@ fn list_tasks_on_grpc_is_one_message_and_an_ok_status() {
     s.list.v1 = true;
     let all = drive(&a2a, &mut s, &core, Some("alice"));
     assert_eq!(status(&all), Some(200));
-    let dbg: Vec<(u16, usize, bool)> = Records::new(&all).flatten().map(|r| (r.tag, r.body.len(), r.pod_tail::<MsgRec>().is_ok())).collect();
-    eprintln!("DBGTAGS {:x?} MSG={:x}", dbg, tag::MSG);
     let message = Records::new(&all)
         .flatten()
         .find(|r| r.tag == tag::MSG)
