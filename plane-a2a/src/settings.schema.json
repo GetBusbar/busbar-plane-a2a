@@ -10,6 +10,14 @@
         "format": { "const": 2 },
         "public_url": { "type": ["string", "null"] },
         "hooks": { "type": "array", "items": { "type": "string" } },
+        "push": {
+          "type": "object",
+          "required": ["ca"],
+          "properties": {
+            "ca": {"type":"object","required":["$trust"],"properties":{"$trust":{"type":"integer","minimum":1,"maximum":65535}},"additionalProperties":false}
+          },
+          "additionalProperties": false
+        },
         "agents": {
           "type": "object",
           "propertyNames": { "pattern": "^[a-z0-9_.-]{1,64}$", "not": { "enum": [".", ".."] } },
@@ -82,6 +90,14 @@
       "properties": {
         "format": { "const": 2 },
         "hooks": { "type": "array", "items": { "type": "string" } },
+        "push": {
+          "type": "object",
+          "required": ["ca"],
+          "properties": {
+            "ca": { "type": "string", "description": "PEM operator CA. A delivery to a caller's webhook then trusts only this CA, never the public roots beside it." }
+          },
+          "additionalProperties": false
+        },
         "agents": {
           "type": "object",
           "propertyNames": { "pattern": "^[a-z0-9_.-]{1,64}$", "not": { "enum": [".", ".."] } },

@@ -4,15 +4,23 @@
 //! #17: hostile inputs through the admitted image and native plane port, retaining full wire assertions.
 //! The pure parser battery remains in place, including its independent REST/response-scan depth checks.
 
+#[macro_use]
+#[path = "support/gate.rs"]
+mod gate;
+#[path = "support/observed.rs"]
+mod observed;
 mod support;
 
 use busbar_plugin_abi::plane;
-use support::{harness, request, Observed, CANONICAL};
+use gate::{Book, FarEnd};
+use observed::Observed;
+use support::{harness, request, CANONICAL};
 
 const ROOT_RPC: u32 = 5;
 const ROOT_REST: u32 = 6;
 
-fn error(body: &[u8]) -> serde_json::Value {
+/// The answer to `body`: a refusal is the status the error vocabulary binds to its code (docs/a2a.md), never a 200.
+fn error(body: &[u8], status: u16) -> serde_json::Value {
     let host = harness();
     let port = host
         .open_plane("native-adversarial", CANONICAL)
@@ -25,7 +33,7 @@ fn error(body: &[u8]) -> serde_json::Value {
         .expect("the malformed request is answered, not a host fault");
     port.end(session, &mut |item| out.take(item)).expect("end");
     host.assert_needs_declared("native-adversarial");
-    out.json(200)
+    out.json(status)
 }
 
 #[test]
@@ -35,7 +43,7 @@ fn empty_and_truncated_json_keep_the_parse_error_and_null_id() {
         b"{not json",
         br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":["#,
     ] {
-        let answer = error(body);
+        let answer = error(body, 400);
         assert_eq!(answer["jsonrpc"], "2.0");
         assert_eq!(answer["error"]["code"], -32700);
         assert!(answer["id"].is_null());
@@ -52,7 +60,7 @@ fn batches_scalars_and_null_keep_invalid_request() {
         b"null",
         b"true",
     ] {
-        let answer = error(body);
+        let answer = error(body, 400);
         assert_eq!(answer["error"]["code"], -32600);
         assert_eq!(answer["error"]["data"][0]["reason"], "INVALID_REQUEST");
     }
@@ -66,7 +74,7 @@ fn missing_or_nonstring_methods_echo_the_request_id() {
         br#"{"jsonrpc":"2.0","id":"abc","method":null}"#,
         br#"{"jsonrpc":"2.0","id":"abc","method":["SendMessage"]}"#,
     ] {
-        let answer = error(body);
+        let answer = error(body, 400);
         assert_eq!(answer["error"]["code"], -32600);
         assert_eq!(answer["id"], "abc");
     }
@@ -77,7 +85,7 @@ fn unknown_methods_echo_every_existing_id_shape() {
     for id in [r#""s-1""#, "0", "-5", "1.5", "null", r#""""#] {
         let body =
             format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tasks/launch","params":{{}}}}"#);
-        let answer = error(body.as_bytes());
+        let answer = error(body.as_bytes(), 404);
         assert_eq!(answer["jsonrpc"], "2.0");
         assert_eq!(answer["error"]["code"], -32601);
         assert_eq!(
@@ -85,7 +93,7 @@ fn unknown_methods_echo_every_existing_id_shape() {
             serde_json::from_str::<serde_json::Value>(id).unwrap()
         );
     }
-    assert!(error(br#"{"jsonrpc":"2.0","method":"tasks/launch"}"#)["id"].is_null());
+    assert!(error(br#"{"jsonrpc":"2.0","method":"tasks/launch"}"#, 404)["id"].is_null());
 }
 
 #[test]
@@ -103,7 +111,7 @@ fn method_case_and_whitespace_are_not_silent_aliases() {
     ] {
         let body =
             format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{{"id":"t"}}}}"#);
-        let answer = error(body.as_bytes());
+        let answer = error(body.as_bytes(), 404);
         assert_eq!(answer["error"]["code"], -32601, "{method:?}");
         assert_eq!(answer["id"], 7, "{method:?}");
     }
@@ -136,6 +144,11 @@ fn missing_task_lookups_are_caller_scoped_on_both_bindings() {
                 )
                 .expect("request");
             assert_eq!(out.lookups.len(), 1);
+            assert_eq!(
+                out.handles,
+                [task],
+                "the caller record is keyed by the task id"
+            );
             let (flags, limit, key) = out.lookups.pop().unwrap();
             assert_eq!(flags, plane::LK_CALLER);
             assert_eq!(limit, 1);
@@ -151,7 +164,7 @@ fn missing_task_lookups_are_caller_scoped_on_both_bindings() {
             )
             .expect("lookup miss");
             port.end(session, &mut |item| out.take(item)).expect("end");
-            let answer = out.json(if is_rpc { 200 } else { 404 });
+            let answer = out.json(404);
             assert_eq!(answer["error"]["code"], if is_rpc { -32001 } else { 404 });
             normalized.push(
                 serde_json::to_string(&answer)
@@ -192,13 +205,13 @@ fn deeply_nested_rpc_is_refused_on_a_two_mib_native_stack_and_the_next_request_s
         let mut out = Observed::default();
         let session = port.request(&req, body.as_bytes(), &mut |item| out.take(item)).expect("depth refusal");
         port.end(session, &mut |item| out.take(item)).expect("end");
-        assert_eq!(out.json(200)["error"]["code"], -32700);
+        assert_eq!(out.json(400)["error"]["code"], -32700);
         let mut next = Observed::default();
         let session = port.request(&req, br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{}}"#, &mut |item| next.take(item)).expect("next request survives");
         assert!(next.statuses.is_empty());
         assert!(next.body.is_empty());
         assert_eq!(next.grants.len(), 1);
-        assert_eq!(next.grants[0].1, "a2a_agent:vendor");
+        assert_eq!(next.grants[0].1, "agent:vendor");
         port.end(session, &mut |item| next.take(item)).expect("end next");
         host.assert_needs_declared("native-depth");
     }).expect("start bounded native stack").join().expect("native stack test");
@@ -353,4 +366,162 @@ fn native_grpc_refusal_keeps_frozen_status_mapping_and_message_escaping() {
         assert_eq!(ends, 1);
     }
     host.assert_needs_declared("native-grpc-mapping");
+}
+
+const SEND: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+
+fn granted() -> busbar_plugin_abi::records::Reply {
+    use busbar_plugin_abi::records::Writer;
+
+    let mut answer = busbar_plugin_abi::records::Reply::new();
+    answer
+        .put_pod(
+            plane::tag::ENTITLE_ANS,
+            &plane::EntitleAns {
+                check: 1,
+                granted: 1,
+            },
+        )
+        .expect("grant");
+    answer
+}
+
+/// A Send to `vendor`, granted by core: evaluates to the session, the plane having asked the trust book (and
+/// nothing else) about the agent's card, the book's word still owed.
+macro_rules! admitted_send {
+    ($port:expr) => {{
+        let mut out = Observed::default();
+        let mut session = $port
+            .request(&request(ROOT_RPC, "POST", "/a2a"), SEND, &mut |item| {
+                out.take(item)
+            })
+            .expect("request");
+        assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
+        let mut asked = Vec::new();
+        $port
+            .piece(
+                &mut session,
+                plane::FROM_CORE,
+                0,
+                plane::P_ENTITLE,
+                granted().as_bytes(),
+                &mut |item| match item {
+                    busbar_plugin_test::PlaneOut::Trust { check, .. } => asked.push(check),
+                    _ => panic!("the grant asks the trust book and nothing else"),
+                },
+            )
+            .expect("grant");
+        assert_eq!(asked, [gate::GATE]);
+        session
+    }};
+}
+
+/// The book serves the card: the call is forwarded.
+macro_rules! forwarded_send {
+    ($port:expr) => {{
+        let mut session = admitted_send!($port);
+        let mut forwards = 0;
+        gate!($port, session, Book::Approved, &mut |item| match item {
+            busbar_plugin_test::PlaneOut::Forward { .. } => forwards += 1,
+            busbar_plugin_test::PlaneOut::Want(..) | busbar_plugin_test::PlaneOut::Audit { .. } => {
+            }
+            _ => panic!("the book's word forwards the call and does nothing else"),
+        });
+        assert_eq!(forwards, 1);
+        session
+    }};
+}
+
+/// A2T-CALLGATE, hostile far end: an agent that answers its card with an error page, a document that is no card,
+/// a card far larger than a card may be, or a server error is never served. The first three refuse the caller
+/// (nothing is sighted, the book is not asked about a card that was not read); the server error is core's to
+/// retry or give up on, as for any call. In every case the far end received the one card look and never the
+/// call, and the instance serves the next call whose agent answers a good card.
+#[test]
+fn a_hostile_card_is_never_served_and_the_next_call_still_is() {
+    let oversized = vec![b'{'; 300 * 1024];
+    let hostile: [(u32, &[u8], Option<&str>); 4] = [
+        (
+            404,
+            br#"{"error":"no card here"}"#,
+            Some("the agent answered its card with 404"),
+        ),
+        (200, b"<html>not a card</html>", None),
+        (200, &oversized[..], Some("larger than a card may be")),
+        (500, b"upstream-only-detail", None),
+    ];
+    let host = harness();
+    let port = host
+        .open_plane("native-hostile-card", CANONICAL)
+        .expect("open");
+    for (status, card, why) in hostile {
+        let mut session = forwarded_send!(port);
+        let mut far = FarEnd::default();
+        look_with!(port, session, "/peer", Book::Approved, far, status, card);
+        port.end(session, &mut |item| far.take(item)).expect("end");
+        assert_eq!(
+            far.exchanges.len(),
+            1,
+            "{status}: the card look and never the call"
+        );
+        assert!(
+            far.sights.is_empty() && far.asks.is_empty(),
+            "{status}: nothing is sighted"
+        );
+        if status == 500 {
+            assert_eq!(
+                far.attempts,
+                [(
+                    plane::ATT_RETRY,
+                    plane::FC_SERVER,
+                    0,
+                    "the agent's card could not be fetched".to_owned()
+                )],
+                "a server error is core's to retry"
+            );
+            assert!(far.statuses.is_empty() && far.body.is_empty() && far.ends == 0);
+            continue;
+        }
+        far.assert_refused("error", 1);
+        let body = String::from_utf8_lossy(&far.body);
+        assert!(why.is_none_or(|why| body.contains(why)), "{status}: {body}");
+        assert!(
+            !body.contains("upstream-only"),
+            "{status}: the agent's bytes are not relayed"
+        );
+    }
+    let mut session = forwarded_send!(port);
+    let mut far = FarEnd::default();
+    look!(port, session, "/peer", Book::Approved, far);
+    assert!(
+        far.call().body.is_some(),
+        "a good card is served after the hostile ones"
+    );
+    host.assert_needs_declared("native-hostile-card");
+}
+
+/// A2T-CALLGATE, the negative this suite lacked: with the trust book answering pending or quarantined, the far end
+/// receives no call byte. At the gate it receives nothing at all; once the card was looked at and the book distrusts
+/// what was sighted, exactly the card look. The caller reads the agent's state, never a fingerprint.
+#[test]
+fn a_distrusted_agent_receives_no_call_byte_beyond_the_card_look() {
+    for book in Book::refused() {
+        let host = harness();
+        let port = host
+            .open_plane("native-distrusted", CANONICAL)
+            .expect("open");
+
+        let mut session = admitted_send!(port);
+        let mut far = FarEnd::default();
+        gate!(port, session, book, &mut |item| far.take(item));
+        port.end(session, &mut |item| far.take(item)).expect("end");
+        far.assert_refused(book.state(), 0);
+
+        let mut session = forwarded_send!(port);
+        let mut far = FarEnd::default();
+        look!(port, session, "/peer", book, far);
+        port.end(session, &mut |item| far.take(item)).expect("end");
+        far.assert_refused(book.state(), 1);
+        host.assert_needs_declared("native-distrusted");
+    }
 }

@@ -91,6 +91,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     // pbjson writes its visitors' expectation as `write!(.., "{:?}", &FIELDS)`: the borrow is
     // redundant (`FIELDS` is already a reference), and clippy says so over the included file.
     generated = generated.replace("&FIELDS)", "FIELDS)");
+    // Every allowance the generators write is stated with its reason: a bare `#[allow]` is an
+    // escape nobody can review (lint rule LR-110).
+    let (generated, _) = reasoned(&generated, "pbjson-build")?;
+    let prost_path = out_dir.join("lf.a2a.v1.rs");
+    let (messages, _) = reasoned(&std::fs::read_to_string(&prost_path)?, "prost-build")?;
+    std::fs::write(&prost_path, messages)?;
     std::fs::write(serde_path, generated)?;
     Ok(())
 }
@@ -131,4 +137,42 @@ fn replace_whole(text: &str, needle: &str, with: &str) -> (String, usize) {
     }
     out.push_str(&text[at..]);
     (out, hits)
+}
+
+/// `text` with every bare `#[allow(..)]` the generator `tool` wrote given its reason, and how
+/// many were. An allowance the generator already reasoned is left as written. Errors when an
+/// attribute is not closed where it should be: the generator's output changed shape and the
+/// pass must be read again, never guessed through.
+fn reasoned(text: &str, tool: &str) -> Result<(String, usize), Box<dyn Error>> {
+    const OPEN: &str = "#[allow(";
+    let reason = format!(
+        ", reason = \"written by {tool} over the vendored a2a.proto; the generated code is not \
+         edited by hand\")]"
+    );
+    let mut out = String::with_capacity(text.len() + text.matches(OPEN).count() * reason.len());
+    let (mut at, mut hits) = (0, 0);
+    while let Some(found) = text[at..].find(OPEN) {
+        let start = at + found;
+        let Some(close) = text[start..].find(")]") else {
+            return Err(format!("a generated `#[allow(` at byte {start} is never closed").into());
+        };
+        let end = start + close;
+        let inside = &text[start + OPEN.len()..end];
+        if inside.contains('\n') || inside.contains('[') {
+            return Err(format!(
+                "a generated `#[allow(..)]` at byte {start} is not one line of lint names"
+            )
+            .into());
+        }
+        out.push_str(&text[at..end]);
+        if inside.contains("reason") {
+            out.push_str(")]");
+        } else {
+            out.push_str(&reason);
+            hits += 1;
+        }
+        at = end + 2;
+    }
+    out.push_str(&text[at..]);
+    Ok((out, hits))
 }

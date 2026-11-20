@@ -82,7 +82,7 @@ fn the_declared_error_numbers_are_the_diagnostics_file() {
 // (`busbar_plane_a2a` lib.rs `route`).
 // ------------------------------------------------------------------------------------------------
 
-/// `route::AGENT_REST`: `/agents/{agent_id}/{*rest}`.
+/// `route::AGENT_REST`: `/a2a/agents/{agent_id}/{*rest}`.
 const AGENT_REST: u32 = 4;
 /// `route::ROOT_RPC`: `/a2a`.
 const ROOT_RPC: u32 = 5;
@@ -158,7 +158,7 @@ fn the_plane_answers_hostile_requests_itself() {
             case(
                 AGENT_REST,
                 "POST",
-                "/agents/nobody/message:send",
+                "/a2a/agents/nobody/message:send",
                 br#"{"message":{"messageId":"m1","parts":[]}}"#,
                 404,
             ),
@@ -175,7 +175,7 @@ fn the_plane_answers_hostile_requests_itself() {
 
 /// `route::CARD_ROOT`: `/.well-known/agent-card.json`.
 const CARD_ROOT: u32 = 1;
-/// `route::CARD`: `/agents/{agent_id}/.well-known/agent-card.json`.
+/// `route::CARD`: `/a2a/agents/{agent_id}/.well-known/agent-card.json`.
 const CARD: u32 = 2;
 
 /// A message whose inline push config carries the caller's callback URL and credential.
@@ -202,30 +202,57 @@ fn the_plane_never_relays_a_card_or_a_client_set_push_callback() {
             case(
                 CARD,
                 "GET",
-                "/agents/vendor/.well-known/agent-card.json",
+                "/a2a/agents/vendor/.well-known/agent-card.json",
                 b"",
                 404,
             ),
             case(
                 AGENT_REST,
                 "GET",
-                "/agents/vendor/extendedAgentCard",
+                "/a2a/agents/vendor/extendedAgentCard",
                 b"",
                 400,
             ),
             case(
                 AGENT_REST,
                 "POST",
-                "/agents/vendor/message:send",
+                "/a2a/agents/vendor/message:send",
                 INLINE_PUSH,
                 400,
             ),
             case(
                 AGENT_REST,
                 "POST",
-                "/agents/vendor/message:send",
+                "/a2a/agents/vendor/message:send",
                 PLAIN,
                 200,
+            ),
+        ],
+    );
+}
+
+/// The canonical bag with core's `public_url` bound.
+const PUBLISHED: &[u8] = br#"{"format": 2, "public_url": "https://gw.example",
+    "agents": {"vendor": {"pin": "cert_spki"}}}"#;
+
+/// A2A v1.0 section 8.2, end to end through the port: with `public_url` bound, busbar's own card is served at the
+/// well-known path to a caller with no grant at all; a fronted agent's card is a key holder's, so a caller without
+/// the agent's grant is refused it, and nothing of the agent's is dialled or relayed (#20; the card a granted caller
+/// is served, rewritten, is promised_security's C15).
+#[test]
+fn busbar_serves_its_own_card_where_public_url_is_bound() {
+    suites::plane(
+        &busbar_plane_a2a::PLUGIN,
+        PUBLISHED,
+        FakeNeeds::new(),
+        &[
+            case(CARD_ROOT, "GET", "/.well-known/agent-card.json", b"", 200),
+            case(
+                CARD,
+                "GET",
+                "/a2a/agents/vendor/.well-known/agent-card.json",
+                b"",
+                403,
             ),
         ],
     );
@@ -245,9 +272,8 @@ fn the_image_declares_only_its_own_registration_maps() {
     let paths: Vec<&str> = described
         .items
         .iter()
-        .filter_map(|(tag, bytes)| {
-            (*tag == 0x004D).then(|| std::str::from_utf8(bytes).expect("pointer text"))
-        })
+        .filter(|(tag, _)| *tag == busbar_plugin_abi::plane::tag::D_UPSTREAM_PATH)
+        .map(|(_, bytes)| std::str::from_utf8(bytes).expect("pointer text"))
         .collect();
     assert_eq!(paths, ["/agents/*"]);
 }

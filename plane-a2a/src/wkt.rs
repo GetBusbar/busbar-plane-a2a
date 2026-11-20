@@ -20,7 +20,7 @@
     )
 )]
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -31,8 +31,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Struct {
     /// The members.
-    #[prost(map = "string, message", tag = "1")]
-    pub fields: HashMap<String, Value>,
+    #[prost(btree_map = "string, message", tag = "1")]
+    pub fields: BTreeMap<String, Value>,
 }
 
 /// `google.protobuf.Value`.
@@ -111,7 +111,7 @@ impl<'de> Deserialize<'de> for Struct {
                 f.write_str("google.protobuf.Struct")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Struct, A::Error> {
-                let mut fields = HashMap::<String, Value>::new();
+                let mut fields = BTreeMap::<String, Value>::new();
                 while let Some(key) = map.next_key::<String>()? {
                     let value = map.next_value::<Value>()?;
                     if let Some(previous) = fields.get_mut(&key) {
@@ -120,7 +120,7 @@ impl<'de> Deserialize<'de> for Struct {
                         fields.insert(key, value);
                     }
                 }
-                Ok(Struct { fields: fields })
+                Ok(Struct { fields })
             }
         }
         deserializer.deserialize_map(StructVisitor)
@@ -146,7 +146,7 @@ impl<'de> Deserialize<'de> for ListValue {
                 while let Some(value) = seq.next_element()? {
                     values.push(value);
                 }
-                Ok(ListValue { values: values })
+                Ok(ListValue { values })
             }
         }
         deserializer.deserialize_seq(ListValueVisitor)
@@ -305,7 +305,7 @@ impl<'de> Visitor<'de> for KindVisitor {
         while let Some(value) = seq.next_element()? {
             values.push(value);
         }
-        Ok(value::Kind::List(ListValue { values: values }))
+        Ok(value::Kind::List(ListValue { values }))
     }
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<value::Kind, A::Error> {
         Struct::deserialize(serde::de::value::MapAccessDeserializer::new(map))
