@@ -573,53 +573,36 @@ fn list_tasks_a_page_token_busbar_did_not_issue_is_refused() {
     );
 }
 
-/// (d) A filter the list cannot apply is refused naming the field and pointing to GetTask, never ignored; what it
-/// can meet is met.
+/// (d) The spec filters are applied, not refused: what is malformed is INVALID_PARAMS, what is empty or false
+/// filters nothing (A2A 3.1.4).
 #[test]
-fn list_tasks_refuses_each_filter_it_cannot_apply_naming_it() {
-    for (query, field) in [
-        ("contextId=ctx-1", "contextId"),
-        (
-            "statusTimestampAfter=2025-10-27T10:00:00Z",
-            "statusTimestampAfter",
-        ),
-        ("includeArtifacts=true", "includeArtifacts"),
+fn list_tasks_accepts_the_spec_filters_and_judges_malformed_ones() {
+    for ok in [
+        "contextId=ctx-1",
+        "contextId=",
+        "statusTimestampAfter=2025-10-27T10:00:00Z",
+        "statusTimestampAfter=2025-10-27T10%3A00%3A00%2B01%3A00",
+        "includeArtifacts=true",
+        "includeArtifacts=false",
     ] {
-        let fail = list::query_rest(query).expect_err(query);
-        assert_eq!(code(&fail), -32602, "{query}");
-        assert!(fail.message.contains(field), "{query}: {}", fail.message);
-        assert!(
-            fail.message.contains("GetTask"),
-            "{query}: {}",
-            fail.message
-        );
+        assert!(list::query_rest(ok).is_ok(), "{ok}");
     }
-    for (json, field) in [
-        (r#"{"contextId":"ctx-1"}"#, "contextId"),
-        (
-            r#"{"statusTimestampAfter":"2025-10-27T10:00:00Z"}"#,
-            "statusTimestampAfter",
-        ),
-        (r#"{"includeArtifacts":true}"#, "includeArtifacts"),
-    ] {
-        let params: Value = sonic_rs::from_str(json).expect("json");
-        let fail = list::query_json(Some(&params)).expect_err(json);
-        assert_eq!(code(&fail), -32602, "{json}");
-        assert!(fail.message.contains(field), "{json}");
-    }
-    for fine in [
-        r#"{"contextId":""}"#,
-        r#"{"includeArtifacts":false}"#,
+    for json in [
+        r#"{"contextId":"ctx-1"}"#,
+        r#"{"statusTimestampAfter":"2025-10-27T10:00:00Z"}"#,
+        r#"{"includeArtifacts":true}"#,
         r#"{"historyLength":3}"#,
         r#"{"contextId":null,"statusTimestampAfter":null}"#,
     ] {
-        let params: Value = sonic_rs::from_str(fine).expect("json");
-        assert!(list::query_json(Some(&params)).is_ok(), "{fine}");
+        let params: Value = sonic_rs::from_str(json).expect("json");
+        assert!(list::query_json(Some(&params)).is_ok(), "{json}");
     }
     for bad in [
+        "statusTimestampAfter=yesterday",
+        "statusTimestampAfter=2025-13-40T10:00:00Z",
+        "includeArtifacts=yes",
         "historyLength=-1",
         "historyLength=x",
-        "includeArtifacts=yes",
     ] {
         assert_eq!(
             list::query_rest(bad).map_err(|f| f.code),
@@ -627,6 +610,186 @@ fn list_tasks_refuses_each_filter_it_cannot_apply_naming_it() {
             "{bad}"
         );
     }
+    let params: Value = sonic_rs::from_str(r#"{"contextId":7}"#).expect("json");
+    assert_eq!(
+        list::query_json(Some(&params)).map_err(|f| f.code),
+        Err(-32602)
+    );
+}
+
+/// A record as the plane writes it once it keeps a task's status time and context (the state field carries
+/// `<state>\x1f<seconds>\x1f<context>`), built by hand so the fake of core holds what the plane stores.
+fn stamped(core: &mut Core, caller: &'static str, ours: &str, state: &str, at: u64, context: &str) {
+    let key = task::record_key(ours);
+    let value = format!("billing\n{state}\u{1f}{at}\u{1f}{context}\nfar-{ours}");
+    let mut record = key.clone().into_bytes();
+    record.extend_from_slice(value.as_bytes());
+    core.records.push((caller, key.len(), record));
+}
+
+/// CORE-LIST-001: only the caller's own tasks, filtered by `contextId` (the TCK isolates its tasks by it); another
+/// caller's task in the same context is never listed.
+#[test]
+fn list_tasks_filters_by_context_id_within_the_callers_own_tasks() {
+    let a2a = a2a();
+    let (one, two, other, theirs) = (ours(50), ours(51), ours(52), ours(53));
+    let mut core = Core::default();
+    stamped(&mut core, "alice", &one, "working", 1_000, "ctx-1");
+    stamped(&mut core, "alice", &two, "completed", 1_001, "ctx-1");
+    stamped(&mut core, "alice", &other, "working", 1_002, "ctx-2");
+    stamped(&mut core, "bob", &theirs, "working", 1_003, "ctx-1");
+    for binding in [Binding::Rest, Binding::JsonRpc] {
+        let mut s = listing(binding, "billing");
+        s.list = match binding {
+            Binding::Rest => list::query_rest("contextId=ctx-1"),
+            _ => list::query_json(
+                sonic_rs::from_str::<Value>(r#"{"contextId":"ctx-1"}"#)
+                    .ok()
+                    .as_ref(),
+            ),
+        }
+        .expect("a filter");
+        let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
+        let result = answer.get("result").unwrap_or(&answer);
+        let mut ids: Vec<String> = listed(result).into_iter().map(|(id, _)| id).collect();
+        ids.sort();
+        let mut want = vec![one.clone(), two.clone()];
+        want.sort();
+        assert_eq!(ids, want, "{binding:?}");
+        assert_eq!(result.get("totalSize").and_then(|v| v.as_u64()), Some(2));
+        for task in result
+            .get("tasks")
+            .and_then(|t| t.as_array())
+            .expect("tasks")
+        {
+            assert_eq!(
+                task.get("contextId").and_then(|v| v.as_str()),
+                Some("ctx-1"),
+                "{binding:?}"
+            );
+        }
+    }
+    // An empty contextId filters nothing: the caller's three tasks.
+    let mut s = listing(Binding::Rest, "billing");
+    s.list = list::query_rest("contextId=").expect("empty");
+    let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
+    assert_eq!(listed(&answer).len(), 3);
+}
+
+/// CORE-LIST-003: tasks are sorted by status timestamp, most recent first (id breaks a tie); each carries its
+/// `status.timestamp`; `statusTimestampAfter` keeps only tasks that moved strictly after it.
+#[test]
+fn list_tasks_sorts_by_status_time_descending_and_filters_by_it() {
+    let a2a = a2a();
+    let (old, mid, new, tie) = (ours(60), ours(61), ours(62), ours(63));
+    let mut core = Core::default();
+    // 2025-10-27T10:00:00Z is 1761559200.
+    stamped(&mut core, "alice", &old, "working", 1_761_559_100, "c");
+    stamped(&mut core, "alice", &mid, "working", 1_761_559_200, "c");
+    stamped(&mut core, "alice", &new, "working", 1_761_559_300, "c");
+    stamped(&mut core, "alice", &tie, "working", 1_761_559_300, "c");
+    let mut s = listing(Binding::Rest, "billing");
+    let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
+    let mut newest = [new.clone(), tie.clone()];
+    newest.sort();
+    let want = [
+        newest[0].clone(),
+        newest[1].clone(),
+        mid.clone(),
+        old.clone(),
+    ];
+    let got: Vec<String> = listed(&answer).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(got, want);
+    let first = &answer
+        .get("tasks")
+        .and_then(|t| t.as_array())
+        .expect("tasks")[0];
+    assert_eq!(
+        first
+            .get("status")
+            .and_then(|s| s.get("timestamp"))
+            .and_then(|v| v.as_str()),
+        Some("2025-10-27T10:01:40Z")
+    );
+
+    // Strictly after: the task at exactly the instant is not listed.
+    let mut s = listing(Binding::Rest, "billing");
+    s.list = list::query_rest("statusTimestampAfter=2025-10-27T10%3A00%3A00Z").expect("a time");
+    let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
+    let got: Vec<String> = listed(&answer).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(got, [newest[0].clone(), newest[1].clone()]);
+    assert_eq!(answer.get("totalSize").and_then(|v| v.as_u64()), Some(2));
+
+    // Paging keeps the order: pages of one walk the whole list, the last page's token is empty.
+    let mut walked = Vec::new();
+    let mut token = String::new();
+    loop {
+        let mut s = listing(Binding::Rest, "billing");
+        s.list = list::query_rest(&format!("pageSize=1&pageToken={token}")).expect("page");
+        let page = body(&drive(&a2a, &mut s, &core, Some("alice")));
+        walked.extend(listed(&page).into_iter().map(|(id, _)| id));
+        token = page
+            .get("nextPageToken")
+            .and_then(|v| v.as_str())
+            .expect("a token member, always present")
+            .to_owned();
+        if token.is_empty() {
+            break;
+        }
+        assert!(walked.len() < 10, "the walk ends");
+    }
+    assert_eq!(walked, want);
+}
+
+/// CORE-LIST-005: no artifacts in a task of the list, whether `includeArtifacts` is false, absent or true (Busbar
+/// keeps none; `GetTask` relays them).
+#[test]
+fn list_tasks_never_carries_artifacts_and_accepts_the_flag() {
+    let a2a = a2a();
+    let one = ours(70);
+    let mut core = Core::default();
+    stamped(&mut core, "alice", &one, "completed", 1_000, "c");
+    for query in ["", "includeArtifacts=false", "includeArtifacts=true"] {
+        let mut s = listing(Binding::Rest, "billing");
+        s.list = list::query_rest(query).expect(query);
+        let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
+        let task = &answer
+            .get("tasks")
+            .and_then(|t| t.as_array())
+            .expect("tasks")[0];
+        assert!(task.get("artifacts").is_none(), "{query}");
+    }
+}
+
+/// On the gRPC line the listed task carries its context and status timestamp.
+#[test]
+fn list_tasks_on_grpc_carries_context_and_status_time() {
+    use crate::grpc_model::pb;
+    use busbar_plugin_abi::plane::MsgRec;
+
+    let a2a = a2a();
+    let mine = ours(80);
+    let mut core = Core::default();
+    stamped(&mut core, "alice", &mine, "working", 1_761_559_200, "ctx-9");
+    let mut s = listing(Binding::Grpc, "billing");
+    s.list.v1 = true;
+    let all = drive(&a2a, &mut s, &core, Some("alice"));
+    let message = Records::new(&all)
+        .flatten()
+        .find(|r| r.tag == tag::MSG)
+        .and_then(|r| r.pod_tail::<MsgRec>().ok().map(|(_, m)| m.to_vec()))
+        .expect("one message");
+    let answer = <pb::ListTasksResponse as prost::Message>::decode(message.as_slice())
+        .expect("a ListTasksResponse");
+    assert_eq!(answer.tasks[0].context_id, "ctx-9");
+    assert_eq!(
+        answer.tasks[0]
+            .status
+            .as_ref()
+            .and_then(|st| st.timestamp)
+            .map(|t| t.seconds),
+        Some(1_761_559_200)
+    );
 }
 
 /// (d) `status` is applied: only tasks last seen in that state, in either spelling; the unspecified state filters
@@ -669,7 +832,7 @@ fn list_tasks_applies_the_status_filter() {
 #[test]
 fn list_tasks_judges_its_parameters_after_the_grant() {
     let a2a = a2a();
-    let refused = list::query_rest("contextId=ctx-1").expect_err("refused");
+    let refused = list::query_rest("pageSize=0").expect_err("refused");
     let mut s = listing(Binding::JsonRpc, "billing");
     s.list_refused = Some(refused.clone());
     let mut out = Reply::new();
