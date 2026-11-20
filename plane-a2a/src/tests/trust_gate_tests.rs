@@ -254,7 +254,11 @@ fn assert_call_sent(out: &Reply) {
         .find(|r| r.tag == tag::UP_BODY)
         .expect("the call's body");
     assert_eq!(body.body, BODY);
-    assert_eq!(count(out, tag::FORWARD), 0, "FORWARD is stated once, before the look");
+    assert_eq!(
+        count(out, tag::FORWARD),
+        0,
+        "FORWARD is stated once, before the look"
+    );
 }
 
 /// The gate: after the grant the book is asked about the agent's card at its last sighting, and nothing is
@@ -264,7 +268,11 @@ fn a_granted_call_asks_the_trust_book_before_any_forward() {
     let a2a = a2a("cert_spki", "5s");
     let mut s = entitling(NOW);
     let out = gate(&a2a, &mut s);
-    assert_eq!(tags(&out), vec![tag::TRUST], "the trust book is asked, nothing else");
+    assert_eq!(
+        tags(&out),
+        vec![tag::TRUST],
+        "the trust book is asked, nothing else"
+    );
     let (check, op, party, items) = trust_intent(&out);
     assert_eq!(
         (check, op, party.as_str()),
@@ -295,16 +303,31 @@ fn every_verdict_but_none_refuses_the_call_and_forwards_nothing() {
         let asked = gate(&a2a, &mut s);
         assert_eq!(count(&asked, tag::FORWARD), 0, "verdict {verdict}");
         let out = gate_answer(&a2a, &mut s, verdict);
-        assert_eq!(count(&out, tag::FORWARD), 0, "verdict {verdict}: no FORWARD");
+        assert_eq!(
+            count(&out, tag::FORWARD),
+            0,
+            "verdict {verdict}: no FORWARD"
+        );
         assert_eq!(count(&out, tag::UP_NEW), 0, "verdict {verdict}: no hop");
-        assert_eq!(count(&out, tag::RESPOND), 1, "verdict {verdict}: the caller is answered");
+        assert_eq!(
+            count(&out, tag::RESPOND),
+            1,
+            "verdict {verdict}: the caller is answered"
+        );
         let body = answered(&out);
         assert!(
             body.contains(&format!("fronted agent `vendor` is not serving ({state})")),
             "verdict {verdict}: {body}"
         );
-        assert!(!body.contains("sha256"), "verdict {verdict}: no fingerprint: {body}");
-        assert_eq!(audits(&out), vec![plane::AUDIT_REJECTED], "verdict {verdict}");
+        assert!(
+            !body.contains("sha256"),
+            "verdict {verdict}: no fingerprint: {body}"
+        );
+        assert_eq!(
+            audits(&out),
+            vec![plane::AUDIT_REJECTED],
+            "verdict {verdict}"
+        );
         assert_eq!(s.stage, Stage::Answered);
         assert!(s.look.is_none(), "verdict {verdict}: no card is fetched");
         // Whatever the agent does next, nothing reaches it for this call.
@@ -323,7 +346,11 @@ fn none_on_a_fresh_verification_states_the_forward() {
     gate(&a2a, &mut s);
     let out = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
     assert_eq!(count(&out, tag::FORWARD), 1);
-    assert_eq!(count(&out, tag::TRUST), 0, "FORWARD is never beside an intent");
+    assert_eq!(
+        count(&out, tag::TRUST),
+        0,
+        "FORWARD is never beside an intent"
+    );
     assert_eq!(count(&out, tag::RESPOND), 0);
     assert_eq!(s.stage, Stage::Forwarded);
     assert!(s.look.is_none(), "a verification 1s old is reused under 5s");
@@ -364,7 +391,11 @@ fn a_verification_is_reused_within_its_ttl_and_looked_at_once_it_ages() {
         gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
         assert_eq!(s.look.is_some(), due, "at {now}");
     }
-    assert_eq!(verified(&a2a), NOW, "only a passed look records a verification");
+    assert_eq!(
+        verified(&a2a),
+        NOW,
+        "only a passed look records a verification"
+    );
 }
 
 /// The sighting just made is judged before the call: a moved card is refused and nothing is sent.
@@ -397,7 +428,11 @@ fn a_re_verification_that_does_not_verify_refuses_the_call() {
         gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
         encode(&mut s);
         let asked = card_arrives(&a2a, &mut s, 200, SIGNED, &not_hashed);
-        assert_eq!(tags(&asked), vec![tag::TRUST], "verification first and alone");
+        assert_eq!(
+            tags(&asked),
+            vec![tag::TRUST],
+            "verification first and alone"
+        );
         let (check, op, party, _) = trust_intent(&asked);
         assert_eq!(
             (check, op, party.as_str()),
@@ -412,7 +447,11 @@ fn a_re_verification_that_does_not_verify_refuses_the_call() {
             &not_hashed,
         )
         .expect("answered");
-        assert_eq!(count(&out, tag::SIGHT), 0, "verdict {verdict}: nothing is sighted");
+        assert_eq!(
+            count(&out, tag::SIGHT),
+            0,
+            "verdict {verdict}: nothing is sighted"
+        );
         assert_eq!(count(&out, tag::UP_NEW), 0, "verdict {verdict}: no hop");
         assert!(
             answered(&out).contains("is not serving (error)"),
@@ -512,7 +551,11 @@ fn a_sighting_probe_verifies_and_sights_the_card() {
             &reference,
         )
         .expect("answered");
-    assert_eq!(tags(&out), vec![tag::SIGHT], "a probe sights and sends nothing");
+    assert_eq!(
+        tags(&out),
+        vec![tag::SIGHT],
+        "a probe sights and sends nothing"
+    );
     assert_eq!(verified(&plane), NOW);
 
     // A probe whose card does not verify sights nothing and answers no one.
@@ -546,7 +589,10 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
         connect.head(200);
         connect.body(SIGNED);
         let mut out = Reply::new();
-        assert_eq!(connect.finish(&mut out, not_hashed).expect("finished"), None);
+        assert_eq!(
+            connect.finish(&mut out, not_hashed).expect("finished"),
+            None
+        );
         assert_eq!(trust_intent(&out).1, plane::TRUST_VERIFY);
         Call {
             agent: Some("vendor".to_owned()),
@@ -568,7 +614,11 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
     .expect("answered");
     assert_eq!(tags(&out), vec![tag::SIGHT, tag::TRUST]);
     assert_eq!(trust_intent(&out).1, plane::TRUST_STATE);
-    assert_eq!(s.stage, Stage::Connecting, "the verb waits for the book's word");
+    assert_eq!(
+        s.stage,
+        Stage::Connecting,
+        "the verb waits for the book's word"
+    );
     let mut items = Reply::new();
     items
         .put_pod_tail(
@@ -594,8 +644,14 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
         )
         .expect("fits");
     let mut report = Reply::new();
-    a2a.core_answer(&mut s, plane::P_TRUST, state.as_bytes(), &mut report, &not_hashed)
-        .expect("answered");
+    a2a.core_answer(
+        &mut s,
+        plane::P_TRUST,
+        state.as_bytes(),
+        &mut report,
+        &not_hashed,
+    )
+    .expect("answered");
     assert!(answered(&report).contains(r#""state":"pending""#));
     assert_eq!(audits(&report), vec![plane::AUDIT_APPLIED]);
 
@@ -627,7 +683,11 @@ fn reverify_ttl_is_read_as_a_duration() {
         ("1h", 3_600 * SECOND),
         ("1d", 86_400 * SECOND),
     ] {
-        assert_eq!(a2a("cert_spki", ttl).agents["vendor"].reverify_ns, ns, "{ttl}");
+        assert_eq!(
+            a2a("cert_spki", ttl).agents["vendor"].reverify_ns,
+            ns,
+            "{ttl}"
+        );
     }
     let bag = br#"{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}"#;
     let s = crate::migrate::settle(bag).expect("settles");

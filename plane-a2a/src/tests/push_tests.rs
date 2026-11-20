@@ -7,7 +7,7 @@
 //! words; no request carrying one is FORWARDed, so the caller's URL and credential never reach the agent.
 
 use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::plane::{self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit};
+use busbar_plugin_abi::plane::{self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit, TrustAns};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 
 use super::{answered_here, Call, Stage};
@@ -34,7 +34,7 @@ const CALLBACK: &str = "https://hooks.example.com/a2a/cb";
 fn a2a() -> A2a {
     let s = crate::migrate::settle(CANONICAL).expect("the canonical bag settles");
     A2a {
-        agents: s.agents.into_keys().collect(),
+        agents: crate::registrations(&s.agents).expect("the registrations are read"),
         card: None,
         converted: None,
     }
@@ -335,8 +335,14 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
     let a2a = a2a();
     let mut s = with_callback(Op::Send, Stage::Entitling);
     let mut out = Reply::new();
-    a2a.core_answer(&mut s, plane::P_ENTITLE, granted().as_bytes(), &mut out)
-        .expect("answered");
+    a2a.core_answer(
+        &mut s,
+        plane::P_ENTITLE,
+        granted().as_bytes(),
+        &mut out,
+        &super::unhashed,
+    )
+    .expect("answered");
     assert!(!tags(&out).contains(&tag::FORWARD));
     let judge = Records::new(out.as_bytes())
         .flatten()
@@ -358,6 +364,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
         plane::P_JUDGED,
         judged(plane::DEST_INTERNAL).as_bytes(),
         &mut refused,
+        &super::unhashed,
     )
     .expect("answered");
     let t = tags(&refused);
@@ -381,6 +388,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
         plane::P_JUDGED,
         judged(plane::DEST_ALLOWED).as_bytes(),
         &mut allowed,
+        &super::unhashed,
     )
     .expect("answered");
     let t = tags(&allowed);
@@ -405,6 +413,7 @@ fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
         plane::P_LOOKUP,
         hit("t1", "vendor").as_bytes(),
         &mut out,
+        &super::unhashed,
     )
     .expect("answered");
     let t = tags(&out);
@@ -413,7 +422,8 @@ fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
     assert_eq!(s.stage, Stage::Judging);
 }
 
-/// The control: the same granted message without a callback is FORWARDed (the harness sees a forward).
+/// The control: the same granted message without a callback is FORWARDed once the trust book serves the agent's
+/// card (the harness sees a forward); the grant alone asks the book and forwards nothing.
 #[test]
 fn a_granted_message_without_a_callback_is_forwarded() {
     let a2a = a2a();
@@ -422,8 +432,40 @@ fn a_granted_message_without_a_callback_is_forwarded() {
         ..with_callback(Op::Send, Stage::Entitling)
     };
     let mut out = Reply::new();
-    a2a.core_answer(&mut s, plane::P_ENTITLE, granted().as_bytes(), &mut out)
-        .expect("answered");
+    a2a.core_answer(
+        &mut s,
+        plane::P_ENTITLE,
+        granted().as_bytes(),
+        &mut out,
+        &super::unhashed,
+    )
+    .expect("answered");
+    let t = tags(&out);
+    assert!(
+        t.contains(&tag::TRUST) && !t.contains(&tag::FORWARD),
+        "{t:?}"
+    );
+    assert!(!t.contains(&tag::JUDGE), "{t:?}");
+    let mut served = Reply::new();
+    served
+        .put_pod_tail(
+            tag::TRUST_ANS,
+            &TrustAns {
+                check: super::CHECK_GATE,
+                verdict: plane::DISTRUST_NONE,
+            },
+            &[],
+        )
+        .expect("fits");
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut s,
+        plane::P_TRUST,
+        served.as_bytes(),
+        &mut out,
+        &super::unhashed,
+    )
+    .expect("answered");
     let t = tags(&out);
     assert!(t.contains(&tag::FORWARD), "{t:?}");
     assert!(!t.contains(&tag::JUDGE), "{t:?}");

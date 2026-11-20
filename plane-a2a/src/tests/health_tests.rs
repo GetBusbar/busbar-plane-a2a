@@ -22,7 +22,7 @@ const CANONICAL: &[u8] =
 fn a2a() -> A2a {
     let s = crate::migrate::settle(CANONICAL).expect("the canonical bag settles");
     A2a {
-        agents: s.agents.into_keys().collect(),
+        agents: crate::registrations(&s.agents).expect("the registrations are read"),
         card: None,
         converted: None,
     }
@@ -245,8 +245,14 @@ fn the_plane_answers_the_verb_with_the_report_and_an_audit_row() {
     for _ in 0..100 {
         let ans = core.answer(&out);
         out = Reply::new();
-        a2a.core_answer(&mut s, plane::P_LOOKUP, ans.as_bytes(), &mut out)
-            .expect("answered");
+        a2a.core_answer(
+            &mut s,
+            plane::P_LOOKUP,
+            ans.as_bytes(),
+            &mut out,
+            &super::unhashed,
+        )
+        .expect("answered");
         let tags: Vec<u16> = Records::new(out.as_bytes())
             .flatten()
             .map(|r| r.tag)

@@ -11,8 +11,11 @@
 //!    caller's record of which agent created it; any other asks core whether the caller holds the agent's grant
 //!    (`ENTITLE`). When a hook on the route screens it (`RQ_PROJECT`), the answer also carries its projection
 //!    ([`crate::projection`]): the PJ_* size facts and one CONVERSATION.
-//! 2. `piece(FROM_CORE)` carries core's answers: the lookup hit becomes the deferred `FORWARD` pinned to that
-//!    agent (`W_UPSTREAM`), a miss is `TASK_NOT_FOUND`; a grant becomes `FORWARD`, a refusal a 403. A request
+//! 2. `piece(FROM_CORE)` carries core's answers: a lookup hit or a grant asks core's trust book whether the agent's
+//!    card serves (`TRUST(TRUST_SERVES)`); only `DISTRUST_NONE` becomes the deferred `FORWARD` pinned to that
+//!    agent (`W_UPSTREAM`), any other verdict a 403 naming the agent's state, with nothing dialled. A card due a
+//!    look (`reverify_ttl`) is fetched on exchange 0, verified by the agent's pin, sighted and judged again before
+//!    the call goes out on its own exchange. A miss is `TASK_NOT_FOUND`, a refused grant a 403. A request
 //!    that sets a push callback is never forwarded: the access answer becomes a `JUDGE` of the callback
 //!    ([`crate::push`]) and the verdict a refusal. Core then runs the route's hooks; a hook's rewrite reaches
 //!    `rewrite`, which replaces the params the agent is sent.
@@ -39,10 +42,10 @@ use sonic_rs::{JsonValueTrait, Value};
 use crate::attempt::{classify, Verdict};
 use crate::card_verify::{self, Asked};
 use crate::connect::{self, Connect};
-use crate::migrate::Mechanism;
 use crate::grpc;
 use crate::health::{self, Health};
 use crate::json::{self, Unread};
+use crate::migrate::Mechanism;
 use crate::projection::{self, Projection, Unfit};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
@@ -553,7 +556,9 @@ impl Plane for A2a {
         let sha256 = |card: &[u8]| connect::sha256(h, card);
         match from {
             // Exchange 0 of a look is the agent's card, never the call.
-            plane::FROM_UPSTREAM if exchange == 0 && s.look.as_ref().is_some_and(Look::fetching) => {
+            plane::FROM_UPSTREAM
+                if exchange == 0 && s.look.as_ref().is_some_and(Look::fetching) =>
+            {
                 self.look_upstream(s, flags, bytes, out, &sha256)
             }
             plane::FROM_UPSTREAM => from_upstream(h, s, flags, bytes, out),
@@ -707,7 +712,8 @@ fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(),
     encode_call(s, base, out)
 }
 
-/// The caller's call to the agent at `base`, as the request's binding spells it.
+/// The caller's call to the agent at `base`, as the request's binding spells it (exchange 0, or the call
+/// exchange a look's UP_NEW opened).
 fn encode_call<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
     match s.binding {
         Binding::JsonRpc | Binding::Grpc => {
@@ -1100,7 +1106,7 @@ impl A2a {
                 s.refuse(out, &fail)
             }
             Stage::Trusting if flags & plane::P_TRUST != 0 => {
-                let Some((verdict, _)) = trust_answer(bytes, CHECK_GATE) else {
+                let Some(verdict) = trust_verdict(bytes, CHECK_GATE) else {
                     return Ok(());
                 };
                 if verdict != plane::DISTRUST_NONE {
@@ -1108,7 +1114,9 @@ impl A2a {
                 }
                 self.go(s, out)
             }
-            Stage::Forwarded if flags & plane::P_TRUST != 0 => self.look_answer(s, bytes, out, sha256),
+            Stage::Forwarded if flags & plane::P_TRUST != 0 => {
+                self.look_answer(s, bytes, out, sha256)
+            }
             Stage::Connecting if flags & plane::P_TRUST != 0 => {
                 // A verified signature goes on to SIGHT and TRUST_STATE (no report yet); any other answer that
                 // ends the verb is its report.
@@ -1187,18 +1195,304 @@ fn answered_here(op: Op) -> Option<RpcFail> {
     }
 }
 
-/// The caller may reach the agent `s` names: FORWARD, unless the request sets a push callback, which core judges
-/// instead and which is never relayed, so the caller's URL and credential never reach the agent (C-A2A-PUSH-URL).
-fn go<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+/// The caller may reach the agent `s` names (its grant, or its record of the task). A request that sets a push
+/// callback is judged by core instead and never relayed, so the caller's URL and credential never reach the agent
+/// (C-A2A-PUSH-URL). Any other call first asks the trust book whether the agent's card serves (TRUST_SERVES, the
+/// card at its last sighting): nothing is forwarded or dialled before its answer.
+fn admit<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
     if let Some(callback) = &s.callback {
         push::judge(out, callback)?;
         s.stage = Stage::Judging;
         return Ok(());
     }
-    let agent = s.agent.as_deref().unwrap_or_default();
-    wire::forward(out, agent, s.op.streams())?;
-    s.stage = Stage::Forwarded;
+    serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
+    s.stage = Stage::Trusting;
     Ok(())
+}
+
+/// TRUST(TRUST_SERVES) under `check`: does the book serve `agent`'s card at its last sighting (an empty digest)?
+fn serves<W: Writer>(out: &mut W, agent: &str, check: u32) -> Result<(), Fail> {
+    let mut tail = Reply::new();
+    tail.put_text(tag::TR_PARTY, agent)?;
+    tail.put_pair(tag::TR_ITEM, connect::ITEM, &[])?;
+    out.put_pod_tail(
+        tag::TRUST,
+        &TrustRec {
+            check,
+            op: plane::TRUST_SERVES,
+        },
+        tail.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// SIGHT: the agent offered its card with this digest. What it means is the book's (a digest that drifted from
+/// the approval quarantines the agent); the plane only reports it.
+fn sight<W: Writer>(out: &mut W, agent: &str, digest: &[u8; 32]) -> Result<(), Fail> {
+    let mut tail = Reply::new();
+    tail.put_text(tag::TR_PARTY, agent)?;
+    tail.put(tag::TR_CATALOG, digest)?;
+    tail.put_pair(tag::TR_ITEM, connect::ITEM, digest)?;
+    out.put_pod_tail(tag::SIGHT, &SightRec { flags: 0, _r: 0 }, tail.as_bytes())?;
+    Ok(())
+}
+
+/// The verdict of core's TRUST_ANS under `check` in `bytes`.
+fn trust_verdict(bytes: &[u8], check: u32) -> Option<u32> {
+    Records::new(bytes)
+        .flatten()
+        .filter(|rec| rec.tag == tag::TRUST_ANS)
+        .filter_map(|rec| rec.pod_tail::<TrustAns>().ok())
+        .find(|(ans, _)| ans.check == check)
+        .map(|(ans, _)| ans.verdict)
+}
+
+/// The state a refused caller reads for the book's verdict (docs/a2a.md: an agent leaves service through its trust
+/// state): a drifted or quarantined card is `quarantined`; never sighted, never approved or unknown is `pending`.
+const fn serving_state(verdict: u32) -> &'static str {
+    match verdict {
+        plane::DISTRUST_CHANGED | plane::DISTRUST_QUARANTINED => "quarantined",
+        _ => "pending",
+    }
+}
+
+/// Refuse the call: its agent is not serving. The refusal names the agent's state (and why a look failed), never
+/// a fingerprint, and nothing is sent to the agent for the call.
+fn not_serving<W: Writer>(
+    s: &mut Call,
+    out: &mut W,
+    state: &str,
+    why: Option<&str>,
+) -> Result<(), Fail> {
+    let agent = s.agent.clone().unwrap_or_default();
+    let mut text = format!("fronted agent `{agent}` is not serving ({state})");
+    if let Some(why) = why {
+        text.push_str(": ");
+        text.push_str(why);
+    }
+    if let Some(look) = s.look.as_mut() {
+        look.step = Step::Done;
+    }
+    s.refuse(out, &RpcFail::refused(NOT_SERVING, &text))?;
+    wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, &agent)
+}
+
+/// A look that failed (the card was not fetched whole, is no card, or does not verify against the pin): nothing is
+/// sighted, and a call is refused with no hop. A probe answers no one.
+fn failed_look<W: Writer>(s: &mut Call, out: &mut W, why: &str) -> Result<(), Fail> {
+    match s.look.as_mut() {
+        Some(look) if look.probe => {
+            look.step = Step::Done;
+            Ok(())
+        }
+        _ => not_serving(s, out, "error", Some(why)),
+    }
+}
+
+impl crate::Agent {
+    /// Whether a call at the reading `now` must look at the card before it goes out: `reverify_ttl` 0, never
+    /// verified, a verification at least `reverify_ttl` old, or a clock that failed (0) or moved backwards.
+    fn due(&self, now: u64) -> bool {
+        let last = self.verified.load(Ordering::Acquire);
+        self.reverify_ns == 0
+            || now == 0
+            || last == 0
+            || now < last
+            || now - last >= self.reverify_ns
+    }
+
+    /// A look at the reading `now` verified the card (and, on a call, the book served it): later calls reuse it
+    /// while it is younger than `reverify_ttl`. A failed clock read (0) records nothing.
+    fn passed(&self, now: u64) {
+        if now != 0 {
+            self.verified.fetch_max(now, Ordering::AcqRel);
+        }
+    }
+}
+
+impl A2a {
+    /// The book serves the agent's card: FORWARD pinned to the agent. When the card is due a look, exchange 0 is
+    /// the look and the call follows it.
+    fn go<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        let name = s.agent.clone().unwrap_or_default();
+        let Some(agent) = self.agents.get(&name) else {
+            let fail = RpcFail::refused(404, &format!("no such agent: {name}"));
+            return s.refuse(out, &fail);
+        };
+        if agent.due(s.now_ns) {
+            s.look = Some(Look::call(agent.pin));
+        }
+        wire::forward(out, &name, s.op.streams())?;
+        s.stage = Stage::Forwarded;
+        Ok(())
+    }
+
+    /// Exchange 0 of a look: the agent's card, piece by piece. A head core may retry (the agent is down or
+    /// throttling, or refused busbar's credential) is core's to decide, as for any call; a probe states no attempt
+    /// and sights nothing.
+    fn look_upstream(
+        &self,
+        s: &mut Call,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+        sha256: Sha256<'_>,
+    ) -> Result<(), Fail> {
+        let failed = if flags & plane::P_HEAD != 0 {
+            let verdict = match upstream_head(bytes) {
+                Some((status, _, retry_after)) => {
+                    if let Some(look) = s.look.as_mut() {
+                        look.status = status;
+                    }
+                    classify(status, retry_after.as_deref())
+                }
+                None => Verdict {
+                    verdict: plane::ATT_RETRY,
+                    class: plane::FC_PROTOCOL,
+                    retry_after_s: 0,
+                },
+            };
+            matches!(verdict.verdict, plane::ATT_RETRY | plane::ATT_HARD).then_some(verdict)
+        } else if flags & plane::P_ERROR != 0 {
+            Some(Verdict {
+                verdict: plane::ATT_RETRY,
+                class: plane::FC_SERVER,
+                retry_after_s: 0,
+            })
+        } else {
+            None
+        };
+        if let Some(verdict) = failed {
+            s.failed = true;
+            if s.look.as_ref().is_some_and(|look| look.probe) {
+                return Ok(());
+            }
+            return wire::attempt(out, verdict, "the agent's card could not be fetched");
+        }
+        if flags & plane::P_HEAD != 0 || s.failed {
+            return Ok(());
+        }
+        self.look_fetched(s, flags, bytes, out, sha256)
+    }
+
+    /// The card's pieces after its head. At its end the agent's pin decides what the card must prove: a signature
+    /// against core's root (asked first and alone), or the pinned connection it came over; an unpinned agent has
+    /// no root, so its card never verifies.
+    fn look_fetched<W: Writer>(
+        &self,
+        s: &mut Call,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut W,
+        sha256: Sha256<'_>,
+    ) -> Result<(), Fail> {
+        let agent = s.agent.as_deref().unwrap_or_default();
+        let Some(look) = s.look.as_mut() else {
+            return Ok(());
+        };
+        if flags & plane::P_BODY != 0 {
+            look.body(bytes);
+        }
+        if flags & plane::P_END == 0 {
+            return Ok(());
+        }
+        let next = match look.unread() {
+            Some(why) => Err(why),
+            None => match look.pin {
+                Mechanism::Unpinned => Err(Cow::Borrowed(UNPINNED)),
+                Mechanism::CertSpki | Mechanism::Mtls => Ok(Some(sha256(&look.card)?)),
+                Mechanism::JwsIssuerKey => {
+                    match card_verify::ask(out, agent, &look.card, CHECK_VERIFY)? {
+                        Asked::Put => {
+                            look.step = Step::Verifying;
+                            Ok(None)
+                        }
+                        Asked::Refused(why) => Err(Cow::Borrowed(why)),
+                    }
+                }
+            },
+        };
+        match next {
+            Ok(None) => Ok(()),
+            Ok(Some(digest)) => self.sighted(s, out, &digest),
+            Err(why) => failed_look(s, out, &why),
+        }
+    }
+
+    /// The card may be sighted: SIGHT it. A call then asks the book whether it serves the card just sighted; a
+    /// probe is done, and its sighting counts as this instance's verification.
+    fn sighted<W: Writer>(&self, s: &mut Call, out: &mut W, digest: &[u8; 32]) -> Result<(), Fail> {
+        let agent = s.agent.as_deref().unwrap_or_default();
+        sight(out, agent, digest)?;
+        let Some(look) = s.look.as_mut() else {
+            return Ok(());
+        };
+        if look.probe {
+            look.step = Step::Done;
+            if let Some(registered) = self.agents.get(agent) {
+                registered.passed(s.now_ns);
+            }
+            return Ok(());
+        }
+        serves(out, agent, CHECK_RESIGHTED)?;
+        look.step = Step::Resighted;
+        Ok(())
+    }
+
+    /// Core's answers to a look: the verdict on the card's signature, then (a call) the book's word on the card
+    /// just sighted. Only DISTRUST_NONE sends the call, on [`CALL_EXCHANGE`].
+    fn look_answer<W: Writer>(
+        &self,
+        s: &mut Call,
+        bytes: &[u8],
+        out: &mut W,
+        sha256: Sha256<'_>,
+    ) -> Result<(), Fail> {
+        match s.look.as_ref().map(|look| look.step) {
+            Some(Step::Verifying) => {
+                let Some(verdict) = trust_verdict(bytes, CHECK_VERIFY) else {
+                    return Ok(());
+                };
+                if verdict != plane::SIGNED_VERIFIED {
+                    return failed_look(s, out, NOT_VERIFIED);
+                }
+                let digest = match s.look.as_ref() {
+                    Some(look) => sha256(&look.card)?,
+                    None => return Ok(()),
+                };
+                self.sighted(s, out, &digest)
+            }
+            Some(Step::Resighted) => {
+                let Some(verdict) = trust_verdict(bytes, CHECK_RESIGHTED) else {
+                    return Ok(());
+                };
+                if verdict != plane::DISTRUST_NONE {
+                    return not_serving(s, out, serving_state(verdict), None);
+                }
+                if let Some(agent) = s.agent.as_deref().and_then(|name| self.agents.get(name)) {
+                    agent.passed(s.now_ns);
+                }
+                if let Some(look) = s.look.as_mut() {
+                    look.step = Step::Passed;
+                }
+                // Exchange 0 carried the card: the call goes out on its own exchange.
+                out.put_pod(
+                    tag::UP_NEW,
+                    &UpNew {
+                        exchange: CALL_EXCHANGE,
+                        carrier: plane::CARRIER_DEFAULT,
+                        outbound: plane::OUTBOUND_DEFAULT,
+                        _r: 0,
+                    },
+                )?;
+                let base = std::mem::take(&mut s.base);
+                let sent = encode_call(s, &base, out);
+                s.base = base;
+                sent
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The agent's answer to a `connect` card fetch, piece by piece. Nothing is relayed to the
@@ -1277,6 +1571,12 @@ mod health_tests;
 #[cfg(test)]
 #[path = "tests/trust_gate_tests.rs"]
 mod trust_gate_tests;
+
+/// The hasher of a test whose answers hash no card: one it is asked for fails the step.
+#[cfg(test)]
+fn unhashed(_: &[u8]) -> Result<[u8; 32], Fail> {
+    Err(Fail::unsupported())
+}
 
 fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
     out.put_pod_tail(
