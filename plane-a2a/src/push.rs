@@ -31,11 +31,16 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::need::egress;
 use busbar_plugin_abi::plane::{self, tag, JudgeAns, JudgeRec, PushRec, SignRec, SignedRec};
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
+use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, Writer};
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::proto::{Binding, Op, RpcFail};
+
+/// busbar-plugin-abi plane tag `PUSH_TRUST` (0x0166, PUSH-CORE): nested in PUSH after PUSH_URL, a U32Rec naming the
+/// `$trust` handle of the operator CA a delivery is pinned to. The ABI pin in `.busbar-ref` (e08d5467e2) predates
+/// the tag; it is stated here by its number until the pin moves.
+const PUSH_TRUST: u16 = 0x0166;
 use crate::task;
 
 /// The JUDGE check number of a callback (one per request).
@@ -1010,7 +1015,10 @@ impl Onward {
     ///
     /// # Errors
     /// The notification could not be rendered or the record does not fit.
-    pub(crate) fn put<W: Writer>(&self, out: &mut W) -> Result<(), Fail> {
+    ///
+    /// `push_ca`: the `$trust` handle of `agents.push.ca`, stated as PUSH_TRUST so core trusts only that CA for
+    /// this delivery (never the public roots beside it); None = the public roots.
+    pub(crate) fn put<W: Writer>(&self, out: &mut W, push_ca: Option<u32>) -> Result<(), Fail> {
         #[derive(Serialize)]
         struct Status<'a> {
             state: &'a str,
@@ -1056,6 +1064,15 @@ impl Onward {
         let mut nested = Reply::new();
         nested.put_text(generic::H_METHOD, "POST")?;
         nested.put_text(tag::PUSH_URL, &self.url.url)?;
+        if let Some(handle) = push_ca {
+            nested.put_pod(
+                PUSH_TRUST,
+                &U32Rec {
+                    value: handle,
+                    _r: 0,
+                },
+            )?;
+        }
         nested.put_pair(generic::PAIR, "content-type", b"application/json")?;
         if let Some(credential) = &self.credential {
             nested.put_pair(generic::PAIR, "authorization", credential.0.as_bytes())?;

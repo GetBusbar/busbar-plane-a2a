@@ -353,6 +353,9 @@ pub struct A2a {
     pub(crate) resource_metadata: Option<Vec<u8>>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
+    /// `agents.push.ca` as core bound it (its `$trust` handle): every delivery to a caller's webhook names it
+    /// (PUSH_TRUST), so core trusts only that CA for it; None = the public roots.
+    pub(crate) push_ca: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -382,6 +385,7 @@ impl Open for A2a {
             }),
             resource_metadata: s.public_url.as_deref().and_then(card::protected_resource),
             converted,
+            push_ca: s.push_ca,
         })
     }
 
@@ -413,6 +417,8 @@ impl Open for A2a {
             .public_url_path("/public_url")
             .errors(ERRORS);
         d.upstream_path("/agents/*");
+        // `agents.push.ca`: the operator CA push deliveries are pinned to. Core binds the PEM (`{"$trust": n}`).
+        d.trust_path("/push/ca");
         for (id, methods, auth, pattern) in route::TABLE {
             d.item(
                 plane::tag::D_ROUTE,

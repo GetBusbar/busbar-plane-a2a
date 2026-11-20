@@ -298,3 +298,36 @@ fn an_unpinned_registration_without_url_still_refuses_a_key() {
     assert_eq!(f.code(), refused::R_CONFIG);
     assert!(f.text().contains("unpinned"));
 }
+
+/// PUSH-CORE: `agents.push.ca` is the reserved home of the operator CA push deliveries trust in place of the public
+/// roots. Core binds the PEM at D_TRUST_PATH `/push/ca`, so the plane reads only its `$trust` handle; any other
+/// shape is refused, and in the older flat shape `push` is the reserved key, never an agent.
+#[test]
+fn the_push_ca_is_a_bound_trust_handle_and_a_reserved_key() {
+    let current = settle(br#"{"format": 2, "push": {"ca": {"$trust": 4}}, "agents": {}}"#)
+        .expect("a bound CA settles");
+    assert_eq!(current.push_ca, Some(4));
+    let none = settle(br#"{"format": 2, "agents": {}}"#).expect("no CA");
+    assert_eq!(none.push_ca, None, "no CA: the public roots");
+    for bad in [
+        br#"{"format": 2, "push": {"ca": "-----BEGIN CERTIFICATE-----"}, "agents": {}}"#.as_slice(),
+        br#"{"format": 2, "push": {"ca": {"$trust": 4}, "other": 1}, "agents": {}}"#.as_slice(),
+        br#"{"format": 2, "push": {}, "agents": {}}"#.as_slice(),
+    ] {
+        assert_eq!(
+            settle(bad).expect_err("not a bound CA").code(),
+            refused::R_CONFIG
+        );
+    }
+    let older = settle(
+        br#"{"push": {"ca": {"$trust": 2}}, "vendor": {"url": "https://agent.example/a2a", "pin": {"mechanism": "unpinned"}}}"#,
+    )
+    .expect("the older shape reserves push");
+    assert_eq!(older.push_ca, Some(2));
+    assert!(older.agents.contains_key("vendor") && !older.agents.contains_key("push"));
+    let canonical = parse(older.config.as_deref().expect("converted"));
+    assert_eq!(canonical["push"], json!({"ca": {"$trust": 2}}));
+    let again = settle(older.config.as_deref().unwrap()).expect("the canonical bag settles");
+    assert_eq!(again.push_ca, Some(2));
+    assert!(settle(br#"{"push": {"ca": "pem"}}"#).is_err());
+}

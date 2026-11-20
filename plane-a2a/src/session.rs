@@ -1424,7 +1424,7 @@ impl A2a {
                 let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
                 if let Some(onward) = s.onward.take() {
                     if onward.callback().refused(verdict).is_none() {
-                        onward.put(out)?;
+                        onward.put(out, self.push_ca)?;
                     }
                 }
                 s.stage = Stage::Answered;
@@ -2277,6 +2277,7 @@ mod grant_kind_tests {
             card: None,
             resource_metadata: None,
             converted: None,
+            push_ca: None,
         }
     }
 

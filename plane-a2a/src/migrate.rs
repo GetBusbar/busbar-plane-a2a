@@ -79,6 +79,9 @@ pub(crate) struct Settled {
     pub hooks: Vec<String>,
     /// Core's `public_url`, as bound (None when the bag held none).
     pub public_url: Option<String>,
+    /// `agents.push.ca`: the `$trust` handle core bound the operator CA to (D_TRUST_PATH `/push/ca`), which a
+    /// delivery to a caller's webhook is pinned to; None = the public roots.
+    pub push_ca: Option<u32>,
 }
 
 /// The canonical shape (format 2).
@@ -92,7 +95,36 @@ struct Current {
     #[serde(default)]
     hooks: Vec<String>,
     #[serde(default)]
+    push: Option<PushCfg>,
+    #[serde(default)]
     agents: BTreeMap<String, AgentCfg>,
+}
+
+/// The reserved `agents.push` block: the operator CA busbar's deliveries to callers' webhooks are pinned to.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushCfg {
+    ca: TrustRef,
+}
+
+/// A D_TRUST_PATH position as core's binder leaves it: `{"$trust": n}`; the PEM never reaches the plane.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustRef {
+    #[serde(rename = "$trust")]
+    handle: u32,
+}
+
+/// `agents.push`, judged: its CA's handle.
+fn push_ca(value: &Value) -> Result<u32, Fail> {
+    sonic_rs::from_value::<PushCfg>(value)
+        .map(|push| push.ca.handle)
+        .map_err(|e| {
+            config_error(format!(
+                "agents.push must be `{{ca: <PEM>}}`, the operator CA busbar's push deliveries trust in place of \
+                 the public roots: {e}"
+            ))
+        })
 }
 
 /// 1.5.x: one `agents.<name>` entry.
@@ -237,6 +269,7 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
         agents: current.agents,
         hooks: current.hooks,
         public_url: current.public_url,
+        push_ca: current.push.map(|push| push.ca.handle),
     })
 }
 
@@ -259,6 +292,7 @@ fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
         top
     };
     let mut hooks: Vec<String> = Vec::new();
+    let mut push: Option<(&Value, u32)> = None;
     let mut agents = BTreeMap::new();
     let upstreams = Vec::new();
     let mut definitions = BTreeMap::new();
@@ -280,6 +314,8 @@ fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
                     ));
                 }
             },
+            // Reserved beside `hooks`: busbar's push deliveries' operator CA, never an agent.
+            "push" => push = Some((value, push_ca(value)?)),
             // Pools are core's top-level `pools:`; the host used to inject them here.
             "pools" => {}
             _ => {
@@ -303,7 +339,14 @@ fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
             }
         }
     }
-    let config = { Some(canonical(&hooks, &agents, &definitions)?) };
+    let config = {
+        Some(canonical(
+            &hooks,
+            push.map(|(value, _)| value),
+            &agents,
+            &definitions,
+        )?)
+    };
     Ok(Settled {
         config,
         upstreams,
@@ -311,12 +354,14 @@ fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
         agents,
         hooks,
         public_url,
+        push_ca: push.map(|(_, handle)| handle),
     })
 }
 
 /// The canonical bag for these registrations.
 fn canonical(
     hooks: &[String],
+    push: Option<&Value>,
     agents: &BTreeMap<String, AgentCfg>,
     definitions: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<u8>, Fail> {
@@ -344,6 +389,9 @@ fn canonical(
     bag.insert("format".to_owned(), json!(FORMAT));
     if !hooks.is_empty() {
         bag.insert("hooks".to_owned(), json!(hooks));
+    }
+    if let Some(push) = push {
+        bag.insert("push".to_owned(), push.clone());
     }
     bag.insert("agents".to_owned(), json!(&members));
     to_bytes(&bag)
