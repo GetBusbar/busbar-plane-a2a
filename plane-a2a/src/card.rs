@@ -5,7 +5,8 @@
 //! A2A interfaces this plane serves at its mount, every address built from core's `public_url` and from nothing
 //! else. It is protocol content only: it names no fronted agent (an unauthenticated path cannot ask who is asking)
 //! and never an agent's own address, and it carries no security scheme, because how a caller authenticates is
-//! core's configuration, never this plane's. A fronted agent's own card is still never relayed.
+//! core's configuration, never this plane's. A fronted agent's own card is never relayed as the agent sent it: it
+//! is served rewritten to busbar's address ([`agents_at`], [`crate::fronted`]).
 
 /// The path every HTTP binding is published at, under `public_url`'s origin (the plane's `/a2a` routes).
 const MOUNT: &str = "/a2a";
@@ -72,6 +73,17 @@ pub(crate) fn protected_resource(public_url: &str) -> Option<Vec<u8>> {
         "bearer_methods_supported": ["header"],
     });
     sonic_rs::to_vec(&document).ok()
+}
+
+/// Where the fronted agents are served under `public_url`, `<origin>/a2a/agents/`, each agent's name following: the
+/// address a fronted agent's rewritten card names ([`crate::fronted`]). `None` when `public_url` is not an absolute
+/// http(s) URL.
+pub(crate) fn agents_at(public_url: &str) -> Option<String> {
+    let (scheme, authority) = origin(public_url)?;
+    Some(format!(
+        "{}://{authority}{MOUNT}/agents/",
+        scheme.to_ascii_lowercase()
+    ))
 }
 
 /// The card's bytes for `public_url`; `None` when `public_url` is not an absolute http(s) URL.

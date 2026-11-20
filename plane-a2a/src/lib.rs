@@ -33,6 +33,7 @@ mod attempt;
 mod card;
 mod card_verify;
 mod connect;
+mod fronted;
 mod grpc;
 mod grpc_model;
 mod health;
@@ -64,6 +65,9 @@ mod card_tests;
 #[cfg(test)]
 #[path = "tests/describe_terms.rs"]
 mod describe_terms;
+#[cfg(test)]
+#[path = "tests/fronted_tests.rs"]
+mod fronted_tests;
 #[cfg(test)]
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
@@ -182,13 +186,19 @@ pub(crate) mod route {
         .distinct()
         .challenged(crate::card::CHALLENGE);
 
-    /// Every route's record, by id: the data routes and the admin verbs. A card is public and
-    /// an admin verb is the operator's: scope none, money none.
+    /// A read of one fronted agent's card (docs/a2a.md "The three bindings": `chain`): judged under
+    /// `agent` exactly as a call to that agent is, but it moves no money and creates nothing a
+    /// caller owns, so its callers share it. On the wire this is the record a listing states
+    /// (scope walk, money none). Its 401 names the same resource metadata as a call's.
+    const CARD_READ: Admission = Admission::listing(KIND_AGENT).challenged(crate::card::CHALLENGE);
+
+    /// Every route's record, by id: the data routes and the admin verbs. Busbar's own card is public
+    /// and an admin verb is the operator's: scope none, money none.
     pub(crate) const ADMISSIONS: &[(u32, Admission)] = &[
         (GRPC, CALL),
         (CARD_ROOT, Admission::free()),
-        (CARD, Admission::free()),
-        (AGENT_CARD, Admission::free()),
+        (CARD, CARD_READ),
+        (AGENT_CARD, CARD_READ),
         (AGENT_RPC, CALL),
         (AGENT_REST, CALL),
         (ROOT_RPC, CALL),
@@ -219,13 +229,13 @@ pub(crate) mod route {
         (
             CARD,
             GET,
-            super::plane::AUTH_PUBLIC,
+            super::plane::AUTH_PRINCIPAL,
             "/a2a/agents/{agent_id}/.well-known/agent-card.json",
         ),
         (
             AGENT_CARD,
             GET,
-            super::plane::AUTH_PUBLIC,
+            super::plane::AUTH_PRINCIPAL,
             "/a2a/agents/{agent_id}",
         ),
         (
@@ -342,6 +352,8 @@ pub(crate) struct Published {
     /// `<public_url origin>/a2a/push`, the callback busbar registers with an agent; `None` unless `public_url` is
     /// `https` (busbar then registers no callback of its own, and a push config is held but never delivered).
     pub(crate) callback: Option<String>,
+    /// `<public_url origin>/a2a/agents/`: a fronted agent's busbar address is this and its name.
+    pub(crate) agents_at: String,
 }
 
 /// The A2A plane: the registrations it serves, by name (urls, pin keys and credentials are core's).
@@ -384,6 +396,7 @@ impl Open for A2a {
                 Some(Published {
                     card: card::own(url)?,
                     callback: push::callback_at(url),
+                    agents_at: card::agents_at(url)?,
                 })
             }),
             resource_metadata: s.public_url.as_deref().and_then(card::protected_resource),
