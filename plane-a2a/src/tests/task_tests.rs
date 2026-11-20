@@ -2,10 +2,14 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! WBS P r12 (d): a task's record lives until the plane sees it end, then for the terminal TTL; each state the
-//! plane sees the task in is one entry of its event chain. Pure functions, no host.
+//! plane sees the task in is one entry of its event chain. A task's id is busbar's own, never the agent's (docs/a2a.md
+//! "Task ids"). Pure functions, no host.
+
+use sonic_rs::JsonValueTrait;
 
 use crate::task::{
-    chain_key, event_entry, event_kind, heard, is_terminal, record_key, state_word, ttl_for, Seen,
+    chain_key, event_entry, event_kind, event_to_caller, heard, held, is_terminal, mint, record,
+    record_key, state_word, tail_to_agent, to_agent, to_caller, ttl_for, Ids, Seen, MINT_BYTES,
     TERMINAL_TTL_S,
 };
 
@@ -147,4 +151,131 @@ fn a_stream_cut_inside_a_character_still_yields_the_events_before_the_cut() {
     assert_eq!(seen.id.as_deref(), Some("t1"));
     assert_eq!(seen.context.as_deref(), Some("c1"));
     assert_eq!(seen.state, Some("working"));
+}
+
+/// What one JSON text says at `pointer` (a path of object keys and array indexes), as text.
+fn text_at(json: &[u8], pointer: &[&str]) -> Option<String> {
+    let mut at = &crate::json::parse(json).expect("json");
+    for step in pointer {
+        at = match step.parse::<usize>() {
+            Ok(i) => at.get(i)?,
+            Err(_) => at.get(*step)?,
+        };
+    }
+    at.as_str().map(str::to_owned)
+}
+
+/// docs/a2a.md "Task ids": an agent that answers task id "1" yields busbar's 22-character id to the caller; a get
+/// naming "1" finds no record (TASK_NOT_FOUND); a get naming the minted id reaches the agent as "1".
+#[test]
+fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent_as_its_own() {
+    let ours = mint(&[0x5a; MINT_BYTES]);
+    assert_eq!(ours.len(), 22);
+    let mut ids = Ids::fresh(ours.clone());
+    let answer = br#"{"jsonrpc":"2.0","id":"1","result":{"kind":"task","id":"1","contextId":"1","status":{"state":"submitted","message":{"kind":"message","messageId":"m","taskId":"1","contextId":"1","parts":[{"kind":"data","data":{"taskId":"1"}}]}},"history":[{"messageId":"h","taskId":"1","referenceTaskIds":["1","elsewhere"]}]}}"#;
+    let relayed = to_caller(answer, &mut ids).expect("a JSON answer is rewritten");
+    assert_eq!(ids.far.as_deref(), Some("1"), "the agent's id is held");
+    // The JSON-RPC id is the caller's own, and a data part is the agent's content: neither is a task id.
+    assert_eq!(text_at(&relayed, &["id"]).as_deref(), Some("1"));
+    let data = ["result", "status", "message", "parts", "0", "data", "taskId"];
+    assert_eq!(text_at(&relayed, &data).as_deref(), Some("1"));
+    for at in [
+        &["result", "id"][..],
+        &["result", "contextId"],
+        &["result", "status", "message", "taskId"],
+        &["result", "status", "message", "contextId"],
+        &["result", "history", "0", "taskId"],
+        &["result", "history", "0", "referenceTaskIds", "0"],
+    ] {
+        assert_eq!(text_at(&relayed, at).as_deref(), Some(ours.as_str()), "{at:?}");
+    }
+    // A reference to a task busbar cannot name for this caller is not relayed.
+    assert_eq!(
+        text_at(&relayed, &["result", "history", "0", "referenceTaskIds", "1"]),
+        None
+    );
+
+    // The record is made under busbar's id and holds the agent's.
+    let (key_len, tail) = record(&ours, "planner", Some("submitted"), "1");
+    let store = std::collections::HashMap::from([(tail[..key_len].to_vec(), tail[key_len..].to_vec())]);
+    assert!(!store.contains_key(record_key("1").as_bytes()), "get with \"1\" is TASK_NOT_FOUND");
+    let held = held(&store[record_key(&ours).as_bytes()]).expect("the minted id's record");
+    assert_eq!(held.agent, "planner");
+    assert_eq!(held.state, Some("submitted"));
+    assert_eq!(held.far, "1");
+
+    // A get naming the minted id reaches the agent as "1", in every binding's shape.
+    let get = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{{"id":"{ours}"}}}}"#);
+    let sent = to_agent(true, get.as_bytes(), &ours, &held.far).expect("spliced");
+    assert_eq!(text_at(&sent, &["params", "id"]).as_deref(), Some("1"));
+    let named = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{{"name":"tasks/{ours}"}}}}"#);
+    let sent = to_agent(true, named.as_bytes(), &ours, &held.far).expect("spliced");
+    assert_eq!(text_at(&sent, &["params", "name"]).as_deref(), Some("tasks/1"));
+    let more = format!(r#"{{"message":{{"messageId":"m2","taskId":"{ours}","contextId":"{ours}","referenceTaskIds":["{ours}","x"]}}}}"#);
+    let sent = to_agent(false, more.as_bytes(), &ours, &held.far).expect("spliced");
+    assert_eq!(text_at(&sent, &["message", "taskId"]).as_deref(), Some("1"));
+    assert_eq!(text_at(&sent, &["message", "contextId"]).as_deref(), Some("1"));
+    assert_eq!(text_at(&sent, &["message", "referenceTaskIds", "0"]).as_deref(), Some("1"));
+    assert_eq!(text_at(&sent, &["message", "referenceTaskIds", "1"]), None);
+    assert_eq!(
+        tail_to_agent(&format!("/tasks/{ours}:cancel"), &ours, "1").as_deref(),
+        Some("/tasks/1:cancel")
+    );
+    assert_eq!(
+        tail_to_agent(&format!("/tasks/{ours}?historyLength=2"), &ours, "a/b c").as_deref(),
+        Some("/tasks/a%2Fb%20c?historyLength=2")
+    );
+    assert_eq!(tail_to_agent("/tasks/1", &ours, "1"), None, "a foreign id is not spliced");
+}
+
+#[test]
+fn a_minted_id_is_sixteen_bytes_in_unpadded_base64url() {
+    assert_eq!(mint(&[0; MINT_BYTES]), "AAAAAAAAAAAAAAAAAAAAAA");
+    assert_eq!(mint(&[0xff; MINT_BYTES]), "_____________________w");
+    let mut counting = [0u8; MINT_BYTES];
+    for (i, b) in counting.iter_mut().enumerate() {
+        *b = u8::try_from(i * 17).expect("byte");
+    }
+    assert_eq!(mint(&counting), "ABEiM0RVZneImaq7zN3u_w");
+}
+
+#[test]
+fn a_record_without_the_agents_id_is_no_task() {
+    assert!(held(b"planner").is_none());
+    assert!(held(b"planner\nworking").is_none());
+    assert!(held(b"planner\nworking\n").is_none());
+    let held = held(b"planner\n\nid\nwith\nbreaks").expect("record");
+    assert_eq!(held.state, None);
+    assert_eq!(held.far, "id\nwith\nbreaks");
+}
+
+#[test]
+fn a_stream_event_and_a_continued_task_leave_under_busbars_id() {
+    let ours = mint(&[1; MINT_BYTES]);
+    let mut ids = Ids::held(ours.clone(), "far-1".to_owned());
+    let event = b"event: update\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"statusUpdate\":\r\ndata: {\"taskId\":\"far-1\",\"contextId\":\"ctx\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\r\n\r\n";
+    let relayed = event_to_caller(event, &mut ids);
+    let text = String::from_utf8(relayed).expect("utf-8");
+    assert!(text.starts_with("event: update\n"), "{text}");
+    assert!(text.ends_with("\n\n"), "{text}");
+    let data = text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("one data line");
+    assert_eq!(
+        text_at(data.as_bytes(), &["result", "statusUpdate", "taskId"]).as_deref(),
+        Some(ours.as_str())
+    );
+    assert_eq!(
+        text_at(data.as_bytes(), &["result", "statusUpdate", "contextId"]).as_deref(),
+        Some("ctx"),
+        "a context that is not the agent's task id is the caller's to read"
+    );
+    // An answer naming another id of the agent's still leaves as the task this call is about.
+    let other = to_caller(br#"{"task":{"id":"far-2","contextId":"far-1"}}"#, &mut ids).expect("json");
+    assert_eq!(text_at(&other, &["task", "id"]).as_deref(), Some(ours.as_str()));
+    assert_eq!(text_at(&other, &["task", "contextId"]).as_deref(), Some(ours.as_str()));
+    assert_eq!(ids.far.as_deref(), Some("far-1"));
+    // Not JSON: nothing to rewrite.
+    assert!(to_caller(b"upstream exploded", &mut ids).is_none());
 }
