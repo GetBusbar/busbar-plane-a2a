@@ -91,14 +91,43 @@ fn main() -> Result<(), Box<dyn Error>> {
     // pbjson writes its visitors' expectation as `write!(.., "{:?}", &FIELDS)`: the borrow is
     // redundant (`FIELDS` is already a reference), and clippy says so over the included file.
     generated = generated.replace("&FIELDS)", "FIELDS)");
-    // Every allowance the generators write is stated with its reason: a bare `#[allow]` is an
-    // escape nobody can review (lint rule LR-110).
-    let (generated, _) = reasoned(&generated, "pbjson-build")?;
+    // The generators write lint allowances; the crate bans every `#[allow]` (lint rule LR-110),
+    // so the generated text is made not to need one. Each allowance the generators are known to
+    // write is dropped, and the code it covered is made right here instead.
+    let (generated, _) = without_allows(&generated, "pbjson-build")?;
     let prost_path = out_dir.join("lf.a2a.v1.rs");
-    let (messages, _) = reasoned(&std::fs::read_to_string(&prost_path)?, "prost-build")?;
+    let messages = std::fs::read_to_string(&prost_path)?;
+    // `#[allow(deprecated)]` covered pbjson's reading and writing of the proto's two
+    // `[deprecated = true]` fields (OAuthFlows `implicit` and `password`), which prost marks
+    // `#[deprecated]`. The plane must still carry them on the wire (the deprecation is the
+    // protocol's, not a reason to drop the member), so the Rust marker goes, each one matched
+    // to a field the proto declares deprecated.
+    let (messages, marked) = replace_lines(&messages, "#[deprecated]");
+    let declared = proto.matches("deprecated = true").count();
+    if marked != declared {
+        return Err(format!(
+            "prost marked {marked} item(s) `#[deprecated]`, not the vendored proto's {declared}"
+        )
+        .into());
+    }
+    let (messages, _) = without_allows(&messages, "prost-build")?;
     std::fs::write(&prost_path, messages)?;
     std::fs::write(serde_path, generated)?;
     Ok(())
+}
+
+/// `text` without its lines that are exactly `needle` (once trimmed), and how many were.
+fn replace_lines(text: &str, needle: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut hits = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == needle {
+            hits += 1;
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out, hits)
 }
 
 /// How many fields named `name` the proto source `proto` declares `repeated`: every line `repeated <type> <name> = <tag>;`.
@@ -139,40 +168,45 @@ fn replace_whole(text: &str, needle: &str, with: &str) -> (String, usize) {
     (out, hits)
 }
 
-/// `text` with every bare `#[allow(..)]` the generator `tool` wrote given its reason, and how
-/// many were. An allowance the generator already reasoned is left as written. Errors when an
-/// attribute is not closed where it should be: the generator's output changed shape and the
-/// pass must be read again, never guessed through.
-fn reasoned(text: &str, tool: &str) -> Result<(String, usize), Box<dyn Error>> {
-    const OPEN: &str = "#[allow(";
-    let reason = format!(
-        ", reason = \"written by {tool} over the vendored a2a.proto; the generated code is not \
-         edited by hand\")]"
-    );
-    let mut out = String::with_capacity(text.len() + text.matches(OPEN).count() * reason.len());
-    let (mut at, mut hits) = (0, 0);
-    while let Some(found) = text[at..].find(OPEN) {
-        let start = at + found;
-        let Some(close) = text[start..].find(")]") else {
-            return Err(format!("a generated `#[allow(` at byte {start} is never closed").into());
-        };
-        let end = start + close;
-        let inside = &text[start + OPEN.len()..end];
-        if inside.contains('\n') || inside.contains('[') {
-            return Err(format!(
-                "a generated `#[allow(..)]` at byte {start} is not one line of lint names"
-            )
-            .into());
+/// The lints the generators are known to allow, one `#[allow(..)]` line each. Dropping one of
+/// these is safe: `deprecated` is answered by `replace_lines` above; the others only silence
+/// style or unused-name lints over code the generator writes (`needless_borrow*` over a borrow
+/// that generic argument position needs, `unused_variables` over a visitor argument,
+/// `enum_variant_names` over the field-name enum).
+const KNOWN_ALLOWS: &[&str] = &[
+    "deprecated",
+    "unused_variables",
+    "clippy::enum_variant_names",
+    "clippy::needless_borrow",
+    "clippy::needless_borrows_for_generic_args",
+];
+
+/// `text` without every `#[allow(..)]` line the generator `tool` wrote, and how many were.
+/// Errors on an allowance that is not one line naming only `KNOWN_ALLOWS`: the generator's
+/// output changed shape and the pass must be read again, never guessed through.
+fn without_allows(text: &str, tool: &str) -> Result<(String, usize), Box<dyn Error>> {
+    let mut out = String::with_capacity(text.len());
+    let mut hits = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !trimmed.contains("#[allow(") {
+            out.push_str(line);
+            continue;
         }
-        out.push_str(&text[at..end]);
-        if inside.contains("reason") {
-            out.push_str(")]");
-        } else {
-            out.push_str(&reason);
-            hits += 1;
+        let names = trimmed
+            .strip_prefix("#[allow(")
+            .and_then(|rest| rest.strip_suffix(")]"));
+        match names {
+            Some(names) if names.split(',').all(|n| KNOWN_ALLOWS.contains(&n.trim())) => {
+                hits += 1;
+            }
+            _ => {
+                return Err(format!(
+                    "{tool} wrote an allowance this pass does not know: `{trimmed}`"
+                )
+                .into());
+            }
         }
-        at = end + 2;
     }
-    out.push_str(&text[at..]);
     Ok((out, hits))
 }
