@@ -42,8 +42,9 @@ Busbar's own push callback has one further condition: Busbar registers its callb
 |---|---|---|
 | `agents.hooks` | list of bare hook names | **ADDITIVE** — union with each agent's own `hooks:`, deduped by name |
 | `agents.upstream_credentials` | `own` (`passthrough` refused) | **OVERRIDE** — an entry's own value replaces it |
+| `agents.push` | `{ca: <PEM>}` | the operator CA every push delivery of this instance trusts **instead of** the public roots (see Push notifications) |
 
-Naming an agent `hooks` or `upstream_credentials` is refused by the shared section parser.
+Naming an agent `hooks` or `upstream_credentials` is refused by the shared section parser; `push` is reserved the same way.
 
 #### `agents.<name>` — one registered agent
 
@@ -378,9 +379,9 @@ Every `401` carries the one sentence "this endpoint is addressed by the push tok
 
 That is v1.0: a `StreamResponse` with the task under `"task"` and the ProtoJSON state token. A v0.3 config gets the `Task` object itself, `"kind": "task"` and the lower-case state word. `status.timestamp` is RFC 3339.
 
-**Delivery.** A move the caller's callback still passes the judge for is stated once, as one core `PUSH` (POST, JSON, the caller's credential as `Authorization: <scheme> <credentials>`, attached only after the judge has passed); a refused callback queues nothing. Core's durable push queue delivers it through the connector's guarded fetch, which judges every connection again, follows no redirect, and counts a `2xx` as success; the plane opens no socket and never re-sends. Being aligned: the site's retry bound (**at most three attempts**, 250 ms then 500 ms apart with up to 20% jitter, only a transport error, a `5xx` or a `429` retried) is core's push retry policy to apply, and core's policy today allows more attempts on a longer backoff. Delivery is best-effort: a failure never touches the task.
+**Delivery.** A move the caller's callback still passes the judge for is stated once, as one core `PUSH` (POST, JSON, the caller's credential as `Authorization: <scheme> <credentials>`, attached only after the judge has passed); a refused callback queues nothing. Core's durable push queue delivers it through the connector's guarded fetch, which judges every connection again, follows no redirect, and counts a `2xx` as success; the plane opens no socket and never re-sends. A failed delivery is retried by core's push retry policy: **at most three attempts in all**, 250 ms then 500 ms apart with up to 20% jitter added, and only for a transport error, a `5xx` or a `429`; any other answer (a `4xx`, a redirect) or a refused destination ends the delivery at once. Delivery is best-effort: a failure never touches the task.
 
-**Which certificates a delivery trusts.** A delivery verifies the webhook's certificate chain and name against the public roots. Being built: an operator CA for callers' webhooks under a private CA will be the plane's reserved sub-key `agents.push.ca` (PEM, trusted **on top of** the public roots, never instead of them), beside `agents.hooks` and `agents.upstream_credentials`; core's push delivery does not take one yet, so no such key is read in this build.
+**Which certificates a delivery trusts.** Without `agents.push.ca`, a delivery verifies the webhook's certificate chain and name against the public roots. With it, every delivery of this plane instance trusts **only** that CA: the webhook's certificate must chain to it, and the public roots are not trusted beside it, so a publicly-trusted certificate that does not chain to the CA is refused. `agents.push` is a reserved section-level key beside `agents.hooks` and `agents.upstream_credentials`, holding exactly `ca:` (PEM text; any other key or shape is refused). Core reads the PEM where it reads every operator CA (the plane sees a handle only), names it on each queued push, and keeps it with the queued delivery. The destination guard judges the webhook the same way with or without it. Pinned delivery rides core's production push fetch, which is being built (PUSH-DELIVERY).
 
 Being built: each delivery's outcome (`task.push_delivered`, `task.push_refused`, `task.push_failed`) is to be chained to the task's own provenance; core's push queue does not yet tell the plane an outcome, so none is filed.
 
