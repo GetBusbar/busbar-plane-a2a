@@ -1121,7 +1121,7 @@ impl A2a {
                 // A verified signature goes on to SIGHT and TRUST_STATE (no report yet); any other answer that
                 // ends the verb is its report.
                 let report = match s.connect.as_mut() {
-                    Some(connect) => connect.answer(out, bytes, |card| sha256(card))?,
+                    Some(connect) => connect.answer(out, bytes, sha256)?,
                     None => None,
                 };
                 let Some(report) = report else {
