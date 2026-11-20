@@ -99,7 +99,9 @@ struct Current {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OldAgent {
-    url: String,
+    /// Core owns `url` and lifts it off the bag before the plane reads it, so it may be absent here.
+    #[serde(default)]
+    url: Option<String>,
     pin: OldPin,
     #[serde(default)]
     client_identity: Option<Value>,
@@ -245,11 +247,11 @@ fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
         .remove(PUBLIC_URL)
         .and_then(|v| v.as_str().map(str::to_owned));
     // The 1.5.x bag is the section itself; a host that wrapped it in `agents:` is read the same way. An agent
-    // named `agents` is told apart by its `url`.
+    // named `agents` is told apart by its required `pin` (core lifts `url` off the bag, so `url` cannot tell).
     let wrapped = top.len() == 1
         && top
             .get("agents")
-            .is_some_and(|inner| inner.is_object() && inner.get("url").is_none());
+            .is_some_and(|inner| inner.is_object() && inner.get("pin").is_none());
     let section: BTreeMap<String, Value> = if wrapped {
         sonic_rs::from_value(&top["agents"])
             .map_err(|e| config_error(format!("agents: the section must be an object: {e}")))?
@@ -420,7 +422,9 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
         def.insert("upstream_credentials".to_owned(), json!(credentials));
     }
 
-    def.insert("url".to_owned(), json!(old.url));
+    if let Some(url) = &old.url {
+        def.insert("url".to_owned(), json!(url));
+    }
     let mut tls = BTreeMap::new();
     if let (Mechanism::CertSpki | Mechanism::Mtls, Some(key)) = (mechanism, key) {
         tls.insert("pin_spki".to_owned(), json!([key]));
