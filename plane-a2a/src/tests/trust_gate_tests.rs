@@ -46,6 +46,7 @@ fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
     A2a {
         agents: crate::registrations(&s.agents).expect("the registrations are read"),
         card: None,
+        resource_metadata: None,
         converted: None,
     }
 }

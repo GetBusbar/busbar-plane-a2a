@@ -86,3 +86,56 @@ fn the_card_is_a_v1_agent_card_naming_no_agent_and_no_scheme() {
         );
     }
 }
+
+/// docs/a2a.md "The audience": the RFC 8707 resource is `<public_url>/a2a`, derived and never configured, and the
+/// RFC 9728 document at `<public_url>/.well-known/oauth-protected-resource/a2a` names exactly it.
+#[test]
+fn the_protected_resource_is_public_url_a2a() {
+    for (public_url, resource) in [
+        ("https://gw.example", "https://gw.example/a2a"),
+        ("https://gw.example/", "https://gw.example/a2a"),
+        ("http://127.0.0.1:18090", "http://127.0.0.1:18090/a2a"),
+    ] {
+        let bytes = crate::card::protected_resource(public_url).expect("an http(s) public_url");
+        let document: Value = sonic_rs::from_slice(&bytes).expect("the document is JSON");
+        assert_eq!(
+            document.get("resource").and_then(|v| v.as_str()),
+            Some(resource),
+            "{public_url}"
+        );
+    }
+    assert!(crate::card::protected_resource("gw.example").is_none());
+}
+
+/// Every route a caller's credential is presented on states the RFC 9728 challenge naming that document (core
+/// binds the route to the resource it names); the document itself is public and moves no money.
+#[test]
+fn every_credential_route_names_the_metadata_and_the_metadata_is_public() {
+    use busbar_plugin_abi::plane::{AUTH_PRINCIPAL, AUTH_PUBLIC};
+    for (id, methods, auth, pattern) in crate::route::TABLE {
+        let (_, admission) = crate::route::ADMISSIONS
+            .iter()
+            .find(|(route, _)| route == id)
+            .expect("a record");
+        if *auth == AUTH_PRINCIPAL {
+            assert_eq!(
+                admission.challenge,
+                Some(crate::card::CHALLENGE),
+                "{pattern}"
+            );
+        } else {
+            assert_eq!(admission.challenge, None, "{pattern}");
+        }
+        if *id == crate::route::RESOURCE_METADATA {
+            assert_eq!(
+                (*methods, *auth, *pattern),
+                (
+                    crate::route::GET,
+                    AUTH_PUBLIC,
+                    "/.well-known/oauth-protected-resource/a2a"
+                )
+            );
+        }
+    }
+    assert!(crate::card::CHALLENGE.contains(crate::card::RESOURCE_METADATA_PATH));
+}

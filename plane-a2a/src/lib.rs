@@ -146,6 +146,9 @@ pub(crate) mod route {
     pub(crate) const fn is_json_rpc(route: u32) -> bool {
         matches!(route, AGENT_RPC | ROOT_RPC)
     }
+    /// The RFC 9728 protected-resource metadata naming this plane's resource, `<public_url>/a2a` (docs/a2a.md
+    /// "The audience"): public by definition, since a caller who needs it has no token yet.
+    pub(crate) const RESOURCE_METADATA: u32 = 13;
 
     /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with auth exactly AUTH_OPERATOR, the pattern
     /// relative to the instance's admin ops mount.
@@ -170,8 +173,11 @@ pub(crate) mod route {
 
     /// A call to an agent: core's walk judges the agent's name against the key under `agent`, a
     /// unit is opened, and the tasks it creates are the caller's own, so the route is not served
-    /// to a subject its callers share.
-    const CALL: Admission = Admission::walk(KIND_AGENT).distinct();
+    /// to a subject its callers share. Its 401 names the metadata of the resource the caller's
+    /// credential must be bound to (RFC 9728 §5.1), and core binds the route to that resource.
+    const CALL: Admission = Admission::walk(KIND_AGENT)
+        .distinct()
+        .challenged(crate::card::CHALLENGE);
 
     /// Every route's record, by id: the data routes and the admin verbs. A card is public and
     /// an admin verb is the operator's: scope none, money none.
@@ -187,6 +193,7 @@ pub(crate) mod route {
         (ADMIN_HEALTH, Admission::free()),
         (ADMIN_CONNECT, Admission::free()),
         (PUSH_IN, Admission::free()),
+        (RESOURCE_METADATA, Admission::free()),
     ];
 
     /// `(id, methods, auth, pattern)`. One agent's endpoint is `/a2a/agents/{agent_id}` under the mount (docs/a2a.md
@@ -242,6 +249,12 @@ pub(crate) mod route {
             GET | POST,
             super::plane::AUTH_PRINCIPAL,
             "/a2a/{*rest}",
+        ),
+        (
+            RESOURCE_METADATA,
+            GET,
+            super::plane::AUTH_PUBLIC,
+            crate::card::RESOURCE_METADATA_PATH,
         ),
     ];
 }
@@ -335,6 +348,9 @@ pub struct A2a {
     /// What busbar publishes at core's `public_url`: its own agent card and, for an `https` one, its push callback;
     /// `None` when core bound no usable `public_url` (the card route then stays 404).
     pub(crate) card: Option<Published>,
+    /// The RFC 9728 document naming this plane's resource, built once from core's `public_url`; `None` when core
+    /// bound no usable `public_url` (the metadata route then answers 404, and no credential route is mounted).
+    pub(crate) resource_metadata: Option<Vec<u8>>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
 }
@@ -364,6 +380,7 @@ impl Open for A2a {
                     callback: push::callback_at(url),
                 })
             }),
+            resource_metadata: s.public_url.as_deref().and_then(card::protected_resource),
             converted,
         })
     }

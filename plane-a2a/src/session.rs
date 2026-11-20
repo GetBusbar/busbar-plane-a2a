@@ -418,6 +418,23 @@ impl Plane for A2a {
             return Ok(call);
         }
 
+        // The RFC 9728 document naming this plane's resource, built from core's `public_url` alone. Without one
+        // there is no resource to name: 404.
+        if req.route == route::RESOURCE_METADATA {
+            call.stage = Stage::Answered;
+            call.responded = true;
+            match &self.resource_metadata {
+                Some(document) => wire::respond(out, 200, "application/json", document)?,
+                None => wire::respond(
+                    out,
+                    404,
+                    "application/json",
+                    br#"{"error":"not_found","error_description":"no public_url is configured, so this deployment names no protected resource"}"#,
+                )?,
+            }
+            return Ok(call);
+        }
+
         // Busbar's own card (never an agent's): protocol content built from core's `public_url` alone. Without
         // one, the route answers the card refusal below.
         if req.route == route::CARD_ROOT {
@@ -2258,6 +2275,7 @@ mod grant_kind_tests {
         A2a {
             agents: crate::registrations(&s.agents).expect("the registrations are read"),
             card: None,
+            resource_metadata: None,
             converted: None,
         }
     }

@@ -52,6 +52,28 @@ fn grpc_address(scheme: &str, authority: &str) -> String {
     format!("{authority}:{port}")
 }
 
+/// The protected-resource metadata path (RFC 9728 §3.1): the well-known segment, then the mount.
+pub(crate) const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource/a2a";
+
+/// The `WWW-Authenticate` challenge of every route a caller's credential is presented on (RFC 9728 §5.1): where
+/// the metadata naming this plane's resource is. Core writes its public URL in at mount and binds the routes to
+/// the resource the metadata names, `<public_url>/a2a` (docs/a2a.md "The audience").
+pub(crate) const CHALLENGE: &str =
+    "Bearer resource_metadata=\"{public_url}/.well-known/oauth-protected-resource/a2a\"";
+
+/// The RFC 9728 protected-resource document for `public_url`: the resource is `<public_url>/a2a`, derived and
+/// never configured, so the audience a caller reads here and the one core checks cannot be edited apart. `None`
+/// when `public_url` is not an absolute http(s) URL.
+pub(crate) fn protected_resource(public_url: &str) -> Option<Vec<u8>> {
+    origin(public_url)?;
+    let resource = format!("{}{MOUNT}", public_url.trim_end_matches('/'));
+    let document = sonic_rs::json!({
+        "resource": resource.as_str(),
+        "bearer_methods_supported": ["header"],
+    });
+    sonic_rs::to_vec(&document).ok()
+}
+
 /// The card's bytes for `public_url`; `None` when `public_url` is not an absolute http(s) URL.
 pub(crate) fn own(public_url: &str) -> Option<Vec<u8>> {
     let (scheme, authority) = origin(public_url)?;
