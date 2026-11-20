@@ -6,7 +6,7 @@
 
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_abi::plane::{tag, SignedRec};
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_abi::records::{Reply, Writer};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::fronted::{self, Signature};
