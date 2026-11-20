@@ -11,8 +11,8 @@
 //! 1. `request`: FORWARD pinned to the agent (`W_UPSTREAM`), stated as the operator's sighting
 //!    fetch (`W_SIGHT`). Core dials it as it dials any call to that agent (the configured url, pin,
 //!    client identity and credential are core's), but as a sighting (`TGT_SIGHT`): an agent the
-//!    trust book holds and the operator has not approved yet is reached for its card, and only a
-//!    body-less GET is sent. Without `W_SIGHT` an unapproved agent is refused, like any call to it.
+//!    trust book holds and the operator has not approved yet is reached for its card, in one plain
+//!    HTTP request and reply. Without `W_SIGHT` an unapproved agent is refused, like any call to it.
 //! 2. `upstream`: exchange 0 is `GET <base>/.well-known/agent-card.json`.
 //! 3. `piece(FROM_UPSTREAM)`: the card is held (up to [`CARD_MAX`]); nothing is relayed.
 //! 4. at the end of the card, by the agent's pin (docs/a2a.md "What Busbar verifies"):
