@@ -199,7 +199,10 @@ macro_rules! admitted {
             "the trust book is asked before anything is forwarded"
         );
         $out.asks.clear();
-        assert!($out.forwards.is_empty(), "nothing is forwarded before the book answers");
+        assert!(
+            $out.forwards.is_empty(),
+            "nothing is forwarded before the book answers"
+        );
         gate!($port, $session, Book::Approved, &mut |item| $out.take(item));
         $out.forwarded($stream);
     }};
@@ -342,7 +345,11 @@ fn cancel_roundtrip_records_terminal_state_once_on_both_bindings() {
                 &mut |item| out.take(item),
             )
             .expect("task owner");
-            assert_eq!(out.handles, ["t1"], "the caller's record is keyed by the task");
+            assert_eq!(
+                out.handles,
+                ["t1"],
+                "the caller's record is keyed by the task"
+            );
             out.handles.clear();
             gated!(port, session, out, false);
             let task = serde_json::json!({"id":"t1", "contextId":"c1", "status":{"state":"TASK_STATE_CANCELED", "timestamp":"2026-11-16T12:00:01Z"}});
@@ -1172,7 +1179,10 @@ fn a_distrusted_agent_receives_no_call_byte_beyond_the_card_look_on_both_binding
                     );
                 }
                 assert!(out.stores.is_empty() && out.facts.is_empty());
-                assert!(out.usage.is_empty(), "a call that never left is not metered");
+                assert!(
+                    out.usage.is_empty(),
+                    "a call that never left is not metered"
+                );
                 host.assert_needs_declared("native-distrusted");
             }
         }

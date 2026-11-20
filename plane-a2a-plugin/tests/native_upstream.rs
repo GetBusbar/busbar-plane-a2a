@@ -444,19 +444,25 @@ fn a_distrusted_agent_receives_nothing_the_caller_sent() {
                 assert_eq!(forwarded.asks, [ask(GATE)]);
                 gate!(port, session, book, &mut |item| far.take(item));
                 port.end(session, &mut |item| far.take(item)).expect("end");
-                                far.assert_refused(book.state(), 0);
-                assert!(forwarded.streams.is_empty(), "nothing is forwarded to {book:?}");
+                far.assert_refused(book.state(), 0);
+                assert!(
+                    forwarded.streams.is_empty(),
+                    "nothing is forwarded to {book:?}"
+                );
             } else {
                 gated!(port, session, forwarded, false);
                 look!(port, session, "/peer/rpc", book, far);
                 port.end(session, &mut |item| far.take(item)).expect("end");
                 far.assert_refused(book.state(), 1);
                 assert!(
-                    far.exchanges.iter().flat_map(|e| &e.headers).all(|(name, value)| {
-                        name != "authorization"
-                            && name != "x-caller-secret"
-                            && !value.windows(11).any(|w| w == b"caller-only")
-                    }),
+                    far.exchanges
+                        .iter()
+                        .flat_map(|e| &e.headers)
+                        .all(|(name, value)| {
+                            name != "authorization"
+                                && name != "x-caller-secret"
+                                && !value.windows(11).any(|w| w == b"caller-only")
+                        }),
                     "no caller credential reached the far end"
                 );
             }

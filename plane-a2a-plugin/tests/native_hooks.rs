@@ -136,7 +136,9 @@ macro_rules! forward {
                         party.to_owned(),
                         item.map(|(name, digest)| (name.to_owned(), digest)),
                     )),
-                    _ => panic!("core's answer admits the call and asks the trust book, nothing else"),
+                    _ => panic!(
+                        "core's answer admits the call and asks the trust book, nothing else"
+                    ),
                 },
             )
             .expect("admitted");

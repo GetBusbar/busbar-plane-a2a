@@ -4,11 +4,15 @@
 //! #17: hostile inputs through the admitted image and native plane port, retaining full wire assertions.
 //! The pure parser battery remains in place, including its independent REST/response-scan depth checks.
 
+#[macro_use]
+#[path = "support/gate.rs"]
+mod gate;
 #[path = "support/observed.rs"]
 mod observed;
 mod support;
 
 use busbar_plugin_abi::plane;
+use gate::{Book, FarEnd};
 use observed::Observed;
 use support::{harness, request, CANONICAL};
 
@@ -140,6 +144,11 @@ fn missing_task_lookups_are_caller_scoped_on_both_bindings() {
                 )
                 .expect("request");
             assert_eq!(out.lookups.len(), 1);
+            assert_eq!(
+                out.handles,
+                [task],
+                "the caller record is keyed by the task id"
+            );
             let (flags, limit, key) = out.lookups.pop().unwrap();
             assert_eq!(flags, plane::LK_CALLER);
             assert_eq!(limit, 1);
@@ -357,4 +366,162 @@ fn native_grpc_refusal_keeps_frozen_status_mapping_and_message_escaping() {
         assert_eq!(ends, 1);
     }
     host.assert_needs_declared("native-grpc-mapping");
+}
+
+const SEND: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+
+fn granted() -> busbar_plugin_abi::records::Reply {
+    use busbar_plugin_abi::records::Writer;
+
+    let mut answer = busbar_plugin_abi::records::Reply::new();
+    answer
+        .put_pod(
+            plane::tag::ENTITLE_ANS,
+            &plane::EntitleAns {
+                check: 1,
+                granted: 1,
+            },
+        )
+        .expect("grant");
+    answer
+}
+
+/// A Send to `vendor`, granted by core: evaluates to the session, the plane having asked the trust book (and
+/// nothing else) about the agent's card, the book's word still owed.
+macro_rules! admitted_send {
+    ($port:expr) => {{
+        let mut out = Observed::default();
+        let mut session = $port
+            .request(&request(ROOT_RPC, "POST", "/a2a"), SEND, &mut |item| {
+                out.take(item)
+            })
+            .expect("request");
+        assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
+        let mut asked = Vec::new();
+        $port
+            .piece(
+                &mut session,
+                plane::FROM_CORE,
+                0,
+                plane::P_ENTITLE,
+                granted().as_bytes(),
+                &mut |item| match item {
+                    busbar_plugin_test::PlaneOut::Trust { check, .. } => asked.push(check),
+                    _ => panic!("the grant asks the trust book and nothing else"),
+                },
+            )
+            .expect("grant");
+        assert_eq!(asked, [gate::GATE]);
+        session
+    }};
+}
+
+/// The book serves the card: the call is forwarded.
+macro_rules! forwarded_send {
+    ($port:expr) => {{
+        let mut session = admitted_send!($port);
+        let mut forwards = 0;
+        gate!($port, session, Book::Approved, &mut |item| match item {
+            busbar_plugin_test::PlaneOut::Forward { .. } => forwards += 1,
+            busbar_plugin_test::PlaneOut::Want(..) | busbar_plugin_test::PlaneOut::Audit { .. } => {
+            }
+            _ => panic!("the book's word forwards the call and does nothing else"),
+        });
+        assert_eq!(forwards, 1);
+        session
+    }};
+}
+
+/// A2T-CALLGATE, hostile far end: an agent that answers its card with an error page, a document that is no card,
+/// a card far larger than a card may be, or a server error is never served. The first three refuse the caller
+/// (nothing is sighted, the book is not asked about a card that was not read); the server error is core's to
+/// retry or give up on, as for any call. In every case the far end received the one card look and never the
+/// call, and the instance serves the next call whose agent answers a good card.
+#[test]
+fn a_hostile_card_is_never_served_and_the_next_call_still_is() {
+    let oversized = vec![b'{'; 300 * 1024];
+    let hostile: [(u32, &[u8], Option<&str>); 4] = [
+        (
+            404,
+            br#"{"error":"no card here"}"#,
+            Some("the agent answered its card with 404"),
+        ),
+        (200, b"<html>not a card</html>", None),
+        (200, &oversized[..], Some("larger than a card may be")),
+        (500, b"upstream-only-detail", None),
+    ];
+    let host = harness();
+    let port = host
+        .open_plane("native-hostile-card", CANONICAL)
+        .expect("open");
+    for (status, card, why) in hostile {
+        let mut session = forwarded_send!(port);
+        let mut far = FarEnd::default();
+        look_with!(port, session, "/peer", Book::Approved, far, status, card);
+        port.end(session, &mut |item| far.take(item)).expect("end");
+        assert_eq!(
+            far.exchanges.len(),
+            1,
+            "{status}: the card look and never the call"
+        );
+        assert!(
+            far.sights.is_empty() && far.asks.is_empty(),
+            "{status}: nothing is sighted"
+        );
+        if status == 500 {
+            assert_eq!(
+                far.attempts,
+                [(
+                    plane::ATT_RETRY,
+                    plane::FC_SERVER,
+                    0,
+                    "the agent's card could not be fetched".to_owned()
+                )],
+                "a server error is core's to retry"
+            );
+            assert!(far.statuses.is_empty() && far.body.is_empty() && far.ends == 0);
+            continue;
+        }
+        far.assert_refused("error", 1);
+        let body = String::from_utf8_lossy(&far.body);
+        assert!(why.is_none_or(|why| body.contains(why)), "{status}: {body}");
+        assert!(
+            !body.contains("upstream-only"),
+            "{status}: the agent's bytes are not relayed"
+        );
+    }
+    let mut session = forwarded_send!(port);
+    let mut far = FarEnd::default();
+    look!(port, session, "/peer", Book::Approved, far);
+    assert!(
+        far.call().body.is_some(),
+        "a good card is served after the hostile ones"
+    );
+    host.assert_needs_declared("native-hostile-card");
+}
+
+/// A2T-CALLGATE, the negative this suite lacked: with the trust book answering pending or quarantined, the far end
+/// receives no call byte. At the gate it receives nothing at all; once the card was looked at and the book distrusts
+/// what was sighted, exactly the card look. The caller reads the agent's state, never a fingerprint.
+#[test]
+fn a_distrusted_agent_receives_no_call_byte_beyond_the_card_look() {
+    for book in Book::refused() {
+        let host = harness();
+        let port = host
+            .open_plane("native-distrusted", CANONICAL)
+            .expect("open");
+
+        let mut session = admitted_send!(port);
+        let mut far = FarEnd::default();
+        gate!(port, session, book, &mut |item| far.take(item));
+        port.end(session, &mut |item| far.take(item)).expect("end");
+        far.assert_refused(book.state(), 0);
+
+        let mut session = forwarded_send!(port);
+        let mut far = FarEnd::default();
+        look!(port, session, "/peer", book, far);
+        port.end(session, &mut |item| far.take(item)).expect("end");
+        far.assert_refused(book.state(), 1);
+        host.assert_needs_declared("native-distrusted");
+    }
 }

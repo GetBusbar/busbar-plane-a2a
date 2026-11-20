@@ -278,3 +278,58 @@ fn health_is_declared_as_an_operator_only_admin_get() {
     assert!(fragment["components"]["schemas"]["A2aChainHealth"].is_object());
     host.assert_needs_declared("native-health-routes");
 }
+
+/// A2T-CALLGATE, the negative this suite lacked: health is an operator verb over core's records. It is not a call
+/// to an agent, so it never asks the trust book about an agent's card, sights nothing, forwards nothing and opens
+/// no exchange with any far end, whatever state a card is in (every effect that is not a LOOKUP, the report or
+/// its audit row is counted, and none may occur).
+#[test]
+fn health_never_consults_the_trust_book_or_dials_an_agent() {
+    use busbar_plugin_test::PlaneOut;
+
+    let mut core = Core::default().with("t1", 3, 0);
+    let host = harness();
+    let port = host
+        .open_plane("native-health-no-dial", CANONICAL)
+        .expect("open");
+    let mut out = Observed::default();
+    let mut gated = 0;
+    let mut session = port
+        .request(&request(ADMIN_HEALTH, "GET", "/health"), &[], &mut |item| {
+            out.take(item)
+        })
+        .expect("health request");
+    for _ in 0..10_000 {
+        let ans = core.answer(&mut out);
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_LOOKUP,
+            ans.as_bytes(),
+            &mut |item| match item {
+                PlaneOut::Trust { .. }
+                | PlaneOut::TrustVerify { .. }
+                | PlaneOut::Sight { .. }
+                | PlaneOut::Forward { .. }
+                | PlaneOut::Want(..)
+                | PlaneOut::UpNew { .. }
+                | PlaneOut::UpMethod(_)
+                | PlaneOut::UpPath(_)
+                | PlaneOut::UpBody(_) => gated += 1,
+                other => out.take(other),
+            },
+        )
+        .expect("health page");
+        if out.ends != 0 {
+            break;
+        }
+    }
+    port.end(session, &mut |item| out.take(item)).expect("end");
+    assert_eq!(
+        gated, 0,
+        "no trust, forward or upstream effect on the health verb"
+    );
+    assert_eq!(out.json(200)["healthy"], true);
+    host.assert_needs_declared("native-health-no-dial");
+}

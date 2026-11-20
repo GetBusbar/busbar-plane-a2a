@@ -147,7 +147,9 @@ impl FarEnd {
             PlaneOut::UpPath(path) => self.current().path = Some(path.to_owned()),
             PlaneOut::UpBody(bytes) => self.current().body = Some(bytes.to_vec()),
             PlaneOut::Header(name, value) if self.statuses.is_empty() => {
-                self.current().headers.push((name.to_owned(), value.to_vec()));
+                self.current()
+                    .headers
+                    .push((name.to_owned(), value.to_vec()));
             }
             PlaneOut::Header(name, value) => {
                 assert_eq!(name, "content-type");
@@ -309,10 +311,9 @@ macro_rules! look_with {
             )
             .expect("the card's body");
         if !far.asks.is_empty() {
-            let digest = <[u8; 32]>::try_from(
-                ring::digest::digest(&ring::digest::SHA256, card).as_ref(),
-            )
-            .expect("a SHA-256 digest");
+            let digest =
+                <[u8; 32]>::try_from(ring::digest::digest(&ring::digest::SHA256, card).as_ref())
+                    .expect("a SHA-256 digest");
             assert_eq!(far.sights, [("vendor".to_owned(), Some(digest))]);
             assert_eq!(far.asks, [$crate::gate::ask($crate::gate::RESIGHT)]);
             far.asks.clear();
@@ -337,14 +338,6 @@ macro_rules! look_with {
 /// The agent serves its good signed card, 200.
 macro_rules! look {
     ($port:expr, $session:expr, $base:expr, $book:expr, $far:expr) => {
-        look_with!(
-            $port,
-            $session,
-            $base,
-            $book,
-            $far,
-            200,
-            $crate::gate::CARD
-        )
+        look_with!($port, $session, $base, $book, $far, 200, $crate::gate::CARD)
     };
 }

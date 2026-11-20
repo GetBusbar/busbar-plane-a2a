@@ -29,9 +29,15 @@ pub(crate) const PAGE_MAX: u32 = 100;
 const CODE_UNSUPPORTED: i64 = -32004;
 /// The first byte of every page token this build issues (its format's version).
 const TOKEN_VERSION: u8 = 1;
-/// The longest task id a page token carries (the bound of a task id as a caller reference).
-const TOKEN_ID_MAX: usize = 128;
+/// The longest task id listed (the bound of a task id as a caller reference, `HANDLE`).
+const ID_MAX: usize = 128;
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// A task id a list names and a page token carries: 1 to [`ID_MAX`] printable ASCII characters, as every id
+/// Busbar mints is (22 characters of base64url).
+fn listable(id: &[u8]) -> bool {
+    (1..=ID_MAX).contains(&id.len()) && id.iter().all(u8::is_ascii_graphic)
+}
 
 /// What a ListTasks asks for, judged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,7 +267,7 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
         let id = std::str::from_utf8(key)
             .ok()
             .and_then(|key| key.strip_prefix(prefix.as_str()))
-            .filter(|id| !id.is_empty());
+            .filter(|id| listable(id.as_bytes()));
         let (Some(id), Some(held)) = (id, task::held(value)) else {
             continue;
         };
@@ -366,7 +372,7 @@ fn token_id(text: &str) -> Option<String> {
         return None;
     }
     let (&version, id) = raw.split_first()?;
-    if version != TOKEN_VERSION || id.is_empty() || id.len() > TOKEN_ID_MAX {
+    if version != TOKEN_VERSION || !listable(id) {
         return None;
     }
     String::from_utf8(id.to_vec()).ok()
