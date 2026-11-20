@@ -315,4 +315,29 @@ mod tests {
         }
         assert_eq!(super::message("a b%é"), "a%20b%25%C3%A9");
     }
+
+    /// A2A v1.0 section 5.4 (GRPC-ERR-002): each A2A error's gRPC status.
+    #[test]
+    fn tck_a2a_errors_keep_the_spec_grpc_status() {
+        use crate::proto::RpcFail;
+        let of = |code: i64| {
+            let mut fail = RpcFail::refused(500, "x");
+            fail.code = code;
+            super::code(&fail)
+        };
+        for (code, status) in [
+            (-32001, 5),
+            (-32002, 9),
+            (-32003, 12),
+            (-32004, 12),
+            (-32005, 3),
+            (-32006, 13),
+            (-32007, 9),
+            (-32008, 9),
+            (-32009, 12),
+        ] {
+            assert_eq!(of(code), status, "{code}");
+        }
+        assert_eq!(super::code(&RpcFail::push_not_supported("x")), 12);
+    }
 }
