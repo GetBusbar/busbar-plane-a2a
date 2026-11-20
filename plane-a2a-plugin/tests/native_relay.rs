@@ -140,6 +140,53 @@ impl Relay {
 
     /// The id busbar gave the task it just created (docs/a2a.md "Task ids"): 16 bytes of the host's randomness as 22
     /// characters of unpadded base64url, read from the record the plane made, and never the agent's own.
+    /// The agent's JSON answer `agent` as its caller read it: the same JSON but for the task id (the plane reads and
+    /// writes the document, so key order is its own), the agent's `far` replaced by busbar's `ours`.
+    fn answered(&self, status: u16, content_type: &str, agent: &[u8], far: &str, ours: &str) {
+        assert_eq!(self.statuses, [status]);
+        assert_eq!(
+            self.headers,
+            [("content-type".to_owned(), content_type.as_bytes().to_vec())]
+        );
+        let relayed: serde_json::Value = serde_json::from_slice(&self.body).expect("JSON");
+        let expected: serde_json::Value =
+            serde_json::from_slice(&as_caller(agent, far, ours)).expect("JSON");
+        assert_eq!(relayed, expected);
+        assert!(!contains(&self.body, format!("\"{far}\"").as_bytes()));
+        assert_eq!(self.ends, 1);
+        assert!(self.grants.is_empty());
+        assert!(self.lookups.is_empty());
+    }
+
+    /// The agent's event stream `agent` (each event ended by a blank line, CRLF) as its caller read it: every event
+    /// whole, re-framed by the plane (`data: <json>` and a blank line), its JSON as [`Self::answered`] has it, the
+    /// agent's `far` replaced by busbar's `ours` (docs/a2a.md "Task ids").
+    fn answered_events(&self, agent: &[u8], far: &str, ours: &str) {
+        assert_eq!(self.statuses, [200]);
+        assert_eq!(
+            self.headers,
+            [("content-type".to_owned(), b"text/event-stream".to_vec())]
+        );
+        let events = |text: &[u8], blank: &str| -> Vec<serde_json::Value> {
+            String::from_utf8(text.to_vec())
+                .expect("text")
+                .split(blank)
+                .filter(|event| !event.is_empty())
+                .map(|event| {
+                    let json = event.strip_prefix("data: ").expect("a data line");
+                    serde_json::from_str(json).expect("an event's JSON")
+                })
+                .collect()
+        };
+        assert!(self.body.ends_with(b"\n\n"));
+        assert_eq!(
+            events(&self.body, "\n\n"),
+            events(&as_caller(agent, far, ours), "\r\n\r\n")
+        );
+        assert!(!contains(&self.body, format!("\"{far}\"").as_bytes()));
+        assert_eq!(self.ends, 1);
+    }
+
     fn minted(&self, far: &str) -> String {
         let ours = self
             .stores
@@ -335,11 +382,7 @@ fn auth_required_task_and_its_explanation_survive_both_bindings() {
         .expect("upstream end");
         port.end(session, &mut |item| out.take(item)).expect("end");
         let ours = out.minted("task-auth");
-        out.response(
-            200,
-            "application/json",
-            &as_caller(&bytes, "task-auth", &ours),
-        );
+        out.answered(200, "application/json", &bytes, "task-auth", &ours);
         out.task(&ours, "task-auth", "auth-required", 0);
         assert_eq!(out.facts, [plane::F_TASK_ID]);
         assert!(out.attempts.is_empty());
@@ -435,7 +478,7 @@ fn cancel_roundtrip_records_terminal_state_once_on_both_bindings() {
             )
             .expect("canceled task");
             port.end(session, &mut |item| out.take(item)).expect("end");
-            out.response(200, "application/json", &as_caller(&bytes, "far-t1", "t1"));
+            out.answered(200, "application/json", &bytes, "far-t1", "t1");
             assert!(out.facts.is_empty(), "cancel does not create a new task");
             if held == "working" {
                 out.task("t1", "far-t1", "canceled", 300);
@@ -535,21 +578,7 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
         .expect("stream end");
         port.end(session, &mut |item| out.take(item)).expect("end");
         let ours = out.minted("stream-task");
-        // Each event leaves whole, under busbar's task id, framed by the plane (docs/a2a.md "Task ids").
-        let expected: Vec<u8> = String::from_utf8(bytes.clone())
-            .expect("text")
-            .split("\r\n\r\n")
-            .filter(|event| !event.is_empty())
-            .flat_map(|event| {
-                let json = event.strip_prefix("data: ").expect("a data line");
-                let mut framed = b"data: ".to_vec();
-                framed.extend(as_caller(json.as_bytes(), "stream-task", &ours));
-                framed.extend(b"\n\n");
-                framed
-            })
-            .collect();
-        out.response(200, "text/event-stream", &expected);
-        assert!(!contains(&out.body, b"\"stream-task\""));
+        out.answered_events(&bytes, "stream-task", &ours);
         out.task(&ours, "stream-task", "completed", 300);
         assert_eq!(out.facts, [plane::F_TASK_ID]);
         assert!(out.attempts.is_empty());
@@ -799,7 +828,7 @@ fn malformed_and_future_state_peer_answers_leave_the_instance_usable() {
         match far {
             Some(far) => {
                 let ours = out.minted(far);
-                out.response(200, "application/json", &as_caller(bytes, far, &ours));
+                out.answered(200, "application/json", bytes, far, &ours);
             }
             None => {
                 out.response(200, "application/json", bytes);
@@ -1032,11 +1061,7 @@ fn hostile_peer_text_and_media_type_lies_are_relayed_as_sent_on_both_bindings() 
         .expect("upstream end");
         port.end(session, &mut |item| out.take(item)).expect("end");
         let ours = out.minted("t-hostile");
-        out.response(
-            200,
-            "application/json",
-            &as_caller(&bytes, "t-hostile", &ours),
-        );
+        out.answered(200, "application/json", &bytes, "t-hostile", &ours);
         out.task(&ours, "t-hostile", "completed", 300);
         assert_eq!(out.facts, [plane::F_TASK_ID]);
         assert!(out.attempts.is_empty());
@@ -1097,7 +1122,7 @@ fn a_peer_reusing_one_task_id_only_ever_writes_the_callers_own_record() {
         .expect("duplicate id");
         port.end(session, &mut |item| out.take(item)).expect("end");
         let ours = out.minted("dup");
-        out.response(200, "application/json", &as_caller(&bytes, "dup", &ours));
+        out.answered(200, "application/json", &bytes, "dup", &ours);
         out.task(&ours, "dup", "working", 0);
         assert!(contains(&out.stores[1].3, context.as_bytes()));
         assert!(!minted.contains(&ours), "each task has an id of its own");
@@ -1109,41 +1134,81 @@ fn a_peer_reusing_one_task_id_only_ever_writes_the_callers_own_record() {
 }
 
 #[test]
-fn an_oversized_peer_answer_is_held_until_whole_and_relayed_exactly_under_busbars_id() {
-    // hostile.oversized_artifact_from_peer: A2A sets no artifact size limit, so a large answer is relayed. A task
-    // answer is held back until whole (docs/a2a.md "Task ids": every task-id slot leaves as busbar's), so no piece
-    // reaches the caller before the end; then it leaves byte for byte but for that id, the instance survives, and
-    // the response bytes are counted exactly. (The plane holds no ceiling on what it holds back: NEEDS.)
+fn an_oversized_streamed_answer_is_relayed_event_by_event_without_being_held_whole() {
+    // hostile.oversized_artifact_from_peer: A2A sets no artifact size limit, so a large answer is relayed. A
+    // stream is rewritten one event at a time (docs/a2a.md "Task ids"), so only the event in flight is held:
+    // every event reaches the caller, under busbar's task id, as soon as its blank line arrives; the instance
+    // survives; the response bytes are counted exactly. (A JSON answer is held whole with no ceiling: queued.)
     const PIECE: usize = 64 * 1024;
     let host = harness();
     let port = host
         .open_plane("native-oversized", CANONICAL)
         .expect("open");
     let mut out = Relay::default();
-    let mut session = granted_send!(port, false, out, true);
-    let mut bytes = br#"{"task":{"id":"big","contextId":"c-big","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"a-big","parts":[{"text":""#.to_vec();
-    bytes.resize(bytes.len() + 64 * PIECE, b'x');
-    bytes.extend_from_slice(br#""}]}]}}"#);
+    let mut session = port
+        .request(
+            &request(ROOT_REST, "POST", "/a2a/message:stream"),
+            MESSAGE,
+            &mut |item| out.take(item),
+        )
+        .expect("stream request");
+    out.grants.clear();
+    port.piece(
+        &mut session,
+        plane::FROM_CORE,
+        0,
+        plane::P_ENTITLE,
+        entitlement(1).as_bytes(),
+        &mut |item| out.take(item),
+    )
+    .expect("grant");
+    gated!(port, session, out, true);
+    let mut events = vec![
+        r#"{"task":{"id":"big","contextId":"c-big","status":{"state":"TASK_STATE_WORKING"}}}"#
+            .to_owned(),
+    ];
+    for part in 0..64 {
+        events.push(format!(
+            r#"{{"artifactUpdate":{{"taskId":"big","contextId":"c-big","artifact":{{"artifactId":"a-big","parts":[{{"text":"{}"}}]}},"lastChunk":{}}}}}"#,
+            "x".repeat(PIECE),
+            part == 63
+        ));
+    }
+    events.push(
+        r#"{"statusUpdate":{"taskId":"big","contextId":"c-big","status":{"state":"TASK_STATE_COMPLETED"},"final":true}}"#
+            .to_owned(),
+    );
     port.piece(
         &mut session,
         plane::FROM_UPSTREAM,
         CALL_EXCHANGE,
         plane::P_HEAD,
-        head(200, "application/json").as_bytes(),
+        head(200, "text/event-stream").as_bytes(),
         &mut |item| out.take(item),
     )
     .expect("head");
-    for chunk in bytes.chunks(PIECE) {
+    let mut bytes = Vec::new();
+    let mut relayed = 0;
+    for (n, event) in events.iter().enumerate() {
+        let wire = format!("data: {event}\r\n\r\n");
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
             CALL_EXCHANGE,
             plane::P_BODY,
-            chunk,
+            wire.as_bytes(),
             &mut |item| out.take(item),
         )
-        .expect("a large piece is relayed, not a fault");
-        assert!(out.body.is_empty(), "the answer is held back until whole");
+        .expect("a large event is relayed, not a fault");
+        bytes.extend_from_slice(wire.as_bytes());
+        // `data: ` + the JSON + a blank line, busbar's id (22 characters) where the agent's (3) stood.
+        let ids = event.matches("\"big\"").count();
+        relayed += "data: ".len() + event.len() + "\n\n".len() + ids * (22 - 3);
+        assert_eq!(
+            out.body.len(),
+            relayed,
+            "event {n} is relayed as it arrives, not held to the end"
+        );
         assert_eq!(out.ends, 0);
     }
     port.piece(
@@ -1156,13 +1221,9 @@ fn an_oversized_peer_answer_is_held_until_whole_and_relayed_exactly_under_busbar
     )
     .expect("upstream end");
     port.end(session, &mut |item| out.take(item)).expect("end");
-    assert_eq!(out.statuses, [200]);
-    assert_eq!(out.ends, 1);
     let ours = out.minted("big");
-    assert!(
-        out.body == as_caller(&bytes, "big", &ours),
-        "the answer is relayed byte for byte, under busbar's task id"
-    );
+    out.answered_events(&bytes, "big", &ours);
+    out.task(&ours, "big", "completed", 300);
     assert!(out.attempts.is_empty());
     assert_eq!(
         out.usage

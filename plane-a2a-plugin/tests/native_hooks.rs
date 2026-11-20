@@ -523,13 +523,14 @@ fn rewrite_applies_or_refuses_r_invalid() {
     port.rewrite(&mut session, &conversation_of(kept), &mut |_| {})
         .expect("the rewrite applies");
     // The agent is sent its own id for the task the message continues, never busbar's.
+    // (The splice rewrites the document, so it is compared as JSON, not as bytes.)
+    let spliced = rpc_body(
+        "SendMessage",
+        &kept.replace("\"taskId\":\"t1\"", "\"taskId\":\"far-t1\""),
+    );
     assert_eq!(
-        sent!(port, session),
-        rpc_body(
-            "SendMessage",
-            &kept.replace("\"taskId\":\"t1\"", "\"taskId\":\"far-t1\"")
-        )
-        .into_bytes()
+        serde_json::from_slice::<serde_json::Value>(&sent!(port, session)).expect("JSON"),
+        serde_json::from_str::<serde_json::Value>(&spliced).expect("JSON")
     );
     port.end(session, &mut |_| {}).expect("end");
     host.assert_needs_declared("hooks-rewrite");
