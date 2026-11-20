@@ -12,9 +12,9 @@
 //! schemes are replaced, not merged.** ... The served card advertises exactly one scheme, `busbarA2aInbound` ...
 //! **The vendor's signature is removed, and Busbar's replaces it.**"
 //! Existing: `suites::the_plane_never_relays_a_card_or_a_client_set_push_callback` and
-//! `push_tests::a_card_fetch_is_refused_and_never_relayed` prove the backend's own card never leaves the plane;
-//! nothing serves the rewritten one. FALSE at the head: the per-agent card route answers 404 and no rewrite exists
-//! (`busbarA2aInbound` is named nowhere in `plane-a2a/src`). Red: [`c15_a_fronted_agents_card_is_served_rewritten`].
+//! `push_tests::a_card_fetch_is_refused_and_never_relayed` prove the backend's own card never leaves the plane
+//! as sent; `plane-a2a/src/fronted.rs` serves it rewritten (ARCH-X03, which turned this red green; its unit cases are
+//! `fronted_tests`). Proof: [`c15_a_fronted_agents_card_is_served_rewritten`].
 //!
 //! **C16** (docs/a2a.mdx:470-492): "**The callback must be `https`.** ... an `http://` callback is refused by
 //! scheme, before its host is judged ... There is no configuration that relaxes this" ... "the guard runs again on
@@ -432,7 +432,7 @@ fn urls<'v>(value: &'v serde_json::Value, out: &mut Vec<&'v str>) {
 /// is Busbar's, the one scheme is `busbarA2aInbound`, and nothing of the backend's address, schemes or signature is
 /// left, byte-searched. Core is played as far as such a request may need it: every grant held, every trust question
 /// answered as an approved card that verifies, a task lookup a miss, every exchange the plane opens answered by the
-/// backend's own card. FALSE at the head (NEEDS, ARCH-X03): the route answers 404.
+/// backend's own card, and the host holding a signing key.
 #[test]
 fn c15_a_fronted_agents_card_is_served_rewritten() {
     const BACKEND: &[u8] = b"backend.vendor.example";
@@ -600,7 +600,7 @@ fn c15_a_fronted_agents_card_is_served_rewritten() {
     assert_eq!(
         log.statuses(),
         [200],
-        "C15 FALSE at the head: no fronted agent's card is served (NEEDS ARCH-X03): {}",
+        "C15: no fronted agent's card is served: {}",
         String::from_utf8_lossy(&log.body())
     );
     let card: serde_json::Value = serde_json::from_slice(&log.body()).expect("the card is JSON");

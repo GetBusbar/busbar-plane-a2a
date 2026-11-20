@@ -116,8 +116,9 @@ fn with_callback(op: Op, stage: Stage) -> Call {
 // #20: a card is never relayed.
 // ------------------------------------------------------------------------------------------------
 
-/// The public card (both card routes) is refused 404 by the plane itself: it never FORWARDs, so the agent's own
-/// card, its URLs and security schemes, never reaches a client.
+/// Where core bound no `public_url`, both card routes are refused 404 by the plane itself: it never FORWARDs, so the
+/// agent's own card, its URLs and security schemes, never reaches a client (with one, the card is served rewritten:
+/// `fronted_tests`).
 #[test]
 fn a_card_fetch_is_refused_and_never_relayed() {
     let f = answered_here(Op::Card).expect("a card fetch is answered here");

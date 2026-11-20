@@ -71,6 +71,16 @@ pub(crate) fn respond_with<W: Writer>(
 
 /// FORWARD with the want that names the agent, and the audit row for the call.
 pub(crate) fn forward<W: Writer>(out: &mut W, agent: &str, stream: bool) -> Result<(), Fail> {
+    forward_as(out, agent, stream, "agent.call")
+}
+
+/// [`forward`], its AUDIT row naming `action` (a fronted agent's card read is `agent.card`, never a call).
+pub(crate) fn forward_as<W: Writer>(
+    out: &mut W,
+    agent: &str,
+    stream: bool,
+    action: &str,
+) -> Result<(), Fail> {
     out.put_pod(
         tag::FORWARD,
         &Forward {
@@ -79,7 +89,7 @@ pub(crate) fn forward<W: Writer>(out: &mut W, agent: &str, stream: bool) -> Resu
         },
     )?;
     out.put_fact_text(plane::W_UPSTREAM, agent)?;
-    audit(out, plane::AUDIT_APPLIED, "agent.call", agent)
+    audit(out, plane::AUDIT_APPLIED, action, agent)
 }
 
 /// One AUDIT row: action, then the resource it was done to.
