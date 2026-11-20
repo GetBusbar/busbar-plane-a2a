@@ -32,6 +32,7 @@ fn a2a() -> A2a {
         card: None,
         resource_metadata: None,
         converted: None,
+        push_ca: None,
     }
 }
 

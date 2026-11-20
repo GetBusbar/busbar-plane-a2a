@@ -48,6 +48,7 @@ fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
         card: None,
         resource_metadata: None,
         converted: None,
+        push_ca: None,
     }
 }
 
