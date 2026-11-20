@@ -658,7 +658,7 @@ fn a_task_record_cannot_override_the_named_agent() {
         let mut out = Relay::default();
         let mut session = port
             .request(
-                &request(AGENT_REST, "GET", "/agents/vendor/tasks/t1"),
+                &request(AGENT_REST, "GET", "/a2a/agents/vendor/tasks/t1"),
                 b"",
                 &mut |item| out.take(item),
             )

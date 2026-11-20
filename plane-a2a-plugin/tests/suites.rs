@@ -82,7 +82,7 @@ fn the_declared_error_numbers_are_the_diagnostics_file() {
 // (`busbar_plane_a2a` lib.rs `route`).
 // ------------------------------------------------------------------------------------------------
 
-/// `route::AGENT_REST`: `/agents/{agent_id}/{*rest}`.
+/// `route::AGENT_REST`: `/a2a/agents/{agent_id}/{*rest}`.
 const AGENT_REST: u32 = 4;
 /// `route::ROOT_RPC`: `/a2a`.
 const ROOT_RPC: u32 = 5;
@@ -158,7 +158,7 @@ fn the_plane_answers_hostile_requests_itself() {
             case(
                 AGENT_REST,
                 "POST",
-                "/agents/nobody/message:send",
+                "/a2a/agents/nobody/message:send",
                 br#"{"message":{"messageId":"m1","parts":[]}}"#,
                 404,
             ),
@@ -175,7 +175,7 @@ fn the_plane_answers_hostile_requests_itself() {
 
 /// `route::CARD_ROOT`: `/.well-known/agent-card.json`.
 const CARD_ROOT: u32 = 1;
-/// `route::CARD`: `/agents/{agent_id}/.well-known/agent-card.json`.
+/// `route::CARD`: `/a2a/agents/{agent_id}/.well-known/agent-card.json`.
 const CARD: u32 = 2;
 
 /// A message whose inline push config carries the caller's callback URL and credential.
@@ -202,28 +202,28 @@ fn the_plane_never_relays_a_card_or_a_client_set_push_callback() {
             case(
                 CARD,
                 "GET",
-                "/agents/vendor/.well-known/agent-card.json",
+                "/a2a/agents/vendor/.well-known/agent-card.json",
                 b"",
                 404,
             ),
             case(
                 AGENT_REST,
                 "GET",
-                "/agents/vendor/extendedAgentCard",
+                "/a2a/agents/vendor/extendedAgentCard",
                 b"",
                 400,
             ),
             case(
                 AGENT_REST,
                 "POST",
-                "/agents/vendor/message:send",
+                "/a2a/agents/vendor/message:send",
                 INLINE_PUSH,
                 400,
             ),
             case(
                 AGENT_REST,
                 "POST",
-                "/agents/vendor/message:send",
+                "/a2a/agents/vendor/message:send",
                 PLAIN,
                 200,
             ),
@@ -248,7 +248,7 @@ fn busbar_serves_its_own_card_where_public_url_is_bound() {
             case(
                 CARD,
                 "GET",
-                "/agents/vendor/.well-known/agent-card.json",
+                "/a2a/agents/vendor/.well-known/agent-card.json",
                 b"",
                 404,
             ),

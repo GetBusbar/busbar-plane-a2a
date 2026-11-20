@@ -437,7 +437,11 @@ fn c15_a_fronted_agents_card_is_served_rewritten() {
     let mut log = Log::default();
     let mut session = port
         .request(
-            &request(CARD, "GET", "/agents/vendor/.well-known/agent-card.json"),
+            &request(
+                CARD,
+                "GET",
+                "/a2a/agents/vendor/.well-known/agent-card.json",
+            ),
             b"",
             &mut |o| log.take(o),
         )
@@ -597,7 +601,7 @@ fn c16_an_http_callback_is_refused_whatever_core_answers() {
         let mut log = Log::default();
         let mut session = port
             .request(
-                &request(AGENT_REST, "POST", "/agents/vendor/message:send"),
+                &request(AGENT_REST, "POST", "/a2a/agents/vendor/message:send"),
                 HTTP_PUSH,
                 &mut |o| log.take(o),
             )
@@ -838,7 +842,7 @@ fn c74_an_unapproved_member_gets_nothing_and_a_held_task_stays_with_its_member()
         let mut log = Log::default();
         let mut session = port
             .request(
-                &request(AGENT_REST, "POST", "/agents/planner-us/message:send"),
+                &request(AGENT_REST, "POST", "/a2a/agents/planner-us/message:send"),
                 MESSAGE,
                 &mut |o| log.take(o),
             )
@@ -889,7 +893,7 @@ fn c74_an_unapproved_member_gets_nothing_and_a_held_task_stays_with_its_member()
     let mut log = Log::default();
     let mut session = port
         .request(
-            &request(AGENT_REST, "POST", "/agents/planner-eu/message:send"),
+            &request(AGENT_REST, "POST", "/a2a/agents/planner-eu/message:send"),
             MESSAGE,
             &mut |o| log.take(o),
         )

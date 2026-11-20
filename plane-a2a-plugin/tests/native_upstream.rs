@@ -194,7 +194,7 @@ fn rpc_preserves_version_extensions_and_message_without_caller_credentials() {
         if let Some(version) = version {
             headers.push(pair("A2A-Version", version));
         }
-        let mut req = request(AGENT_RPC, "POST", "/agents/vendor");
+        let mut req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
         req.headers = &headers;
         let body = r#"{"jsonrpc":"2.0","id":"caller-id","method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello ☃"}]},"configuration":{"returnImmediately":true},"metadata":{"id":"opaque","timestamp":"not-a-task-time"}}}"#.as_bytes();
         let mut observed = Observed::default();
@@ -277,7 +277,7 @@ fn rest_get_preserves_zero_positive_and_absent_history_limits_and_version_parame
         let port = host
             .open_plane("native-upstream-history", CANONICAL)
             .expect("open");
-        let mut req = request(AGENT_REST, "GET", "/agents/vendor/tasks/t1");
+        let mut req = request(AGENT_REST, "GET", "/a2a/agents/vendor/tasks/t1");
         req.query = query;
         let mut observed = Observed::default();
         let mut session = port
@@ -329,7 +329,7 @@ fn streaming_rest_keeps_its_declared_path_and_accept_without_inventing_rpc() {
             .open_plane("native-upstream-stream", CANONICAL)
             .expect("open");
         let headers = [pair("a2a-version", b"1.0")];
-        let mut req = request(AGENT_REST, "POST", "/agents/vendor/message:stream");
+        let mut req = request(AGENT_REST, "POST", "/a2a/agents/vendor/message:stream");
         req.headers = &headers;
         let body = br#"{"message":{"messageId":"m1","role":"ROLE_USER","contextId":"context-1","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":false,"historyLength":0}}"#;
         let mut observed = Observed::default();
@@ -386,7 +386,7 @@ fn an_unknown_agent_is_a_complete_local_refusal_before_upstream_composition() {
     let mut observed = Observed::default();
     let session = port
         .request(
-            &request(AGENT_REST, "POST", "/agents/absent/message:send"),
+            &request(AGENT_REST, "POST", "/a2a/agents/absent/message:send"),
             br#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[]}}"#,
             &mut |item| observed.take(item),
         )
@@ -422,7 +422,7 @@ fn a_distrusted_agent_receives_nothing_the_caller_sent() {
             let port = host
                 .open_plane("native-upstream-distrusted", CANONICAL)
                 .expect("open");
-            let mut req = request(AGENT_RPC, "POST", "/agents/vendor");
+            let mut req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
             req.headers = &headers;
             let mut observed = Observed::default();
             let mut session = port

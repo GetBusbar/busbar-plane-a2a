@@ -184,7 +184,7 @@ macro_rules! asked {
 /// A JSON-RPC submission to `vendor`, granted and forwarded: evaluates to the session and the request answer.
 macro_rules! forwarded_send {
     ($port:expr, $flags:expr, $body:expr) => {{
-        let (mut session, answer) = asked!($port, AGENT_RPC, "/agents/vendor", $flags, $body);
+        let (mut session, answer) = asked!($port, AGENT_RPC, "/a2a/agents/vendor", $flags, $body);
         assert_eq!(answer.grants, ["agent:vendor"]);
         forward!($port, session, plane::P_ENTITLE, granted());
         (session, answer)
@@ -222,7 +222,7 @@ fn rq_project_answers_pj_facts_and_one_conversation() {
     let (session, answer) = asked!(
         port,
         AGENT_RPC,
-        "/agents/vendor",
+        "/a2a/agents/vendor",
         plane::RQ_PROJECT,
         get.as_bytes()
     );
@@ -254,7 +254,7 @@ fn a_prompt_granted_gate_screens_message_parts() {
     let (session, answer) = asked!(
         port,
         AGENT_REST,
-        "/agents/vendor/message:send",
+        "/a2a/agents/vendor/message:send",
         plane::RQ_PROJECT,
         PARAMS.as_bytes()
     );
@@ -286,8 +286,8 @@ fn a_gate_veto_is_answered_at_the_hooks_status() {
             )
             .expect("refusal record");
         for (route, path) in [
-            (AGENT_RPC, "/agents/vendor"),
-            (AGENT_REST, "/agents/vendor/message:send"),
+            (AGENT_RPC, "/a2a/agents/vendor"),
+            (AGENT_REST, "/a2a/agents/vendor/message:send"),
             (AGENT_RPC, "/lf.a2a.v1.A2AService/SendMessage"),
         ] {
             let grpc_route = path.starts_with("/lf.");
@@ -346,19 +346,19 @@ fn bodyless_task_reads_project_their_jsonrpc_params() {
     for (method, path, query, params) in [
         (
             "GET",
-            "/agents/vendor/tasks/t1",
+            "/a2a/agents/vendor/tasks/t1",
             "historyLength=2",
             r#"{"id":"t1","historyLength":2}"#,
         ),
         (
             "GET",
-            "/agents/vendor/tasks/t1:subscribe",
+            "/a2a/agents/vendor/tasks/t1:subscribe",
             "",
             r#"{"id":"t1"}"#,
         ),
         (
             "POST",
-            "/agents/vendor/tasks/t1:cancel",
+            "/a2a/agents/vendor/tasks/t1:cancel",
             "",
             r#"{"id":"t1"}"#,
         ),
@@ -397,7 +397,7 @@ fn a_bodyless_rewrite_is_a_noop_when_unchanged_and_r_invalid_when_changed() {
             Some(7045),
         ),
     ] {
-        let mut req = request(AGENT_REST, "GET", "/agents/vendor/tasks/t1");
+        let mut req = request(AGENT_REST, "GET", "/a2a/agents/vendor/tasks/t1");
         req.flags = plane::RQ_PROJECT;
         req.query = "historyLength=2";
         let mut session = port.request(&req, b"", &mut |_| {}).expect("request");
@@ -457,7 +457,7 @@ fn rewrite_applies_or_refuses_r_invalid() {
     let (mut session, _) = asked!(
         port,
         AGENT_REST,
-        "/agents/vendor/message:send",
+        "/a2a/agents/vendor/message:send",
         plane::RQ_PROJECT,
         PARAMS.as_bytes()
     );
@@ -514,7 +514,7 @@ fn rewrite_applies_or_refuses_r_invalid() {
     let (mut session, answer) = asked!(
         port,
         AGENT_RPC,
-        "/agents/vendor",
+        "/a2a/agents/vendor",
         plane::RQ_PROJECT,
         rpc_body("SendMessage", continuing).as_bytes()
     );
@@ -555,7 +555,7 @@ fn a_hook_rewrite_never_reaches_a_distrusted_agent() {
         let (mut session, answer) = asked!(
             port,
             AGENT_RPC,
-            "/agents/vendor",
+            "/a2a/agents/vendor",
             plane::RQ_PROJECT,
             body.as_bytes()
         );

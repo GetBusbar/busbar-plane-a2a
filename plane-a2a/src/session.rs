@@ -584,7 +584,8 @@ impl Plane for A2a {
             call.stage = Stage::Looking;
         } else {
             let Some(agent) = &call.agent else {
-                let fail = RpcFail::invalid_params("name the agent: /a2a/agents/{agent} (or ?agent=)");
+                let fail =
+                    RpcFail::invalid_params("name the agent: /a2a/agents/{agent} (or ?agent=)");
                 call.refuse(out, &fail)?;
                 return Ok(call);
             };
