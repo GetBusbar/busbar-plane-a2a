@@ -34,8 +34,23 @@ const NULL_REPEATED: &[&str] = &[
 ];
 
 const NULL_MAP: (&str, &str) = (
-    "map_.next_value::<std::collections::HashMap<_, _>>()?",
-    "map_.next_value::<Option<std::collections::HashMap<_, _>>>()?.unwrap_or_default()",
+    "map_.next_value::<std::collections::BTreeMap<_, _>>()?",
+    "map_.next_value::<Option<std::collections::BTreeMap<_, _>>>()?.unwrap_or_default()",
+);
+
+/// Every proto `map` field becomes a `BTreeMap`, in prost's messages and in pbjson's serde alike:
+/// the request-path module that includes them bans `std::collections::HashMap` (SipHash), and
+/// neither generator can name another hasher. A map's members are the same; only the order they
+/// are walked in (and written out in) is now the key order instead of a per-process random one.
+const BTREE_MAP_PATHS: &[&str] = &["."];
+
+/// pbjson writes an enum member it cannot name as
+/// `serde::ser::Error::custom(format!("Invalid variant {}", v))`: `format!` allocates a String the
+/// request path bans. `Error::custom` takes any `Display`, so the same text goes through
+/// `format_args!` (no String).
+const INVALID_VARIANT: (&str, &str) = (
+    "serde::ser::Error::custom(format!(",
+    "serde::ser::Error::custom(format_args!(",
 );
 
 /// How many map fields the vendored proto has: the null-map patch must match each.
@@ -52,13 +67,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         .out_dir(&out_dir)
         .file_descriptor_set_path(&descriptor_path)
         .compile_well_known_types()
-        .extern_path(".google.protobuf", "crate::wkt");
+        .extern_path(".google.protobuf", "crate::wkt")
+        .btree_map(BTREE_MAP_PATHS);
     config.compile_protos(PROTO_FILES, PROTO_INCLUDES)?;
 
     let descriptor_set = std::fs::read(&descriptor_path)?;
     pbjson_build::Builder::new()
         .out_dir(&out_dir)
         .register_descriptors(&descriptor_set)?
+        .btree_map(BTREE_MAP_PATHS.iter().copied())
         .build(PROTOJSON_PACKAGES)?;
 
     let serde_path = out_dir.join("lf.a2a.v1.serde.rs");
@@ -91,6 +108,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     // pbjson writes its visitors' expectation as `write!(.., "{:?}", &FIELDS)`: the borrow is
     // redundant (`FIELDS` is already a reference), and clippy says so over the included file.
     generated = generated.replace("&FIELDS)", "FIELDS)");
+    let variants = generated.matches(INVALID_VARIANT.0).count();
+    generated = generated.replace(INVALID_VARIANT.0, INVALID_VARIANT.1);
+    if variants == 0 || generated.contains("format!(") {
+        return Err(format!(
+            "the invalid-variant patch matched {variants} site(s) and left a `format!` in the \
+             generated serde"
+        )
+        .into());
+    }
+    if generated.contains("HashMap") {
+        return Err("pbjson wrote a HashMap although every map path is a BTreeMap".into());
+    }
     // The generators write lint allowances; the crate bans every `#[allow]` (lint rule LR-110),
     // so the generated text is made not to need one. Each allowance the generators are known to
     // write is dropped, and the code it covered is made right here instead.
