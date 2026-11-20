@@ -241,3 +241,60 @@ fn current_format_refuses_a_pin_object_that_is_not_exactly_a_mechanism() {
         settle(bag.as_bytes()).expect_err(pin);
     }
 }
+
+/// The documented registration: core owns `url` and lifts it off the bag before the plane reads it.
+const DOCUMENTED_NO_URL: &str = r#"{"agents": {"billing": {
+    "allow_private": true,
+    "reverify_ttl": "10m",
+    "pin": {"mechanism": "jws_issuer_key", "key": "ISSUERKEY"}
+}}}"#;
+
+#[test]
+fn the_documented_registration_without_url_settles_and_admits_its_root() {
+    let s = settle(DOCUMENTED_NO_URL.as_bytes()).expect("settles without a url");
+    let config = parse(&s.config.expect("CONFIG"));
+    let billing = &config["agents"]["billing"];
+    assert_eq!(billing["reverify_ttl"], "10m");
+    assert_eq!(billing["pin"], "jws_issuer_key");
+    assert_eq!(billing["allow_private"], true);
+    assert!(
+        billing.get("url").is_none(),
+        "a url the bag no longer holds is never invented"
+    );
+    assert_eq!(s.approvals.len(), 1);
+    assert_eq!(s.approvals[0].0, "billing");
+    let approval = parse(&s.approvals[0].1);
+    assert_eq!(
+        approval["root"],
+        json!({"mechanism": "jws_issuer_key", "key": "ISSUERKEY"})
+    );
+}
+
+#[test]
+fn the_documented_registration_with_url_still_converts_the_url() {
+    let bag = r#"{"agents": {"billing": {"url": "https://billing.example/a2a",
+        "pin": {"mechanism": "jws_issuer_key", "key": "ISSUERKEY"}}}}"#;
+    let s = settle(bag.as_bytes()).expect("settles");
+    let config = parse(&s.config.expect("CONFIG"));
+    assert_eq!(
+        config["agents"]["billing"]["url"],
+        "https://billing.example/a2a"
+    );
+    assert_eq!(s.approvals.len(), 1);
+}
+
+#[test]
+fn a_registration_named_agents_is_told_apart_by_its_pin() {
+    let s = settle(br#"{"agents": {"pin": {"mechanism": "unpinned"}}}"#).expect("registration");
+    assert!(s.agents.contains_key("agents"));
+    let neither = settle(br#"{"agents": {"allow_private": true}}"#).expect_err("neither");
+    assert_eq!(neither.code(), refused::R_CONFIG);
+}
+
+#[test]
+fn an_unpinned_registration_without_url_still_refuses_a_key() {
+    let f = settle(br#"{"agents": {"a": {"pin": {"mechanism": "unpinned", "key": "k"}}}}"#)
+        .expect_err("unpinned with key");
+    assert_eq!(f.code(), refused::R_CONFIG);
+    assert!(f.text().contains("unpinned"));
+}
