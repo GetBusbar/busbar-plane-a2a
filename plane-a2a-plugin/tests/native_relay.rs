@@ -84,7 +84,7 @@ impl Relay {
                 value,
             } => self
                 .stores
-                .push((flags, ttl_s, key.to_vec(), value.to_vec())),
+                .push((flags, ttl_s, key.to_vec(), support::unstamped(key, value))),
             PlaneOut::Usage {
                 class,
                 amount,

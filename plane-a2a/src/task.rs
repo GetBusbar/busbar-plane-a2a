@@ -137,9 +137,35 @@ impl Ids {
 /// `<agent>\n<state>\n<agent's task id>` (the state empty while none was seen; the agent's id last, so it may hold
 /// any character).
 pub(crate) fn record(ours: &str, agent: &str, state: Option<&str>, far: &str) -> (usize, Vec<u8>) {
+    record_stamped(ours, agent, state, far, None)
+}
+
+/// [`record`] with the task's status timestamp (UNIX seconds) and context id, which a list filters and sorts by.
+/// They ride in the state field after a unit separator (`<state>\x1f<seconds>\x1f<context>`, the context with `%`,
+/// line feed and unit separator percent-escaped), so a record from an earlier build still reads.
+pub(crate) fn record_stamped(
+    ours: &str,
+    agent: &str,
+    state: Option<&str>,
+    far: &str,
+    stamp: Option<(u64, &str)>,
+) -> (usize, Vec<u8>) {
     let mut tail = record_key(ours).into_bytes();
     let key_len = tail.len();
-    let state = state.unwrap_or_default();
+    let mut state = state.unwrap_or_default().to_owned();
+    if let Some((at, context)) = stamp {
+        state.push(UNIT);
+        state.push_str(&at.to_string());
+        state.push(UNIT);
+        for c in context.chars() {
+            match c {
+                '%' => state.push_str("%25"),
+                '\n' => state.push_str("%0A"),
+                UNIT => state.push_str("%1F"),
+                c => state.push(c),
+            }
+        }
+    }
     tail.reserve(agent.len() + state.len() + far.len() + 2);
     tail.extend_from_slice(agent.as_bytes());
     tail.push(b'\n');
@@ -157,14 +183,28 @@ pub(crate) struct Held {
     pub agent: String,
     pub state: Option<&'static str>,
     pub far: Option<String>,
+    /// When the state last moved, UNIX seconds (None: a record from before it was kept).
+    pub at: Option<u64>,
+    /// The task's context id as the agent named it, busbar's id where it is the task's own (None: none known).
+    pub context: Option<String>,
 }
+
+/// The separator of the state field's parts ([`record_stamped`]).
+const UNIT: char = '\u{1f}';
 
 /// A task record's value ([`record`]). None for a value that names no agent.
 pub(crate) fn held(value: &[u8]) -> Option<Held> {
     let text = std::str::from_utf8(value).ok()?;
     let mut fields = text.splitn(3, '\n');
     let agent = fields.next().filter(|agent| !agent.is_empty())?;
-    let state = fields.next().and_then(state_word);
+    let mut parts = fields.next().unwrap_or_default().splitn(3, UNIT);
+    let state = parts.next().and_then(state_word);
+    let at = parts.next().and_then(|at| at.parse().ok());
+    let context = parts.next().filter(|c| !c.is_empty()).map(|c| {
+        c.replace("%0A", "\n")
+            .replace("%1F", "\u{1f}")
+            .replace("%25", "%")
+    });
     let far = fields
         .next()
         .filter(|far| !far.is_empty())
@@ -173,6 +213,8 @@ pub(crate) fn held(value: &[u8]) -> Option<Held> {
         agent: agent.to_owned(),
         state,
         far,
+        at,
+        context,
     })
 }
 

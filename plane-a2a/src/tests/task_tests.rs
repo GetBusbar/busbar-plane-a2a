@@ -9,8 +9,8 @@ use sonic_rs::JsonValueTrait;
 
 use crate::task::{
     chain_key, event_entry, event_kind, event_to_caller, heard, held, is_terminal, mint, record,
-    record_key, state_word, tail_to_agent, to_agent, to_caller, ttl_for, Ids, Seen, MINT_BYTES,
-    TERMINAL_TTL_S,
+    record_key, record_stamped, state_word, tail_to_agent, to_agent, to_caller, ttl_for, Ids, Seen,
+    MINT_BYTES, TERMINAL_TTL_S,
 };
 
 /// What one answer says about its task.
@@ -338,4 +338,34 @@ fn a_stream_event_and_a_continued_task_leave_under_busbars_id() {
     assert_eq!(ids.far.as_deref(), Some("far-1"));
     // Not JSON: nothing to rewrite.
     assert!(to_caller(b"upstream exploded", &mut ids).is_none());
+}
+
+/// The status time and context a record keeps round-trip whatever the context holds, and a record from before
+/// they were kept still reads.
+#[test]
+fn record_keeps_status_time_and_context_and_reads_the_old_form() {
+    for context in ["ctx-1", "a\nb", "100%0A", "x\u{1f}y", ""] {
+        let (key_len, tail) = record_stamped(
+            "o",
+            "planner",
+            Some("working"),
+            "far\nid",
+            Some((42, context)),
+        );
+        let held = held(&tail[key_len..]).expect("a record");
+        assert_eq!(held.agent, "planner");
+        assert_eq!(held.state, Some("working"));
+        assert_eq!(held.far.as_deref(), Some("far\nid"));
+        assert_eq!(held.at, Some(42));
+        assert_eq!(
+            held.context.as_deref(),
+            Some(context).filter(|c| !c.is_empty())
+        );
+    }
+    let (key_len, tail) = record("o", "planner", Some("working"), "far");
+    let old = held(&tail[key_len..]).expect("an old record");
+    assert_eq!(
+        (old.state, old.at, old.context),
+        (Some("working"), None, None)
+    );
 }
