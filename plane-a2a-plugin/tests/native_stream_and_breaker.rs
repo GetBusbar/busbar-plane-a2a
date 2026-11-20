@@ -102,7 +102,7 @@ impl Caller {
                 value,
             } => self
                 .stores
-                .push((flags, ttl_s, key.to_vec(), value.to_vec())),
+                .push((flags, ttl_s, key.to_vec(), support::unstamped(key, value))),
             PlaneOut::Delete { key, .. } => self.deletes.push(key.to_vec()),
             PlaneOut::Usage { class, amount, .. } => self.usage.push((class.to_owned(), amount)),
             PlaneOut::Attempt {
