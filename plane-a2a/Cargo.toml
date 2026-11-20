@@ -36,3 +36,5 @@ protoc-bin-vendored = { workspace = true }
 [dev-dependencies]
 jsonschema = { workspace = true }
 serde_json = { workspace = true }
+# The reference SHA-256 the connect unit tests hash with in place of the host's crypto (tests only).
+ring = { workspace = true }

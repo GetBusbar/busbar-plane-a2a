@@ -4,7 +4,19 @@
 //! The protocol layer: which operation a request is (both spellings, both bindings), which task and agent it
 //! names, and what an A2A error looks like on the wire. Pure functions, no host.
 
-use crate::proto::{error_body, locate, parse_rest, parse_rpc, task_id_of, Binding, Op, RpcFail};
+use crate::proto::{error_body, locate, parse_rest, Binding, Op, Parsed, RpcFail};
+
+/// One JSON-RPC request body, read and understood as `request` does.
+fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
+    let root = crate::json::parse(body).map_err(|e| RpcFail::unread(&e))?;
+    crate::proto::parse_rpc(&root)
+}
+
+/// The id a create's answer is recorded under.
+fn task_id_of(body: &[u8]) -> Option<String> {
+    let (seen, loose) = crate::task::heard(body, &[]);
+    seen.id.or(loose)
+}
 
 fn rpc(method: &str, params: &str) -> Vec<u8> {
     format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{params}}}"#).into_bytes()
@@ -49,7 +61,6 @@ fn both_spellings_of_a_method_are_one_operation() {
         let b = parse_rpc(&rpc(new, r#"{"id":"t1"}"#)).expect(new);
         assert_eq!(a.op, op, "{old}");
         assert_eq!(b.op, op, "{new}");
-        assert_eq!(a.binding, Binding::JsonRpc);
     }
     let list = parse_rpc(&rpc("ListTasks", "{}")).expect("ListTasks");
     assert_eq!(list.op, Op::ListTasks);
@@ -158,7 +169,6 @@ fn the_http_json_routes_map_to_operations() {
         let p = parse_rest(method, path).unwrap_or_else(|_| panic!("{method} {path}"));
         assert_eq!(p.op, op, "{method} {path}");
         assert_eq!(p.task.as_deref(), task, "{method} {path}");
-        assert_eq!(p.binding, Binding::Rest);
     }
     assert!(parse_rest("GET", "/nothing").is_err());
     assert!(parse_rest("GET", "/message:send").is_err());
@@ -166,19 +176,25 @@ fn the_http_json_routes_map_to_operations() {
 
 #[test]
 fn a_path_names_its_agent_and_the_rest_after_the_mount() {
-    let l = locate("/agents/foo/.well-known/agent-card.json");
+    let l = locate("/a2a/agents/foo/.well-known/agent-card.json");
     assert_eq!(l.agent, Some("foo"));
-    assert!(l.card);
-    let l = locate("/agents/foo");
-    assert_eq!((l.agent, l.rest, l.card), (Some("foo"), "", false));
-    let l = locate("/agents/foo/message:send");
+    let l = locate("/a2a/agents/foo");
+    assert_eq!((l.agent, l.rest), (Some("foo"), ""));
+    let l = locate("/a2a/agents/foo/");
+    assert_eq!((l.agent, l.rest), (Some("foo"), "/"));
+    let l = locate("/a2a/agents/foo/message:send");
     assert_eq!((l.agent, l.rest), (Some("foo"), "/message:send"));
+    // The per-agent endpoint is under the mount only, and an empty name names no agent.
+    let l = locate("/agents/foo");
+    assert_eq!((l.agent, l.rest), (None, ""));
+    let l = locate("/a2a/agents/");
+    assert_eq!((l.agent, l.rest), (None, "/agents/"));
     let l = locate("/a2a/tasks/1");
     assert_eq!((l.agent, l.rest), (None, "/tasks/1"));
     let l = locate("/a2a");
-    assert_eq!((l.agent, l.rest, l.card), (None, "", false));
+    assert_eq!((l.agent, l.rest), (None, ""));
     let l = locate("/.well-known/agent-card.json");
-    assert_eq!((l.agent, l.card), (None, true));
+    assert_eq!((l.agent, l.rest), (None, ""));
 }
 
 #[test]

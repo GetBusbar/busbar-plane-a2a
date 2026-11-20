@@ -4,13 +4,20 @@
 //! Historical client/version/history probes at the actual native upstream boundary. Version
 //! custody is asserted here; card-driven version negotiation remains #21 producer work.
 
+#[macro_use]
+#[path = "support/gate.rs"]
+mod gate;
+#[path = "support/observed.rs"]
+mod observed;
 mod support;
 
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit};
 use busbar_plugin_abi::records::{Reply, Writer};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::{PlaneOut, TargetIn};
-use support::{harness, request, Observed, CANONICAL};
+use gate::{ask, Ask, Book, FarEnd, GATE};
+use observed::Observed;
+use support::{harness, request, CANONICAL};
 
 const AGENT_RPC: u32 = 3;
 const AGENT_REST: u32 = 4;
@@ -20,11 +27,23 @@ struct Forwarded {
     streams: Vec<bool>,
     wants: Vec<u32>,
     audits: Vec<(u32, String, String)>,
+    asks: Vec<Ask>,
 }
 
 impl Forwarded {
     fn take(&mut self, item: PlaneOut<'_>) {
         match item {
+            PlaneOut::Trust {
+                check,
+                op,
+                party,
+                item,
+            } => self.asks.push((
+                check,
+                op,
+                party.to_owned(),
+                item.map(|(name, digest)| (name.to_owned(), digest)),
+            )),
             PlaneOut::Forward { stream } => self.streams.push(stream),
             PlaneOut::Want(key, _) => self.wants.push(key),
             PlaneOut::Audit {
@@ -125,10 +144,27 @@ fn held_task() -> Reply {
                 lookup: 0,
                 key_len: 7,
             },
-            b"task/t1vendor\nworking",
+            b"task/t1vendor\nworking\nfar-t1",
         )
         .expect("caller task");
     answer
+}
+
+/// Core's gate on the admitted call (the grant or the caller's record answered into `$forwarded`): the plane asked
+/// the trust book about the agent's card, and only its `DISTRUST_NONE` lets the call be forwarded.
+macro_rules! gated {
+    ($port:expr, $session:expr, $forwarded:expr, $stream:expr) => {{
+        assert_eq!(
+            $forwarded.asks,
+            [ask(GATE)],
+            "the trust book is asked before anything is forwarded"
+        );
+        $forwarded.asks.clear();
+        assert!($forwarded.streams.is_empty());
+        gate!($port, $session, Book::Approved, &mut |item| $forwarded
+            .take(item));
+        $forwarded.check($stream);
+    }};
 }
 
 #[test]
@@ -158,14 +194,14 @@ fn rpc_preserves_version_extensions_and_message_without_caller_credentials() {
         if let Some(version) = version {
             headers.push(pair("A2A-Version", version));
         }
-        let mut req = request(AGENT_RPC, "POST", "/agents/vendor");
+        let mut req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
         req.headers = &headers;
         let body = r#"{"jsonrpc":"2.0","id":"caller-id","method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello ☃"}]},"configuration":{"returnImmediately":true},"metadata":{"id":"opaque","timestamp":"not-a-task-time"}}}"#.as_bytes();
         let mut observed = Observed::default();
         let mut session = port
             .request(&req, body, &mut |item| observed.take(item))
             .expect("request");
-        assert_eq!(observed.grants, [(1, "a2a_agent:vendor".to_owned())]);
+        assert_eq!(observed.grants, [(1, "agent:vendor".to_owned())]);
         observed.grants.clear();
         let mut forwarded = Forwarded::default();
         port.piece(
@@ -177,7 +213,7 @@ fn rpc_preserves_version_extensions_and_message_without_caller_credentials() {
             &mut |item| forwarded.take(item),
         )
         .expect("grant");
-        forwarded.check(false);
+        gated!(port, session, forwarded, false);
         let mut wrong = Upstream::default();
         port.upstream(&mut session, &target("other", "/wrong"), &mut |item| {
             wrong.take(item)
@@ -196,14 +232,14 @@ fn rpc_preserves_version_extensions_and_message_without_caller_credentials() {
         assert!(wrong.paths.is_empty());
         assert!(wrong.headers.is_empty());
         assert!(wrong.bodies.is_empty());
-        let mut upstream = Upstream::default();
-        port.upstream(&mut session, &target("vendor", "/peer/rpc"), &mut |item| {
-            upstream.take(item)
-        })
-        .expect("selected upstream");
-        assert_eq!(upstream.methods, ["POST"]);
-        assert_eq!(upstream.paths, ["/peer/rpc"]);
-        assert_eq!(upstream.bodies, [body.to_vec()]);
+        // Core dials the selected member: exchange 0 is the card look (asserted in `look!`: it carries none of the
+        // caller's headers), and the call goes out on its own exchange once the book serves the sighted card.
+        let mut far = FarEnd::default();
+        look!(port, session, "/peer/rpc", Book::Approved, far);
+        let upstream = far.call();
+        assert_eq!(upstream.method.as_deref(), Some("POST"));
+        assert_eq!(upstream.path.as_deref(), Some("/peer/rpc"));
+        assert_eq!(upstream.body.as_deref(), Some(body));
         let mut expected = vec![
             ("accept".to_owned(), b"application/json".to_vec()),
             ("content-type".to_owned(), b"application/json".to_vec()),
@@ -219,7 +255,7 @@ fn rpc_preserves_version_extensions_and_message_without_caller_credentials() {
             upstream.headers, expected,
             "only the protocol headers enter the upstream request"
         );
-        assert!(upstream.attempts.is_empty());
+        assert!(far.attempts.is_empty());
         port.end(session, &mut |item| observed.take(item))
             .expect("end");
         assert!(observed.statuses.is_empty());
@@ -241,7 +277,7 @@ fn rest_get_preserves_zero_positive_and_absent_history_limits_and_version_parame
         let port = host
             .open_plane("native-upstream-history", CANONICAL)
             .expect("open");
-        let mut req = request(AGENT_REST, "GET", "/agents/vendor/tasks/t1");
+        let mut req = request(AGENT_REST, "GET", "/a2a/agents/vendor/tasks/t1");
         req.query = query;
         let mut observed = Observed::default();
         let mut session = port
@@ -262,20 +298,21 @@ fn rest_get_preserves_zero_positive_and_absent_history_limits_and_version_parame
             &mut |item| forwarded.take(item),
         )
         .expect("caller record");
-        forwarded.check(false);
-        let mut upstream = Upstream::default();
-        port.upstream(&mut session, &target("vendor", "/peer/api/"), &mut |item| {
-            upstream.take(item)
-        })
-        .expect("get task upstream");
-        assert_eq!(upstream.methods, ["GET"]);
-        assert_eq!(upstream.paths, [format!("/peer/api/tasks/t1?{query}")]);
+        gated!(port, session, forwarded, false);
+        let mut far = FarEnd::default();
+        look!(port, session, "/peer/api/", Book::Approved, far);
+        let upstream = far.call();
+        assert_eq!(upstream.method.as_deref(), Some("GET"));
+        assert_eq!(
+            upstream.path.as_deref(),
+            Some(format!("/peer/api/tasks/far-t1?{query}").as_str())
+        );
         assert_eq!(
             upstream.headers,
             [("accept".to_owned(), b"application/json".to_vec())]
         );
-        assert_eq!(upstream.bodies, [Vec::<u8>::new()]);
-        assert!(upstream.attempts.is_empty());
+        assert_eq!(upstream.body.as_deref(), Some(&[][..]));
+        assert!(far.attempts.is_empty());
         port.end(session, &mut |item| observed.take(item))
             .expect("end");
         host.assert_needs_declared("native-upstream-history");
@@ -292,14 +329,14 @@ fn streaming_rest_keeps_its_declared_path_and_accept_without_inventing_rpc() {
             .open_plane("native-upstream-stream", CANONICAL)
             .expect("open");
         let headers = [pair("a2a-version", b"1.0")];
-        let mut req = request(AGENT_REST, "POST", "/agents/vendor/message:stream");
+        let mut req = request(AGENT_REST, "POST", "/a2a/agents/vendor/message:stream");
         req.headers = &headers;
         let body = br#"{"message":{"messageId":"m1","role":"ROLE_USER","contextId":"context-1","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":false,"historyLength":0}}"#;
         let mut observed = Observed::default();
         let mut session = port
             .request(&req, body, &mut |item| observed.take(item))
             .expect("stream request");
-        assert_eq!(observed.grants, [(1, "a2a_agent:vendor".to_owned())]);
+        assert_eq!(observed.grants, [(1, "agent:vendor".to_owned())]);
         observed.grants.clear();
         let mut forwarded = Forwarded::default();
         port.piece(
@@ -311,22 +348,20 @@ fn streaming_rest_keeps_its_declared_path_and_accept_without_inventing_rpc() {
             &mut |item| forwarded.take(item),
         )
         .expect("grant");
-        forwarded.check(true);
-        let mut upstream = Upstream::default();
-        port.upstream(&mut session, &target("vendor", base), &mut |item| {
-            upstream.take(item)
-        })
-        .expect("REST stream upstream");
-        assert_eq!(upstream.methods, ["POST"]);
+        gated!(port, session, forwarded, true);
+        let mut far = FarEnd::default();
+        look!(port, session, base, Book::Approved, far);
+        let upstream = far.call();
+        assert_eq!(upstream.method.as_deref(), Some("POST"));
         assert_eq!(
-            upstream.paths,
-            [if base.is_empty() || base == "/" {
+            upstream.path.as_deref(),
+            Some(if base.is_empty() || base == "/" {
                 "/message:stream"
             } else {
                 "/peer/api/message:stream"
-            }]
+            })
         );
-        assert_eq!(upstream.bodies, [body.to_vec()]);
+        assert_eq!(upstream.body.as_deref(), Some(&body[..]));
         assert_eq!(
             upstream.headers,
             [
@@ -335,7 +370,7 @@ fn streaming_rest_keeps_its_declared_path_and_accept_without_inventing_rpc() {
                 ("a2a-version".to_owned(), b"1.0".to_vec())
             ]
         );
-        assert!(upstream.attempts.is_empty());
+        assert!(far.attempts.is_empty());
         port.end(session, &mut |item| observed.take(item))
             .expect("end");
         host.assert_needs_declared("native-upstream-stream");
@@ -351,7 +386,7 @@ fn an_unknown_agent_is_a_complete_local_refusal_before_upstream_composition() {
     let mut observed = Observed::default();
     let session = port
         .request(
-            &request(AGENT_REST, "POST", "/agents/absent/message:send"),
+            &request(AGENT_REST, "POST", "/a2a/agents/absent/message:send"),
             br#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[]}}"#,
             &mut |item| observed.take(item),
         )
@@ -365,4 +400,73 @@ fn an_unknown_agent_is_a_complete_local_refusal_before_upstream_composition() {
     assert_eq!(answer["error"]["details"][0]["reason"], "NOT_FOUND");
     assert_eq!(answer["error"]["details"][0]["domain"], "a2a-protocol.org");
     host.assert_needs_declared("native-upstream-unknown");
+}
+
+/// A2T-CALLGATE, the negative this suite lacked: with the trust book answering pending or quarantined, nothing the
+/// caller sent (its message, its credentials, its version and extension headers) reaches the agent. Not served at
+/// the gate: the far end receives no request at all. Served at the gate but the card just looked at is distrusted
+/// (check 3): it received exactly the card look, whose headers are busbar's own (`look!` asserts them), and never
+/// the call.
+#[test]
+fn a_distrusted_agent_receives_nothing_the_caller_sent() {
+    let headers = [
+        pair("A2A-Extensions", b"https://example.invalid/ext/a"),
+        pair("A2A-Version", b"1.0"),
+        pair("Authorization", b"Bearer caller-only"),
+        pair("X-Caller-Secret", b"caller-only"),
+    ];
+    let body = br#"{"jsonrpc":"2.0","id":"caller-id","method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"caller-only text"}]}}}"#;
+    for book in Book::refused() {
+        for at_gate in [true, false] {
+            let host = harness();
+            let port = host
+                .open_plane("native-upstream-distrusted", CANONICAL)
+                .expect("open");
+            let mut req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
+            req.headers = &headers;
+            let mut observed = Observed::default();
+            let mut session = port
+                .request(&req, body, &mut |item| observed.take(item))
+                .expect("request");
+            assert_eq!(observed.grants, [(1, "agent:vendor".to_owned())]);
+            let mut forwarded = Forwarded::default();
+            port.piece(
+                &mut session,
+                plane::FROM_CORE,
+                0,
+                plane::P_ENTITLE,
+                granted().as_bytes(),
+                &mut |item| forwarded.take(item),
+            )
+            .expect("grant");
+            let mut far = FarEnd::default();
+            if at_gate {
+                assert_eq!(forwarded.asks, [ask(GATE)]);
+                gate!(port, session, book, &mut |item| far.take(item));
+                port.end(session, &mut |item| far.take(item)).expect("end");
+                far.assert_refused(book.state(), 0);
+                assert!(
+                    forwarded.streams.is_empty(),
+                    "nothing is forwarded to {book:?}"
+                );
+            } else {
+                gated!(port, session, forwarded, false);
+                look!(port, session, "/peer/rpc", book, far);
+                port.end(session, &mut |item| far.take(item)).expect("end");
+                far.assert_refused(book.state(), 1);
+                assert!(
+                    far.exchanges
+                        .iter()
+                        .flat_map(|e| &e.headers)
+                        .all(|(name, value)| {
+                            name != "authorization"
+                                && name != "x-caller-secret"
+                                && !value.windows(11).any(|w| w == b"caller-only")
+                        }),
+                    "no caller credential reached the far end"
+                );
+            }
+            host.assert_needs_declared("native-upstream-distrusted");
+        }
+    }
 }

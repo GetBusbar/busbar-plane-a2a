@@ -195,3 +195,137 @@ fn legacy_private_reach_is_boolean_and_names_the_registration() {
         assert!(error.text().contains("agents.vendor.allow_private"));
     }
 }
+
+#[test]
+fn the_migrator_turns_a_legacy_pin_object_into_the_current_word_and_keeps_the_key() {
+    let legacy =
+        br#"{"a":{"url":"https://a.example/","pin":{"mechanism":"cert_spki","key":"sha256:AAAA"}},
+        "b":{"url":"https://b.example/","pin":{"mechanism":"unpinned"}}}"#;
+    let settled = settle(legacy).expect("legacy migrates");
+    let config = parse(&settled.config.expect("CONFIG"));
+    assert_eq!(config["agents"]["a"]["pin"], "cert_spki");
+    assert_eq!(
+        config["agents"]["a"]["tls"]["pin_spki"],
+        json!(["sha256:AAAA"])
+    );
+    assert_eq!(config["agents"]["b"]["pin"], "unpinned");
+    // the migrated output is the current form and the current reader takes it.
+    let again = settle(
+        &serde_json::to_vec(&json!({
+            "format": 2,
+            "agents": {"b": {"pin": config["agents"]["b"]["pin"]}}
+        }))
+        .unwrap(),
+    )
+    .expect("current form");
+    assert_eq!(again.agents.len(), 1);
+}
+
+#[test]
+fn the_current_reader_refuses_the_legacy_pin_object() {
+    let bag = br#"{"format":2,"agents":{"a":{"pin":{"mechanism":"unpinned"}}}}"#;
+    settle(bag).expect_err("current format takes the word only");
+}
+
+#[test]
+fn current_format_refuses_a_pin_object_that_is_not_exactly_a_mechanism() {
+    for pin in [
+        r#"{}"#,
+        r#"{"mechanism":"none"}"#,
+        r#"{"mechanism":"unpinned","extra":1}"#,
+        r#"{"mechanism":"unpinned","key":"k"}"#,
+        r#""none""#,
+        r#"null"#,
+    ] {
+        let bag = format!(r#"{{"format":2,"agents":{{"a":{{"pin":{pin}}}}}}}"#);
+        settle(bag.as_bytes()).expect_err(pin);
+    }
+}
+
+/// The documented registration: core owns `url` and lifts it off the bag before the plane reads it.
+const DOCUMENTED_NO_URL: &str = r#"{"agents": {"billing": {
+    "allow_private": true,
+    "reverify_ttl": "10m",
+    "pin": {"mechanism": "jws_issuer_key", "key": "ISSUERKEY"}
+}}}"#;
+
+#[test]
+fn the_documented_registration_without_url_settles_and_admits_its_root() {
+    let s = settle(DOCUMENTED_NO_URL.as_bytes()).expect("settles without a url");
+    let config = parse(&s.config.expect("CONFIG"));
+    let billing = &config["agents"]["billing"];
+    assert_eq!(billing["reverify_ttl"], "10m");
+    assert_eq!(billing["pin"], "jws_issuer_key");
+    assert_eq!(billing["allow_private"], true);
+    assert!(
+        billing.get("url").is_none(),
+        "a url the bag no longer holds is never invented"
+    );
+    assert_eq!(s.approvals.len(), 1);
+    assert_eq!(s.approvals[0].0, "billing");
+    let approval = parse(&s.approvals[0].1);
+    assert_eq!(
+        approval["root"],
+        json!({"mechanism": "jws_issuer_key", "key": "ISSUERKEY"})
+    );
+}
+
+#[test]
+fn the_documented_registration_with_url_still_converts_the_url() {
+    let bag = r#"{"agents": {"billing": {"url": "https://billing.example/a2a",
+        "pin": {"mechanism": "jws_issuer_key", "key": "ISSUERKEY"}}}}"#;
+    let s = settle(bag.as_bytes()).expect("settles");
+    let config = parse(&s.config.expect("CONFIG"));
+    assert_eq!(
+        config["agents"]["billing"]["url"],
+        "https://billing.example/a2a"
+    );
+    assert_eq!(s.approvals.len(), 1);
+}
+
+#[test]
+fn a_registration_named_agents_is_told_apart_by_its_pin() {
+    let s = settle(br#"{"agents": {"pin": {"mechanism": "unpinned"}}}"#).expect("registration");
+    assert!(s.agents.contains_key("agents"));
+    let neither = settle(br#"{"agents": {"allow_private": true}}"#).expect_err("neither");
+    assert_eq!(neither.code(), refused::R_CONFIG);
+}
+
+#[test]
+fn an_unpinned_registration_without_url_still_refuses_a_key() {
+    let f = settle(br#"{"agents": {"a": {"pin": {"mechanism": "unpinned", "key": "k"}}}}"#)
+        .expect_err("unpinned with key");
+    assert_eq!(f.code(), refused::R_CONFIG);
+    assert!(f.text().contains("unpinned"));
+}
+
+/// PUSH-CORE: `agents.push.ca` is the reserved home of the operator CA push deliveries trust in place of the public
+/// roots. Core binds the PEM at D_TRUST_PATH `/push/ca`, so the plane reads only its `$trust` handle; any other
+/// shape is refused, and in the older flat shape `push` is the reserved key, never an agent.
+#[test]
+fn the_push_ca_is_a_bound_trust_handle_and_a_reserved_key() {
+    let current = settle(br#"{"format": 2, "push": {"ca": {"$trust": 4}}, "agents": {}}"#)
+        .expect("a bound CA settles");
+    assert_eq!(current.push_ca, Some(4));
+    let none = settle(br#"{"format": 2, "agents": {}}"#).expect("no CA");
+    assert_eq!(none.push_ca, None, "no CA: the public roots");
+    for bad in [
+        br#"{"format": 2, "push": {"ca": "-----BEGIN CERTIFICATE-----"}, "agents": {}}"#.as_slice(),
+        br#"{"format": 2, "push": {"ca": {"$trust": 4}, "other": 1}, "agents": {}}"#.as_slice(),
+        br#"{"format": 2, "push": {}, "agents": {}}"#.as_slice(),
+    ] {
+        assert_eq!(
+            settle(bad).expect_err("not a bound CA").code(),
+            refused::R_CONFIG
+        );
+    }
+    let older = settle(
+        br#"{"push": {"ca": {"$trust": 2}}, "vendor": {"url": "https://agent.example/a2a", "pin": {"mechanism": "unpinned"}}}"#,
+    )
+    .expect("the older shape reserves push");
+    assert_eq!(older.push_ca, Some(2));
+    assert!(older.agents.contains_key("vendor") && !older.agents.contains_key("push"));
+    let canonical = parse(older.config.as_deref().expect("converted"));
+    assert_eq!(canonical["push"], json!({"ca": {"$trust": 2}}));
+    assert!(settle(br#"{"push": {"ca": "pem"}}"#).is_err());
+}

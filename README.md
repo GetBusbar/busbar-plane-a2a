@@ -26,9 +26,12 @@ relays the answer, and reports request and response bytes (`USAGE`).
 Two things are never relayed. An agent's own card (both card routes and the extended card) names the agent's
 addresses, not busbar's, so it is refused (404, or ExtendedAgentCardNotConfigured). A push callback a client sets
 (the set verb, or an inline `configuration.pushNotificationConfig`) is never forwarded, so the caller's URL and
-credential never reach the agent: core judges the URL (`JUDGE`, OPEN_WEB, resolve and refuse private), a refused
-verdict is answered in its own words, and an allowed one is PushNotificationNotSupported until busbar-side
-delivery lands. The push-config get, list and delete verbs are PushNotificationNotSupported.
+credential never reach the agent: core judges the URL (`JUDGE`, OPEN_WEB, resolve and refuse private), anything
+but `https` is refused by scheme, and a refused verdict is answered in its own words. An allowed set is held for
+the caller's live task; busbar registers its own callback, `<public_url>/a2a/push`, with the agent under a
+per-task token the host signs (`SIGN`), and an event the agent pushes there is judged again and delivered to the
+caller's webhook through core's push queue (`PUSH`), composed from busbar's own ids. Get, list and delete are
+answered by busbar. An inline config on a message is not taken (PushNotificationNotSupported).
 
 ## Settings
 

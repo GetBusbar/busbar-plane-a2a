@@ -23,9 +23,14 @@ fn a_1_5_bag_carrying_cores_public_url_still_converts() {
                 ["vendor"],
                 "{bag}: public_url is not an agent"
             );
-            assert_eq!(s.upstreams.len(), 1, "{bag}");
+            // The agent's dial facts convert into its registration in CONFIG, never an UPSTREAM fragment.
+            assert!(s.upstreams.is_empty(), "{bag}: no UPSTREAM fragment");
             let config: serde_json::Value =
                 serde_json::from_slice(s.config.as_deref().expect("converted")).expect("json");
+            assert_eq!(
+                config["agents"]["vendor"]["url"], "https://agent.example.com/a2a",
+                "{bag}: the url converts into the registration"
+            );
             assert!(
                 config.get("public_url").is_none(),
                 "{bag}: core's value is not written back"
@@ -40,5 +45,11 @@ fn a_1_5_bag_carrying_cores_public_url_still_converts() {
 fn a_bag_holding_only_cores_public_url_converts_to_nothing() {
     let s = settle(br#"{"public_url": null}"#).expect("settles");
     assert!(s.agents.is_empty());
-    assert!(s.config.is_none());
+    assert!(s.upstreams.is_empty());
+    // CONFIG is always returned: the canonical bag with no registration, and never core's member.
+    let config: serde_json::Value =
+        serde_json::from_slice(s.config.as_deref().expect("normalized CONFIG")).expect("json");
+    assert_eq!(config["format"], 2);
+    assert_eq!(config["agents"], serde_json::json!({}));
+    assert!(config.get("public_url").is_none());
 }

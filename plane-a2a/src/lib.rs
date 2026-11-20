@@ -6,7 +6,9 @@
 //! bindings.
 //!
 //! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
-//! holds a credential, delivers a push, owns a socket or keeps state across replicas: core does. So this crate
+//! dials a push, owns a socket or keeps state across replicas: core does. The one secret it holds is a caller's
+//! push-callback credential, in this instance's memory for the task's life, handed only to core's PUSH
+//! (`push.rs`); an upstream credential is never the plane's. So this crate
 //! holds no door, no task store, no relay and no lease: it names the agent a request is for (`FORWARD` + the
 //! `W_UPSTREAM` want), asks core whether the caller holds the agent's grant (`ENTITLE`), records which agent
 //! created a task (`STORE`, scoped to the caller) and finds it again (`LOOKUP`), encodes the one upstream request
@@ -18,8 +20,9 @@
 #![deny(missing_docs)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::host::Host;
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{self, tag, REQUIRED};
@@ -27,20 +30,28 @@ use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 mod attempt;
+mod card;
+mod card_verify;
+mod connect;
 mod grpc;
 mod grpc_model;
 mod health;
 mod json;
+mod list;
 mod wkt;
 
 mod migrate;
 mod projection;
 mod proto;
 mod push;
+mod route_record;
 mod session;
 mod task;
 mod wire;
 
+#[cfg(test)]
+#[path = "tests/admin_approve_route.rs"]
+mod admin_approve_route;
 #[cfg(test)]
 #[path = "tests/adversarial_tests.rs"]
 mod adversarial_tests;
@@ -48,8 +59,17 @@ mod adversarial_tests;
 #[path = "tests/attempt_tests.rs"]
 mod attempt_tests;
 #[cfg(test)]
+#[path = "tests/card_tests.rs"]
+mod card_tests;
+#[cfg(test)]
+#[path = "tests/describe_terms.rs"]
+mod describe_terms;
+#[cfg(test)]
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
+#[cfg(test)]
+#[path = "tests/no_approve_route.rs"]
+mod no_approve_route;
 #[cfg(test)]
 #[path = "tests/projection_tests.rs"]
 mod projection_tests;
@@ -80,6 +100,9 @@ pub const ERRORS: &[u16] = &[
 /// D_ADMIN_OPENAPI: the OpenAPI fragment of the admin verbs, keyed by their patterns.
 pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
 
+/// D_ROOT_TERM: the one root config key this plane owns; core hands the whole `agents:` block to it.
+pub(crate) const ROOT_TERM: &str = "agents";
+
 /// The billable class of the request body bytes an agent was sent.
 pub(crate) const CLASS_REQUEST_BYTES: &str = "a2a.request_bytes";
 /// The billable class of the response bytes an agent answered with.
@@ -89,6 +112,8 @@ pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 /// claims and the authentication; the plane only names what it takes.
 pub(crate) mod route {
     /// `RouteRec.methods`: the kept encoding of core's route table (the abi names no method bits).
+    use crate::route_record::Admission;
+
     pub(crate) const GET: u32 = 1;
     pub(crate) const POST: u32 = 1 << 2;
 
@@ -106,13 +131,78 @@ pub(crate) mod route {
     pub(crate) const ROOT_REST: u32 = 6;
     /// The admin verb `health` (ROUTE_ADMIN; id apart from the data routes and from the `connect` verb's).
     pub(crate) const ADMIN_HEALTH: u32 = 8;
+    /// The admin verb `connect`: fetch one agent's card, sight it, report its fingerprint.
+    pub(crate) const ADMIN_CONNECT: u32 = 9;
     pub(crate) const GRPC: u32 = 10;
+    /// Busbar's own push callback endpoint (docs/a2a.md "Busbar's callback endpoint"): the agent presents the
+    /// per-task token busbar registered with it; no busbar key is taken, so the route is public and moves no money.
+    pub(crate) const PUSH_IN: u32 = 11;
+    /// One agent's card at its endpoint itself, `GET /a2a/agents/{agent_id}` (docs/a2a.md "The three bindings").
+    pub(crate) const AGENT_CARD: u32 = 12;
+
+    /// The routes that ask for an agent card: busbar's own, and one fronted agent's at either of its two paths.
+    pub(crate) const fn is_card(route: u32) -> bool {
+        matches!(route, CARD_ROOT | CARD | AGENT_CARD)
+    }
+
+    /// The routes whose body is a JSON-RPC request: the mount's endpoint and one agent's (docs/a2a.md).
+    pub(crate) const fn is_json_rpc(route: u32) -> bool {
+        matches!(route, AGENT_RPC | ROOT_RPC)
+    }
+    /// The RFC 9728 protected-resource metadata naming this plane's resource, `<public_url>/a2a` (docs/a2a.md
+    /// "The audience"): public by definition, since a caller who needs it has no token yet.
+    pub(crate) const RESOURCE_METADATA: u32 = 13;
 
     /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with auth exactly AUTH_OPERATOR, the pattern
     /// relative to the instance's admin ops mount.
-    pub(crate) const ADMIN: &[(u32, u32, &str)] = &[(ADMIN_HEALTH, GET, "/health")];
+    pub(crate) const ADMIN: &[(u32, u32, &str)] = &[
+        (ADMIN_HEALTH, GET, "/health"),
+        (ADMIN_CONNECT, POST, "/agents/{name}/connect"),
+    ];
 
-    /// `(id, methods, auth, pattern)`.
+    /// The caller class a route's auth mask states: a public route admits anyone, every other route a
+    /// credential holder.
+    pub(crate) const fn caller_class(auth: u32) -> u32 {
+        if auth == super::plane::AUTH_PUBLIC {
+            super::plane::CALLER_ANYONE
+        } else {
+            super::plane::CALLER_HOLDER
+        }
+    }
+
+    /// The scope kind an agent's name is judged under: a key granted `agent: [billing]` reaches
+    /// that agent and no other (`docs/a2a.md`).
+    pub(crate) const KIND_AGENT: &str = "agent";
+
+    /// A call to an agent: core's walk judges the agent's name against the key under `agent`, a
+    /// unit is opened, and the tasks it creates are the caller's own, so the route is not served
+    /// to a subject its callers share. Its 401 names the metadata of the resource the caller's
+    /// credential must be bound to (RFC 9728 §5.1), and core binds the route to that resource.
+    const CALL: Admission = Admission::walk(KIND_AGENT)
+        .distinct()
+        .challenged(crate::card::CHALLENGE);
+
+    /// Every route's record, by id: the data routes and the admin verbs. A card is public and
+    /// an admin verb is the operator's: scope none, money none.
+    pub(crate) const ADMISSIONS: &[(u32, Admission)] = &[
+        (GRPC, CALL),
+        (CARD_ROOT, Admission::free()),
+        (CARD, Admission::free()),
+        (AGENT_CARD, Admission::free()),
+        (AGENT_RPC, CALL),
+        (AGENT_REST, CALL),
+        (ROOT_RPC, CALL),
+        (ROOT_REST, CALL),
+        (ADMIN_HEALTH, Admission::free()),
+        (ADMIN_CONNECT, Admission::free()),
+        (PUSH_IN, Admission::free()),
+        (RESOURCE_METADATA, Admission::free()),
+    ];
+
+    /// `(id, methods, auth, pattern)`. One agent's endpoint is `/a2a/agents/{agent_id}` under the mount (docs/a2a.md
+    /// "The three bindings, and what is mounted"); core puts a request on the most specific route that matches it,
+    /// so `POST` there is the agent's JSON-RPC endpoint and `GET` its card, never a row of `/a2a/{*rest}`. A
+    /// pattern matches its `/` spelling too.
     pub(crate) const TABLE: &[(u32, u32, u32, &str)] = &[
         (
             GRPC,
@@ -130,36 +220,145 @@ pub(crate) mod route {
             CARD,
             GET,
             super::plane::AUTH_PUBLIC,
-            "/agents/{agent_id}/.well-known/agent-card.json",
+            "/a2a/agents/{agent_id}/.well-known/agent-card.json",
+        ),
+        (
+            AGENT_CARD,
+            GET,
+            super::plane::AUTH_PUBLIC,
+            "/a2a/agents/{agent_id}",
         ),
         (
             AGENT_RPC,
             POST,
             super::plane::AUTH_PRINCIPAL,
-            "/agents/{agent_id}",
+            "/a2a/agents/{agent_id}",
         ),
         (
             AGENT_REST,
             GET | POST,
             super::plane::AUTH_PRINCIPAL,
-            "/agents/{agent_id}/{*rest}",
+            "/a2a/agents/{agent_id}/{*rest}",
         ),
         (ROOT_RPC, POST, super::plane::AUTH_PRINCIPAL, "/a2a"),
+        (
+            PUSH_IN,
+            POST,
+            super::plane::AUTH_PUBLIC,
+            crate::push::CALLBACK_PATH,
+        ),
         (
             ROOT_REST,
             GET | POST,
             super::plane::AUTH_PRINCIPAL,
             "/a2a/{*rest}",
         ),
+        (
+            RESOURCE_METADATA,
+            GET,
+            super::plane::AUTH_PUBLIC,
+            crate::card::RESOURCE_METADATA_PATH,
+        ),
     ];
 }
 
-/// The A2A plane: the registrations it serves (names and pin words; urls, pins and credentials are core's).
+/// `reverify_ttl` when a registration names none (docs/a2a.md: default `5s`), in nanoseconds.
+const REVERIFY_DEFAULT_NS: u64 = 5_000_000_000;
+
+/// One registration as the plane serves it: what its card must prove, how long one verification of the card is
+/// reused on the delegation path, and when this instance last verified it. Its url, pin key and credential are
+/// core's.
+#[derive(Debug)]
+pub(crate) struct Agent {
+    /// The pin mechanism: what the card must prove before it is sighted.
+    pub(crate) pin: migrate::Mechanism,
+    /// `reverify_ttl` in nanoseconds; 0 = the card is looked at before every call.
+    pub(crate) reverify_ns: u64,
+    /// The monotonic reading (`h.mono_ns`) of the call or probe whose look last verified the card and was
+    /// served; 0 = never (a reading of 0 is a failed clock read and is never recorded).
+    pub(crate) verified: AtomicU64,
+    /// The push callbacks callers registered for this agent's tasks, in this instance's memory ([`push::Book`]).
+    pub(crate) pushes: push::Book,
+}
+
+impl Agent {
+    /// The registration `name` as `cfg` states it; an unreadable `reverify_ttl` refuses the config.
+    fn of(name: &str, cfg: &migrate::AgentCfg) -> Result<Agent, Fail> {
+        let reverify_ns = match cfg.reverify_ttl.as_deref() {
+            None => REVERIFY_DEFAULT_NS,
+            Some(text) => duration_ns(text).ok_or_else(|| {
+                Fail::refused_because(
+                    refused::R_CONFIG,
+                    format!(
+                        "agents.{name}.reverify_ttl `{text}` is not a duration `<n><s|m|h|d>` this build can hold"
+                    ),
+                )
+            })?,
+        };
+        Ok(Agent {
+            pin: cfg.pin,
+            reverify_ns,
+            verified: AtomicU64::new(0),
+            pushes: push::Book::default(),
+        })
+    }
+}
+
+/// `<n><s|m|h|d>` (a bare `<n>` is seconds) in nanoseconds; `None` when it is not one or does not fit.
+fn duration_ns(text: &str) -> Option<u64> {
+    let (digits, unit_s) = match text.as_bytes().last()? {
+        b's' => (&text[..text.len() - 1], 1),
+        b'm' => (&text[..text.len() - 1], 60),
+        b'h' => (&text[..text.len() - 1], 3_600),
+        b'd' => (&text[..text.len() - 1], 86_400),
+        _ => (text, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(unit_s)?
+        .checked_mul(1_000_000_000)
+}
+
+/// The registrations a settled bag names, each with its pin and re-verification cadence.
+pub(crate) fn registrations(
+    agents: &BTreeMap<String, migrate::AgentCfg>,
+) -> Result<BTreeMap<String, Agent>, Fail> {
+    let mut out = BTreeMap::new();
+    for (name, cfg) in agents {
+        out.insert(name.clone(), Agent::of(name, cfg)?);
+    }
+    Ok(out)
+}
+
+/// What busbar publishes at core's `public_url`, built once at open.
+#[derive(Debug)]
+pub(crate) struct Published {
+    /// Busbar's own agent card for `/.well-known/agent-card.json`.
+    pub(crate) card: Vec<u8>,
+    /// `<public_url origin>/a2a/push`, the callback busbar registers with an agent; `None` unless `public_url` is
+    /// `https` (busbar then registers no callback of its own, and a push config is held but never delivered).
+    pub(crate) callback: Option<String>,
+}
+
+/// The A2A plane: the registrations it serves, by name (urls, pin keys and credentials are core's).
 #[derive(Debug)]
 pub struct A2a {
-    pub(crate) agents: BTreeMap<String, migrate::AgentCfg>,
+    pub(crate) agents: BTreeMap<String, Agent>,
+    /// What busbar publishes at core's `public_url`: its own agent card and, for an `https` one, its push callback;
+    /// `None` when core bound no usable `public_url` (the card route then stays 404).
+    pub(crate) card: Option<Published>,
+    /// The RFC 9728 document naming this plane's resource, built once from core's `public_url`; `None` when core
+    /// bound no usable `public_url` (the metadata route then answers 404, and no credential route is mounted).
+    pub(crate) resource_metadata: Option<Vec<u8>>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Converted>,
+    /// `agents.push.ca` as core bound it (its `$trust` handle): every delivery to a caller's webhook names it
+    /// (PUSH_TRUST), so core trusts only that CA for it; None = the public roots.
+    pub(crate) push_ca: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -180,8 +379,16 @@ impl Open for A2a {
             approvals: s.approvals,
         });
         Ok(A2a {
-            agents: s.agents,
+            agents: registrations(&s.agents)?,
+            card: s.public_url.as_deref().and_then(|url| {
+                Some(Published {
+                    card: card::own(url)?,
+                    callback: push::callback_at(url),
+                })
+            }),
+            resource_metadata: s.public_url.as_deref().and_then(card::protected_resource),
             converted,
+            push_ca: s.push_ca,
         })
     }
 
@@ -200,15 +407,21 @@ impl Open for A2a {
     /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (an agent's url is core's
     /// `upstreams:` entry and core's connector dials it).
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        migrate::settle(config).map(|_| ())
+        registrations(&migrate::settle(config)?.agents).map(|_| ())
     }
 
+    /// No `D_SESSION_CEILING_S` is stated: the A2A specification bounds no stream or task by a duration, so
+    /// the plane is silent and states none (absent = none).
     fn describe(d: &mut Describe<'_>) {
-        d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER)
+        // M_PROBE: core's sighting probe (TGT_SIGHT) of an agent the trust book says is due. No FB_PROBES:
+        // the plane runs no health probe.
+        d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER | plane::M_PROBE)
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url")
             .errors(ERRORS);
         d.upstream_path("/agents/*");
+        // `agents.push.ca`: the operator CA push deliveries are pinned to. Core binds the PEM (`{"$trust": n}`).
+        d.trust_path("/push/ca");
         for (id, methods, auth, pattern) in route::TABLE {
             d.item(
                 plane::tag::D_ROUTE,
@@ -227,6 +440,28 @@ impl Open for A2a {
                 ),
             );
         }
+        // Every route states its record, so none can be mounted unadmitted.
+        for (id, admission) in route::ADMISSIONS {
+            d.item(route_record::D_ROUTE_ADMISSION, &admission.item(*id));
+            if let Some(challenge) = admission.challenge_item(*id) {
+                d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
+            }
+        }
+        // The caller class of every route: core binds auth to a route from its own config; the plane states
+        // only who the route admits.
+        for (id, _, auth, _) in route::TABLE {
+            d.item(
+                tag::D_ROUTE_CALLER,
+                &wire::route_caller_body(*id, route::caller_class(*auth)),
+            );
+        }
+        for (id, ..) in route::ADMIN {
+            d.item(
+                tag::D_ROUTE_CALLER,
+                &wire::route_caller_body(*id, plane::CALLER_HOLDER),
+            );
+        }
+        d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
         for class in [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES] {
             d.item(
@@ -238,3 +473,7 @@ impl Open for A2a {
 }
 
 busbar_plugin_abi::plugin!(Plane, A2a, former_names: "a2a");
+
+#[cfg(test)]
+#[path = "tests/route_record_tests.rs"]
+mod route_record_tests;

@@ -4,14 +4,20 @@
 //! The `Plane` impl: one A2A request is one [`Call`]. The flow, in IF 8.6's terms:
 //!
 //! 1. `request` classifies the request (route, path, body). A malformed one is answered here, in A2A's own error
-//!    shape. A card fetch, the extended card and the push-config reads are refused here and never relayed (#19,
-//!    #20): the agent's own card names its addresses, not busbar's. A request naming an existing task
+//!    shape. Busbar's own card is answered here ([`crate::card`]). An agent's card fetch, the extended card and
+//!    the push-config reads are refused here and never relayed (#19, #20): the agent's own card names its
+//!    addresses, not busbar's. `ListTasks` is never relayed either (an agent's own list names every caller's
+//!    tasks): once core grants the caller the agent, it is answered from the caller's own task records
+//!    ([`crate::list`]). A request naming an existing task
 //!    (`tasks/get`, `tasks/cancel`, a message continuing a task, a push-config set) asks core to `LOOKUP` the
 //!    caller's record of which agent created it; any other asks core whether the caller holds the agent's grant
 //!    (`ENTITLE`). When a hook on the route screens it (`RQ_PROJECT`), the answer also carries its projection
 //!    ([`crate::projection`]): the PJ_* size facts and one CONVERSATION.
-//! 2. `piece(FROM_CORE)` carries core's answers: the lookup hit becomes the deferred `FORWARD` pinned to that
-//!    agent (`W_UPSTREAM`), a miss is `TASK_NOT_FOUND`; a grant becomes `FORWARD`, a refusal a 403. A request
+//! 2. `piece(FROM_CORE)` carries core's answers: a lookup hit or a grant asks core's trust book whether the agent's
+//!    card serves (`TRUST(TRUST_SERVES)`); only `DISTRUST_NONE` becomes the deferred `FORWARD` pinned to that
+//!    agent (`W_UPSTREAM`), any other verdict a 403 naming the agent's state, with nothing dialled. A card due a
+//!    look (`reverify_ttl`) is fetched on exchange 0, verified by the agent's pin, sighted and judged again before
+//!    the call goes out on its own exchange. A miss is `TASK_NOT_FOUND`, a refused grant a 403. A request
 //!    that sets a push callback is never forwarded: the access answer becomes a `JUDGE` of the callback
 //!    ([`crate::push`]) and the verdict a refusal. Core then runs the route's hooks; a hook's rewrite reaches
 //!    `rewrite`, which replaces the params the agent is sent.
@@ -20,23 +26,33 @@
 //!    once ended) with one `STORE(LK_CHAIN)` event per state seen, and reports the bytes (`USAGE`).
 //! 4. `render` states a core refusal in A2A's error shape; `end` has nothing left to say.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::sync::atomic::Ordering;
+
 use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::plane::{
-    self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, StoreRec, Target,
+    self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, SightRec,
+    StoreRec, Target, TrustAns, TrustRec, UpNew,
 };
-use busbar_plugin_abi::records::{tag as generic, Out, Records, U32Rec, Writer};
+use busbar_plugin_abi::records::{tag as generic, Out, Records, Reply, U32Rec, Writer};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
-use sonic_rs::Value;
+use sonic_rs::{JsonValueTrait, Value};
 
 use crate::attempt::{classify, Verdict};
+use crate::card_verify::{self, Asked};
+use crate::connect::{self, Connect};
 use crate::grpc;
 use crate::health::{self, Health};
+use crate::json::{self, Unread};
+use crate::list;
+use crate::migrate::Mechanism;
 use crate::projection::{self, Projection, Unfit};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
-use crate::task::{self, Seen};
+use crate::task;
 use crate::wire;
 use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
@@ -48,6 +64,24 @@ const TAIL_MAX: usize = 64 * 1024;
 const ERR_REWRITE_NOT_APPLIED: u16 = 7045;
 /// `a2a-hook-rewrite-unreadable`: a hook's rewrite is not a conversation's messages list.
 const ERR_REWRITE_UNREADABLE: u16 = 7046;
+/// The `check` words of the delegation path's trust intents: the gate before any FORWARD, the card's signature
+/// on a look, and the book's word on the card a look just sighted.
+const CHECK_GATE: u32 = 1;
+const CHECK_VERIFY: u32 = 2;
+const CHECK_RESIGHTED: u32 = 3;
+/// The upstream exchange a call goes out on once a look at the agent's card took exchange 0.
+const CALL_EXCHANGE: u32 = 1;
+/// The status of a call to an agent that is not serving (1.5.5's `UNTRUSTED_STATUS`).
+const NOT_SERVING: u16 = 403;
+/// The audit action of a call to an agent (`wire::forward`'s row).
+const CALL_ACTION: &str = "agent.call";
+/// Why a card that did not verify is a failed look, in the caller's refusal (the verdict is core's audit).
+const NOT_VERIFIED: &str = "its card no longer verifies against its pin";
+/// Why an unpinned agent's card is a failed look: it has no authenticity root to verify against.
+const UNPINNED: &str = "it is unpinned, so its card cannot be verified";
+
+/// The host's SHA-256 of a card (`connect::sha256`); a test hands in its own.
+type Sha256<'a> = &'a dyn Fn(&[u8]) -> Result<[u8; 32], Fail>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Stage {
@@ -58,12 +92,23 @@ enum Stage {
     Entitling,
     /// Waiting on core's LOOKUP answer.
     Looking,
+    /// A granted `ListTasks`: waiting on core's LOOKUP of the caller's task records.
+    Listing,
     /// Waiting on core's JUDGE answer for the push callback the request sets.
     Judging,
-    /// FORWARD answered; core drives upstream attempts.
+    /// Waiting on the trust book's word on the agent's card (TRUST_SERVES) before anything is dialled.
+    Trusting,
+    /// FORWARD answered; core drives upstream attempts (or a sighting probe's card fetch).
     Forwarded,
+    /// The `connect` admin verb: the agent's card is being fetched, then the trust book asked.
+    Connecting,
     /// The `health` admin verb is paging task chains through core.
     Healthing,
+    /// A push-config set whose callback core allowed: waiting on the host's signature for the task's token.
+    Minting,
+    /// A push the agent made to busbar's callback endpoint moves the task: waiting on core's judge of the caller's
+    /// callback before the delivery is queued.
+    Delivering,
 }
 
 /// One A2A request in flight (the session type of IF 6.5).
@@ -76,9 +121,11 @@ pub struct Call {
     rpc_id: Option<String>,
     /// The agent named by the path or query (a hint for a task verb, the target for any other).
     agent: Option<String>,
-    http_method: String,
+    /// The HTTP+JSON request's method ([`verb`]); empty for the other bindings, which POST.
+    http_method: &'static str,
     /// REST path after the mount plus its query; empty for JSON-RPC.
     tail: String,
+    /// What the agent is sent: the request's body, a gRPC call's composed to JSON-RPC.
     body: Vec<u8>,
     version: Option<Vec<u8>>,
     extensions: Option<Vec<u8>>,
@@ -90,16 +137,51 @@ pub struct Call {
     responded: bool,
     /// The head of the answer (up to CAPTURE_MAX), read for the task it names.
     captured: Vec<u8>,
-    /// The latest TAIL_MAX bytes past the head, read for the task's last state in a long stream.
+    /// The latest bytes past the head (TAIL_MAX of them are read, up to twice that held), for the task's last
+    /// state in a long stream.
     seen_tail: Vec<u8>,
     /// The state the caller's record held for the task this request names (None = none recorded, or a create).
     held_state: Option<&'static str>,
+    /// The task's id on each side (docs/a2a.md "Task ids"): busbar's minted for a create, or the one the caller
+    /// named with the agent's from its record. Set, the agent's answer is held back until whole and leaves under
+    /// busbar's id.
+    ids: Option<task::Ids>,
+    /// The agent's answer held back for [`task::to_caller`]: a stream's next event, any other answer whole.
+    withheld: Vec<u8>,
+    /// How much of `withheld` was searched without finding an event's end.
+    withheld_searched: usize,
     /// The `health` read in progress.
     health: Option<Health>,
+    /// The `connect` in progress.
+    connect: Option<Connect>,
+    /// A `ListTasks`' parameters, read with the request.
+    list: list::Query,
+    /// Why a `ListTasks`' parameters are refused: judged after the grant, which is asked first.
+    list_refused: Option<RpcFail>,
+    /// The call's one monotonic clock reading (`h.mono_ns`), taken when it was read: what decides whether the
+    /// agent's card is due a look, and what a look that passes records.
+    now_ns: u64,
+    /// The look at the agent's card this call (or sighting probe) runs on exchange 0 before the call goes out.
+    look: Option<Look>,
+    /// The agent's base path core's target named, kept for the call a look sends on [`CALL_EXCHANGE`].
+    base: String,
     sent_bytes: u64,
     received_bytes: u64,
     grpc_pending: Vec<u8>,
+    /// How much of `grpc_pending` was searched without finding an event's end.
+    grpc_searched: usize,
     grpc_ended: bool,
+    /// A push-config set's id and credential, read with the request (never relayed).
+    push_set: Option<push::SetCfg>,
+    /// The config id a push-config get or delete names.
+    push_named: Option<String>,
+    /// The push-config verb is spelled in A2A v1.0 ([`push::v1`]): it is answered (and mirrored) in v1.0's shapes.
+    push_v1: bool,
+    /// Busbar's own callback registration for the agent (the mirror of a set): while it is held, the call to the
+    /// agent is this and nothing the caller sent, and the caller's answer is its config whatever the agent says.
+    mirror: Option<Vec<u8>>,
+    /// The delivery a push to busbar's callback endpoint moves on, once core judged the caller's callback again.
+    onward: Option<push::Onward>,
 }
 
 impl Call {
@@ -109,7 +191,10 @@ impl Call {
             .and_then(|s| sonic_rs::from_str(s).ok())
     }
 
-    /// Write `fail` to the client in this call's binding.
+    /// Write `fail` to the client in this call's binding. Its HTTP status is the one docs/a2a.md "The error
+    /// vocabulary" binds to the error (each [`RpcFail`] constructor states its row; a refusal states core's or the
+    /// plane's own status), on JSON-RPC as on HTTP+JSON, never a `200`: a client tells a refusal from a served call
+    /// by its status. gRPC ends the call with its own status in the trailers.
     fn refuse<W: Writer>(&mut self, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
         self.stage = Stage::Answered;
         self.responded = true;
@@ -118,13 +203,97 @@ impl Call {
         }
         let id = fail.id.clone().or_else(|| self.rpc_id_value());
         let body = proto::error_body(self.binding, id.as_ref(), fail);
-        // JSON-RPC carries its errors in a 200 body; HTTP+JSON states the status.
-        let status = if self.binding == Binding::JsonRpc && fail.http < 500 {
-            200
-        } else {
-            fail.http
-        };
-        wire::respond(out, status, "application/json", &body)
+        wire::respond(out, fail.http, "application/json", &body)
+    }
+}
+
+/// Where a look at an agent's card stands.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Exchange 0 is fetching the card.
+    #[default]
+    Fetching,
+    /// TRUST(TRUST_VERIFY) is stated; core's verdict on the card's signature is owed.
+    Verifying,
+    /// SIGHT and TRUST(TRUST_SERVES) are stated; the book's word on the card just sighted is owed.
+    Resighted,
+    /// The book serves the card: the call went out on [`CALL_EXCHANGE`].
+    Passed,
+    /// The look is over without a call (a failed look, or a sighting probe).
+    Done,
+}
+
+/// A look at an agent's card (docs/a2a.md "Re-verification is on the call"): exchange 0 fetches it, the agent's
+/// pin decides what it must prove (a signature against core's root, or the pinned connection it came over), it
+/// is sighted, and on a call the book is asked again before the call goes out. A fetch that fails or a card that
+/// does not verify is a failed look: nothing is sighted and the call is refused.
+#[derive(Debug)]
+struct Look {
+    pin: Mechanism,
+    /// Core's TGT_SIGHT probe: the look sights the card and asks nothing more; nobody is answered.
+    probe: bool,
+    status: u16,
+    card: Vec<u8>,
+    /// The card ran past [`connect::CARD_MAX`].
+    over: bool,
+    step: Step,
+}
+
+impl Look {
+    fn call(pin: Mechanism) -> Look {
+        Look {
+            pin,
+            probe: false,
+            status: 0,
+            card: Vec::new(),
+            over: false,
+            step: Step::Fetching,
+        }
+    }
+
+    fn probe(pin: Mechanism) -> Look {
+        Look {
+            probe: true,
+            ..Look::call(pin)
+        }
+    }
+
+    fn fetching(&self) -> bool {
+        self.step == Step::Fetching
+    }
+
+    /// Another attempt fetches the card afresh.
+    fn restart(&mut self) {
+        self.status = 0;
+        self.card.clear();
+        self.over = false;
+    }
+
+    /// One piece of the card, held up to [`connect::CARD_MAX`].
+    fn body(&mut self, bytes: &[u8]) {
+        let room = connect::CARD_MAX.saturating_sub(self.card.len());
+        if bytes.len() > room {
+            self.over = true;
+        }
+        self.card.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+
+    /// Why the card held is no card to verify; `None` when it is one.
+    fn unread(&self) -> Option<Cow<'static, str>> {
+        if !(200..300).contains(&self.status) {
+            return Some(Cow::Owned(format!(
+                "the agent answered its card with {}",
+                self.status
+            )));
+        }
+        if self.over {
+            return Some(Cow::Borrowed(
+                "the agent's card is larger than a card may be",
+            ));
+        }
+        crate::json::parse(&self.card)
+            .is_err()
+            .then_some(Cow::Borrowed(card_verify::NOT_JSON))
     }
 }
 
@@ -136,8 +305,23 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         .find_map(|(k, v)| (k == name).then(|| v.to_owned()))
 }
 
+/// The query of a REST tail (`<path>?<query>`); empty when it has none.
+fn query_of(tail: &str) -> &str {
+    tail.split_once('?').map_or("", |(_, query)| query)
+}
+
+/// The HTTP+JSON binding's methods, as its routes spell them; `None` for any other.
+fn verb(method: &str) -> Option<&'static str> {
+    ["GET", "POST", "DELETE"]
+        .into_iter()
+        .find(|verb| method.eq_ignore_ascii_case(verb))
+}
+
+/// A header value an upstream sent, lent from the head it came in.
+type Sent<'a> = Option<Cow<'a, str>>;
+
 /// The head an upstream answered with: status, content type and `retry-after`.
-fn upstream_head(bytes: &[u8]) -> Option<(u16, Option<String>, Option<String>)> {
+fn upstream_head(bytes: &[u8]) -> Option<(u16, Sent<'_>, Sent<'_>)> {
     let mut status = None;
     let mut content_type = None;
     let mut retry_after = None;
@@ -151,11 +335,10 @@ fn upstream_head(bytes: &[u8]) -> Option<(u16, Option<String>, Option<String>)> 
             }
             generic::PAIR => {
                 if let Ok((name, value)) = rec.pair() {
-                    let value = String::from_utf8_lossy(value).into_owned();
                     if name.eq_ignore_ascii_case("content-type") {
-                        content_type = Some(value);
+                        content_type = Some(String::from_utf8_lossy(value));
                     } else if name.eq_ignore_ascii_case("retry-after") {
-                        retry_after = Some(value);
+                        retry_after = Some(String::from_utf8_lossy(value));
                     }
                 }
             }
@@ -165,41 +348,33 @@ fn upstream_head(bytes: &[u8]) -> Option<(u16, Option<String>, Option<String>)> 
     status.map(|s| (s, content_type, retry_after))
 }
 
-/// `base` joined to `suffix` with exactly one `/` between.
-fn join(base: &str, suffix: &str) -> String {
-    format!(
-        "{}/{}",
-        base.trim_end_matches('/'),
-        suffix.trim_start_matches('/')
-    )
-}
-
 impl Plane for A2a {
     type Session = Call;
 
     fn request(
         &self,
-        _h: &Host,
+        h: &Host,
         req: &PlaneReq<'_>,
         body: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<Call, Fail> {
-        let loc = proto::locate(req.path.get());
-        let http_method = req.method.get().to_ascii_uppercase();
+        if req.route == route::PUSH_IN {
+            return self.push_in(h, req, body.get(), out);
+        }
+        let path = req.path.get();
+        let loc = proto::locate(path);
         let query = req.query.get();
         let body = body.get();
-        let rpc_route = matches!(req.route, route::AGENT_RPC | route::ROOT_RPC);
+        let is_grpc = grpc::method(path).is_some();
         let mut call = Call {
-            binding: if grpc::method(req.path.get()).is_some() {
+            binding: if is_grpc {
                 Binding::Grpc
-            } else if rpc_route {
+            } else if route::is_json_rpc(req.route) {
                 Binding::JsonRpc
             } else {
                 Binding::Rest
             },
             op: Op::Card,
-            task: None,
-            rpc_id: None,
             agent: loc
                 .agent
                 .map(str::to_owned)
@@ -209,23 +384,7 @@ impl Plane for A2a {
                         .then(|| self.agents.keys().next().cloned())
                         .flatten()
                 }),
-            tail: String::new(),
-            body: body.to_vec(),
-            version: None,
-            extensions: None,
-            callback: None,
-            stage: Stage::Answered,
-            failed: false,
-            responded: false,
-            captured: Vec::new(),
-            seen_tail: Vec::new(),
-            held_state: None,
-            health: None,
-            sent_bytes: 0,
-            received_bytes: 0,
-            grpc_pending: Vec::new(),
-            grpc_ended: false,
-            http_method,
+            ..Call::default()
         };
         for pair in req.headers.get() {
             let name = pair.name.get();
@@ -236,42 +395,104 @@ impl Plane for A2a {
             }
         }
 
+        if req.route == route::ADMIN_CONNECT {
+            // The operator names one registered agent; an unknown name is the admin envelope's 404
+            // and nothing is dialled.
+            let named = connect::agent_of(req.path.get()).unwrap_or_default();
+            let Some(registered) = self.agents.get(named) else {
+                call.stage = Stage::Answered;
+                call.responded = true;
+                wire::respond(out, 404, "application/json", &connect::unknown(named))?;
+                return Ok(call);
+            };
+            call.agent = Some(named.to_owned());
+            // The agent's pin decides what its card must prove before it is sighted.
+            call.connect = Some(Connect::start(out, named)?.pinned(registered.pin));
+            call.stage = Stage::Connecting;
+            return Ok(call);
+        }
+
         if req.route == route::ADMIN_HEALTH {
             call.health = Some(Health::start(out)?);
             call.stage = Stage::Healthing;
             return Ok(call);
         }
 
-        if call.binding == Binding::Grpc {
-            match grpc::compose(req.path.get(), body) {
-                Ok(json) => call.body = json,
-                Err(fail) => {
-                    call.refuse(out, &fail)?;
-                    return Ok(call);
-                }
+        // The RFC 9728 document naming this plane's resource, built from core's `public_url` alone. Without one
+        // there is no resource to name: 404.
+        if req.route == route::RESOURCE_METADATA {
+            call.stage = Stage::Answered;
+            call.responded = true;
+            match &self.resource_metadata {
+                Some(document) => wire::respond(out, 200, "application/json", document)?,
+                None => wire::respond(
+                    out,
+                    404,
+                    "application/json",
+                    br#"{"error":"not_found","error_description":"no public_url is configured, so this deployment names no protected resource"}"#,
+                )?,
+            }
+            return Ok(call);
+        }
+
+        // Busbar's own card (never an agent's): protocol content built from core's `public_url` alone. Without
+        // one, the route answers the card refusal below.
+        if req.route == route::CARD_ROOT {
+            if let Some(published) = &self.card {
+                call.stage = Stage::Answered;
+                call.responded = true;
+                wire::respond_with(
+                    out,
+                    200,
+                    "application/json",
+                    &[("cache-control", crate::card::CACHE_CONTROL)],
+                    &published.card,
+                )?;
+                return Ok(call);
             }
         }
-        let parsed: Result<Parsed, RpcFail> = if call.binding == Binding::Grpc {
-            proto::parse_rpc(&call.body)
-        } else {
-            match req.route {
-                route::CARD | route::CARD_ROOT => Ok(Parsed {
-                    binding: Binding::Rest,
-                    op: Op::Card,
-                    task: None,
-                    rpc_id: None,
-                }),
-                route::AGENT_RPC | route::ROOT_RPC => proto::parse_rpc(body),
-                route::AGENT_REST | route::ROOT_REST => {
-                    proto::parse_rest(&call.http_method, loc.rest).map(|mut p| {
-                        if p.op.creates_task() {
-                            p.task = proto::rest_message_task(body);
-                        }
-                        p
-                    })
-                }
-                _ => Err(RpcFail::method_not_found(req.path.get())),
+
+        // A gRPC call is composed to the JSON-RPC request it states; any other body is JSON as it came.
+        let composed = match is_grpc.then(|| grpc::compose(path, body)) {
+            Some(Err(fail)) => {
+                call.refuse(out, &fail)?;
+                return Ok(call);
             }
+            Some(Ok(json)) => Some(json),
+            None => None,
+        };
+        let text = composed.as_deref().unwrap_or(body);
+        // Read at most once, and only if something asks: the method, the task a message continues, a push
+        // callback and the projection all read this one tree.
+        let root = OnceCell::new();
+        let read = || root.get_or_init(|| json::parse(text));
+        let parsed: Result<Parsed, RpcFail> = match (call.binding, req.route) {
+            (Binding::Rest, card) if route::is_card(card) => Ok(Parsed {
+                op: Op::Card,
+                task: None,
+                rpc_id: None,
+            }),
+            (Binding::Rest, route::AGENT_REST | route::ROOT_REST) => {
+                let parsed = match verb(req.method.get()) {
+                    Some(method) => {
+                        call.http_method = method;
+                        proto::parse_rest(method, loc.rest)
+                    }
+                    // No route takes any other method: the refusal names it as the routes spell methods.
+                    None => proto::parse_rest(&req.method.get().to_ascii_uppercase(), loc.rest),
+                };
+                parsed.map(|mut p| {
+                    if p.op.creates_task() {
+                        p.task = read().as_ref().ok().and_then(proto::message_task);
+                    }
+                    p
+                })
+            }
+            (Binding::Rest, _) => Err(RpcFail::method_not_found(path)),
+            (Binding::JsonRpc | Binding::Grpc, _) => match read() {
+                Ok(root) => proto::parse_rpc(root),
+                Err(why) => Err(RpcFail::unread(why)),
+            },
         };
         let parsed = match parsed {
             Ok(parsed) => parsed,
@@ -295,7 +516,38 @@ impl Plane for A2a {
             call.refuse(out, &fail)?;
             return Ok(call);
         }
-        match push::callback(call.op, call.binding, &call.body) {
+        if call.op == Op::ListTasks {
+            // Never relayed (docs/a2a.md "ListTasks"): its parameters are read now and judged once the grant is
+            // answered; nothing is sent to the agent, so no body is kept.
+            let parsed = match call.binding {
+                Binding::Rest => list::query_rest(query),
+                Binding::JsonRpc | Binding::Grpc => match read() {
+                    Ok(root) => list::query_json(root.get("params")),
+                    Err(why) => Err(RpcFail::unread(why)),
+                },
+            };
+            // A request is A2A v1.0 on the gRPC line, when it names a 1.x version, or when it spells the method
+            // the v1.0 way; any other is v0.3 (docs/a2a.md).
+            let v1 = call.binding == Binding::Grpc
+                || call
+                    .version
+                    .as_deref()
+                    .is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
+                || (call.binding == Binding::JsonRpc
+                    && read()
+                        .as_ref()
+                        .ok()
+                        .and_then(|root| root.get("method"))
+                        .and_then(|m| m.as_str())
+                        == Some("ListTasks"));
+            match parsed {
+                Ok(query) => call.list = list::Query { v1, ..query },
+                Err(fail) => call.list_refused = Some(fail),
+            }
+            self.list_entitle(&mut call, out)?;
+            return Ok(call);
+        }
+        match push::callback(call.op, call.binding, read) {
             None => {}
             Some(Ok(url)) => match Callback::read(&url) {
                 Ok(callback) => call.callback = Some(callback),
@@ -309,38 +561,79 @@ impl Plane for A2a {
                 return Ok(call);
             }
         }
+        if call.op.is_push_config() {
+            // A push-config verb is answered by busbar in the version it is spelled in; a set's id and
+            // credential are read now (its body is never kept), a get's or delete's config id from its params.
+            let method = read()
+                .as_ref()
+                .ok()
+                .and_then(|root| root.get("method"))
+                .and_then(|m| m.as_str());
+            call.push_v1 = push::v1(call.binding, call.version.as_deref(), method);
+            if call.op == Op::PushSet {
+                match push::set_fields(call.binding, read()) {
+                    Ok(set) => call.push_set = Some(set),
+                    Err(fail) => {
+                        call.refuse(out, &fail)?;
+                        return Ok(call);
+                    }
+                }
+            } else {
+                call.push_named =
+                    push::named_config(call.binding, read().as_ref().ok(), &call.tail);
+            }
+        }
 
-        if let Some(task) = call.task.clone() {
-            // An existing task: only the caller's own record says which agent holds it.
+        // The call's one clock reading: whether the agent's card is due a look is decided on it.
+        call.now_ns = h.mono_ns();
+        if let Some(task) = &call.task {
+            // An existing task: only the caller's own record says which agent holds it. Its id is the
+            // anonymous caller's caller reference (HANDLE): a foreign or guessed id finds no record.
+            handle(out, task)?;
             out.put_pod_tail(
                 tag::LOOKUP,
                 &LookupRec {
                     flags: plane::LK_CALLER,
                     limit: 1,
                 },
-                task::record_key(&task).as_bytes(),
+                task::record_key(task).as_bytes(),
             )?;
-            project(req.flags, &call, out)?;
             call.stage = Stage::Looking;
-            return Ok(call);
+        } else {
+            let Some(agent) = &call.agent else {
+                let fail =
+                    RpcFail::invalid_params("name the agent: /a2a/agents/{agent} (or ?agent=)");
+                call.refuse(out, &fail)?;
+                return Ok(call);
+            };
+            if !self.agents.contains_key(agent) {
+                let fail = RpcFail::refused(404, &format!("no such agent: {agent}"));
+                call.refuse(out, &fail)?;
+                return Ok(call);
+            }
+            if call.op.creates_task() {
+                // A fresh task's id is busbar's own, from the host's randomness (docs/a2a.md "Task ids").
+                match h.random::<{ task::MINT_BYTES }>() {
+                    Ok(random) => call.ids = Some(task::Ids::fresh(task::mint(&random))),
+                    Err(_) => {
+                        let fail = RpcFail::refused(503, "the task could not be recorded");
+                        call.refuse(out, &fail)?;
+                        return Ok(call);
+                    }
+                }
+            }
+            out.put_pod_tail(
+                tag::ENTITLE,
+                &EntitleRec { check: 1, _r: 0 },
+                grant(agent).as_bytes(),
+            )?;
+            call.stage = Stage::Entitling;
         }
-        let Some(agent) = call.agent.clone() else {
-            let fail = RpcFail::invalid_params("name the agent: /agents/{agent} (or ?agent=)");
-            call.refuse(out, &fail)?;
-            return Ok(call);
-        };
-        if !self.agents.contains_key(&agent) {
-            let fail = RpcFail::refused(404, &format!("no such agent: {agent}"));
-            call.refuse(out, &fail)?;
-            return Ok(call);
+        project(req.flags, &call, text, read, out)?;
+        // What the agent is sent. A request that sets a push callback is never forwarded: its body is not kept.
+        if call.callback.is_none() {
+            call.body = composed.unwrap_or_else(|| body.to_vec());
         }
-        out.put_pod_tail(
-            tag::ENTITLE,
-            &EntitleRec { check: 1, _r: 0 },
-            grant(&agent).as_bytes(),
-        )?;
-        project(req.flags, &call, out)?;
-        call.stage = Stage::Entitling;
         Ok(call)
     }
 
@@ -361,38 +654,7 @@ impl Plane for A2a {
             };
             return wire::attempt(out, declined, "not the agent this request names");
         }
-        let base = target.base_path.get();
-        let (method, path) = match (s.op, s.binding) {
-            (_, Binding::JsonRpc | Binding::Grpc) => (
-                "POST",
-                if base.is_empty() {
-                    "/".to_owned()
-                } else {
-                    base.to_owned()
-                },
-            ),
-            (_, Binding::Rest) => (s.http_method.as_str(), join(base, &s.tail)),
-        };
-        out.put_text(generic::H_METHOD, method)?;
-        out.put_text(generic::H_PATH, &path)?;
-        let accept = if s.op.streams() {
-            "text/event-stream"
-        } else {
-            "application/json"
-        };
-        out.put_pair(generic::PAIR, "accept", accept.as_bytes())?;
-        if !s.body.is_empty() {
-            out.put_pair(generic::PAIR, "content-type", b"application/json")?;
-        }
-        if let Some(version) = &s.version {
-            out.put_pair(generic::PAIR, "a2a-version", version)?;
-        }
-        if let Some(extensions) = &s.extensions {
-            out.put_pair(generic::PAIR, "a2a-extensions", extensions)?;
-        }
-        out.put(tag::UP_BODY, &s.body)?;
-        s.sent_bytes = s.sent_bytes.saturating_add(s.body.len() as u64);
-        Ok(())
+        exchange_zero(s, target.base_path.get(), out)
     }
 
     fn piece(
@@ -400,17 +662,54 @@ impl Plane for A2a {
         h: &Host,
         s: &mut Call,
         from: u32,
-        _exchange: u32,
+        exchange: u32,
         flags: u32,
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let bytes = bytes.get();
+        let sha256 = |card: &[u8]| connect::sha256(h, card);
         match from {
-            plane::FROM_UPSTREAM => from_upstream(h, s, flags, bytes, out),
-            plane::FROM_CORE => self.from_core(s, flags, bytes, out),
+            // Exchange 0 of a look is the agent's card, never the call.
+            plane::FROM_UPSTREAM
+                if exchange == 0 && s.look.as_ref().is_some_and(Look::fetching) =>
+            {
+                self.look_upstream(s, flags, bytes, out, &sha256)
+            }
+            plane::FROM_UPSTREAM => {
+                from_upstream(h, s, flags, bytes, out)?;
+                if flags & plane::P_END != 0 {
+                    self.push_observe(s);
+                }
+                Ok(())
+            }
+            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
             _ => Ok(()),
         }
+    }
+
+    /// Core's sighting probe (TGT_SIGHT: the trust book says this agent is due): the same look as a call's, on
+    /// the probe's exchange 0, which sights the card and asks nothing more. Only a sighting probe is served.
+    fn probe(&self, h: &Host, target: &Target<'_>, out: &mut Out<'_>) -> Result<Call, Fail> {
+        if target.flags & plane::TGT_SIGHT == 0 {
+            return Err(Fail::unsupported());
+        }
+        let name = target.upstream.get();
+        let Some(agent) = self.agents.get(name) else {
+            return Err(Fail::refused_because(
+                refused::R_INVALID,
+                "the sighting probe names no agent this plane registers",
+            ));
+        };
+        let mut call = Call {
+            agent: Some(name.to_owned()),
+            now_ns: h.mono_ns(),
+            stage: Stage::Forwarded,
+            look: Some(Look::probe(agent.pin)),
+            ..Call::default()
+        };
+        exchange_zero(&mut call, target.base_path.get(), out)?;
+        Ok(call)
     }
 
     fn end(&self, _h: &Host, _s: Call, _out: &mut Out<'_>) -> Result<(), Fail> {
@@ -443,33 +742,48 @@ impl Plane for A2a {
         })?;
         if projection::bodyless(s.binding, &s.body) {
             // Its params are its path and query, which a rewrite does not re-encode: unchanged is a no-op.
-            if !params_of(s).is_some_and(|held| projection::same_params(&held, &params)) {
-                return Err(not_applied(
+            let held = s
+                .task
+                .as_deref()
+                .and_then(|task| projection::path_params(task, query_of(&s.tail)));
+            return match held {
+                Some(held) if projection::same_params(&held, &params) => {
+                    put_facts(held.chars(), s.op.streams(), out)
+                }
+                _ => Err(not_applied(
                     "a request without a body takes its params from its path, which a rewrite does not change",
-                ));
-            }
-            return put_projected_facts(s, out);
+                )),
+            };
         }
-        let Some(body) = projection::with_params(s.binding, &s.body, params) else {
+        let Some(body) = projection::with_params(s.binding, &s.body, &params) else {
             return Err(not_applied("this request carries no params to rewrite"));
         };
+        // The rewritten request, read once for the three things it must not change.
+        let read = json::parse(&body);
         let moved = match s.binding {
-            Binding::JsonRpc | Binding::Grpc => match proto::parse_rpc(&body) {
-                Ok(parsed) if parsed.op == s.op => parsed.task != s.task,
+            Binding::JsonRpc | Binding::Grpc => match read.as_ref().ok().map(proto::parse_rpc) {
+                Some(Ok(parsed)) if parsed.op == s.op => parsed.task != s.task,
                 _ => return Err(not_applied("a rewrite keeps the method a request names")),
             },
-            Binding::Rest => s.op.creates_task() && proto::rest_message_task(&body) != s.task,
+            Binding::Rest => {
+                s.op.creates_task() && read.as_ref().ok().and_then(proto::message_task) != s.task
+            }
         };
         if moved {
             return Err(not_applied(
                 "a rewrite does not change the task a request names",
             ));
         }
-        if push::callback(s.op, s.binding, &body).is_some() {
+        if push::callback(s.op, s.binding, || &read).is_some() {
             return Err(not_applied("a rewrite does not set a push callback"));
         }
+        let chars =
+            projection::params(s.binding, &body, None, "", || &read).map(|held| held.chars());
         s.body = body;
-        put_projected_facts(s, out)
+        match chars {
+            Some(chars) => put_facts(chars, s.op.streams(), out),
+            None => Ok(()),
+        }
     }
 
     fn render(
@@ -484,60 +798,161 @@ impl Plane for A2a {
             return Err(Fail::unsupported());
         }
         let (status, text) = refusal_of(arg.get());
+        let fail = RpcFail::refused(status, &text);
         if grpc::method(req.path.get()).is_some() {
-            return grpc::refuse(out, &RpcFail::refused(status, &text));
+            return grpc::refuse(out, &fail);
         }
-        let binding = if matches!(req.route, route::AGENT_RPC | route::ROOT_RPC) {
+        let binding = if route::is_json_rpc(req.route) {
             Binding::JsonRpc
         } else {
             Binding::Rest
         };
-        let fail = RpcFail::refused(status, &text);
         let body = proto::error_body(binding, None, &fail);
         wire::respond(out, status, "application/json", &body)
     }
 }
 
-/// The grant name core's entitlements are written in.
+/// Exchange 0 for the agent at `base`: a `connect`'s card fetch, a look's card fetch (afresh on each attempt), or
+/// the call itself.
+fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
+    if let Some(connect) = &s.connect {
+        return connect.encode(base, out);
+    }
+    if let Some(look) = s.look.as_mut().filter(|look| look.fetching()) {
+        look.restart();
+        base.clone_into(&mut s.base);
+        let mut path = String::with_capacity(base.len() + connect::CARD_PATH.len());
+        path.push_str(base.trim_end_matches('/'));
+        path.push_str(connect::CARD_PATH);
+        out.put_text(generic::H_METHOD, "GET")?;
+        out.put_text(generic::H_PATH, &path)?;
+        out.put_pair(generic::PAIR, "accept", b"application/json")?;
+        out.put(tag::UP_BODY, &[])?;
+        return Ok(());
+    }
+    encode_call(s, base, out)
+}
+
+/// The caller's call to the agent at `base`, as the request's binding spells it (exchange 0, or the call
+/// exchange a look's UP_NEW opened).
+fn encode_call<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
+    // A task the caller names by busbar's id reaches the agent under the agent's own id (docs/a2a.md "Task ids").
+    let named = s
+        .ids
+        .as_ref()
+        .and_then(|ids| Some((ids.ours.as_str(), ids.far.as_deref()?)));
+    if let Some(mirror) = &s.mirror {
+        // Busbar's own callback registration, never the caller's request: the set verb's path (the agent's task
+        // id in it) on HTTP+JSON, the agent's endpoint on JSON-RPC. No usage is reported for it.
+        out.put_text(generic::H_METHOD, "POST")?;
+        match s.binding {
+            Binding::JsonRpc | Binding::Grpc => {
+                out.put_text(generic::H_PATH, if base.is_empty() { "/" } else { base })?;
+            }
+            Binding::Rest => {
+                let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
+                out.put_parts(
+                    generic::H_PATH,
+                    &[
+                        base.trim_end_matches('/').as_bytes(),
+                        b"/".as_slice(),
+                        tail.as_deref()
+                            .unwrap_or(s.tail.as_str())
+                            .trim_start_matches('/')
+                            .as_bytes(),
+                    ],
+                )?;
+            }
+        }
+        out.put_pair(generic::PAIR, "accept", b"application/json")?;
+        out.put_pair(generic::PAIR, "content-type", b"application/json")?;
+        if let Some(version) = &s.version {
+            out.put_pair(generic::PAIR, "a2a-version", version)?;
+        }
+        out.put(tag::UP_BODY, mirror)?;
+        return Ok(());
+    }
+    match s.binding {
+        Binding::JsonRpc | Binding::Grpc => {
+            out.put_text(generic::H_METHOD, "POST")?;
+            out.put_text(generic::H_PATH, if base.is_empty() { "/" } else { base })?;
+        }
+        // The agent's base joined to the request's tail with exactly one `/` between, written in place.
+        Binding::Rest => {
+            let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
+            out.put_text(generic::H_METHOD, s.http_method)?;
+            out.put_parts(
+                generic::H_PATH,
+                &[
+                    base.trim_end_matches('/').as_bytes(),
+                    b"/".as_slice(),
+                    tail.as_deref()
+                        .unwrap_or(s.tail.as_str())
+                        .trim_start_matches('/')
+                        .as_bytes(),
+                ],
+            )?;
+        }
+    }
+    let spliced = named
+        .and_then(|(ours, far)| task::to_agent(s.binding != Binding::Rest, &s.body, ours, far));
+    let body = spliced.as_deref().unwrap_or(s.body.as_slice());
+    let accept = if s.op.streams() {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    out.put_pair(generic::PAIR, "accept", accept.as_bytes())?;
+    if !body.is_empty() {
+        out.put_pair(generic::PAIR, "content-type", b"application/json")?;
+    }
+    if let Some(version) = &s.version {
+        out.put_pair(generic::PAIR, "a2a-version", version)?;
+    }
+    if let Some(extensions) = &s.extensions {
+        out.put_pair(generic::PAIR, "a2a-extensions", extensions)?;
+    }
+    out.put(tag::UP_BODY, body)?;
+    let sent = body.len() as u64;
+    s.sent_bytes = s.sent_bytes.saturating_add(sent);
+    Ok(())
+}
+
+/// The grant core's ENTITLE judges: `<kind>:<agent>`, under the one kind this plane declares
+/// ([`route::KIND_AGENT`]). Core refuses a kind the plane never declared for every caller.
 fn grant(agent: &str) -> String {
-    format!("a2a_agent:{agent}")
+    format!("{}:{agent}", route::KIND_AGENT)
 }
 
 /// On `RQ_PROJECT` (a hook on this route screens the request), the request answer's projection: the PJ_* size
 /// facts and one CONVERSATION. A request that sets a push callback is never forwarded, so no hook screens it.
-fn project<W: Writer>(flags: u32, s: &Call, out: &mut W) -> Result<(), Fail> {
+/// `body` is what the agent would be sent and `read` gives it as read; a bodyless request's query is in its tail.
+fn project<'r, W: Writer>(
+    flags: u32,
+    s: &Call,
+    body: &[u8],
+    read: impl FnOnce() -> &'r Result<Value, Unread>,
+    out: &mut W,
+) -> Result<(), Fail> {
     if flags & plane::RQ_PROJECT == 0 || s.callback.is_some() {
         return Ok(());
     }
-    let Some(p) = params_of(s).and_then(|params| projection::project(&params, s.op)) else {
+    let params = projection::params(s.binding, body, s.task.as_deref(), query_of(&s.tail), read);
+    let Some(p) = params.and_then(|params| projection::project(&params, s.op)) else {
         return Ok(());
     };
-    put_facts(&p, out)?;
+    put_facts(p.total_chars, p.stream, out)?;
     out.put(generic::CONVERSATION, &p.conversation)?;
     Ok(())
 }
 
-/// The params of the request `s` holds ([`projection::params`]); a bodyless request's query is in its tail.
-fn params_of(s: &Call) -> Option<Value> {
-    let query = s.tail.split_once('?').map_or("", |(_, query)| query);
-    projection::params(s.binding, &s.body, s.task.as_deref(), query)
-}
-
-/// After an applied (or unchanged) rewrite, the size facts of the params `s` now holds.
-fn put_projected_facts(s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
-    match params_of(s).and_then(|params| projection::project(&params, s.op)) {
-        Some(p) => put_facts(&p, out),
-        None => Ok(()),
-    }
-}
-
-/// The PJ_* size facts of `p`.
-fn put_facts<W: Writer>(p: &Projection, out: &mut W) -> Result<(), Fail> {
-    out.put_fact(fact::PJ_TOTAL_CHARS, p.total_chars)?;
+/// The PJ_* size facts of a request whose params are `total_chars` long as JSON text.
+fn put_facts<W: Writer>(total_chars: u64, stream: bool, out: &mut W) -> Result<(), Fail> {
+    out.put_fact(fact::PJ_TOTAL_CHARS, total_chars)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, Projection::MESSAGES)?;
     out.put_fact(fact::PJ_TOOL_COUNT, Projection::TOOLS)?;
     out.put_fact(fact::PJ_SYSTEM_CHARS, Projection::SYSTEM_CHARS)?;
-    out.put_fact(fact::PJ_STREAM, u64::from(p.stream))?;
+    out.put_fact(fact::PJ_STREAM, u64::from(stream))?;
     // The params as JSON text, read back whole by `projection::rewritten`: the conversation is lossless.
     out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
     Ok(())
@@ -569,6 +984,17 @@ fn from_upstream(
     bytes: &[u8],
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
+    if s.connect.is_some() {
+        return connect_piece(h, s, flags, bytes, out);
+    }
+    if s.mirror.is_some() {
+        // Busbar's own registration with the agent: best effort, billed nothing, and whatever the agent answers
+        // (or if the exchange fails) the caller is answered its config. Nothing the agent says is relayed.
+        if !s.responded && flags & (plane::P_HEAD | plane::P_ERROR) != 0 {
+            return set_answer(s, out);
+        }
+        return Ok(());
+    }
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
             s.failed = true;
@@ -580,12 +1006,12 @@ fn from_upstream(
             return wire::attempt(out, v, "the upstream head carried no status");
         };
         let verdict = classify(status, retry_after.as_deref());
-        if matches!(verdict.verdict, plane::ATT_RETRY | plane::ATT_HARD) {
-            s.failed = true;
-            return wire::attempt(out, verdict, &format!("the agent answered {status}"));
-        }
-        if verdict.verdict == plane::ATT_RELAY {
+        if verdict.verdict != plane::ATT_OK {
             wire::attempt(out, verdict, &format!("the agent answered {status}"))?;
+            if verdict.verdict != plane::ATT_RELAY {
+                s.failed = true;
+                return Ok(());
+            }
         }
         s.responded = true;
         out.put_pod(
@@ -596,9 +1022,9 @@ fn from_upstream(
             },
         )?;
         let content_type = if s.binding == Binding::Grpc {
-            "application/grpc".to_owned()
+            "application/grpc"
         } else {
-            content_type.unwrap_or_else(|| "application/json".to_owned())
+            content_type.as_deref().unwrap_or("application/json")
         };
         out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
         return Ok(());
@@ -627,6 +1053,13 @@ fn from_upstream(
             if s.op.streams() {
                 grpc_events(s, out)?;
             }
+        } else if s.ids.is_some() {
+            // The answer names the task under the agent's id: it leaves under busbar's, an event or the whole
+            // answer at a time.
+            s.withheld.extend_from_slice(bytes);
+            if s.op.streams() {
+                relay_events(s, out)?;
+            }
         } else {
             out.put(tag::BODY, bytes)?;
         }
@@ -635,8 +1068,11 @@ fn from_upstream(
             let room = CAPTURE_MAX.saturating_sub(s.captured.len());
             let (head, rest) = bytes.split_at(bytes.len().min(room));
             s.captured.extend_from_slice(head);
-            s.seen_tail.extend_from_slice(rest);
-            if s.seen_tail.len() > TAIL_MAX {
+            // Only a piece's last TAIL_MAX bytes can be in the tail, and the tail is cut back to that once it
+            // holds twice as much: one move per TAIL_MAX bytes relayed, not one per piece.
+            s.seen_tail
+                .extend_from_slice(&rest[rest.len().saturating_sub(TAIL_MAX)..]);
+            if s.seen_tail.len() > 2 * TAIL_MAX {
                 let over = s.seen_tail.len() - TAIL_MAX;
                 s.seen_tail.drain(..over);
             }
@@ -645,7 +1081,12 @@ fn from_upstream(
     if flags & plane::P_END != 0 {
         if s.binding == Binding::Grpc && !s.grpc_ended {
             if !s.op.streams() {
-                match grpc::answer(s.op, &s.grpc_pending) {
+                let named = s
+                    .ids
+                    .as_mut()
+                    .and_then(|ids| task::to_caller(&s.grpc_pending, ids));
+                let answer = named.as_deref().unwrap_or(s.grpc_pending.as_slice());
+                match grpc::answer(s.op, answer) {
                     Ok(message) => grpc_message(out, &message)?,
                     Err(fail) => {
                         grpc::trailers(out, &fail)?;
@@ -667,14 +1108,13 @@ fn from_upstream(
             }
         }
         if !s.grpc_ended {
+            relay_withheld(s, out)?;
             out.put(tag::END, &[])?;
         }
 
         wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
         wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
-        if let Some(agent) = s.agent.clone() {
-            record_task(h, s, &agent, out)?;
-        }
+        record_task(h, s, out)?;
     }
     Ok(())
 }
@@ -691,128 +1131,169 @@ const fn tracks(op: Op) -> bool {
 /// WBS P r12 (d): what the relayed answer said about its task. A fresh task's record names its agent; the record
 /// keeps the last state seen, with ttl 0 while the task is active and the terminal TTL once it has ended; each
 /// state seen that the record did not hold is one entry of the task's event chain.
-fn record_task(h: &Host, s: &Call, agent: &str, out: &mut Out<'_>) -> Result<(), Fail> {
-    if !tracks(s.op) {
+fn record_task(h: &Host, s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    let (true, Some(agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
         return Ok(());
-    }
-    let mut seen: Seen = task::seen_in(&s.captured);
-    if !s.seen_tail.is_empty() {
-        // The tail starts mid-line: read it from its first line break.
-        let from = s
-            .seen_tail
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(s.seen_tail.len(), |i| i + 1);
-        seen.absorb(task::seen_in(&s.seen_tail[from..]));
-    }
-    // A create names its task in the answer; a verb on a task (or a message continuing one) names it in the request.
+    };
+    // The task is busbar's id: a create's minted one once its answer named the agent's (which the caller was
+    // given as busbar's), or the one a verb on a task (or a message continuing one) names, whose record holds
+    // the agent's. An answer that named no task made none.
+    let (id, Some(far)) = (ids.ours.as_str(), ids.far.as_deref()) else {
+        return Ok(());
+    };
+    // The tail is the latest TAIL_MAX bytes and starts mid-line: read it from its first line break.
+    let tail = &s.seen_tail[s.seen_tail.len().saturating_sub(TAIL_MAX)..];
+    let from = tail
+        .iter()
+        .position(|b| *b == b'\n')
+        .map_or(tail.len(), |i| i + 1);
+    let (seen, _) = task::heard(&s.captured, &tail[from..]);
     let fresh = s.op.creates_task() && s.task.is_none();
-    let id = if fresh {
-        seen.id.clone().or_else(|| proto::task_id_of(&s.captured))
-    } else {
-        s.task.clone()
-    };
-    let Some(id) = id else {
-        return Ok(());
-    };
+    // The task id is the anonymous caller's caller reference (HANDLE): its records are made under it,
+    // and reached only by presenting it. Nothing for a verified caller.
+    handle(out, id)?;
     let moved = seen.state.filter(|state| Some(*state) != s.held_state);
     if fresh || moved.is_some() {
+        // Which agent holds the task, the last state seen and the agent's own id for it, with ttl 0 while it is
+        // active and the terminal TTL once it has ended.
         let state = seen.state.or(s.held_state);
-        store_task(out, &id, agent, state, task::ttl_for(state))?;
+        let (key_len, record) = task::record(id, agent, state, far);
+        store(
+            out,
+            plane::LK_CALLER,
+            key_len,
+            task::ttl_for(state),
+            &record,
+        )?;
     }
     if fresh {
-        out.put_fact_text(plane::F_TASK_ID, &id)?;
+        out.put_fact_text(plane::F_TASK_ID, id)?;
     }
     if let Some(state) = moved {
-        let entry = task::event_entry(
+        // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
+        // that is the agent's task id is busbar's, as the caller read it.
+        let context = seen.context.as_deref().unwrap_or_default();
+        let context = if context == far { id } else { context };
+        let mut entry = task::chain_key(id).into_bytes();
+        let key_len = entry.len();
+        entry.extend_from_slice(&task::event_entry(
             h.now_s(),
             task::event_kind(s.held_state, state),
-            seen.context.as_deref().unwrap_or_default(),
+            context,
             agent,
             state,
-        );
-        store_chain(out, &id, &entry)?;
+        ));
+        store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)?;
     }
     Ok(())
 }
 
-/// Record, in the caller's scope, which agent holds `task` and the last state seen (`<agent>` or
-/// `<agent>\n<state>`), with `ttl_s` 0 while it is active and the terminal TTL once it has ended.
-fn store_task(
-    out: &mut Out<'_>,
-    task: &str,
-    agent: &str,
-    state: Option<&str>,
-    ttl_s: u64,
-) -> Result<(), Fail> {
-    let key = task::record_key(task);
-    let mut tail = Vec::with_capacity(key.len() + agent.len() + 16);
-    tail.extend_from_slice(key.as_bytes());
-    tail.extend_from_slice(agent.as_bytes());
-    if let Some(state) = state {
-        tail.push(b'\n');
-        tail.extend_from_slice(state.as_bytes());
+/// Relay every whole event of the agent's stream held so far, each under busbar's task id
+/// ([`task::event_to_caller`]); what follows them waits for more, and is searched for its end only from where the
+/// last search stopped.
+fn relay_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    let Some(ids) = s.ids.as_mut() else {
+        return Ok(());
+    };
+    let mut done = 0;
+    let mut searched = s.withheld_searched;
+    while let Some(len) = event_len(&s.withheld[done..], searched) {
+        out.put(
+            tag::BODY,
+            &task::event_to_caller(&s.withheld[done..done + len], ids),
+        )?;
+        done += len;
+        searched = 0;
     }
+    s.withheld.drain(..done);
+    s.withheld_searched = s.withheld.len();
+    Ok(())
+}
+
+/// At the answer's end, what was held back of it, under busbar's task id: a whole JSON answer, or a stream's last
+/// event that no blank line ended.
+fn relay_withheld<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    if s.withheld.is_empty() {
+        return Ok(());
+    }
+    let held = std::mem::take(&mut s.withheld);
+    s.withheld_searched = 0;
+    let relayed = match s.ids.as_mut() {
+        Some(ids) => match task::to_caller(&held, ids) {
+            Some(json) => json,
+            None if s.op.streams() => task::event_to_caller(&held, ids),
+            None => held,
+        },
+        None => held,
+    };
+    out.put(tag::BODY, &relayed)?;
+    Ok(())
+}
+
+/// HANDLE: the task id this session acts on, the anonymous caller's caller reference (core keys its
+/// records by it; nothing for a verified caller). The IF bounds it at 1..=128 bytes: a longer id an
+/// agent named is stated as none, so an anonymous caller keeps no record of it.
+fn handle<W: Writer>(out: &mut W, id: &str) -> Result<(), Fail> {
+    if (1..=128).contains(&id.len()) {
+        out.put_text(tag::HANDLE, id)?;
+    }
+    Ok(())
+}
+
+/// One STORE in the caller's scope: `tail` is the key (its first `key_len` bytes) then the value.
+fn store(
+    out: &mut Out<'_>,
+    flags: u32,
+    key_len: usize,
+    ttl_s: u64,
+    tail: &[u8],
+) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::STORE,
         &StoreRec {
-            flags: plane::LK_CALLER,
-            key_len: u32::try_from(key.len()).map_err(|_| Fail::unsupported())?,
+            flags,
+            key_len: u32::try_from(key_len).map_err(|_| Fail::unsupported())?,
             ttl_s,
         },
-        &tail,
-    )?;
-    Ok(())
-}
-
-/// Append one entry to the caller's event chain of `task` (STORE `LK_CHAIN`: ttl 0, core frames and seals it).
-fn store_chain(out: &mut Out<'_>, task: &str, entry: &[u8]) -> Result<(), Fail> {
-    let key = task::chain_key(task);
-    let mut tail = Vec::with_capacity(key.len() + entry.len());
-    tail.extend_from_slice(key.as_bytes());
-    tail.extend_from_slice(entry);
-    out.put_pod_tail(
-        tag::STORE,
-        &StoreRec {
-            flags: plane::LK_CALLER | plane::LK_CHAIN,
-            key_len: u32::try_from(key.len()).map_err(|_| Fail::unsupported())?,
-            ttl_s: 0,
-        },
-        &tail,
+        tail,
     )?;
     Ok(())
 }
 
 impl A2a {
-    /// Core's answers: lookup hits, entitlement answers, or its refusal after the walk gave up.
-    fn from_core<W: Writer>(
+    /// Core's answers: lookup hits, entitlement answers, the trust book's word, or its refusal after the walk gave
+    /// up. `sha256` hashes a card a verified signature lets be sighted.
+    fn core_answer<W: Writer>(
         &self,
         s: &mut Call,
         flags: u32,
         bytes: &[u8],
         out: &mut W,
+        sha256: Sha256<'_>,
     ) -> Result<(), Fail> {
         if flags & plane::P_EXHAUSTED != 0 {
+            if s.mirror.is_some() {
+                // Busbar's own registration with the agent is best effort: the caller's set stands.
+                return set_answer(s, out);
+            }
             let (status, text) = refusal_of(bytes);
             let fail = RpcFail::refused(status, &text);
             return s.refuse(out, &fail);
         }
-        let mut hit: Option<String> = None;
+        let mut hit: Option<task::Held> = None;
         let mut granted: Option<bool> = None;
         for rec in Records::new(bytes).flatten() {
             match rec.tag {
                 tag::LOOKUP_HIT => {
                     if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
-                        let value = usize::try_from(head.key_len)
+                        // `<agent>\n<state>\n<agent's task id>` (`task::record`).
+                        let held = usize::try_from(head.key_len)
                             .ok()
-                            .and_then(|n| tail.get(n..));
-                        // `<agent>`, or `<agent>\n<state>` once a state was seen.
-                        if let Some(v) = value {
-                            let text = String::from_utf8_lossy(v);
-                            let (agent, state) =
-                                text.split_once('\n').unwrap_or((text.as_ref(), ""));
-                            s.held_state = task::state_word(state);
-                            hit = Some(agent.to_owned());
+                            .and_then(|n| tail.get(n..))
+                            .and_then(task::held);
+                        if let Some(held) = held {
+                            s.held_state = held.state;
+                            hit = Some(held);
                         }
                     }
                 }
@@ -825,31 +1306,85 @@ impl A2a {
             }
         }
         match s.stage {
-            Stage::Looking if flags & plane::P_LOOKUP != 0 => {
-                let task = s.task.clone().unwrap_or_default();
-                match hit {
-                    Some(agent)
-                        if self.agents.contains_key(&agent)
-                            && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
-                    {
-                        go(s, &agent, out)?;
-                        s.agent = Some(agent);
-                        Ok(())
+            // A record that names no agent's id holds a task nothing may be sent to the agent about: only a
+            // request that is never relayed (one setting a push callback) is admitted on it.
+            Stage::Looking if flags & plane::P_LOOKUP != 0 => match hit {
+                Some(held)
+                    if self.agents.contains_key(&held.agent)
+                        && s.agent.as_deref().is_none_or(|hint| hint == held.agent)
+                        && (held.far.is_some() || s.callback.is_some()) =>
+                {
+                    s.ids = s
+                        .task
+                        .clone()
+                        .zip(held.far)
+                        .map(|(ours, far)| task::Ids::held(ours, far));
+                    s.agent = Some(held.agent);
+                    if s.op.is_push_config() {
+                        return self.push_held(s, out);
                     }
-                    _ => s.refuse(out, &RpcFail::task_not_found(&task)),
+                    admit(s, out)
                 }
-            }
-            Stage::Entitling if flags & plane::P_ENTITLE != 0 => {
-                let agent = s.agent.clone().unwrap_or_default();
-                if granted == Some(true) {
-                    go(s, &agent, out)
-                } else {
-                    let fail = RpcFail::refused(
-                        403,
-                        &format!("the caller does not hold the grant {}", grant(&agent)),
-                    );
+                _ => {
+                    let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
                     s.refuse(out, &fail)
                 }
+            },
+            Stage::Entitling if flags & plane::P_ENTITLE != 0 => {
+                if s.op == Op::ListTasks {
+                    return list_granted(s, granted == Some(true), out);
+                }
+                if granted == Some(true) {
+                    return admit(s, out);
+                }
+                let agent = s.agent.as_deref().unwrap_or_default();
+                let fail = RpcFail::refused(
+                    403,
+                    &format!("the caller does not hold the grant {}", grant(agent)),
+                );
+                s.refuse(out, &fail)
+            }
+            Stage::Listing if flags & plane::P_LOOKUP != 0 => list_answer(s, bytes, out),
+            Stage::Trusting if flags & plane::P_TRUST != 0 => {
+                let Some(verdict) = trust_verdict(bytes, CHECK_GATE) else {
+                    return Ok(());
+                };
+                if verdict != plane::DISTRUST_NONE {
+                    return not_serving(s, out, serving_state(verdict), None);
+                }
+                self.go(s, out)
+            }
+            Stage::Forwarded if flags & plane::P_TRUST != 0 => {
+                self.look_answer(s, bytes, out, sha256)
+            }
+            Stage::Connecting if flags & plane::P_TRUST != 0 => {
+                // A verified signature goes on to SIGHT and TRUST_STATE (no report yet); any other answer that
+                // ends the verb is its report.
+                let report = match s.connect.as_mut() {
+                    Some(connect) => connect.answer(out, bytes, sha256)?,
+                    None => None,
+                };
+                let Some(report) = report else {
+                    return Ok(());
+                };
+                let agent = s.connect.as_ref().map(|c| c.agent().to_owned());
+                s.stage = Stage::Answered;
+                s.responded = true;
+                wire::respond(out, 200, "application/json", &report)?;
+                // A card that failed verification is a failed sighting: the verb did not apply.
+                let failed = sonic_rs::get_from_slice(&report, ["state"])
+                    .ok()
+                    .is_some_and(|state| state.as_str() == Some("error"));
+                wire::audit(
+                    out,
+                    if failed {
+                        plane::AUDIT_REJECTED
+                    } else {
+                        plane::AUDIT_APPLIED
+                    },
+                    connect::AUDIT_ACTION,
+                    agent.as_deref().unwrap_or_default(),
+                )
             }
             Stage::Healthing if flags & plane::P_LOOKUP != 0 => {
                 let Some(read) = s.health.as_mut() else {
@@ -869,13 +1404,32 @@ impl A2a {
                 Ok(())
             }
             Stage::Judging if flags & plane::P_JUDGED != 0 => {
-                // Whatever the verdict, the callback is refused: busbar-side delivery is not in this build.
                 let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
+                if s.op == Op::PushSet {
+                    return self.push_judged(s, verdict, out);
+                }
+                // A config set inline on a message is refused whatever the verdict: it is never taken.
                 let fail = s
                     .callback
                     .as_ref()
                     .map_or_else(push::not_served, |callback| callback.answer(verdict));
                 s.refuse(out, &fail)
+            }
+            Stage::Minting if flags & plane::P_SIGNED != 0 => {
+                self.push_minted(s, push::mac_in(bytes), out)
+            }
+            Stage::Delivering if flags & plane::P_JUDGED != 0 => {
+                // The caller's callback is judged again for every delivery: a host that turned private (or a
+                // verdict that is missing) queues nothing. The agent's push itself was taken either way.
+                let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
+                if let Some(onward) = s.onward.take() {
+                    if onward.callback().refused(verdict).is_none() {
+                        onward.put(out, self.push_ca)?;
+                    }
+                }
+                s.stage = Stage::Answered;
+                s.responded = true;
+                wire::respond(out, 202, "application/json", &[])
             }
             _ => Ok(()),
         }
@@ -883,8 +1437,10 @@ impl A2a {
 }
 
 /// What the plane refuses before asking core or any agent anything (#19, #20): a card (the agent's own card names
-/// its addresses and security schemes, not busbar's; the card busbar serves itself is not in this build) and the
-/// push-config reads (busbar holds no push config, and relays none).
+/// its addresses and security schemes, not busbar's; busbar's own card is answered in `request`, and only where
+/// core bound a `public_url`). `ListTasks` is answered by busbar too, but never refused outright: the caller's
+/// grant is asked first, and the list is built from the caller's own task records ([`A2a::list_entitle`]); the
+/// push-config verbs are answered by busbar once the caller's own task record is found ([`A2a::push_held`]).
 fn answered_here(op: Op) -> Option<RpcFail> {
     match op {
         Op::Card => Some(RpcFail::refused(
@@ -895,21 +1451,766 @@ fn answered_here(op: Op) -> Option<RpcFail> {
         Op::ExtendedCard => Some(RpcFail::extended_card_not_configured(
             "no extended agent card is served here: busbar does not relay an agent's own card",
         )),
-        Op::PushGet | Op::PushList | Op::PushDelete => Some(push::not_served()),
         _ => None,
     }
 }
 
-/// The caller may reach `agent`: FORWARD, unless the request sets a push callback, which core judges instead and
-/// which is never relayed, so the caller's URL and credential never reach the agent (C-A2A-PUSH-URL).
-fn go<W: Writer>(s: &mut Call, agent: &str, out: &mut W) -> Result<(), Fail> {
+impl A2a {
+    /// A `ListTasks` (docs/a2a.md "ListTasks"): the agent it names must be one this plane registers, and the
+    /// caller's grant for it is asked first, by the same ENTITLE every verb asks. No upstream is selected and
+    /// nothing is dialled, now or later.
+    fn list_entitle<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        let Some(agent) = s.agent.as_deref() else {
+            let fail = RpcFail::invalid_params("name the agent: /a2a/agents/{agent} (or ?agent=)");
+            return refuse_list(s, out, &fail);
+        };
+        if !self.agents.contains_key(agent) {
+            let fail = RpcFail::refused(404, &format!("no such agent: {agent}"));
+            return refuse_list(s, out, &fail);
+        }
+        out.put_pod_tail(
+            tag::ENTITLE,
+            &EntitleRec { check: 1, _r: 0 },
+            grant(agent).as_bytes(),
+        )?;
+        s.stage = Stage::Entitling;
+        Ok(())
+    }
+}
+
+/// Core answered a `ListTasks`' grant. Refused: the usual 403, nothing looked up. Granted: parameters the list
+/// cannot answer are refused now; else core LOOKUPs the caller's task records ([`list::ask`]).
+fn list_granted<W: Writer>(s: &mut Call, granted: bool, out: &mut W) -> Result<(), Fail> {
+    if !granted {
+        let agent = s.agent.as_deref().unwrap_or_default();
+        let fail = RpcFail::refused(
+            403,
+            &format!("the caller does not hold the grant {}", grant(agent)),
+        );
+        return refuse_list(s, out, &fail);
+    }
+    if let Some(fail) = s.list_refused.take() {
+        return refuse_list(s, out, &fail);
+    }
+    list::ask(out)?;
+    s.stage = Stage::Listing;
+    Ok(())
+}
+
+/// Core's LOOKUP of the caller's task records: more than [`list::HELD_MAX`] across all agents is refused, never
+/// answered truncated; else the page the request asks for of the tasks on the agent it names, under Busbar's ids.
+/// One applied `a2a.list_tasks` row, then the answer.
+fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
+    let (held, tasks) = list::held(bytes, s.agent.as_deref().unwrap_or_default());
+    if held > list::HELD_MAX as usize {
+        return refuse_list(s, out, &list::over_bound());
+    }
+    let page = list::page(&s.list, tasks);
+    let rpc_id = s.rpc_id_value();
+    let null = Value::default();
+    let body = match s.binding {
+        Binding::Rest => list::render(&page, s.list.v1, None),
+        Binding::JsonRpc | Binding::Grpc => {
+            list::render(&page, s.list.v1, Some(rpc_id.as_ref().unwrap_or(&null)))
+        }
+    };
+    let message = match s.binding {
+        Binding::Grpc => match grpc::answer(Op::ListTasks, &body) {
+            Ok(message) => Some(message),
+            Err(fail) => return refuse_list(s, out, &fail),
+        },
+        Binding::JsonRpc | Binding::Rest => None,
+    };
+    wire::audit(
+        out,
+        plane::AUDIT_APPLIED,
+        list::AUDIT_ACTION,
+        s.agent.as_deref().unwrap_or_default(),
+    )?;
+    s.stage = Stage::Answered;
+    s.responded = true;
+    let Some(message) = message else {
+        return wire::respond(out, 200, "application/json", &body);
+    };
+    out.put_pod(
+        tag::RESPOND,
+        &plane::Respond {
+            status: 200,
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
+    grpc_message(out, &message)?;
+    out.put(tag::TRAILERS, &[])?;
+    out.put_pair(generic::PAIR, "grpc-status", b"0")?;
+    out.put(tag::END, &[])?;
+    Ok(())
+}
+
+/// Refuse a `ListTasks`: one rejected `a2a.list_tasks` row before the answer (docs/a2a.md "ListTasks", "Audit").
+fn refuse_list<W: Writer>(s: &mut Call, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+    wire::audit(
+        out,
+        plane::AUDIT_REJECTED,
+        list::AUDIT_ACTION,
+        s.agent.as_deref().unwrap_or_default(),
+    )?;
+    s.refuse(out, fail)
+}
+
+impl A2a {
+    /// `POST /a2a/push`, busbar's own callback endpoint (docs/a2a.md "Busbar's callback endpoint"): public, the
+    /// agent presenting the per-task token. A refusal costs nothing further; a push that moves its task asks core
+    /// to judge the caller's callback again before the delivery is queued ([`push::inbound`]).
+    fn push_in(
+        &self,
+        h: &Host,
+        req: &PlaneReq<'_>,
+        body: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<Call, Fail> {
+        let authorization = req
+            .headers
+            .get()
+            .iter()
+            .find(|pair| pair.name.get().eq_ignore_ascii_case("authorization"))
+            .map(|pair| pair.value.get());
+        let mut call = Call {
+            binding: Binding::Rest,
+            responded: true,
+            ..Call::default()
+        };
+        let books = self.agents.values().map(|agent| &agent.pushes);
+        match push::inbound(books, authorization, body, h.now_s()) {
+            push::Inbound::Refused {
+                status,
+                text,
+                retry_after,
+            } => {
+                let headers: &[(&str, &str)] = if retry_after {
+                    &[("retry-after", push::RETRY_AFTER)]
+                } else {
+                    &[]
+                };
+                wire::respond_with(
+                    out,
+                    status,
+                    "application/json",
+                    headers,
+                    &push::error_body(text),
+                )?;
+            }
+            push::Inbound::Taken(None) => wire::respond(out, 202, "application/json", &[])?,
+            push::Inbound::Taken(Some(onward)) => {
+                push::judge(out, onward.callback())?;
+                call.responded = false;
+                call.stage = Stage::Delivering;
+                call.onward = Some(onward);
+            }
+        }
+        Ok(call)
+    }
+
+    /// The registrations this instance holds, every agent's.
+    fn pushes_held(&self) -> usize {
+        self.agents.values().map(|agent| agent.pushes.len()).sum()
+    }
+
+    /// A push-config verb on the caller's own task (its record found). A set on a task that has ended is refused;
+    /// a live one has its callback judged by core next ([`admit`]). Get, list and delete are answered from busbar's
+    /// registration for the task, never relayed, and never repeat the caller's credential.
+    fn push_held<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        if s.op == Op::PushSet {
+            if s.held_state.is_some_and(task::is_terminal) {
+                let fail = RpcFail::invalid_params(
+                    "the task has ended: no push notification can follow it",
+                );
+                return s.refuse(out, &fail);
+            }
+            return admit(s, out);
+        }
+        let Some((agent, ours, far)) = self.push_task(s) else {
+            let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
+            return s.refuse(out, &fail);
+        };
+        let view = agent.pushes.view(&far, &ours);
+        let named = s.push_named.clone();
+        let found = view.filter(|view| named.as_deref().is_none_or(|id| id == view.id));
+        let missing = || {
+            RpcFail::invalid_params(&format!(
+                "task {ours} has no push notification config{}",
+                named
+                    .as_deref()
+                    .map(|id| format!(" `{id}`"))
+                    .unwrap_or_default()
+            ))
+        };
+        let v1 = s.push_v1;
+        match s.op {
+            Op::PushGet => match &found {
+                Some(view) => push_reply(
+                    s,
+                    out,
+                    &push::Answer::One(push::Shown::of(v1, &ours, &view.id, &view.url)),
+                ),
+                None => s.refuse(out, &missing()),
+            },
+            Op::PushList => {
+                let shown: Vec<push::Shown<'_>> = found
+                    .iter()
+                    .map(|view| push::Shown::of(v1, &ours, &view.id, &view.url))
+                    .collect();
+                let answer = if v1 {
+                    push::Answer::ListV1 { configs: shown }
+                } else {
+                    push::Answer::ListV03(shown)
+                };
+                push_reply(s, out, &answer)
+            }
+            _ => {
+                if found.is_none() || !agent.pushes.forget(&far, &ours) {
+                    return s.refuse(out, &missing());
+                }
+                let answer = if v1 {
+                    push::Answer::DeletedV1 {}
+                } else {
+                    push::Answer::DeletedV03(None)
+                };
+                push_reply(s, out, &answer)
+            }
+        }
+    }
+
+    /// Core judged a set's callback. Its scheme is judged first (only `https`, whatever the verdict), then the
+    /// verdict. An allowed one is registered for the task: with a token, signed by the host, when busbar has an
+    /// `https` `public_url` for the agent to call back; else held without one (nothing can be delivered, and the
+    /// card says so).
+    fn push_judged<W: Writer>(&self, s: &mut Call, verdict: u32, out: &mut W) -> Result<(), Fail> {
+        if let Some(fail) = s.callback.as_ref().and_then(|cb| cb.refused(verdict)) {
+            return s.refuse(out, &fail);
+        }
+        let Some((agent, ours, far)) = self.push_task(s) else {
+            let fail = RpcFail::invalid_params(
+                "the agent has not named this task yet: a push notification config can follow once it has",
+            );
+            return s.refuse(out, &fail);
+        };
+        if agent.pushes.view(&far, &ours).is_none() && self.pushes_held() >= push::HELD_MAX {
+            let fail = RpcFail::refused(
+                503,
+                "this instance holds as many push notification configs as it may (4096); try again once a task \
+                 has ended",
+            );
+            return s.refuse(out, &fail);
+        }
+        if self.callback().is_none() {
+            return self.push_minted(s, None, out);
+        }
+        push::ask_token(out, &ours)?;
+        s.stage = Stage::Minting;
+        Ok(())
+    }
+
+    /// Busbar's own callback URL, when `public_url` is `https`.
+    fn callback(&self) -> Option<&str> {
+        self.card.as_ref()?.callback.as_deref()
+    }
+
+    /// The agent, busbar's task id and the agent's task id of the push-config verb `s`.
+    fn push_task(&self, s: &Call) -> Option<(&crate::Agent, String, String)> {
+        let ids = s.ids.as_ref()?;
+        let far = ids.far.clone()?;
+        let agent = self.agents.get(s.agent.as_deref()?)?;
+        Some((agent, ids.ours.clone(), far))
+    }
+
+    /// The host signed the task's token (`mac` its first 32 bytes; None: refused, or no `https` public_url). The
+    /// caller's config is registered; with a token, busbar's own callback is then registered with the agent (the
+    /// mirror) once the trust book serves the agent's card, else the caller is answered now.
+    fn push_minted<W: Writer>(
+        &self,
+        s: &mut Call,
+        mac: Option<[u8; 32]>,
+        out: &mut W,
+    ) -> Result<(), Fail> {
+        let (Some((agent, ours, far)), Some(callback)) = (self.push_task(s), s.callback.clone())
+        else {
+            let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
+            return s.refuse(out, &fail);
+        };
+        // A set that named neither an id nor a credential is the default config.
+        let named = push::SetCfg::default();
+        let set = s.push_set.as_ref().unwrap_or(&named);
+        agent.pushes.hold(
+            &far,
+            push::Reg::new(&ours, mac, set, &callback, s.push_v1, s.held_state),
+        );
+        let (Some(mac), Some(at)) = (mac, self.callback()) else {
+            return set_answer(s, out);
+        };
+        let token = push::token(&far, &mac);
+        s.mirror = Some(push::mirror(
+            s.binding != Binding::Rest,
+            s.push_v1,
+            &far,
+            at,
+            &token,
+        )?);
+        serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
+        s.stage = Stage::Trusting;
+        Ok(())
+    }
+
+    /// A relayed answer about a task ended: its push registration follows the state it saw, and a terminal one
+    /// forgets it (the token dies with the task).
+    fn push_observe(&self, s: &Call) {
+        let (true, Some(ids)) = (tracks(s.op), s.ids.as_ref()) else {
+            return;
+        };
+        let (Some(far), Some(agent)) = (
+            ids.far.as_deref(),
+            s.agent.as_deref().and_then(|name| self.agents.get(name)),
+        ) else {
+            return;
+        };
+        if agent.pushes.is_empty() {
+            return;
+        }
+        let tail = &s.seen_tail[s.seen_tail.len().saturating_sub(TAIL_MAX)..];
+        let from = tail
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(tail.len(), |i| i + 1);
+        if let Some(state) = task::heard(&s.captured, &tail[from..]).0.state {
+            agent.pushes.observe(far, &ids.ours, state);
+        }
+    }
+}
+
+/// A set is answered: the caller's config (its id and url, never its credential), in its version and binding.
+fn set_answer<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    if let Some(look) = s.look.as_mut() {
+        look.step = Step::Done;
+    }
+    let (Some(ours), Some(callback)) = (s.task.clone(), s.callback.clone()) else {
+        let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
+        return s.refuse(out, &fail);
+    };
+    let id = s
+        .push_set
+        .as_ref()
+        .map_or(ours.as_str(), |set| set.id_or(&ours))
+        .to_owned();
+    let answer = push::Answer::One(push::Shown::of(s.push_v1, &ours, &id, callback.url()));
+    push_reply(s, out, &answer)
+}
+
+/// A push-config verb's answer in the request's binding: the JSON-RPC response, the HTTP+JSON body, or the gRPC
+/// message.
+fn push_reply<W: Writer>(s: &mut Call, out: &mut W, answer: &push::Answer<'_>) -> Result<(), Fail> {
+    let rpc_id = s.rpc_id_value();
+    let null = Value::default();
+    let body = match s.binding {
+        Binding::Rest => push::render(answer, None),
+        Binding::JsonRpc | Binding::Grpc => {
+            push::render(answer, Some(rpc_id.as_ref().unwrap_or(&null)))
+        }
+    };
+    if s.binding != Binding::Grpc {
+        s.stage = Stage::Answered;
+        s.responded = true;
+        return wire::respond(out, 200, "application/json", &body);
+    }
+    let message = match grpc::answer(s.op, &body) {
+        Ok(message) => message,
+        Err(fail) => return s.refuse(out, &fail),
+    };
+    s.stage = Stage::Answered;
+    s.responded = true;
+    out.put_pod(
+        tag::RESPOND,
+        &plane::Respond {
+            status: 200,
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
+    grpc_message(out, &message)?;
+    out.put(tag::TRAILERS, &[])?;
+    out.put_pair(generic::PAIR, "grpc-status", b"0")?;
+    out.put(tag::END, &[])?;
+    Ok(())
+}
+
+/// The caller may reach the agent `s` names (its grant, or its record of the task). A request that sets a push
+/// callback is judged by core instead and never relayed, so the caller's URL and credential never reach the agent
+/// (C-A2A-PUSH-URL). Any other call first asks the trust book whether the agent's card serves (TRUST_SERVES, the
+/// card at its last sighting): nothing is forwarded or dialled before its answer.
+fn admit<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
     if let Some(callback) = &s.callback {
         push::judge(out, callback)?;
         s.stage = Stage::Judging;
         return Ok(());
     }
-    wire::forward(out, agent, s.op.streams())?;
-    s.stage = Stage::Forwarded;
+    serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
+    s.stage = Stage::Trusting;
+    Ok(())
+}
+
+/// TRUST(TRUST_SERVES) under `check`: does the book serve `agent`'s card at its last sighting (an empty digest)?
+fn serves<W: Writer>(out: &mut W, agent: &str, check: u32) -> Result<(), Fail> {
+    let mut tail = Reply::new();
+    tail.put_text(tag::TR_PARTY, agent)?;
+    tail.put_pair(tag::TR_ITEM, connect::ITEM, &[])?;
+    out.put_pod_tail(
+        tag::TRUST,
+        &TrustRec {
+            check,
+            op: plane::TRUST_SERVES,
+        },
+        tail.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// SIGHT: the agent offered its card with this digest. What it means is the book's (a digest that drifted from
+/// the approval quarantines the agent); the plane only reports it.
+fn sight<W: Writer>(out: &mut W, agent: &str, digest: &[u8; 32]) -> Result<(), Fail> {
+    let mut tail = Reply::new();
+    tail.put_text(tag::TR_PARTY, agent)?;
+    tail.put(tag::TR_CATALOG, digest)?;
+    tail.put_pair(tag::TR_ITEM, connect::ITEM, digest)?;
+    out.put_pod_tail(tag::SIGHT, &SightRec { flags: 0, _r: 0 }, tail.as_bytes())?;
+    Ok(())
+}
+
+/// The verdict of core's TRUST_ANS under `check` in `bytes`.
+fn trust_verdict(bytes: &[u8], check: u32) -> Option<u32> {
+    Records::new(bytes)
+        .flatten()
+        .filter(|rec| rec.tag == tag::TRUST_ANS)
+        .filter_map(|rec| rec.pod_tail::<TrustAns>().ok())
+        .find(|(ans, _)| ans.check == check)
+        .map(|(ans, _)| ans.verdict)
+}
+
+/// The state a refused caller reads for the book's verdict (docs/a2a.md: an agent leaves service through its trust
+/// state): a drifted or quarantined card is `quarantined`; never sighted, never approved or unknown is `pending`.
+const fn serving_state(verdict: u32) -> &'static str {
+    match verdict {
+        plane::DISTRUST_CHANGED | plane::DISTRUST_QUARANTINED => "quarantined",
+        _ => "pending",
+    }
+}
+
+/// Refuse the call: its agent is not serving. The refusal names the agent's state (and why a look failed), never
+/// a fingerprint, and nothing is sent to the agent for the call.
+fn not_serving<W: Writer>(
+    s: &mut Call,
+    out: &mut W,
+    state: &str,
+    why: Option<&str>,
+) -> Result<(), Fail> {
+    if s.mirror.is_some() {
+        // Busbar's own registration is not sent to an agent that is not serving; the caller's set stands.
+        if let Some(look) = s.look.as_mut() {
+            look.step = Step::Done;
+        }
+        return set_answer(s, out);
+    }
+    let agent = s.agent.clone().unwrap_or_default();
+    let mut text = format!("fronted agent `{agent}` is not serving ({state})");
+    if let Some(why) = why {
+        text.push_str(": ");
+        text.push_str(why);
+    }
+    if let Some(look) = s.look.as_mut() {
+        look.step = Step::Done;
+    }
+    s.refuse(out, &RpcFail::refused(NOT_SERVING, &text))?;
+    wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, &agent)
+}
+
+/// A look that failed (the card was not fetched whole, is no card, or does not verify against the pin): nothing is
+/// sighted, and a call is refused with no hop. A probe answers no one.
+fn failed_look<W: Writer>(s: &mut Call, out: &mut W, why: &str) -> Result<(), Fail> {
+    match s.look.as_mut() {
+        Some(look) if look.probe => {
+            look.step = Step::Done;
+            Ok(())
+        }
+        _ => not_serving(s, out, "error", Some(why)),
+    }
+}
+
+impl crate::Agent {
+    /// Whether a call at the reading `now` must look at the card before it goes out: `reverify_ttl` 0, never
+    /// verified, a verification at least `reverify_ttl` old, or a clock that failed (0) or moved backwards.
+    fn due(&self, now: u64) -> bool {
+        let last = self.verified.load(Ordering::Acquire);
+        self.reverify_ns == 0
+            || now == 0
+            || last == 0
+            || now < last
+            || now - last >= self.reverify_ns
+    }
+
+    /// A look at the reading `now` verified the card (and, on a call, the book served it): later calls reuse it
+    /// while it is younger than `reverify_ttl`. A failed clock read (0) records nothing.
+    fn passed(&self, now: u64) {
+        if now != 0 {
+            self.verified.fetch_max(now, Ordering::AcqRel);
+        }
+    }
+}
+
+impl A2a {
+    /// The book serves the agent's card: FORWARD pinned to the agent. When the card is due a look, exchange 0 is
+    /// the look and the call follows it.
+    fn go<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        let name = s.agent.clone().unwrap_or_default();
+        let Some(agent) = self.agents.get(&name) else {
+            let fail = RpcFail::refused(404, &format!("no such agent: {name}"));
+            return s.refuse(out, &fail);
+        };
+        if agent.due(s.now_ns) {
+            s.look = Some(Look::call(agent.pin));
+        }
+        wire::forward(out, &name, s.op.streams())?;
+        s.stage = Stage::Forwarded;
+        Ok(())
+    }
+
+    /// Exchange 0 of a look: the agent's card, piece by piece. A head core may retry (the agent is down or
+    /// throttling, or refused busbar's credential) is core's to decide, as for any call; a probe states no attempt
+    /// and sights nothing.
+    fn look_upstream(
+        &self,
+        s: &mut Call,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+        sha256: Sha256<'_>,
+    ) -> Result<(), Fail> {
+        let failed = if flags & plane::P_HEAD != 0 {
+            let verdict = match upstream_head(bytes) {
+                Some((status, _, retry_after)) => {
+                    if let Some(look) = s.look.as_mut() {
+                        look.status = status;
+                    }
+                    classify(status, retry_after.as_deref())
+                }
+                None => Verdict {
+                    verdict: plane::ATT_RETRY,
+                    class: plane::FC_PROTOCOL,
+                    retry_after_s: 0,
+                },
+            };
+            matches!(verdict.verdict, plane::ATT_RETRY | plane::ATT_HARD).then_some(verdict)
+        } else if flags & plane::P_ERROR != 0 {
+            Some(Verdict {
+                verdict: plane::ATT_RETRY,
+                class: plane::FC_SERVER,
+                retry_after_s: 0,
+            })
+        } else {
+            None
+        };
+        if let Some(verdict) = failed {
+            s.failed = true;
+            if s.look.as_ref().is_some_and(|look| look.probe) {
+                return Ok(());
+            }
+            return wire::attempt(out, verdict, "the agent's card could not be fetched");
+        }
+        if flags & plane::P_HEAD != 0 || s.failed {
+            return Ok(());
+        }
+        self.look_fetched(s, flags, bytes, out, sha256)
+    }
+
+    /// The card's pieces after its head. At its end the agent's pin decides what the card must prove: a signature
+    /// against core's root (asked first and alone), or the pinned connection it came over; an unpinned agent has
+    /// no root, so its card never verifies.
+    fn look_fetched<W: Writer>(
+        &self,
+        s: &mut Call,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut W,
+        sha256: Sha256<'_>,
+    ) -> Result<(), Fail> {
+        let agent = s.agent.as_deref().unwrap_or_default();
+        let Some(look) = s.look.as_mut() else {
+            return Ok(());
+        };
+        if flags & plane::P_BODY != 0 {
+            look.body(bytes);
+        }
+        if flags & plane::P_END == 0 {
+            return Ok(());
+        }
+        let next = match look.unread() {
+            Some(why) => Err(why),
+            None => match look.pin {
+                Mechanism::Unpinned => Err(Cow::Borrowed(UNPINNED)),
+                Mechanism::CertSpki | Mechanism::Mtls => Ok(Some(sha256(&look.card)?)),
+                Mechanism::JwsIssuerKey => {
+                    match card_verify::ask(out, agent, &look.card, CHECK_VERIFY)? {
+                        Asked::Put => {
+                            look.step = Step::Verifying;
+                            Ok(None)
+                        }
+                        Asked::Refused(why) => Err(Cow::Borrowed(why)),
+                    }
+                }
+            },
+        };
+        match next {
+            Ok(None) => Ok(()),
+            Ok(Some(digest)) => self.sighted(s, out, &digest),
+            Err(why) => failed_look(s, out, &why),
+        }
+    }
+
+    /// The card may be sighted: SIGHT it. A call then asks the book whether it serves the card just sighted; a
+    /// probe is done, and its sighting counts as this instance's verification.
+    fn sighted<W: Writer>(&self, s: &mut Call, out: &mut W, digest: &[u8; 32]) -> Result<(), Fail> {
+        let agent = s.agent.as_deref().unwrap_or_default();
+        sight(out, agent, digest)?;
+        let Some(look) = s.look.as_mut() else {
+            return Ok(());
+        };
+        if look.probe {
+            look.step = Step::Done;
+            if let Some(registered) = self.agents.get(agent) {
+                registered.passed(s.now_ns);
+            }
+            return Ok(());
+        }
+        serves(out, agent, CHECK_RESIGHTED)?;
+        look.step = Step::Resighted;
+        Ok(())
+    }
+
+    /// Core's answers to a look: the verdict on the card's signature, then (a call) the book's word on the card
+    /// just sighted. Only DISTRUST_NONE sends the call, on [`CALL_EXCHANGE`].
+    fn look_answer<W: Writer>(
+        &self,
+        s: &mut Call,
+        bytes: &[u8],
+        out: &mut W,
+        sha256: Sha256<'_>,
+    ) -> Result<(), Fail> {
+        match s.look.as_ref().map(|look| look.step) {
+            Some(Step::Verifying) => {
+                let Some(verdict) = trust_verdict(bytes, CHECK_VERIFY) else {
+                    return Ok(());
+                };
+                if verdict != plane::SIGNED_VERIFIED {
+                    return failed_look(s, out, NOT_VERIFIED);
+                }
+                let digest = match s.look.as_ref() {
+                    Some(look) => sha256(&look.card)?,
+                    None => return Ok(()),
+                };
+                self.sighted(s, out, &digest)
+            }
+            Some(Step::Resighted) => {
+                let Some(verdict) = trust_verdict(bytes, CHECK_RESIGHTED) else {
+                    return Ok(());
+                };
+                if verdict != plane::DISTRUST_NONE {
+                    return not_serving(s, out, serving_state(verdict), None);
+                }
+                if let Some(agent) = s.agent.as_deref().and_then(|name| self.agents.get(name)) {
+                    agent.passed(s.now_ns);
+                }
+                if let Some(look) = s.look.as_mut() {
+                    look.step = Step::Passed;
+                }
+                // Exchange 0 carried the card: the call goes out on its own exchange.
+                out.put_pod(
+                    tag::UP_NEW,
+                    &UpNew {
+                        exchange: CALL_EXCHANGE,
+                        carrier: plane::CARRIER_DEFAULT,
+                        outbound: plane::OUTBOUND_DEFAULT,
+                        _r: 0,
+                    },
+                )?;
+                let base = std::mem::take(&mut s.base);
+                let sent = encode_call(s, &base, out);
+                s.base = base;
+                sent
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The agent's answer to a `connect` card fetch, piece by piece. Nothing is relayed to the
+/// operator: the card is held, and the verb answers with its report (or the fetch's failure).
+fn connect_piece(
+    h: &Host,
+    s: &mut Call,
+    flags: u32,
+    bytes: &[u8],
+    out: &mut Out<'_>,
+) -> Result<(), Fail> {
+    if flags & plane::P_HEAD != 0 {
+        let Some((status, _, retry_after)) = upstream_head(bytes) else {
+            s.failed = true;
+            let v = Verdict {
+                verdict: plane::ATT_RETRY,
+                class: plane::FC_PROTOCOL,
+                retry_after_s: 0,
+            };
+            return wire::attempt(out, v, "the upstream head carried no status");
+        };
+        // An agent that is down or throttling is core's to retry, as for any call to it; any
+        // answer the agent did give (a 404 for its card included) is what the operator is told.
+        let verdict = classify(status, retry_after.as_deref());
+        if verdict.verdict == plane::ATT_RETRY {
+            s.failed = true;
+            return wire::attempt(out, verdict, &format!("the agent answered {status}"));
+        }
+        if let Some(connect) = s.connect.as_mut() {
+            connect.head(status);
+        }
+        return Ok(());
+    }
+    if flags & plane::P_ERROR != 0 {
+        s.failed = true;
+        let v = Verdict {
+            verdict: plane::ATT_RETRY,
+            class: plane::FC_SERVER,
+            retry_after_s: 0,
+        };
+        return wire::attempt(out, v, "the exchange with the agent failed");
+    }
+    if s.failed {
+        return Ok(());
+    }
+    if flags & plane::P_BODY != 0 {
+        if let Some(connect) = s.connect.as_mut() {
+            connect.body(bytes);
+        }
+        s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
+    }
+    if flags & plane::P_END != 0 {
+        let finished = match s.connect.as_mut() {
+            Some(connect) => connect.finish(out, |card| connect::sha256(h, card))?,
+            None => None,
+        };
+        if let Some((status, body)) = finished {
+            s.stage = Stage::Answered;
+            s.responded = true;
+            wire::respond(out, status, "application/json", &body)?;
+            let agent = s.agent.clone().unwrap_or_default();
+            wire::audit(out, plane::AUDIT_REJECTED, connect::AUDIT_ACTION, &agent)?;
+        }
+    }
     Ok(())
 }
 
@@ -920,6 +2221,274 @@ mod push_tests;
 #[cfg(test)]
 #[path = "tests/health_tests.rs"]
 mod health_tests;
+
+#[cfg(test)]
+#[path = "tests/trust_gate_tests.rs"]
+mod trust_gate_tests;
+
+#[cfg(test)]
+#[path = "tests/list_tasks_tests.rs"]
+mod list_tasks_tests;
+
+/// The grant the plane asks core about is its own declared kind (docs/a2a.md "What a caller can see and call": one
+/// scope kind, `agent`), and every refusal it answers carries the HTTP status docs/a2a.md "The error vocabulary"
+/// binds to it, on JSON-RPC as on HTTP+JSON, never a `200`. The plane is driven here with canned core answers.
+#[cfg(test)]
+mod grant_kind_tests {
+    use busbar_plugin_abi::plane::{self, tag, EntitleAns, Respond, TrustAns};
+    use busbar_plugin_abi::records::{Records, Reply, Writer};
+    use sonic_rs::{JsonValueTrait, Value};
+
+    use super::{grant, unhashed, Call, Stage, CHECK_GATE};
+    use crate::json::Unread;
+    use crate::proto::{Binding, Op, RpcFail, CODE_REFUSED};
+    use crate::route::KIND_AGENT;
+    use crate::A2a;
+
+    /// What the caller's call sends the agent.
+    const BODY: &[u8] =
+        br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"role":"user"}}}"#;
+
+    /// docs/a2a.md "The error vocabulary", row by row: each error's JSON-RPC code and the HTTP status A2A
+    /// section 5.4 binds to it.
+    const VOCABULARY: [(i64, u16); 14] = [
+        (-32001, 404),
+        (-32002, 409),
+        (-32003, 400),
+        (-32004, 400),
+        (-32005, 415),
+        (-32006, 502),
+        (-32007, 400),
+        (-32008, 400),
+        (-32009, 400),
+        (-32600, 400),
+        (-32601, 404),
+        (-32602, 400),
+        (-32603, 500),
+        (-32700, 400),
+    ];
+
+    /// The plane with one registration, `billing`.
+    fn a2a() -> A2a {
+        let bag = br#"{"format": 2, "public_url": null, "agents": {"billing": {"pin": "cert_spki", "reverify_ttl": "5s"}}}"#;
+        let s = crate::migrate::settle(bag).expect("the bag settles");
+        A2a {
+            agents: crate::registrations(&s.agents).expect("the registrations are read"),
+            card: None,
+            resource_metadata: None,
+            converted: None,
+            push_ca: None,
+        }
+    }
+
+    /// A `message/send` to `billing` on `binding`, waiting on core's ENTITLE answer.
+    fn entitling(binding: Binding) -> Call {
+        Call {
+            binding,
+            op: Op::Send,
+            rpc_id: (binding == Binding::JsonRpc).then(|| "7".to_owned()),
+            agent: Some("billing".to_owned()),
+            body: BODY.to_vec(),
+            stage: Stage::Entitling,
+            ..Call::default()
+        }
+    }
+
+    /// Core's ENTITLE_ANS for check 1.
+    fn entitled(granted: u32) -> Vec<u8> {
+        let mut r = Reply::new();
+        r.put_pod(tag::ENTITLE_ANS, &EntitleAns { check: 1, granted })
+            .expect("fits");
+        r.as_bytes().to_vec()
+    }
+
+    /// The HTTP status the caller was answered with.
+    fn status(out: &Reply) -> Option<u32> {
+        Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == tag::RESPOND)
+            .and_then(|r| r.pod::<Respond>().ok().map(|r| r.status))
+    }
+
+    /// The body the caller was answered with, read.
+    fn body(out: &Reply) -> Value {
+        let body = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == tag::BODY)
+            .expect("the caller is answered");
+        sonic_rs::from_slice(body.body).expect("the body is JSON")
+    }
+
+    fn count(out: &Reply, wanted: u16) -> usize {
+        Records::new(out.as_bytes())
+            .flatten()
+            .filter(|r| r.tag == wanted)
+            .count()
+    }
+
+    /// The JSON-RPC error's `data[0]` (the `ErrorInfo`) member `name`.
+    fn info(body: &Value, name: &str) -> Option<String> {
+        body.get("error")
+            .and_then(|e| e.get("data"))
+            .and_then(|d| d.get(0))
+            .and_then(|i| i.get(name))
+            .and_then(|v| v.as_str().map(str::to_owned))
+    }
+
+    /// (a) The ENTITLE the plane states for an agent (`request` writes `grant(agent)` as its tail, verbatim) asks
+    /// the kind the plane declares, `agent`: a kind core never heard of is refused for every caller, so no real
+    /// grant would ever be judged.
+    #[test]
+    fn grant_kind_entitle_asks_the_declared_agent_kind() {
+        assert_eq!(KIND_AGENT, "agent");
+        assert_eq!(grant("billing"), "agent:billing");
+        assert_eq!(grant("billing"), format!("{KIND_AGENT}:billing"));
+    }
+
+    /// (b) Core refuses the grant: the caller is answered 403 on JSON-RPC as on HTTP+JSON, the body the documented
+    /// error naming the grant, and nothing is asked of the trust book or forwarded.
+    #[test]
+    fn grant_kind_refused_grant_is_403_with_the_documented_error() {
+        let a2a = a2a();
+        for binding in [Binding::JsonRpc, Binding::Rest] {
+            let mut s = entitling(binding);
+            let mut out = Reply::new();
+            a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(0), &mut out, &unhashed)
+                .expect("answered");
+            assert_eq!(status(&out), Some(403), "{binding:?}");
+            assert_eq!(s.stage, Stage::Answered, "{binding:?}");
+            assert_eq!(count(&out, tag::TRUST), 0, "{binding:?}");
+            assert_eq!(count(&out, tag::FORWARD), 0, "{binding:?}");
+            let body = body(&out);
+            let error = body.get("error").expect("an error member");
+            let message = error
+                .get("message")
+                .and_then(|m| m.as_str().map(str::to_owned));
+            assert!(
+                message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("agent:billing")),
+                "{binding:?}: {message:?}"
+            );
+            match binding {
+                Binding::JsonRpc => {
+                    assert_eq!(body.get("jsonrpc").and_then(|v| v.as_str()), Some("2.0"));
+                    assert_eq!(body.get("id").and_then(|v| v.as_i64()), Some(7));
+                    assert_eq!(
+                        error.get("code").and_then(|v| v.as_i64()),
+                        Some(CODE_REFUSED)
+                    );
+                    assert_eq!(info(&body, "reason").as_deref(), Some("PERMISSION_DENIED"));
+                    assert_eq!(info(&body, "domain").as_deref(), Some("a2a-protocol.org"));
+                }
+                _ => {
+                    assert_eq!(error.get("code").and_then(|v| v.as_u64()), Some(403));
+                    assert_eq!(
+                        error.get("status").and_then(|v| v.as_str()),
+                        Some("PERMISSION_DENIED")
+                    );
+                }
+            }
+        }
+    }
+
+    /// (c) Core grants it: the call goes on to the trust book (TRUST, nothing answered, nothing forwarded), and on
+    /// the book's DISTRUST_NONE to FORWARD, as before.
+    #[test]
+    fn grant_kind_granted_call_goes_on_to_trust_then_forward() {
+        let a2a = a2a();
+        let mut s = entitling(Binding::JsonRpc);
+        let mut out = Reply::new();
+        a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(1), &mut out, &unhashed)
+            .expect("answered");
+        assert_eq!(status(&out), None, "a granted call is not answered here");
+        assert_eq!(count(&out, tag::TRUST), 1);
+        assert_eq!(count(&out, tag::FORWARD), 0);
+        assert_eq!(s.stage, Stage::Trusting);
+
+        let mut trust = Reply::new();
+        trust
+            .put_pod_tail(
+                tag::TRUST_ANS,
+                &TrustAns {
+                    check: CHECK_GATE,
+                    verdict: plane::DISTRUST_NONE,
+                },
+                &[],
+            )
+            .expect("fits");
+        let mut out = Reply::new();
+        a2a.core_answer(
+            &mut s,
+            plane::P_TRUST,
+            trust.as_bytes(),
+            &mut out,
+            &unhashed,
+        )
+        .expect("answered");
+        assert_eq!(status(&out), None);
+        assert_eq!(count(&out, tag::FORWARD), 1);
+        assert_eq!(s.stage, Stage::Forwarded);
+    }
+
+    /// (d) Every refusal `Call::refuse` answers carries the status the error vocabulary binds to its code, on
+    /// JSON-RPC as on HTTP+JSON; a refusal at a status (core's, or the plane's own) carries that status.
+    #[test]
+    fn grant_kind_every_refusal_carries_its_documented_status() {
+        let documented = [
+            RpcFail::parse_error("x"),
+            RpcFail::unread(&Unread::TooDeep),
+            RpcFail::invalid_request("x"),
+            RpcFail::method_not_found("x"),
+            RpcFail::invalid_params("x"),
+            RpcFail::task_not_found("t"),
+            RpcFail::push_not_supported("x"),
+            RpcFail::extended_card_not_configured("x"),
+        ];
+        let at_status = [401, 403, 404, 429, 503].map(|http| RpcFail::refused(http, "x"));
+        for fail in documented.iter().chain(at_status.iter()) {
+            let expected = if fail.code == CODE_REFUSED {
+                fail.http
+            } else {
+                VOCABULARY
+                    .iter()
+                    .find(|(code, _)| *code == fail.code)
+                    .map(|(_, http)| *http)
+                    .unwrap_or_else(|| panic!("{} is a row of the error vocabulary", fail.code))
+            };
+            for binding in [Binding::JsonRpc, Binding::Rest] {
+                let mut s = Call {
+                    binding,
+                    rpc_id: (binding == Binding::JsonRpc).then(|| "7".to_owned()),
+                    ..Call::default()
+                };
+                let mut out = Reply::new();
+                s.refuse(&mut out, fail).expect("answered");
+                assert_eq!(
+                    status(&out),
+                    Some(u32::from(expected)),
+                    "{binding:?} {} ({})",
+                    fail.code,
+                    fail.reason
+                );
+                if binding == Binding::JsonRpc {
+                    let body = body(&out);
+                    let code = body
+                        .get("error")
+                        .and_then(|e| e.get("code"))
+                        .and_then(|v| v.as_i64());
+                    assert_eq!(code, Some(fail.code));
+                }
+            }
+        }
+    }
+}
+
+/// The hasher of a test whose answers hash no card: one it is asked for fails the step.
+#[cfg(test)]
+fn unhashed(_: &[u8]) -> Result<[u8; 32], Fail> {
+    Err(Fail::unsupported())
+}
 
 fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
     out.put_pod_tail(
@@ -933,31 +2502,55 @@ fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
     .map_err(Fail::from)
 }
 
+/// The length of the first whole SSE event of `bytes`, its blank line included: up to the first `\n\n` or, with
+/// none, the first `\r\n\r\n`. The first `searched` bytes are known to hold neither.
+fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
+    let find = |end: &[u8]| {
+        let from = searched.saturating_sub(end.len() - 1);
+        let at = bytes
+            .get(from..)?
+            .windows(end.len())
+            .position(|w| w == end)?;
+        Some(from + at + end.len())
+    };
+    find(b"\n\n").or_else(|| find(b"\r\n\r\n"))
+}
+
+/// Relay every whole event the agent's stream holds so far as one gRPC message; what follows them waits for
+/// more, and is searched for its end only from where the last search stopped.
 fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
-    while let Some((at, size)) = s
-        .grpc_pending
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|at| (at, 2))
-        .or_else(|| {
-            s.grpc_pending
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|at| (at, 4))
-        })
-    {
-        let event: Vec<_> = s.grpc_pending.drain(..at + size).collect();
-        let text = String::from_utf8_lossy(&event);
-        let data = text
+    let mut done = 0;
+    let mut searched = s.grpc_searched;
+    while let Some(len) = event_len(&s.grpc_pending[done..], searched) {
+        let text = String::from_utf8_lossy(&s.grpc_pending[done..done + len]);
+        done += len;
+        searched = 0;
+        // The event's data lines, joined by line breaks: one line is lent, not copied.
+        let mut lines = text
             .lines()
             .filter_map(|line| line.strip_prefix("data:"))
-            .map(str::trim_start)
-            .collect::<Vec<_>>()
-            .join("\n");
+            .map(str::trim_start);
+        let data = match (lines.next(), lines.next()) {
+            (None, _) => continue,
+            (Some(only), None) => Cow::Borrowed(only),
+            (Some(first), Some(second)) => {
+                let mut data = [first, second].join("\n");
+                for line in lines {
+                    data.push('\n');
+                    data.push_str(line);
+                }
+                Cow::Owned(data)
+            }
+        };
         if data.is_empty() {
             continue;
         }
-        match grpc::answer(s.op, data.as_bytes()) {
+        // The event leaves under busbar's task id (docs/a2a.md "Task ids").
+        let named = s
+            .ids
+            .as_mut()
+            .and_then(|ids| task::to_caller(data.as_bytes(), ids));
+        match grpc::answer(s.op, named.as_deref().unwrap_or(data.as_bytes())) {
             Ok(message) => grpc_message(out, &message)?,
             Err(fail) => {
                 grpc::trailers(out, &fail)?;
@@ -967,6 +2560,12 @@ fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
             }
         }
     }
+    s.grpc_pending.drain(..done);
+    s.grpc_searched = if s.grpc_ended {
+        0
+    } else {
+        s.grpc_pending.len()
+    };
     Ok(())
 }
 

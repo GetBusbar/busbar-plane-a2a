@@ -29,6 +29,12 @@
 //!                     admitted) is core's key verifier, not this plane, so it is judged in the qa
 //!                     pipeline (owner ruling Q2, 2026-11-15), not here.
 //!
+//!   PRODUCT STAGE     with `A2A_CONFORMANCE_PRODUCT_BIN` set, the SUBJECT is that binary instead: the
+//!                     assembled product, which already carries this plane signed by the release
+//!                     key. No pack is dropped in, no throwaway key is trusted, and the settings
+//!                     carry no `plugins:` block. Everything else (the signed card, connect and
+//!                     approve, the three bindings, the negative control) is the same run.
+//!
 //! THE INSTRUMENT is upstream's, used as a tool and never vendored here: the CI image provides it
 //! under [`INSTRUMENT_HOME`] (`tck-ref`, `tck/`, `venv/`, `sut-venv/`; see the image's own notes).
 //! Its pinned commit is stated here and checked against the image's. A missing or different
@@ -40,6 +46,8 @@ mod sign;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -51,11 +59,18 @@ const TCK_REF: &str = "5996b79f9cefa6fc390980e383e358a66fb9e49e";
 /// Where the CI image provisions the pinned instrument (`A2A_CONFORMANCE_HOME` overrides it).
 const INSTRUMENT_HOME: &str = "/opt/busbar-conformance/a2a";
 
+/// The product stage's subject: the assembled product binary (example-private/busbar-release,
+/// `busbar-conformance product suite a2a`). Unset in plugin CI, which judges the harness build.
+const PRODUCT_BIN: &str = "A2A_CONFORMANCE_PRODUCT_BIN";
+
 /// The fronted agent's registration name.
 const AGENT_ID: &str = "conformance";
 
 /// The protected-resource metadata path the plane mounts when it serves.
 const METADATA: &str = "/.well-known/oauth-protected-resource/a2a";
+
+/// Busbar's own agent card, at the protocol's well-known path on the public base.
+const CARD: &str = "/.well-known/agent-card.json";
 
 /// One TCK run's budget.
 const TCK_BUDGET: Duration = Duration::from_secs(20 * 60);
@@ -187,8 +202,38 @@ fn wait_until(
     }
 }
 
+/// The first port of the range a shared machine gave this run (`A2A_CONFORMANCE_PORT_BASE`), and the
+/// next one to try. Unset: the system picks every port.
+const PORT_BASE: &str = "A2A_CONFORMANCE_PORT_BASE";
+
+/// How many ports past the base the run may use.
+const PORT_SPAN: u16 = 400;
+
+fn port_range() -> Option<&'static (u16, AtomicU16)> {
+    static RANGE: OnceLock<Option<(u16, AtomicU16)>> = OnceLock::new();
+    RANGE
+        .get_or_init(|| {
+            let base = std::env::var(PORT_BASE).ok()?.trim().parse::<u16>().ok()?;
+            Some((base, AtomicU16::new(base)))
+        })
+        .as_ref()
+}
+
 fn listener() -> Res<TcpListener> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("no loopback port: {e}"))
+    let Some((base, next)) = port_range() else {
+        return TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("no loopback port: {e}"));
+    };
+    let end = base.saturating_add(PORT_SPAN);
+    loop {
+        let p = next.fetch_add(1, Ordering::SeqCst);
+        if p >= end {
+            return Err(format!("no free loopback port in {base}..{end}"));
+        }
+        if let Ok(l) = TcpListener::bind((Ipv4Addr::LOCALHOST, p)) {
+            return Ok(l);
+        }
+    }
 }
 
 fn port_of(l: &TcpListener) -> Res<u16> {
@@ -207,6 +252,10 @@ fn port_pair() -> Res<u16> {
         let first = listener()?;
         let p = port_of(&first)?;
         if p < u16::MAX && TcpListener::bind((Ipv4Addr::UNSPECIFIED, p + 1)).is_ok() {
+            // The SUT takes `p + 1` too: no later listener of this run is given it.
+            if let Some((_, next)) = port_range() {
+                next.fetch_max(p + 2, Ordering::SeqCst);
+            }
             return Ok(p);
         }
     }
@@ -531,44 +580,146 @@ struct Pins {
     secret_file: String,
 }
 
-fn config(p: &Ports, plugins: &Path, pins: &Pins, key: &Path, issuer_key: &str) -> String {
+/// The `plugins:` block that drops the two harness-signed packs in, each by its pin.
+fn plugins_block(plugins: &Path, pins: &Pins) -> String {
     format!(
-        "listen: \"127.0.0.1:{data}\"\n\
+        "plugins:\n  enabled: true\n  dir: \"{plugins}\"\n  fetch:\n    - url: \"https://plugins.example/busbar-plane-a2a.tar.gz\"\n      sha256: \"{plane}\"\n    - url: \"https://plugins.example/busbar-secret-file.tar.gz\"\n      sha256: \"{secret_file}\"\n",
+        plugins = plugins.display(),
+        plane = pins.plane,
+        secret_file = pins.secret_file,
+    )
+}
+
+/// How the registration is written: the plane's section key, and where the issuer key lives.
+#[derive(Clone, Copy)]
+struct Form {
+    /// The top-level key of the plane's section.
+    section: &'static str,
+    /// `Some(k)`: `pin: jws_issuer_key` with the key at `trust.<k>.<agent>.root`; `None`: the key
+    /// inline in the pin, `pin: {mechanism: jws_issuer_key, key}`.
+    trust: Option<&'static str>,
+    /// Where this form is written down, for the report.
+    source: &'static str,
+}
+
+/// The forms tried, in order; the first that boots is judged. The first is the current one, so a
+/// binary that refuses it is reported; the others are what earlier 1.6 builds booted.
+const FORMS: [Form; 3] = [
+    Form {
+        section: "agents",
+        trust: Some("agents"),
+        source: "engine docs/configuration.md `trust` (section key `agents`, key at trust.agents.<agent>.root)",
+    },
+    Form {
+        section: "a2a",
+        trust: Some("a2a"),
+        source: "section `a2a`, key at trust.a2a.<agent>.root",
+    },
+    Form {
+        section: "a2a",
+        trust: None,
+        source: "section `a2a`, plane docs/a2a.md inline `pin: {mechanism, key}`",
+    },
+];
+
+/// The reason written beside each loopback plaintext acceptance (the 1.6 grammar asks for one).
+const PLAINTEXT_REASON: &str =
+    "a2a conformance run on loopback: the TCK and its SUT speak plain HTTP";
+
+/// The subject's settings, in the 1.6 grammar (docs/configuration.md; docs/a2a.md): both loopback
+/// listeners accept plaintext with a stated reason, the operator credential is the digest of its
+/// token, and the plane's section (`format: 2`) registers the vendor-fronted agent under its JWS
+/// issuer key, reached on loopback (`allow_private`) over plaintext (`insecure_transport`), written
+/// in `form`. `plugins_block` is [`plugins_block`]'s text for the harness build and empty for the
+/// assembled product, which carries its plugins.
+fn config(
+    p: &Ports,
+    plugins_block: &str,
+    key: &Path,
+    issuer_key: &str,
+    operator_sha256: &str,
+    form: Form,
+) -> String {
+    let (pin, trust) = match form.trust {
+        None => (
+            format!("{{ mechanism: jws_issuer_key, key: \"{issuer_key}\" }}"),
+            String::new(),
+        ),
+        Some(at) => (
+            "jws_issuer_key".to_owned(),
+            format!(
+                "trust:\n  {at}:\n    {AGENT_ID}:\n      \
+                 root: {{ mechanism: jws_issuer_key, key: \"{issuer_key}\" }}\n"
+            ),
+        ),
+    };
+    format!(
+        "config_version: 1\n\
+         listen: \"127.0.0.1:{data}\"\n\
+         listen_insecure_transport: {{ accept: [plaintext], reason: \"{PLAINTEXT_REASON}\" }}\n\
          admin_listen: \"127.0.0.1:{admin}\"\n\
+         admin_listen_insecure_transport: {{ accept: [plaintext], reason: \"{PLAINTEXT_REASON}\" }}\n\
          admin_require_mtls: false\n\
          public_url: \"http://127.0.0.1:{public}\"\n\
          store: {{ module: memory }}\n\
-         plugins:\n  enabled: true\n  dir: \"{plugins}\"\n  fetch:\n    - url: \"https://plugins.example/busbar-plane-a2a.tar.gz\"\n      sha256: \"{plane}\"\n    - url: \"https://plugins.example/busbar-secret-file.tar.gz\"\n      sha256: \"{secret_file}\"\n\
-         providers: {{}}\n\
-         models: {{}}\n\
-         auth:\n  chain: [keys]\n  admin_auth: []\n  signing_key: {{ file: \"{key}\" }}\n\
-         advanced:\n  allow_destinations: [\"127.0.0.1\"]\n\
-         agents:\n  {AGENT_ID}:\n    url: \"http://127.0.0.1:{vendor}/\"\n    pin: {{ mechanism: jws_issuer_key, key: \"{issuer_key}\" }}\n",
+         {plugins_block}\
+         identity-providers:\n  admin-tokens: {{ module: admin-tokens, settings: {{ sha256: \"{operator_sha256}\" }} }}\n\
+         auth:\n  chain: [keys]\n  signing_key: {{ file: \"{key}\" }}\n  admin_auth: [admin-tokens]\n\
+         {section}:\n  insecure_transport: {{ accept: plaintext, reason: \"{PLAINTEXT_REASON}\" }}\n  format: 2\n  \
+         agents:\n    {AGENT_ID}:\n      url: \"http://127.0.0.1:{vendor}/\"\n      \
+         pin: {pin}\n      allow_private: true\n\
+         {trust}",
+        section = form.section,
         data = p.data,
         admin = p.admin,
         public = p.public,
         vendor = p.vendor,
-        plugins = plugins.display(),
-        plane = pins.plane,
-        secret_file = pins.secret_file,
         key = key.display(),
     )
 }
 
-fn mint(admin: u16, name: &str) -> Res<String> {
-    let (code, v) = post_json(admin, "/api/v1/admin/keys", &[], &json!({ "name": name }))?;
+/// The line of a log that says why busbar stopped: its last `[error]` line, else its last line.
+fn refusal(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| l.contains("[error]"))
+        .or_else(|| text.lines().rev().find(|l| !l.trim().is_empty()))
+        .unwrap_or("no log line");
+    line.chars().take(400).collect()
+}
+
+/// The caller's key, minted by busbar over its admin API: bound to `audience` (RFC 8707) and
+/// granted the one fronted agent (`allowed_agents`).
+fn mint(admin: u16, operator: &str, name: &str, audience: &str) -> Res<String> {
+    let auth = format!("Bearer {operator}");
+    let (code, v) = post_json(
+        admin,
+        "/api/v1/admin/keys",
+        &[("authorization", auth.as_str())],
+        &json!({ "name": name, "audience": audience, "allowed_agents": [AGENT_ID] }),
+    )?;
     v.get("token")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| format!("the admin API minted no key ({code}): {}", show(&v)))
+        .ok_or_else(|| {
+            let mut shown = v.clone();
+            if let Some(map) = shown.as_object_mut() {
+                map.remove("token");
+            }
+            format!("the admin API minted no key ({code}): {}", show(&shown))
+        })
 }
 
 /// Connect, then approve the fingerprint `connect` reported: the operator's two acts, in order.
-fn promote(admin: u16, dir: &Path) -> Res<String> {
+fn promote(admin: u16, operator: &str, dir: &Path) -> Res<String> {
     let base = format!("/api/v1/admin/agents/{AGENT_ID}");
+    let auth = format!("Bearer {operator}");
+    let headers = [("authorization", auth.as_str())];
     // `connect` takes no body: it fetches, verifies and reports, and approves nothing.
-    let connected = http::call(admin, "POST", &format!("{base}/connect"), &[], b"", 60)
+    let connected = http::call(admin, "POST", &format!("{base}/connect"), &headers, b"", 60)
         .map_err(|e| format!("`connect` failed outright: {e}"))?;
     let (code, preview) = (
         connected.status,
@@ -582,14 +733,17 @@ fn promote(admin: u16, dir: &Path) -> Res<String> {
         .ok_or_else(|| {
             format!(
                 "`connect` reported no fingerprint ({code}): {}",
-                show(&preview)
+                String::from_utf8_lossy(&connected.body)
+                    .chars()
+                    .take(600)
+                    .collect::<String>()
             )
         })?
         .to_owned();
     let (code, approved) = post_json(
         admin,
         &format!("{base}/approve"),
-        &[],
+        &headers,
         &json!({ "fingerprint": fingerprint }),
     )?;
     let _ = std::fs::write(dir.join("approve.json"), approved.to_string());
@@ -644,13 +798,41 @@ fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
     Ok(())
 }
 
-fn subject(i: &Instrument, work: &Path) -> Res<String> {
-    // HARNESS-SIGN: the harness build at .busbar-ref, the key it trusts as first-party, and this
-    // plane's own pack signed with it (made by the conformance job from this repo's release cdylib).
+/// The binary the subject leg boots, the `plugins:` block of its settings, and (harness build
+/// only) the throwaway first-party key it is told to trust.
+struct Build {
+    bin: PathBuf,
+    plugins_block: String,
+    first_party: Option<String>,
+}
+
+/// THE PRODUCT STAGE (`A2A_CONFORMANCE_PRODUCT_BIN`): the assembled product, as released. It already
+/// holds this plane and its secret source, signed by the release key, so nothing is dropped in, no
+/// key is injected and the settings carry no `plugins:` block. An unset variable means plugin CI.
+fn product_build() -> Res<Option<Build>> {
+    let Some(path) = std::env::var_os(PRODUCT_BIN).map(PathBuf::from) else {
+        return Ok(None);
+    };
+    if !(path.is_absolute() && path.is_file()) {
+        return Err(format!(
+            "{PRODUCT_BIN}={} does not name an absolute file",
+            path.display()
+        ));
+    }
+    Ok(Some(Build {
+        bin: path,
+        plugins_block: String::new(),
+        first_party: None,
+    }))
+}
+
+/// PLUGIN CI (HARNESS-SIGN): the harness build at .busbar-ref, the key it trusts as first-party,
+/// and this plane's own pack signed with it (made by the conformance job from this repo's release
+/// cdylib), dropped into `<dir>/plugins` beside the `file` secret source's pack.
+fn harness_build(dir: &Path) -> Res<Build> {
     let bin = named("BUSBAR_TEST_HARNESS_BIN")?;
     let first_party = first_party_key()?;
     let self_pack = named("BUSBAR_CONFORMANCE_SELF_PACK")?;
-    let dir = work.join("subject");
     let plugins = dir.join("plugins");
     std::fs::create_dir_all(&plugins).map_err(|e| e.to_string())?;
     let archive = plugins.join("busbar-plane-a2a.tar.gz");
@@ -671,6 +853,21 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
                 .map_err(|e| format!("the busbar-secret-file pack: {e}"))?,
         ),
     };
+    Ok(Build {
+        bin,
+        plugins_block: plugins_block(&plugins, &pins),
+        first_party: Some(first_party),
+    })
+}
+
+fn subject(i: &Instrument, work: &Path) -> Res<String> {
+    let dir = work.join("subject");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let build = match product_build()? {
+        Some(product) => product,
+        None => harness_build(&dir)?,
+    };
+    let bin = build.bin.clone();
 
     // The backend: the TCK's own SUT agent, behind the vendor that signs its card.
     let (_sut, sut) = start_sut(i, &dir)?;
@@ -695,7 +892,9 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     }
     let key_file = dir.join("signing.key");
     std::fs::write(&key_file, &generated.stdout).map_err(|e| e.to_string())?;
-    let key_hex = String::from_utf8_lossy(&generated.stdout).trim().to_owned();
+    // The operator's admin credential: busbar holds only its digest.
+    let operator = sign::random_hex(24)?;
+    let operator_sha256 = sha256_hex(operator.as_bytes());
 
     // The suite-facing front is bound now, so `public_url` names the address the TCK will post to.
     let shim = listener()?;
@@ -706,23 +905,76 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         vendor,
     };
     std::fs::write(dir.join("providers.yaml"), "{}\n").map_err(|e| e.to_string())?;
-    std::fs::write(
-        dir.join("config.yaml"),
-        config(&p, &plugins, &pins, &key_file, &issuer_key),
-    )
-    .map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(bin);
-    cmd.env("BUSBAR_CONFIG", dir.join("config.yaml"))
-        .env("BUSBAR_STATE_FILE", "")
-        .env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", &first_party)
-        .current_dir(&dir);
-    let mut busbar = Proc::spawn(cmd, "busbar", dir.join("busbar.log"))?;
-    wait_until(
-        "busbar publishing the A2A protected-resource metadata",
-        90,
-        Some(&mut busbar),
-        || status(p.data, METADATA, None) == 200,
-    )?;
+    // Every documented operator step is taken and judged, but a step busbar gets wrong does not
+    // stop the run: the TCK still judges what busbar serves, and the step is reported beside it.
+    let mut findings: Vec<String> = Vec::new();
+    let mut booted = None;
+    let mut refused: Vec<String> = Vec::new();
+    for (n, form) in FORMS.iter().copied().enumerate() {
+        let name = format!("config-{n}.yaml");
+        std::fs::write(
+            dir.join(&name),
+            config(
+                &p,
+                &build.plugins_block,
+                &key_file,
+                &issuer_key,
+                &operator_sha256,
+                form,
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-c")
+            .arg(dir.join(&name))
+            .arg("--providers")
+            .arg(dir.join("providers.yaml"))
+            .current_dir(&dir);
+        match &build.first_party {
+            Some(first_party) => cmd.env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", first_party),
+            // The released product is never told to trust a throwaway key, whatever the job exports.
+            None => cmd.env_remove("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY"),
+        };
+        let log = dir.join(format!("busbar-{n}.log"));
+        let mut busbar = Proc::spawn(cmd, "busbar", log.clone())?;
+        // Busbar's own card (docs/a2a.md "The three bindings"): public, served once the plane
+        // claims its routes. It is the document the TCK starts from.
+        let up = wait_until(
+            "busbar serving its own agent card",
+            90,
+            Some(&mut busbar),
+            || status(p.data, CARD, None) == 200,
+        );
+        if up.is_ok() {
+            eprintln!(
+                "a2a: subject: booted with the registration form {}",
+                form.source
+            );
+            if n > 0 {
+                findings.push(format!(
+                    "the current registration form ({}) does not boot: {}; judged under {}",
+                    FORMS[0].source,
+                    refused.first().map_or("", String::as_str),
+                    form.source
+                ));
+            }
+            booted = Some(busbar);
+            break;
+        }
+        drop(busbar);
+        refused.push(refusal(&log));
+    }
+    let Some(mut busbar) = booted else {
+        return Err(format!(
+            "busbar booted under no registration form: {}",
+            FORMS
+                .iter()
+                .zip(&refused)
+                .map(|(f, why)| format!("{}: {why}", f.source))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    };
     wait_until(
         "busbar listening on its admin port",
         30,
@@ -730,39 +982,73 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         || TcpStream::connect((Ipv4Addr::LOCALHOST, p.admin)).is_ok(),
     )?;
 
-    let metadata = get(p.data, METADATA, None).map_err(|e| e.to_string())?;
-    let canonical = serde_json::from_slice::<Value>(&metadata.body)
-        .ok()
-        .and_then(|v| v.get("resource").and_then(Value::as_str).map(str::to_owned))
-        .ok_or("the protected-resource metadata names no resource")?;
-    let expected = format!("http://127.0.0.1:{}/a2a", p.public);
-    if canonical != expected {
-        return Err(format!(
-            "busbar publishes the audience {canonical}, but the TCK posts to {expected}"
-        ));
+    // The audience is derived, never configured (docs/a2a.md "The audience"): `<public_url>/a2a`.
+    let canonical = format!("http://127.0.0.1:{}/a2a", p.public);
+    let bound = mint(p.admin, &operator, "a2a-conformance-subject", &canonical)?;
+
+    // RFC 9728 metadata: unauthenticated, naming the derived audience.
+    match get(p.data, METADATA, None) {
+        Ok(r) if r.status == 200 => {
+            let named = serde_json::from_slice::<Value>(&r.body)
+                .ok()
+                .and_then(|v| v.get("resource").and_then(Value::as_str).map(str::to_owned));
+            if named.as_deref() != Some(canonical.as_str()) {
+                findings.push(format!(
+                    "{METADATA} names the resource {named:?}, the audience is {canonical}"
+                ));
+            }
+        }
+        Ok(r) => findings.push(format!(
+            "{METADATA} answered {} (documented: unauthenticated): {}",
+            r.status,
+            String::from_utf8_lossy(&r.body)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        )),
+        Err(e) => findings.push(format!("{METADATA} could not be read: {e}")),
     }
 
-    let plain = mint(p.admin, "a2a-conformance-subject")?;
-    let bound = sign::audience_key(&key_hex, &plain, &canonical)?;
-
-    let fingerprint = promote(p.admin, &dir)?;
     let direct = format!("/a2a/agents/{AGENT_ID}");
-    wait_until(
-        "busbar serving the fronted agent's card",
-        180,
-        Some(&mut busbar),
-        || {
-            get(p.data, &direct, Some(&bound)).is_ok_and(|r| {
-                let body = String::from_utf8_lossy(&r.body);
-                r.status == 200
-                    && (body.contains("supportedInterfaces") || body.contains("protocolVersion"))
-            })
-        },
-    )?;
-
-    // What busbar answers the bound key directly; the credential front must reproduce it.
-    let admitted = status(p.data, &direct, Some(&bound));
-    read_the_extended_card(p.data, &bound, &[vendor, sut])?;
+    match promote(p.admin, &operator, &dir) {
+        Ok(fingerprint) => {
+            eprintln!("a2a: subject: `{AGENT_ID}` approved at fingerprint {fingerprint}");
+            let served = wait_until(
+                "busbar serving the fronted agent's card",
+                120,
+                Some(&mut busbar),
+                || {
+                    get(p.data, &direct, Some(&bound)).is_ok_and(|r| {
+                        let body = String::from_utf8_lossy(&r.body);
+                        r.status == 200
+                            && (body.contains("supportedInterfaces")
+                                || body.contains("protocolVersion"))
+                    })
+                },
+            );
+            if let Err(why) = served {
+                busbar.alive()?;
+                let answer = get(p.data, &direct, Some(&bound)).map_or_else(
+                    |e| e.to_string(),
+                    |r| {
+                        format!(
+                            "{} {}",
+                            r.status,
+                            String::from_utf8_lossy(&r.body)
+                                .chars()
+                                .take(300)
+                                .collect::<String>()
+                        )
+                    },
+                );
+                findings.push(format!("GET {direct}: {why} (last answer: {answer})"));
+            }
+            if let Err(why) = read_the_extended_card(p.data, &bound, &[vendor, sut]) {
+                findings.push(format!("the extended card: {why}"));
+            }
+        }
+        Err(why) => findings.push(format!("connect and approve: {why}")),
+    }
 
     http::serve(
         shim,
@@ -773,32 +1059,40 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
             corrupt_version: false,
         },
     );
+    let admitted = status(p.data, CARD, None);
     wait_until(
         "the credential front reproducing busbar's own answer",
         30,
         Some(&mut busbar),
-        || status(p.public, &direct, None) == admitted,
+        || status(p.public, CARD, None) == admitted,
     )?;
 
+    // The TCK starts at busbar's own card on the public base (the credential front), at every MUST,
+    // over every binding the card offers (JSON-RPC, HTTP+JSON, gRPC).
     let (code, report) = run_tck(
         i,
         &dir.join("tck"),
         &format!("http://127.0.0.1:{}", p.public),
-        &[],
+        &["--level", "must"],
     )?;
     busbar.alive()?;
     let tally = must_tally(&report);
-    if code == 0 {
-        return Ok(format!(
-            "the TCK passed busbar fronting the approved agent (fingerprint {fingerprint}): {tally}"
-        ));
-    }
     let failed: Vec<String> = failed_musts(&report)
         .into_iter()
         .map(|(id, _)| id)
         .collect();
+    let steps = if findings.is_empty() {
+        String::new()
+    } else {
+        format!("; operator steps busbar got wrong: {}", findings.join("; "))
+    };
+    if code == 0 && findings.is_empty() {
+        return Ok(format!(
+            "the TCK passed busbar fronting the approved agent: {tally}"
+        ));
+    }
     Err(format!(
-        "the TCK failed busbar (exit {code}); failed MUSTs: {}; {tally}",
+        "the TCK exited {code} against busbar; failed MUSTs: {}; {tally}{steps}",
         if failed.is_empty() {
             "none recorded".to_owned()
         } else {
@@ -846,8 +1140,21 @@ fn main() -> ExitCode {
         }
     }
     let pass = failed.is_empty();
+    // Which subject was judged is part of the verdict: the two are never described alike.
+    let product = std::env::var_os(PRODUCT_BIN).is_some();
+    let (subject_was, plan_subject) = if product {
+        (
+            "the assembled product, as released",
+            "the assembled product (A2A_CONFORMANCE_PRODUCT_BIN), which carries this plane signed by the release key; nothing dropped in, no key injected",
+        )
+    } else {
+        (
+            "core's published test-harness build with this plane's signed pack dropped in",
+            "core's published test-harness build at .busbar-ref (HARNESS-SIGN) with this plane's harness-signed pack dropped in (no allow_unsigned)",
+        )
+    };
     let reason = if pass {
-        "the TCK graded the broken peer red with the injected violation named, and passed core's published test-harness build with this plane's signed pack dropped in, fronting the TCK's own SUT agent, on every binding".to_owned()
+        format!("the TCK graded the broken peer red with the injected violation named, and passed {subject_was}, fronting the TCK's own SUT agent, on every binding")
     } else {
         failed.join("; ")
     };
@@ -856,7 +1163,7 @@ fn main() -> ExitCode {
         "status": if pass { "pass" } else { "fail" },
         "armed": true,
         "standard": "Agent2Agent (A2A) protocol, specification v1.0",
-        "plan": "a2aproject/a2a-tck (upstream, from the CI image) against core's published test-harness build at .busbar-ref (HARNESS-SIGN) with this plane's harness-signed pack dropped in (no allow_unsigned), fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red",
+        "plan": format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red"),
         "spec_version": format!("a2a-tck@{TCK_REF}"),
         "reason": reason,
     });

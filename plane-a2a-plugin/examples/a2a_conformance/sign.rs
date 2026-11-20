@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The suite's two signatures, each made by the party it stands in for.
+//! The suite's signature and its one secret, each made by the party it stands in for.
 //!
 //! THE ISSUER'S. busbar refuses to approve a registration with no authenticity root, and the TLS
 //! roots need a certificate the platform trusts; a JWS-signed card (A2A 8.4) is the root a vendor
@@ -9,11 +9,10 @@
 //! generates (detached JWS over the RFC 8785 canonical card, `signatures` removed), and the operator
 //! pins that key (`pin.mechanism: jws_issuer_key`). busbar verifies the whole thing itself.
 //!
-//! THE OPERATOR'S. busbar's A2A mount is an audience-checked ingress: it refuses any key whose `a`
-//! claim is not exactly `<public_url>/a2a`. This suite generated the deployment's signing key
-//! (`busbar --generate-signing-key`), so it holds the authorization server's role and signs one
-//! audience-bound key with it, in busbar's own token format: `bbk_` + base64url(claims JSON) + `.` +
-//! base64url(Ed25519 signature over those bytes). Every check inside busbar runs untouched.
+//! THE OPERATOR'S. The admin API is reached with the deployment's operator token (the
+//! `admin-tokens` provider holds only its SHA-256), generated here per run and never written out.
+//! The caller's audience-bound key is minted by busbar itself over that API (`audience` on
+//! `POST /api/v1/admin/keys`): this suite signs no key.
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -25,9 +24,6 @@ use serde_json::Value;
 const ED25519_KEY_INFO_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
-
-/// busbar's key prefix (`governance::signing::TOKEN_PREFIX`).
-const TOKEN_PREFIX: &str = "bbk_";
 
 pub(crate) struct Issuer {
     pair: Ed25519KeyPair,
@@ -120,55 +116,10 @@ fn jcs(v: &Value, out: &mut String) -> Result<(), String> {
     Ok(())
 }
 
-fn seed_of(hex: &str) -> Result<[u8; 32], String> {
-    let text = hex.trim().as_bytes();
-    if text.len() != 64 {
-        return Err(format!(
-            "busbar's signing key is {} characters, not the 64 hex characters of an Ed25519 seed",
-            text.len()
-        ));
-    }
-    let mut seed = [0u8; 32];
-    for (slot, pair) in seed.iter_mut().zip(text.chunks(2)) {
-        let digits = std::str::from_utf8(pair).map_err(|_| "busbar's signing key is not text")?;
-        *slot = u8::from_str_radix(digits, 16).map_err(|_| "busbar's signing key is not hex")?;
-    }
-    Ok(seed)
-}
-
-/// `plain` (a key busbar minted over its admin API), re-signed with the deployment's signing key
-/// for `audience`: the same subject, expiry, key id and generation, plus the `a` claim.
-pub(crate) fn audience_key(
-    signing_key_hex: &str,
-    plain: &str,
-    audience: &str,
-) -> Result<String, String> {
-    let pair = Ed25519KeyPair::from_seed_unchecked(&seed_of(signing_key_hex)?)
-        .map_err(|_| "busbar's signing key is not an Ed25519 seed".to_owned())?;
-    let body = plain
-        .strip_prefix(TOKEN_PREFIX)
-        .ok_or("the minted key is not a busbar key (no bbk_ prefix)")?;
-    let payload = URL_SAFE_NO_PAD
-        .decode(body.split('.').next().unwrap_or_default())
-        .map_err(|_| "the minted key's claims are not base64url".to_owned())?;
-    let claims: Value = serde_json::from_slice(&payload)
-        .map_err(|e| format!("the minted key's claims are not JSON: {e}"))?;
-    let (Some(sub), Some(exp), Some(kid)) =
-        (claims.get("sub"), claims.get("exp"), claims.get("kid"))
-    else {
-        return Err(format!(
-            "the minted key's claims lack sub, exp or kid: {claims}"
-        ));
-    };
-    let mut text = format!(r#"{{"sub":{sub},"exp":{exp},"kid":{kid}"#);
-    if let Some(generation) = claims.get("g") {
-        text.push_str(&format!(r#","g":{generation}"#));
-    }
-    text.push_str(&format!(r#","a":{}}}"#, Value::String(audience.to_owned())));
-    let signature = pair.sign(text.as_bytes());
-    Ok(format!(
-        "{TOKEN_PREFIX}{}.{}",
-        URL_SAFE_NO_PAD.encode(text.as_bytes()),
-        URL_SAFE_NO_PAD.encode(signature.as_ref())
-    ))
+/// `bytes` random bytes from the system's generator, as lowercase hex: the operator token.
+pub(crate) fn random_hex(bytes: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; bytes];
+    ring::rand::SecureRandom::fill(&SystemRandom::new(), &mut buf)
+        .map_err(|_| "the system's random generator failed".to_owned())?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }

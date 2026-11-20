@@ -7,13 +7,25 @@
 //! words; no request carrying one is FORWARDed, so the caller's URL and credential never reach the agent.
 
 use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::plane::{self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit};
+use busbar_plugin_abi::plane::{self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit, TrustAns};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 
 use super::{answered_here, Call, Stage};
-use crate::proto::{parse_rest, parse_rpc, Binding, Op};
+use crate::proto::{parse_rest, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
 use crate::A2a;
+
+/// One JSON-RPC request body, read and understood as `request` does.
+fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
+    let root = crate::json::parse(body).map_err(|e| RpcFail::unread(&e))?;
+    crate::proto::parse_rpc(&root)
+}
+
+/// The push callback `body` sets, read as `request` reads it.
+fn callback(op: Op, binding: Binding, body: &[u8]) -> Option<Result<String, RpcFail>> {
+    let read = crate::json::parse(body);
+    push::callback(op, binding, || &read)
+}
 
 const CANONICAL: &[u8] =
     br#"{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}"#;
@@ -22,8 +34,11 @@ const CALLBACK: &str = "https://hooks.example.com/a2a/cb";
 fn a2a() -> A2a {
     let s = crate::migrate::settle(CANONICAL).expect("the canonical bag settles");
     A2a {
-        agents: s.agents,
+        agents: crate::registrations(&s.agents).expect("the registrations are read"),
+        card: None,
+        resource_metadata: None,
         converted: None,
+        push_ca: None,
     }
 }
 
@@ -89,7 +104,7 @@ fn with_callback(op: Op, stage: Stage) -> Call {
     Call {
         binding: Binding::Rest,
         op,
-        task: Some("t1").filter(|_| op.needs_task()).map(str::to_owned),
+        task: op.needs_task().then(|| "t1".to_owned()),
         agent: Some("vendor".to_owned()),
         stage,
         callback: Some(Callback::read(CALLBACK).expect("a well-formed callback")),
@@ -134,16 +149,12 @@ fn the_extended_card_is_refused_in_every_spelling() {
 // #19: a push callback is judged and never relayed.
 // ------------------------------------------------------------------------------------------------
 
-/// Push configs are not held or relayed: get, list and delete are PushNotificationNotSupported (-32003) before
-/// any lookup; a set goes through the judge; every other verb is untouched.
+/// Push configs are answered by busbar and never relayed: get, list and delete find the caller's own task record
+/// first, then answer from busbar's registration for it (none here: a get and a delete are refused in A2A's
+/// shape, a list is empty), with no FORWARD, no JUDGE and nothing stored; a set goes through the judge; no verb
+/// is refused before its lookup.
 #[test]
-fn push_config_reads_are_refused_and_other_verbs_pass() {
-    for op in [Op::PushGet, Op::PushList, Op::PushDelete] {
-        let f = answered_here(op).expect("answered here");
-        assert_eq!(f.code, -32003, "{op:?}");
-        assert_eq!(f.reason, "PUSH_NOTIFICATION_NOT_SUPPORTED");
-        assert!(f.http < 500);
-    }
+fn push_config_reads_answer_from_busbar_and_never_relay() {
     for op in [
         Op::Send,
         Op::Stream,
@@ -152,8 +163,42 @@ fn push_config_reads_are_refused_and_other_verbs_pass() {
         Op::CancelTask,
         Op::Subscribe,
         Op::PushSet,
+        Op::PushGet,
+        Op::PushList,
+        Op::PushDelete,
     ] {
         assert!(answered_here(op).is_none(), "{op:?}");
+    }
+    let a2a = a2a();
+    for (op, status) in [
+        (Op::PushGet, 400),
+        (Op::PushList, 200),
+        (Op::PushDelete, 400),
+    ] {
+        let mut s = Call {
+            callback: None,
+            ..with_callback(op, Stage::Looking)
+        };
+        let mut out = Reply::new();
+        a2a.core_answer(
+            &mut s,
+            plane::P_LOOKUP,
+            hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+            &mut out,
+            &super::unhashed,
+        )
+        .expect("answered");
+        let t = tags(&out);
+        for never in [tag::FORWARD, tag::JUDGE, tag::STORE, tag::TRUST] {
+            assert!(!t.contains(&never), "{op:?}: {t:?}");
+        }
+        let respond = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == tag::RESPOND)
+            .and_then(|r| r.pod::<plane::Respond>().ok())
+            .expect("answered by busbar");
+        assert_eq!(respond.status, status, "{op:?}");
+        assert_eq!(s.stage, Stage::Answered, "{op:?}");
     }
 }
 
@@ -191,7 +236,7 @@ fn every_spelling_of_a_client_set_callback_is_found() {
     ];
     for (op, params) in &rpc_cases {
         let body = rpc("method", params);
-        let found = push::callback(*op, Binding::JsonRpc, &body);
+        let found = callback(*op, Binding::JsonRpc, &body);
         assert_eq!(
             found.and_then(Result::ok).as_deref(),
             Some(CALLBACK),
@@ -212,7 +257,7 @@ fn every_spelling_of_a_client_set_callback_is_found() {
         ),
     ];
     for (op, body) in &rest_cases {
-        let found = push::callback(*op, Binding::Rest, body.as_bytes());
+        let found = callback(*op, Binding::Rest, body.as_bytes());
         assert_eq!(
             found.and_then(Result::ok).as_deref(),
             Some(CALLBACK),
@@ -223,17 +268,17 @@ fn every_spelling_of_a_client_set_callback_is_found() {
     let dup = format!(
         r#"{{{message},"configuration":{{}},"configuration":{{"pushNotificationConfig":{{"url":"{CALLBACK}"}}}}}}"#
     );
-    assert!(push::callback(Op::Send, Binding::Rest, dup.as_bytes()).is_some());
+    assert!(callback(Op::Send, Binding::Rest, dup.as_bytes()).is_some());
 }
 
 /// No config, a null one, or a verb that cannot carry one: nothing to judge, the request goes on.
 #[test]
 fn a_request_without_a_callback_is_left_alone() {
     let plain = br#"{"message":{"messageId":"m1","role":"user","parts":[]}}"#;
-    assert!(push::callback(Op::Send, Binding::Rest, plain).is_none());
+    assert!(callback(Op::Send, Binding::Rest, plain).is_none());
     let null = br#"{"message":{"messageId":"m1","parts":[]},"configuration":{"pushNotificationConfig":null,"blocking":true}}"#;
-    assert!(push::callback(Op::Send, Binding::Rest, null).is_none());
-    assert!(push::callback(
+    assert!(callback(Op::Send, Binding::Rest, null).is_none());
+    assert!(callback(
         Op::GetTask,
         Binding::JsonRpc,
         &rpc("GetTask", r#"{"id":"t1"}"#)
@@ -245,7 +290,7 @@ fn a_request_without_a_callback_is_left_alone() {
 /// to read differently).
 #[test]
 fn a_config_without_a_url_or_an_unreadable_body_is_refused() {
-    let no_url = push::callback(
+    let no_url = callback(
         Op::PushSet,
         Binding::JsonRpc,
         &rpc(
@@ -256,10 +301,10 @@ fn a_config_without_a_url_or_an_unreadable_body_is_refused() {
     assert_eq!(no_url.and_then(Result::err).map(|f| f.code), Some(-32602));
     let not_object = br#"{"message":{"messageId":"m1","parts":[]},"configuration":{"pushNotificationConfig":"https://x.example"}}"#;
     assert!(matches!(
-        push::callback(Op::Send, Binding::Rest, not_object),
+        callback(Op::Send, Binding::Rest, not_object),
         Some(Err(_))
     ));
-    let garbage = push::callback(Op::Send, Binding::Rest, b"{\"message\": ");
+    let garbage = callback(Op::Send, Binding::Rest, b"{\"message\": ");
     assert_eq!(garbage.and_then(Result::err).map(|f| f.code), Some(-32700));
 }
 
@@ -322,8 +367,14 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
     let a2a = a2a();
     let mut s = with_callback(Op::Send, Stage::Entitling);
     let mut out = Reply::new();
-    a2a.from_core(&mut s, plane::P_ENTITLE, granted().as_bytes(), &mut out)
-        .expect("answered");
+    a2a.core_answer(
+        &mut s,
+        plane::P_ENTITLE,
+        granted().as_bytes(),
+        &mut out,
+        &super::unhashed,
+    )
+    .expect("answered");
     assert!(!tags(&out).contains(&tag::FORWARD));
     let judge = Records::new(out.as_bytes())
         .flatten()
@@ -340,11 +391,12 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
 
     let mut refused = Reply::new();
     let mut internal = s;
-    a2a.from_core(
+    a2a.core_answer(
         &mut internal,
         plane::P_JUDGED,
         judged(plane::DEST_INTERNAL).as_bytes(),
         &mut refused,
+        &super::unhashed,
     )
     .expect("answered");
     let t = tags(&refused);
@@ -363,11 +415,12 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
 
     let mut s = with_callback(Op::Send, Stage::Judging);
     let mut allowed = Reply::new();
-    a2a.from_core(
+    a2a.core_answer(
         &mut s,
         plane::P_JUDGED,
         judged(plane::DEST_ALLOWED).as_bytes(),
         &mut allowed,
+        &super::unhashed,
     )
     .expect("answered");
     let t = tags(&allowed);
@@ -387,11 +440,12 @@ fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
     let a2a = a2a();
     let mut s = with_callback(Op::PushSet, Stage::Looking);
     let mut out = Reply::new();
-    a2a.from_core(
+    a2a.core_answer(
         &mut s,
         plane::P_LOOKUP,
         hit("t1", "vendor").as_bytes(),
         &mut out,
+        &super::unhashed,
     )
     .expect("answered");
     let t = tags(&out);
@@ -400,7 +454,8 @@ fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
     assert_eq!(s.stage, Stage::Judging);
 }
 
-/// The control: the same granted message without a callback is FORWARDed (the harness sees a forward).
+/// The control: the same granted message without a callback is FORWARDed once the trust book serves the agent's
+/// card (the harness sees a forward); the grant alone asks the book and forwards nothing.
 #[test]
 fn a_granted_message_without_a_callback_is_forwarded() {
     let a2a = a2a();
@@ -409,8 +464,40 @@ fn a_granted_message_without_a_callback_is_forwarded() {
         ..with_callback(Op::Send, Stage::Entitling)
     };
     let mut out = Reply::new();
-    a2a.from_core(&mut s, plane::P_ENTITLE, granted().as_bytes(), &mut out)
-        .expect("answered");
+    a2a.core_answer(
+        &mut s,
+        plane::P_ENTITLE,
+        granted().as_bytes(),
+        &mut out,
+        &super::unhashed,
+    )
+    .expect("answered");
+    let t = tags(&out);
+    assert!(
+        t.contains(&tag::TRUST) && !t.contains(&tag::FORWARD),
+        "{t:?}"
+    );
+    assert!(!t.contains(&tag::JUDGE), "{t:?}");
+    let mut served = Reply::new();
+    served
+        .put_pod_tail(
+            tag::TRUST_ANS,
+            &TrustAns {
+                check: super::CHECK_GATE,
+                verdict: plane::DISTRUST_NONE,
+            },
+            &[],
+        )
+        .expect("fits");
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut s,
+        plane::P_TRUST,
+        served.as_bytes(),
+        &mut out,
+        &super::unhashed,
+    )
+    .expect("answered");
     let t = tags(&out);
     assert!(t.contains(&tag::FORWARD), "{t:?}");
     assert!(!t.contains(&tag::JUDGE), "{t:?}");

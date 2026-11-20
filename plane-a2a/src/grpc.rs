@@ -3,62 +3,6 @@
 
 //! A2A gRPC final status and protobuf wire custody.
 
-#[cfg(test)]
-mod tests {
-    use busbar_plugin_abi::plane::tag;
-    use busbar_plugin_abi::records::{Records, Reply};
-
-    #[test]
-    fn c_plane_trailers_refusal_has_no_body() {
-        let mut out = Reply::new();
-        super::refuse(&mut out, &crate::proto::RpcFail::refused(403, "denied")).expect("refusal");
-        let details = Records::new(out.as_bytes())
-            .flatten()
-            .find_map(|r| {
-                r.pair()
-                    .ok()
-                    .filter(|(name, _)| *name == "grpc-status-details-bin")
-                    .map(|(_, value)| value)
-            })
-            .expect("status details");
-        // google.rpc.Status(7, "denied", Any(ErrorInfo(PERMISSION_DENIED, a2a-protocol.org))).
-        assert_eq!(details, b"CAcSBmRlbmllZBpRCih0eXBlLmdvb2dsZWFwaXMuY29tL2dvb2dsZS5ycGMuRXJyb3JJbmZvEiUKEVBFUk1JU1NJT05fREVOSUVEEhBhMmEtcHJvdG9jb2wub3Jn");
-        let tags: Vec<_> = Records::new(out.as_bytes())
-            .map(|r| r.expect("record").tag)
-            .collect();
-        assert_eq!(
-            tags,
-            [
-                tag::RESPOND,
-                busbar_plugin_abi::records::tag::PAIR,
-                tag::TRAILERS,
-                busbar_plugin_abi::records::tag::PAIR,
-                busbar_plugin_abi::records::tag::PAIR,
-                busbar_plugin_abi::records::tag::PAIR,
-                tag::END
-            ]
-        );
-    }
-
-    #[test]
-    fn c_plane_trailers_status_matches_frozen_mapping() {
-        for (http, code) in [
-            (401, 16),
-            (403, 7),
-            (404, 12),
-            (429, 8),
-            (451, 7),
-            (503, 14),
-        ] {
-            assert_eq!(
-                super::code(&crate::proto::RpcFail::refused(http, "denied")),
-                code
-            );
-        }
-        assert_eq!(super::message("a b%é"), "a%20b%25%C3%A9");
-    }
-}
-
 use crate::proto::RpcFail;
 use busbar_plugin_abi::{
     fail::Fail,
@@ -284,5 +228,61 @@ pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcF
         Op::PushList => encode::<pb::ListTaskPushNotificationConfigsResponse>(value),
         Op::ExtendedCard | Op::Card => encode::<pb::AgentCard>(value),
         Op::PushDelete => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use busbar_plugin_abi::plane::tag;
+    use busbar_plugin_abi::records::{Records, Reply};
+
+    #[test]
+    fn c_plane_trailers_refusal_has_no_body() {
+        let mut out = Reply::new();
+        super::refuse(&mut out, &crate::proto::RpcFail::refused(403, "denied")).expect("refusal");
+        let details = Records::new(out.as_bytes())
+            .flatten()
+            .find_map(|r| {
+                r.pair()
+                    .ok()
+                    .filter(|(name, _)| *name == "grpc-status-details-bin")
+                    .map(|(_, value)| value)
+            })
+            .expect("status details");
+        // google.rpc.Status(7, "denied", Any(ErrorInfo(PERMISSION_DENIED, a2a-protocol.org))).
+        assert_eq!(details, b"CAcSBmRlbmllZBpRCih0eXBlLmdvb2dsZWFwaXMuY29tL2dvb2dsZS5ycGMuRXJyb3JJbmZvEiUKEVBFUk1JU1NJT05fREVOSUVEEhBhMmEtcHJvdG9jb2wub3Jn");
+        let tags: Vec<_> = Records::new(out.as_bytes())
+            .map(|r| r.expect("record").tag)
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                tag::RESPOND,
+                busbar_plugin_abi::records::tag::PAIR,
+                tag::TRAILERS,
+                busbar_plugin_abi::records::tag::PAIR,
+                busbar_plugin_abi::records::tag::PAIR,
+                busbar_plugin_abi::records::tag::PAIR,
+                tag::END
+            ]
+        );
+    }
+
+    #[test]
+    fn c_plane_trailers_status_matches_frozen_mapping() {
+        for (http, code) in [
+            (401, 16),
+            (403, 7),
+            (404, 12),
+            (429, 8),
+            (451, 7),
+            (503, 14),
+        ] {
+            assert_eq!(
+                super::code(&crate::proto::RpcFail::refused(http, "denied")),
+                code
+            );
+        }
+        assert_eq!(super::message("a b%é"), "a%20b%25%C3%A9");
     }
 }
