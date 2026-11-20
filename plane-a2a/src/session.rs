@@ -415,6 +415,24 @@ fn query_of(tail: &str) -> &str {
     tail.split_once('?').map_or("", |(_, query)| query)
 }
 
+/// The binding a request came in on: the gRPC service path is gRPC; a JSON-RPC route is JSON-RPC, and so is a
+/// `POST` to the mount's or an agent's endpoint spelled with a trailing `/` (`/a2a/`, `/a2a/agents/{id}/`). Core
+/// puts that path on the HTTP+JSON route, where it names no operation, and a JSON-RPC client that joins `/` to
+/// the card's `/a2a` url posts there. Both routes admit a call alike; any other request is HTTP+JSON.
+fn binding_of(route_id: u32, method: &str, path: &str) -> Binding {
+    if grpc::method(path).is_some() {
+        Binding::Grpc
+    } else if route::is_json_rpc(route_id)
+        || (matches!(route_id, route::AGENT_REST | route::ROOT_REST)
+            && method.eq_ignore_ascii_case("POST")
+            && proto::locate(path).rest == "/")
+    {
+        Binding::JsonRpc
+    } else {
+        Binding::Rest
+    }
+}
+
 /// The HTTP+JSON binding's methods, as its routes spell them; `None` for any other.
 fn verb(method: &str) -> Option<&'static str> {
     ["GET", "POST", "DELETE"]
@@ -472,13 +490,7 @@ impl Plane for A2a {
         let body = body.get();
         let is_grpc = grpc::method(path).is_some();
         let mut call = Call {
-            binding: if is_grpc {
-                Binding::Grpc
-            } else if route::is_json_rpc(req.route) {
-                Binding::JsonRpc
-            } else {
-                Binding::Rest
-            },
+            binding: binding_of(req.route, req.method.get(), path),
             op: Op::Card,
             agent: loc
                 .agent
@@ -491,9 +503,12 @@ impl Plane for A2a {
                 }),
             ..Call::default()
         };
+        let mut content_type = None;
         for pair in req.headers.get() {
             let name = pair.name.get();
-            if name.eq_ignore_ascii_case("a2a-version") {
+            if name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(pair.value.get());
+            } else if name.eq_ignore_ascii_case("a2a-version") {
                 call.version = Some(pair.value.get().to_vec());
             } else if name.eq_ignore_ascii_case("a2a-extensions") {
                 call.extensions = Some(pair.value.get().to_vec());
@@ -538,6 +553,17 @@ impl Plane for A2a {
                 )?,
             }
             return Ok(call);
+        }
+
+        // A JSON-RPC or HTTP+JSON body is JSON: one whose `content-type` names another media type is
+        // ContentTypeNotSupported (415, -32005) before it is read or anything is asked of core. A body sent with
+        // no `content-type` is read as JSON. (Every route that takes a POST past here is a call's.)
+        if call.binding != Binding::Grpc && req.method.get().eq_ignore_ascii_case("POST") {
+            if let Some(media) = content_type.filter(|v| !proto::json_media(v)) {
+                let fail = RpcFail::content_type_not_supported(&String::from_utf8_lossy(media));
+                call.refuse(out, &fail)?;
+                return Ok(call);
+            }
         }
 
         // Busbar's own card (never an agent's): protocol content built from core's `public_url` alone. Without
@@ -956,11 +982,7 @@ impl Plane for A2a {
         if grpc::method(req.path.get()).is_some() {
             return grpc::refuse(out, &fail);
         }
-        let binding = if route::is_json_rpc(req.route) {
-            Binding::JsonRpc
-        } else {
-            Binding::Rest
-        };
+        let binding = binding_of(req.route, req.method.get(), req.path.get());
         let body = proto::error_body(binding, None, &fail);
         wire::respond(out, status, "application/json", &body)
     }
