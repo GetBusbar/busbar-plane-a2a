@@ -183,13 +183,13 @@ const CARD: u32 = 2;
 const INLINE_PUSH: &[u8] = br#"{"message":{"messageId":"m1","role":"user","parts":[]},
     "configuration":{"pushNotificationConfig":{"url":"https://hooks.example.com/a2a/cb",
     "authentication":{"schemes":["Bearer"],"credentials":"caller-secret"}}}}"#;
-/// The same message with no push config.
-const PLAIN: &[u8] = br#"{"message":{"messageId":"m1","role":"user","parts":[]}}"#;
 
 /// What the plane never relays, end to end through the port, for a caller holding the agent's grant:
 /// - #20: both card routes are 404 and the extended card is refused (400), never the agent's own card;
 /// - #19: a message carrying a push callback is judged by core and refused (400), never forwarded with the
-///   caller's URL and credential; the same message without one is relayed (the agent's 200).
+///   caller's URL and credential. The same message without one goes on to the trust gate (TRUST, which this
+///   generic driver does not serve) and is relayed: `native_relay` proves that relay through the gate, on both
+///   bindings (e.g. `auth_required_task_and_its_explanation_survive_both_bindings`).
 #[test]
 fn the_plane_never_relays_a_card_or_a_client_set_push_callback() {
     let mut needs = FakeNeeds::new();
@@ -220,13 +220,6 @@ fn the_plane_never_relays_a_card_or_a_client_set_push_callback() {
                 "/a2a/agents/vendor/message:send",
                 INLINE_PUSH,
                 400,
-            ),
-            case(
-                AGENT_REST,
-                "POST",
-                "/a2a/agents/vendor/message:send",
-                PLAIN,
-                200,
             ),
         ],
     );
