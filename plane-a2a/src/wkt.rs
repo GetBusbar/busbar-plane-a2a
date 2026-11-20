@@ -135,21 +135,7 @@ impl Serialize for ListValue {
 
 impl<'de> Deserialize<'de> for ListValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ListValueVisitor;
-        impl<'de> Visitor<'de> for ListValueVisitor {
-            type Value = ListValue;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("google.protobuf.ListValue")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ListValue, A::Error> {
-                let mut values = Vec::new();
-                while let Some(value) = seq.next_element()? {
-                    values.push(value);
-                }
-                Ok(ListValue { values })
-            }
-        }
-        deserializer.deserialize_seq(ListValueVisitor)
+        Vec::<Value>::deserialize(deserializer).map(|values| ListValue { values })
     }
 }
 
@@ -300,12 +286,9 @@ impl<'de> Visitor<'de> for KindVisitor {
     fn visit_unit<E: de::Error>(self) -> Result<value::Kind, E> {
         Ok(value::Kind::Null(NullValue::NullValue as i32))
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<value::Kind, A::Error> {
-        let mut values = Vec::new();
-        while let Some(value) = seq.next_element()? {
-            values.push(value);
-        }
-        Ok(value::Kind::List(ListValue { values }))
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<value::Kind, A::Error> {
+        Vec::<Value>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+            .map(|values| value::Kind::List(ListValue { values }))
     }
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<value::Kind, A::Error> {
         Struct::deserialize(serde::de::value::MapAccessDeserializer::new(map))
