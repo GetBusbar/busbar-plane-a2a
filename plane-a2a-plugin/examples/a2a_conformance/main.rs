@@ -41,6 +41,7 @@
 //! instrument is a FAILURE, never a skip. Nothing here builds core.
 
 mod http;
+mod judges;
 mod sign;
 
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -392,6 +393,7 @@ fn front_backend(sut: u16, issuer: Option<sign::Issuer>, corrupt_version: bool) 
             bearer: None,
             card: Some(Box::new(move || fronted_card(sut, port, issuer.as_ref()))),
             corrupt_version,
+            replace_authorization: false,
         },
     );
     Ok(port)
@@ -399,9 +401,14 @@ fn front_backend(sut: u16, issuer: Option<sign::Issuer>, corrupt_version: bool) 
 
 /// The TCK's own SUT agent (`sut/a2a-python`), serving its card.
 fn start_sut(i: &Instrument, dir: &Path) -> Res<(Proc, u16)> {
+    start_sut_at(&i.tck, &i.sut_python, dir)
+}
+
+/// [`start_sut`] for a tree and interpreter named directly (another bundle carries the same SUT).
+fn start_sut_at(tck: &Path, sut_python: &Path, dir: &Path) -> Res<(Proc, u16)> {
     let port = port_pair()?;
-    let mut cmd = Command::new(&i.sut_python);
-    cmd.arg(i.tck.join("sut/a2a-python/sut_agent.py"))
+    let mut cmd = Command::new(sut_python);
+    cmd.arg(tck.join("sut/a2a-python/sut_agent.py"))
         .env("SUT_HOST", format!("127.0.0.1:{port}"))
         .env("GRPC_PORT", (port + 1).to_string())
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -1033,7 +1040,25 @@ fn harness_build(dir: &Path) -> Res<Build> {
     })
 }
 
-fn subject(i: &Instrument, work: &Path) -> Res<String> {
+/// A booted busbar fronting one registered agent, as an operator sets it up: what a judge is pointed at.
+struct Deployed {
+    busbar: Proc,
+    ports: Ports,
+    dir: PathBuf,
+    /// The operator steps busbar got wrong (the run goes on: the judge still judges what busbar serves).
+    findings: Vec<String>,
+    _backend: Proc,
+}
+
+/// Boot busbar (the product, or the harness build with this plane dropped in), register the backend agent that
+/// `start` starts (its card signed by a vendor front), connect and approve it over the admin API, and put the
+/// credential front (`ports.public`) before it. With `third_party` (a judge that sends a token of its own) the front replaces a credential the
+/// caller itself sends (HTTP/1.1) instead of only supplying a missing one.
+fn deploy(
+    start: &dyn Fn(&Path) -> Res<(Proc, u16)>,
+    work: &Path,
+    third_party: bool,
+) -> Res<Deployed> {
     let dir = work.join("subject");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let build = match product_build()? {
@@ -1042,8 +1067,8 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     };
     let bin = build.bin.clone();
 
-    // The backend: the TCK's own SUT agent, behind the vendor that signs its card.
-    let (_sut, sut) = start_sut(i, &dir)?;
+    // The backend agent, behind the vendor that signs its card.
+    let (backend, sut) = start(&dir)?;
     let issuer = sign::Issuer::generate()?;
     let issuer_key = issuer.key_info();
     let vendor = front_backend(sut, Some(issuer), false)?;
@@ -1216,7 +1241,10 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
                 );
                 findings.push(format!("GET {direct}: {why} (last answer: {answer})"));
             }
-            if let Err(why) = read_the_extended_card(p.data, &bound, &[vendor, sut]) {
+            if let Err(why) = (!third_party)
+                .then(|| read_the_extended_card(p.data, &bound, &[vendor, sut]))
+                .unwrap_or(Ok(()))
+            {
                 findings.push(format!("the extended card: {why}"));
             }
         }
@@ -1230,6 +1258,7 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
             bearer: Some(bound.clone()),
             card: None,
             corrupt_version: false,
+            replace_authorization: third_party,
         },
     );
     let admitted = status(p.data, CARD, None);
@@ -1239,6 +1268,23 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         Some(&mut busbar),
         || status(p.public, CARD, None) == admitted,
     )?;
+    Ok(Deployed {
+        busbar,
+        ports: p,
+        dir,
+        findings,
+        _backend: backend,
+    })
+}
+
+fn subject(i: &Instrument, work: &Path) -> Res<String> {
+    let Deployed {
+        mut busbar,
+        ports: p,
+        dir,
+        findings,
+        _backend,
+    } = deploy(&|dir| start_sut(i, dir), work, false)?;
 
     // The TCK starts at busbar's own card on the public base (the credential front), over every
     // binding the card offers (JSON-RPC, HTTP+JSON, gRPC). The 1.0 kit runs once at each level:
@@ -1334,17 +1380,24 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let mut legs: Vec<(&str, Res<String>)> = Vec::new();
-    match Instrument::find() {
-        Ok(i) => {
-            legs.push(("negative-control", negative_control(&i, &work)));
-            legs.push(("subject", subject(&i, &work)));
-        }
-        Err(why) => {
-            legs.push(("instrument", Err(why)));
-            legs.push((
-                "subject",
-                Err("not judged: the pinned instrument is unavailable".to_owned()),
-            ));
+    let mut third_party = None;
+    if let Some((l, counts, standard, spec)) = judges::judge(&suite, &work) {
+        legs = l;
+        write_counts(&counts);
+        third_party = Some((standard, spec));
+    } else {
+        match Instrument::find() {
+            Ok(i) => {
+                legs.push(("negative-control", negative_control(&i, &work)));
+                legs.push(("subject", subject(&i, &work)));
+            }
+            Err(why) => {
+                legs.push(("instrument", Err(why)));
+                legs.push((
+                    "subject",
+                    Err("not judged: the pinned instrument is unavailable".to_owned()),
+                ));
+            }
         }
     }
     let mut failed = Vec::new();
@@ -1372,7 +1425,10 @@ fn main() -> ExitCode {
         )
     };
     let reason = if pass {
-        format!("the TCK graded the broken peer red with the injected violation named, and passed {subject_was}, fronting the TCK's own SUT agent, on every binding")
+        match &third_party {
+            Some(_) => format!("the judge graded the broken peer red and passed {subject_was}"),
+            None => format!("the TCK graded the broken peer red with the injected violation named, and passed {subject_was}, fronting the TCK's own SUT agent, on every binding"),
+        }
     } else {
         failed.join("; ")
     };
@@ -1380,9 +1436,9 @@ fn main() -> ExitCode {
         "suite": suite,
         "status": if pass { "pass" } else { "fail" },
         "armed": true,
-        "standard": "Agent2Agent (A2A) protocol, specification v1.0",
-        "plan": format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red"),
-        "spec_version": format!("a2a-tck@{TCK_REF} (A2A 1.0, tag 1.0.0.alpha3); a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)"),
+        "standard": third_party.as_ref().map_or("Agent2Agent (A2A) protocol, specification v1.0", |t| t.0.as_str()),
+        "plan": if third_party.is_some() { format!("a third-party A2A judge, run as its authors ship it (its pinned revision is the spec_version), against {plan_subject}; control: the judge against a known-good agent directly; negative control: the same judge must grade a JSON-RPC 1.0 peer red; its credential goes in through the credential front, and the raw no-credential row is kept in counts.json") } else { format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red") },
+        "spec_version": third_party.as_ref().map_or_else(|| format!("a2a-tck@{TCK_REF} (A2A 1.0, tag 1.0.0.alpha3); a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)"), |t| t.1.clone()),
         "reason": reason,
     });
     let text = serde_json::to_string_pretty(&verdict).unwrap_or_default();

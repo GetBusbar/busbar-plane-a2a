@@ -2,4 +2,8 @@
 # plugin CI test job (example-private/busbar-release ci/plugin.yml), with CONFORMANCE_SUITE and CONFORMANCE_OUT set.
 # a2a: the official a2aproject/a2a-tck (an upstream instrument in the CI image) against core's published
 # binary with this plane dropped in; the driver is plane-a2a-plugin/examples/a2a_conformance. No suite builds core.
+# a2a-acts and a2a-compliance: two further third-party judges (a2aproject/a2a-itk ACTS; UltraSkye/a2a-compliance), the same
+# driver (CONFORMANCE_SUITE selects), staged by ci/instruments.tsv of busbar-release.
 a2a	cargo run --locked --all-features -p busbar-plane-a2a-plugin --example a2a_conformance
+a2a-acts	cargo run --locked --all-features -p busbar-plane-a2a-plugin --example a2a_conformance
+a2a-compliance	cargo run --locked --all-features -p busbar-plane-a2a-plugin --example a2a_conformance

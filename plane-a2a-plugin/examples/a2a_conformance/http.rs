@@ -173,6 +173,9 @@ pub(crate) struct Front {
     pub(crate) bearer: Option<String>,
     pub(crate) card: Option<Box<CardFn>>,
     pub(crate) corrupt_version: bool,
+    /// Drop a credential the caller itself sends on an HTTP/1.1 request, so `bearer` is the only one (a tool that
+    /// has a fixed token of its own and no option to change it). Not applied to HTTP/2.
+    pub(crate) replace_authorization: bool,
 }
 
 /// Serve `front` on `listener` for the life of the process.
@@ -222,6 +225,7 @@ fn carry(mut client: TcpStream, front: &Front) -> io::Result<()> {
         };
         match name.trim().to_ascii_lowercase().as_str() {
             "host" | "connection" | "keep-alive" | "proxy-connection" => continue,
+            "authorization" if front.replace_authorization && front.bearer.is_some() => continue,
             "authorization" => authorized = true,
             _ => {}
         }
