@@ -62,6 +62,8 @@ use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
 /// The most of a response's head the plane holds to find the task it names.
 const CAPTURE_MAX: usize = 256 * 1024;
+/// The most finished tasks one instance keeps; past it the oldest goes first, whatever its age (docs/a2a.md).
+const FINISHED_MAX: usize = 4096;
 /// The most of a long (streamed) response's tail the plane holds to find the task's last state.
 const TAIL_MAX: usize = 64 * 1024;
 /// `a2a-hook-rewrite-not-applied`: a hook's rewrite yields no params this request can carry.
@@ -155,6 +157,9 @@ pub struct Call {
     cut: bool,
     /// A fresh task's record and its id fact were stated.
     recorded: bool,
+    /// The id of a task this exchange just stored finished: the plane keeps at most [`FINISHED_MAX`] such
+    /// records, so [`A2a::keep_finished`] takes it into the ledger once the piece is handled.
+    ended_now: Option<String>,
     /// The head of the answer (up to CAPTURE_MAX), read for the task it names.
     captured: Vec<u8>,
     /// The latest bytes past the head (TAIL_MAX of them are read, up to twice that held), for the task's last
@@ -863,13 +868,15 @@ impl Plane for A2a {
             }
             plane::FROM_UPSTREAM => {
                 from_upstream(h, s, flags, bytes, out)?;
+                self.keep_finished(s, out)?;
                 if flags & plane::P_END != 0 {
                     self.push_observe(s);
                 }
                 Ok(())
             }
             plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
-                reject(h, s, bytes, out)
+                reject(h, s, bytes, out)?;
+                self.keep_finished(s, out)
             }
             plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
             _ => Ok(()),
@@ -1311,6 +1318,7 @@ fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(),
         &record,
     )?;
     chain(h, out, &id, None, REJECTED, "", &agent)?;
+    s.ended_now = Some(id.clone());
     out.put_fact_text(plane::F_TASK_ID, &id)?;
     s.recorded = true;
     s.held_state = Some(REJECTED);
@@ -1725,6 +1733,9 @@ fn record_task(
         .map(|c| if c == far { id } else { c })
         .map(str::to_owned)
         .or_else(|| s.held_context.clone());
+    if state.is_some_and(task::is_terminal) && (fresh || moved.is_some()) {
+        s.ended_now = Some(id.to_owned());
+    }
     if fresh || moved.is_some() {
         // Which agent holds the task, the last state seen and the agent's own id for it, with ttl 0 while it is
         // active and the terminal TTL once it has ended.
@@ -1903,6 +1914,34 @@ fn store<W: Writer>(
         tail,
     )?;
     Ok(())
+}
+
+impl A2a {
+    /// A task this exchange just stored finished joins the ledger of the finished tasks this instance keeps; past
+    /// [`FINISHED_MAX`] the oldest record is deleted (a STORE of its key with no value), whatever its age.
+    fn keep_finished<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        let Some(id) = s.ended_now.take() else {
+            return Ok(());
+        };
+        let oldest = {
+            let mut ledger = self
+                .finished
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ledger.push_back(id);
+            if ledger.len() > FINISHED_MAX {
+                ledger.pop_front()
+            } else {
+                None
+            }
+        };
+        if let Some(old) = oldest {
+            handle(out, &old)?;
+            let key = task::record_key(&old);
+            store(out, plane::LK_CALLER, key.len(), 0, key.as_bytes())?;
+        }
+        Ok(())
+    }
 }
 
 impl A2a {
@@ -3066,6 +3105,7 @@ mod grant_kind_tests {
             resource_metadata: None,
             converted: None,
             push_ca: None,
+            finished: Default::default(),
         }
     }
 
