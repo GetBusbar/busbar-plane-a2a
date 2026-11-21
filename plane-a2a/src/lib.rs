@@ -107,6 +107,8 @@ pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
 
 /// D_ROOT_TERM: the one root config key this plane owns; core hands the whole `agents:` block to it.
 pub(crate) const ROOT_TERM: &str = "agents";
+/// D_MOUNT: the path below core's `public_url` at which this plane instance is one protected resource.
+pub(crate) const MOUNT: &str = "/a2a";
 
 /// The billable class of the request body bytes an agent was sent.
 pub(crate) const CLASS_REQUEST_BYTES: &str = "a2a.request_bytes";
@@ -491,6 +493,7 @@ impl Open for A2a {
                 &wire::route_caller_body(*id, plane::CALLER_HOLDER),
             );
         }
+        d.item_text(plane::tag::D_MOUNT, MOUNT);
         d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
         for class in [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES] {
