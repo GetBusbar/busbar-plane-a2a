@@ -56,8 +56,8 @@ large_futures = "deny"
 
 [workspace.dependencies]
 # Core's pin: core dev 0f85eef946 (the plugin SDK and the safe test facade), the rev in `.busbar-ref`.
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "5f6c0fffdc895c05478ebe0c0895a1f708c91b5f" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "5f6c0fffdc895c05478ebe0c0895a1f708c91b5f" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "3ac96b5471d6e8a3cc1240c2aac76967f815e0cb" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "3ac96b5471d6e8a3cc1240c2aac76967f815e0cb" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -161,7 +161,7 @@ ulid = "1"
 
 # The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend replaces it (as core's root patch does).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { version = "=1.6.0", git = "https://github.com/GetBusbar/busbar.git", rev = "5f6c0fffdc895c05478ebe0c0895a1f708c91b5f" }
+busbar-crypto-backend = { version = "=1.6.0", git = "https://github.com/GetBusbar/busbar.git", rev = "3ac96b5471d6e8a3cc1240c2aac76967f815e0cb" }
 
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar cd197d58219f573fa55505d22ccc37a435809ea0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
