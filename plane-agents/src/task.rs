@@ -14,10 +14,15 @@
 //!   caller and a caller's id never reaches the agent. For an anonymous caller the id is the whole capability
 //!   to the task, so its entropy is the host's, never the agent's.
 
+use busbar_plugin_abi::plane;
 use sonic_rs::{JsonValueMutTrait, JsonValueTrait, Value};
 
 /// How long a terminal task stays readable after the plane saw it end (1.5.5's `TERMINAL_TTL_SECS`).
 pub(crate) const TERMINAL_TTL_S: u64 = 300;
+
+/// The most finished tasks one instance keeps, stated to core as `D_RETAIN_MAX` (docs/a2a.md): a finished task's
+/// record is stored `LK_RETAIN`, and core deletes the oldest-written one in the commit of the write that passes it.
+pub(crate) const FINISHED_MAX: u64 = 4096;
 
 /// The longest a streamed answer runs, in seconds (predev's `RELAY_STREAM_TIMEOUT`, 600 s, which the plane's
 /// STREAM-CEILING ruling of 2026-10-07 carried as `STREAM_CEILING_SECS`; the site's "A stream runs at most 600
@@ -495,6 +500,15 @@ fn folds_to(text: &str, word: &str) -> bool {
 /// A state nothing leaves.
 pub(crate) fn is_terminal(word: &str) -> bool {
     matches!(word, "completed" | "failed" | "canceled" | "rejected")
+}
+
+/// The STORE flags of a task record in `state`: the caller's own, and `LK_RETAIN` once it has finished.
+pub(crate) fn record_flags(state: Option<&str>) -> u32 {
+    if state.is_some_and(is_terminal) {
+        plane::LK_CALLER | plane::LK_RETAIN
+    } else {
+        plane::LK_CALLER
+    }
 }
 
 /// The `ttl_s` a task record is stored with in `state` (None = not known yet: active).

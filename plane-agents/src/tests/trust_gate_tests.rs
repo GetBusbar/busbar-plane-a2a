@@ -49,7 +49,6 @@ fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
         resource_metadata: None,
         converted: None,
         push_ca: None,
-        finished: Default::default(),
     }
 }
 

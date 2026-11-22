@@ -194,7 +194,7 @@ impl Relay {
             .stores
             .iter()
             .find_map(|(flags, _, key, _)| {
-                (*flags == plane::LK_CALLER)
+                (*flags & !plane::LK_RETAIN == plane::LK_CALLER)
                     .then(|| {
                         std::str::from_utf8(key)
                             .ok()?
@@ -222,7 +222,8 @@ impl Relay {
             .iter()
             .find(|(_, _, key, _)| key == format!("task/{id}").as_bytes())
             .expect("caller task record");
-        assert_eq!(record.0, plane::LK_CALLER);
+        let kept = if ttl > 0 { plane::LK_RETAIN } else { 0 };
+        assert_eq!(record.0, plane::LK_CALLER | kept);
         assert_eq!(record.1, ttl);
         assert_eq!(record.3, format!("vendor\n{state}\n{far}").as_bytes());
         let chain = self
@@ -260,7 +261,7 @@ impl Relay {
                     format!("vendor\n{first}\n{far}").into_bytes()
                 ),
                 (
-                    plane::LK_CALLER,
+                    plane::LK_CALLER | plane::LK_RETAIN,
                     300,
                     format!("vendor\n{last}\n{far}").into_bytes()
                 ),
