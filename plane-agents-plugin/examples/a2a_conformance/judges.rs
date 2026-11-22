@@ -1,0 +1,578 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE TWO FURTHER THIRD-PARTY A2A JUDGES (suite ids `a2a-acts` and `a2a-compliance`), each run once against the
+//! same booted deployment the TCK suite judges (a registered agent behind busbar, a caller key, the credential front).
+//!
+//!   a2a-acts        the A2A project's own ACTS corpus (`a2aproject/a2a-itk`, its `run_acts.py --sut-url`), over
+//!                   JSON-RPC, gRPC and REST. ACTS needs an agent that answers its `tck-*` behaviours, which a
+//!                   gateway cannot, so the registered agent is the a2a-python SDK's own itk agent. The behaviours
+//!                   file is `acts-behaviors.yaml`, written from the plane's card (plane-agents/src/card.rs).
+//!   a2a-compliance  `@a2a-compliance/cli` (UltraSkye/a2a-compliance, MIT): `run <address>`, JSON-RPC 2.0 for A2A
+//!                   0.3 and 1.0, agent-card and security probes. The registered agent is the TCK's own SUT.
+//!
+//! Neither tool documents a credential option (read from each tool's own `--help` at its pin: ACTS has
+//! `--sut-url`, `--behaviors`, `--reduced-sut-url`, `--auth-sut-url` and a fixed `Bearer itk-valid-token` of its own;
+//! the CLI has no auth option), so the credential front puts busbar's key on every request (replacing the tool's own
+//! HTTP/1.1 token). The raw row (no front, straight at the data port) is kept beside it. Keys are never printed.
+//!
+//!   CONTROL           the same tool against the known-good agent directly (no busbar).
+//!   NEGATIVE CONTROL  the same tool against that agent behind a front that answers JSON-RPC 1.0: it must come
+//!                     back red, with more failed MUSTs than the control.
+//!   SUBJECT           the tool against busbar. `pass` only when its own exit status is 0.
+//! A tool that cannot judge busbar unmodified is written `not-run` with the reason, never a count.
+
+use super::*;
+
+/// `a2aproject/a2a-itk`, by commit: the ACTS corpus and runner.
+const ITK_REF: &str = "604239c697f03f9b1c012c918caf3bb543c8e4ed";
+/// `a2aproject/a2a-python` v1.3.1, by commit: the SDK whose `itk/` agent implements the ACTS behaviours.
+const A2A_PYTHON_REF: &str = "a01d990fba5053e475b2689b2960389051b585f7";
+/// The published `@a2a-compliance/cli` version.
+const COMPLIANCE_VERSION: &str = "0.3.3";
+
+const ACTS_HOME: &str = "/opt/busbar-conformance/a2a-acts";
+const COMPLIANCE_HOME: &str = "/opt/busbar-conformance/a2a-compliance";
+const BEHAVIORS: &str = include_str!("acts-behaviors.yaml");
+const JUDGE_BUDGET: Duration = Duration::from_secs(40 * 60);
+
+fn home(var: &str, default: &str) -> PathBuf {
+    std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
+}
+
+fn stated(home: &Path, file: &str, want: &str, what: &str) -> Res<()> {
+    let got = std::fs::read_to_string(home.join(file)).map_err(|e| {
+        format!(
+            "{what} is not provisioned at {} ({e}); the CI image provides it",
+            home.display()
+        )
+    })?;
+    if got.trim() == want {
+        Ok(())
+    } else {
+        Err(format!(
+            "the image provides {what} {}, this suite pins {want}",
+            got.trim()
+        ))
+    }
+}
+
+/// One tool run: stdout and stderr to their own files, killed at `budget`. `(exit code, stdout)`.
+fn run_tool(mut cmd: Command, dir: &Path, name: &str, budget: Duration) -> Res<(i32, String)> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let (out, err) = (
+        dir.join(format!("{name}.out")),
+        dir.join(format!("{name}.err")),
+    );
+    let open = |p: &Path| {
+        std::fs::File::create(p).map_err(|e| format!("{name}: no log at {}: {e}", p.display()))
+    };
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(open(&out)?))
+        .stderr(Stdio::from(open(&err)?))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .spawn()
+        .map_err(|e| format!("{name} did not start: {e}"))?;
+    let deadline = Instant::now() + budget;
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s.code().unwrap_or(-1),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(500)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{name} ran past {}s", budget.as_secs()));
+            }
+            Err(e) => return Err(format!("{name} could not be polled: {e}")),
+        }
+    };
+    let text = std::fs::read_to_string(&out).unwrap_or_default();
+    eprintln!("a2a: {name} exited {code}:\n{}", tail(&out));
+    Ok((code, text))
+}
+
+// ------------------------------------------------------------------------------------------------
+// ACTS
+// ------------------------------------------------------------------------------------------------
+
+struct Acts {
+    runner: PathBuf,
+    python: PathBuf,
+    agent_python: PathBuf,
+    agent_dir: PathBuf,
+}
+
+impl Acts {
+    fn find() -> Res<Self> {
+        let h = home("A2A_ACTS_HOME", ACTS_HOME);
+        stated(&h, "itk-ref", ITK_REF, "a2a-itk")?;
+        stated(&h, "a2a-python-ref", A2A_PYTHON_REF, "a2a-python")?;
+        let a = Self {
+            runner: h.join("itk"),
+            python: h.join("itk-venv/bin/python"),
+            agent_python: h.join("agent-venv/bin/python"),
+            agent_dir: h.join("a2a-python/itk"),
+        };
+        for needed in [
+            a.runner.join("run_acts.py"),
+            a.python.clone(),
+            a.agent_python.clone(),
+            a.agent_dir.join("main.py"),
+            a.agent_dir.join("pyproto"),
+        ] {
+            if !needed.exists() {
+                return Err(format!(
+                    "the a2a-itk bundle lacks {}; the CI image stages it",
+                    needed.display()
+                ));
+            }
+        }
+        Ok(a)
+    }
+
+    /// The itk agent (a2a-python), serving its card; `env` puts it in a deviation mode.
+    fn agent(&self, dir: &Path, tag: &str, env: &[(&str, &str)]) -> Res<(Proc, u16)> {
+        let port = port_pair()?;
+        let mut cmd = Command::new(&self.agent_python);
+        cmd.arg("main.py")
+            .args([
+                "--httpPort",
+                &port.to_string(),
+                "--grpcPort",
+                &(port + 1).to_string(),
+            ])
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .current_dir(&self.agent_dir);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut agent = Proc::spawn(cmd, "the itk agent", dir.join(format!("agent-{tag}.log")))?;
+        wait_until(
+            "the itk agent serving its card",
+            120,
+            Some(&mut agent),
+            || status(port, CARD, None) == 200,
+        )?;
+        Ok((agent, port))
+    }
+
+    /// One ACTS run: `run_acts.py --sut-url <base> --transport <t>... --behaviors <file>`, its own report files read back.
+    fn run(
+        &self,
+        dir: &Path,
+        base: &str,
+        bindings: &[&str],
+        deviation: Option<(u16, u16)>,
+    ) -> Res<Value> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let behaviors = dir.join("sut-behaviors.yaml");
+        std::fs::write(&behaviors, BEHAVIORS).map_err(|e| e.to_string())?;
+        let reports = dir.join("reports");
+        let mut cmd = Command::new(&self.python);
+        cmd.arg("run_acts.py")
+            .args([
+                "--sut-url",
+                base,
+                "--sdk",
+                "busbar",
+                "--sdk-version",
+                env!("CARGO_PKG_VERSION"),
+                "--language",
+                "rust",
+            ])
+            .arg("--behaviors")
+            .arg(&behaviors)
+            .arg("--out")
+            .arg(&reports)
+            .current_dir(&self.runner);
+        if let Some((reduced, auth)) = deviation {
+            cmd.args(["--reduced-sut-url", &format!("http://127.0.0.1:{reduced}")])
+                .args(["--auth-sut-url", &format!("http://127.0.0.1:{auth}")]);
+        }
+        for b in bindings {
+            cmd.args(["--transport", b]);
+        }
+        let (code, _) = run_tool(cmd, dir, "acts", JUDGE_BUDGET)?;
+        let mut per = serde_json::Map::new();
+        let mut failed_must: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&reports)
+            .map_err(|e| format!("run_acts.py (exit {code}) wrote no report directory: {e}"))?
+            .flatten()
+        {
+            let Ok(report) = std::fs::read(entry.path())
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()))
+            else {
+                continue;
+            };
+            let Some(binding) = report.get("transport").and_then(Value::as_str) else {
+                continue;
+            };
+            for suite in report
+                .get("suites")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                for t in suite
+                    .get("tests")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if t.get("level").and_then(Value::as_str) == Some("must")
+                        && matches!(
+                            t.get("result").and_then(Value::as_str),
+                            Some("fail" | "error")
+                        )
+                    {
+                        failed_must.push(format!(
+                            "{binding}: {}",
+                            t.get("id").and_then(Value::as_str).unwrap_or("?")
+                        ));
+                    }
+                }
+            }
+            per.insert(
+                binding.to_owned(),
+                report.get("summary").cloned().unwrap_or(Value::Null),
+            );
+        }
+        if per.is_empty() {
+            return Err(format!("run_acts.py (exit {code}) wrote no report"));
+        }
+        failed_must.sort();
+        Ok(json!({ "exit": code, "per_binding": per, "failed_must": failed_must }))
+    }
+}
+
+/// The failed MUST ids of `report` on `binding`.
+fn failed_on(report: &Value, binding: &str) -> usize {
+    let prefix = format!("{binding}: ");
+    report
+        .get("failed_must")
+        .and_then(Value::as_array)
+        .map_or(0, |f| {
+            f.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| s.starts_with(&prefix))
+                .count()
+        })
+}
+
+fn exit_of(report: &Value) -> i64 {
+    report.get("exit").and_then(Value::as_i64).unwrap_or(-1)
+}
+
+type Legs = Vec<(&'static str, Res<String>)>;
+type Counts = serde_json::Map<String, Value>;
+
+fn acts(work: &Path) -> (Legs, Counts) {
+    let mut counts = serde_json::Map::new();
+    let mut legs: Legs = Vec::new();
+    let a = match Acts::find() {
+        Ok(a) => a,
+        Err(why) => {
+            legs.push(("instrument", Err(why)));
+            return (legs, counts);
+        }
+    };
+    let dir = work.join("control");
+    // CONTROL: ACTS against the itk agent directly, with the two deviation instances ACTS asks for.
+    let control = (|| -> Res<Value> {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let (_agent, port) = a.agent(&dir, "default", &[])?;
+        let (_reduced, reduced) =
+            a.agent(&dir, "reduced", &[("ITK_ACTS_REDUCED_CAPABILITIES", "1")])?;
+        let (_auth, auth) = a.agent(&dir, "auth", &[("ITK_ACTS_AUTH", "1")])?;
+        a.run(
+            &dir,
+            &format!("http://127.0.0.1:{port}"),
+            &["all"],
+            Some((reduced, auth)),
+        )
+    })();
+    legs.push((
+        "control",
+        control
+            .as_ref()
+            .map(|c| format!("ACTS against its own reference agent exited {}", exit_of(c)))
+            .map_err(Clone::clone),
+    ));
+    counts.insert(
+        "control".to_owned(),
+        control.clone().unwrap_or_else(|e| json!({ "error": e })),
+    );
+
+    // NEGATIVE CONTROL: the same agent behind a JSON-RPC 1.0 front, JSON-RPC binding.
+    let neg_dir = work.join("negative-control");
+    let negative = (|| -> Res<String> {
+        std::fs::create_dir_all(&neg_dir).map_err(|e| e.to_string())?;
+        let (_agent, port) = a.agent(&neg_dir, "default", &[])?;
+        let front = front_backend(port, None, true)?;
+        wait_until("the corrupting front serving the card", 30, None, || {
+            status(front, CARD, None) == 200
+        })?;
+        let red = a.run(
+            &neg_dir,
+            &format!("http://127.0.0.1:{front}"),
+            &["jsonrpc"],
+            None,
+        )?;
+        let base = control
+            .as_ref()
+            .map_err(|e| format!("no control to compare with: {e}"))?;
+        let (neg, good) = (failed_on(&red, "jsonrpc"), failed_on(base, "jsonrpc"));
+        if exit_of(&red) == 0 || neg <= good {
+            return Err(format!(
+                "ACTS did not grade the JSON-RPC 1.0 peer worse than its reference agent (exit {}, failed MUSTs {neg} against {good})",
+                exit_of(&red)
+            ));
+        }
+        Ok(format!("ACTS graded the JSON-RPC 1.0 peer red: {neg} failed MUSTs against {good} for the reference agent"))
+    })();
+    legs.push(("negative-control", negative));
+
+    // SUBJECT.
+    let subject = (|| -> Res<String> {
+        let start = |dir: &Path| a.agent(dir, "subject", &[]);
+        let d = deploy(&start, work, true)?;
+        let Deployed {
+            mut busbar,
+            ports: p,
+            dir,
+            findings,
+            _backend,
+        } = d;
+        let _ = _backend;
+        let base = format!("http://127.0.0.1:{}", p.public);
+        let raw = a.run(
+            &dir.join("acts-raw"),
+            &format!("http://127.0.0.1:{}", p.data),
+            &["jsonrpc"],
+            None,
+        );
+        counts.insert(
+            "subject_raw_no_credential_jsonrpc".to_owned(),
+            raw.unwrap_or_else(|e| json!({ "error": e })),
+        );
+        busbar.alive()?;
+        let run = a.run(&dir.join("acts"), &base, &["all"], None);
+        busbar.alive()?;
+        let run = run?;
+        counts.insert("subject".to_owned(), run.clone());
+        counts.insert("operator_steps_wrong".to_owned(), json!(findings));
+        if exit_of(&run) == 0 && findings.is_empty() {
+            Ok("ACTS passed busbar on every binding".to_owned())
+        } else {
+            Err(format!(
+                "ACTS exited {} against busbar; failed MUSTs: {}; operator steps busbar got wrong: {}",
+                exit_of(&run),
+                run.get("failed_must").map_or(String::new(), show),
+                if findings.is_empty() { "none".to_owned() } else { findings.join("; ") }
+            ))
+        }
+    })();
+    legs.push(("subject", subject));
+    (legs, counts)
+}
+
+// ------------------------------------------------------------------------------------------------
+// a2a-compliance
+// ------------------------------------------------------------------------------------------------
+
+struct Compliance {
+    cli: PathBuf,
+    tck: PathBuf,
+    sut_python: PathBuf,
+}
+
+impl Compliance {
+    fn find() -> Res<Self> {
+        let h = home("A2A_COMPLIANCE_HOME", COMPLIANCE_HOME);
+        stated(
+            &h,
+            "compliance-version",
+            COMPLIANCE_VERSION,
+            "@a2a-compliance/cli",
+        )?;
+        stated(&h, "tck-ref", TCK_REF, "a2a-tck (the control's agent)")?;
+        let c = Self {
+            cli: h.join("cli/node_modules/@a2a-compliance/cli/dist/index.js"),
+            tck: h.join("tck"),
+            sut_python: h.join("sut-venv/bin/python"),
+        };
+        for needed in [
+            c.cli.clone(),
+            c.tck.join("sut/a2a-python/sut_agent.py"),
+            c.sut_python.clone(),
+        ] {
+            if !needed.exists() {
+                return Err(format!(
+                    "the a2a-compliance bundle lacks {}; the CI image stages it",
+                    needed.display()
+                ));
+            }
+        }
+        Ok(c)
+    }
+
+    /// `a2a-compliance run <base> --json --junit <file>`: its own summary and failed MUST ids.
+    fn run(&self, dir: &Path, base: &str) -> Res<Value> {
+        let junit = dir.join("report.xml");
+        let mut cmd = Command::new("node");
+        cmd.arg(&self.cli)
+            .args(["run", base, "--json", "--fail-on", "must", "--junit"])
+            .arg(&junit);
+        let (code, out) = run_tool(cmd, dir, "compliance", JUDGE_BUDGET)?;
+        let report: Value = serde_json::from_str(&out)
+            .map_err(|e| format!("a2a-compliance (exit {code}) wrote no JSON report: {e}"))?;
+        let checks = report
+            .get("checks")
+            .and_then(Value::as_array)
+            .ok_or("the report has no checks")?;
+        let failed_must: Vec<String> = checks
+            .iter()
+            .filter(|c| {
+                c.get("status").and_then(Value::as_str) == Some("fail")
+                    && c.get("severity").and_then(Value::as_str) == Some("must")
+            })
+            .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        Ok(
+            json!({ "exit": code, "summary": report.get("summary").cloned().unwrap_or(Value::Null), "failed_must": failed_must }),
+        )
+    }
+}
+
+fn compliance(work: &Path) -> (Legs, Counts) {
+    let mut counts = serde_json::Map::new();
+    let mut legs: Legs = Vec::new();
+    let c = match Compliance::find() {
+        Ok(c) => c,
+        Err(why) => {
+            legs.push(("instrument", Err(why)));
+            return (legs, counts);
+        }
+    };
+    let dir = work.join("control");
+    let control = (|| -> Res<Value> {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let (_sut, port) = start_sut_at(&c.tck, &c.sut_python, &dir)?;
+        c.run(&dir, &format!("http://127.0.0.1:{port}"))
+    })();
+    legs.push((
+        "control",
+        control
+            .as_ref()
+            .map(|r| {
+                format!(
+                    "a2a-compliance against the TCK's own SUT exited {}",
+                    exit_of(r)
+                )
+            })
+            .map_err(Clone::clone),
+    ));
+    counts.insert(
+        "control".to_owned(),
+        control.clone().unwrap_or_else(|e| json!({ "error": e })),
+    );
+
+    let neg_dir = work.join("negative-control");
+    let negative = (|| -> Res<String> {
+        std::fs::create_dir_all(&neg_dir).map_err(|e| e.to_string())?;
+        let (_sut, port) = start_sut_at(&c.tck, &c.sut_python, &neg_dir)?;
+        let front = front_backend(port, None, true)?;
+        wait_until("the corrupting front serving the card", 30, None, || {
+            status(front, CARD, None) == 200
+        })?;
+        let red = c.run(&neg_dir, &format!("http://127.0.0.1:{front}"))?;
+        let base = control
+            .as_ref()
+            .map_err(|e| format!("no control to compare with: {e}"))?;
+        let count = |r: &Value| {
+            r.get("failed_must")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        };
+        if exit_of(&red) == 0 || count(&red) <= count(base) {
+            return Err(format!(
+                "a2a-compliance did not grade the JSON-RPC 1.0 peer worse than the TCK's own SUT (exit {}, failed MUSTs {} against {})",
+                exit_of(&red),
+                count(&red),
+                count(base)
+            ));
+        }
+        Ok(format!(
+            "a2a-compliance graded the JSON-RPC 1.0 peer red: {} failed MUSTs against {}",
+            count(&red),
+            count(base)
+        ))
+    })();
+    legs.push(("negative-control", negative));
+
+    let subject = (|| -> Res<String> {
+        let start = |dir: &Path| start_sut_at(&c.tck, &c.sut_python, dir);
+        let Deployed {
+            mut busbar,
+            ports: p,
+            dir,
+            findings,
+            _backend,
+        } = deploy(&start, work, true)?;
+        let _ = _backend;
+        let raw = c.run(
+            &dir.join("compliance-raw"),
+            &format!("http://127.0.0.1:{}", p.data),
+        );
+        counts.insert(
+            "subject_raw_no_credential".to_owned(),
+            raw.unwrap_or_else(|e| json!({ "error": e })),
+        );
+        busbar.alive()?;
+        let run = c.run(
+            &dir.join("compliance"),
+            &format!("http://127.0.0.1:{}", p.public),
+        );
+        busbar.alive()?;
+        let run = run?;
+        counts.insert("subject".to_owned(), run.clone());
+        counts.insert("operator_steps_wrong".to_owned(), json!(findings));
+        if exit_of(&run) == 0 && findings.is_empty() {
+            Ok("a2a-compliance passed busbar".to_owned())
+        } else {
+            Err(format!(
+                "a2a-compliance exited {} against busbar; failed MUSTs: {}; operator steps busbar got wrong: {}",
+                exit_of(&run),
+                run.get("failed_must").map_or(String::new(), show),
+                if findings.is_empty() { "none".to_owned() } else { findings.join("; ") }
+            ))
+        }
+    })();
+    legs.push(("subject", subject));
+    (legs, counts)
+}
+
+/// The legs and counts of the third-party judge `suite` names, or `None` for the TCK suite.
+pub(crate) fn judge(suite: &str, work: &Path) -> Option<(Legs, Counts, String, String)> {
+    let (legs, counts) = match suite {
+        "a2a-acts" => acts(work),
+        "a2a-compliance" => compliance(work),
+        _ => return None,
+    };
+    let (standard, spec) = if suite == "a2a-acts" {
+        (
+            "Agent2Agent (A2A) protocol, specification v1.0: the ACTS conformance corpus",
+            format!(
+                "a2aproject/a2a-itk@{ITK_REF} (ACTS), reference agent a2a-python@{A2A_PYTHON_REF}"
+            ),
+        )
+    } else {
+        (
+            "Agent2Agent (A2A) protocol, 0.3 and 1.0: agent card, JSON-RPC 2.0 and security probes",
+            format!("@a2a-compliance/cli@{COMPLIANCE_VERSION} (UltraSkye/a2a-compliance)"),
+        )
+    };
+    Some((legs, counts, standard.to_owned(), spec))
+}

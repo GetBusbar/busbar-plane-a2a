@@ -1,17 +1,17 @@
 <!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
-# busbar-plane-a2a
+# busbar-plane-agents
 
 First-party signed kind:plane plugin cdylib: the a2a plane, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|
-| `plane` | `a2a` | `busbar-plane-a2a-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+| `plane` | `a2a` | `busbar-plane-agents-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
 
 <!-- fleet:header:end -->
 
 ## What it is for
 
-`busbar-plane-a2a` is busbar's `kind: plane` plugin for the Agent2Agent (A2A) protocol, on the MIN-3 plugin
+`busbar-plane-agents` is busbar's `kind: plane` plugin for the Agent2Agent (A2A) protocol, on the MIN-3 plugin
 interface. It fronts the external A2A agents an operator registers: callers reach each agent through busbar over
 the protocol's JSON-RPC and HTTP+JSON bindings (both the v0.3 and v1.0 spellings), under `/agents/{agent}` and the
 `/a2a` mount.
@@ -44,6 +44,7 @@ agents:
 ```
 
 Canonical format 2 keeps registrations under `agents`. This image declares `/agents/*` to core.
+A registration names a `providers:` library entry (`provider: <entry>`, protocol `a2a` or none) or writes the connection inline; `pin`, cadence and `hooks` stay on the registration, while `url`, `tls`, `auth`, `upstream_credentials`, `allow_private` and `insecure_transport` are the connection's.
 Each authored registration carries its `url`, `tls`, `auth`, `upstream_credentials`, and optional boolean
 `allow_private` (absent = false) alongside the plane's `pin` word, cadence and hooks. Core consumes its
 fields before plane schema validation, check and open. No core `upstreams:` section is used.

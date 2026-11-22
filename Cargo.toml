@@ -8,7 +8,7 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: plane` plugin
-# (crate `busbar-plane-a2a-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
+# (crate `busbar-plane-agents-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
 # is dev-only (the SDK safe test host and the kind suites). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
@@ -23,8 +23,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "plane-a2a",
-    "plane-a2a-plugin",
+    "plane-agents",
+    "plane-agents-plugin",
 ]
 
 [workspace.package]
@@ -56,8 +56,8 @@ large_futures = "deny"
 
 [workspace.dependencies]
 # Core's pin: core dev 0f85eef946 (the plugin SDK and the safe test facade), the rev in `.busbar-ref`.
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "d61fd9b597f8bd5abf57bb45d4602a54d1137704" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "d61fd9b597f8bd5abf57bb45d4602a54d1137704" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "5f6c0fffdc895c05478ebe0c0895a1f708c91b5f" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "5f6c0fffdc895c05478ebe0c0895a1f708c91b5f" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -161,16 +161,12 @@ ulid = "1"
 
 # The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend replaces it (as core's root patch does).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { version = "=1.6.0", git = "https://github.com/GetBusbar/busbar.git", rev = "d61fd9b597f8bd5abf57bb45d4602a54d1137704" }
+busbar-crypto-backend = { version = "=1.6.0", git = "https://github.com/GetBusbar/busbar.git", rev = "5f6c0fffdc895c05478ebe0c0895a1f708c91b5f" }
 
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar cd197d58219f573fa55505d22ccc37a435809ea0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "02181ad51e81f9cb33a0648117b03039274716a3" }
-# Dependency patches are effective only at the consuming workspace root.
-aws-lc-sys = { git = "https://github.com/MattJackson/aws-lc-sys", rev = "3469edb189e0cc2fab40e88f551713a828a5d867" }
-jobserver = { git = "https://github.com/MattJackson/jobserver-rs", rev = "fbe3efc1acc11add04854cc093f97876e439e129" }
-dunce = { git = "https://github.com/MattJackson/dunce", rev = "bb4757b8dffd9bdc619ce1fda1a147bd53e7b29d" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
 http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
 # YAML: serde-saphyr and granit-parser carry busbar's opt-in serde_yaml-compatibility options

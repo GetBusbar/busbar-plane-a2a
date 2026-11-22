@@ -1,0 +1,1464 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE `a2a` CONFORMANCE SUITE (`testing/conformance/suites.tsv`): the official Agent2Agent
+//! Technology Compatibility Kit, `a2aproject/a2a-tck` at [`TCK_REF`], judging this plane as core
+//! serves it. It writes `$CONFORMANCE_OUT/verdict.json`; `pass` only when every leg held.
+//!
+//!   NEGATIVE CONTROL  the TCK's own SUT agent behind a front that answers JSON-RPC 1.0. The TCK must
+//!                     grade it red, with a failed MUST that names the injected version: an
+//!                     instrument that cannot fail a broken peer would make the subject's green
+//!                     worthless.
+//!   SUBJECT           core's PUBLISHED test-harness build (`BUSBAR_TEST_HARNESS_BIN`, the same
+//!                     commit as `.busbar-ref` built with the test-harness feature; HARNESS-SIGN)
+//!                     with this plane's harness-signed pack (`BUSBAR_CONFORMANCE_SELF_PACK`) dropped
+//!                     into `plugins.dir`. The plane relays to its agents, and core grants provider
+//!                     egress to first-party plugins only; an unsigned pack under `allow_unsigned` is
+//!                     never first-party. So the pack is signed with the job's throwaway key, which
+//!                     only the harness build trusts (`BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY`). Nothing
+//!                     is loosened: no `allow_unsigned`, and a missing variable is a FAILURE. Booted
+//!                     on loopback, fronting the TCK's own SUT agent as a registered agent
+//!                     (its card JWS-signed by a vendor front, the registration connected and
+//!                     approved through the admin API the way an operator does it). The extended
+//!                     card is read in both spellings, and then the TCK runs over all three bindings
+//!                     (JSON-RPC, HTTP+JSON, gRPC) through a front that holds the caller's key. The
+//!                     TCK's own exit status is the verdict: no waiver turns a failed MUST green.
+//!
+//!                     The audience boundary of the caller's key (no credential, a plain key, a key
+//!                     for another audience and a flipped signature refused; the bound key
+//!                     admitted) is core's key verifier, not this plane, so it is judged in the qa
+//!                     pipeline (owner ruling Q2, 2026-11-15), not here.
+//!
+//!   PRODUCT STAGE     with `A2A_CONFORMANCE_PRODUCT_BIN` set, the SUBJECT is that binary instead: the
+//!                     assembled product, which already carries this plane signed by the release
+//!                     key. No pack is dropped in, no throwaway key is trusted, and the settings
+//!                     carry no `plugins:` block. Everything else (the signed card, connect and
+//!                     approve, the three bindings, the negative control) is the same run.
+//!
+//! THE INSTRUMENT is upstream's, used as a tool and never vendored here: the CI image provides it
+//! under [`INSTRUMENT_HOME`] (`tck-ref`, `tck/`, `venv/`, `sut-venv/`; see the image's own notes).
+//! Its pinned commit is stated here and checked against the image's. A missing or different
+//! instrument is a FAILURE, never a skip. Nothing here builds core.
+
+mod http;
+mod judges;
+mod sign;
+
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+/// `a2aproject/a2a-tck`, by commit (a tag is mutable; a commit is not). The suite defines what
+/// "conformant" means here, so a silent upgrade would silently change the answer.
+const TCK_REF: &str = "5996b79f9cefa6fc390980e383e358a66fb9e49e";
+
+/// `a2aproject/a2a-tck` tag `0.3.0.beta6` (the A2A 0.3 line), by commit. `1.0.0.alpha3` is the tag that
+/// contains [`TCK_REF`]; the two kits are different generations of the instrument.
+const TCK03_REF: &str = "917352a0f63e8c1ed728507e7d2e0d0f8d291b04";
+
+/// Where the CI image provisions the pinned instrument (`A2A_CONFORMANCE_HOME` overrides it).
+const INSTRUMENT_HOME: &str = "/opt/busbar-conformance/a2a";
+
+/// The product stage's subject: the assembled product binary (example-private/busbar-release,
+/// `busbar-conformance product suite a2a`). Unset in plugin CI, which judges the harness build.
+const PRODUCT_BIN: &str = "A2A_CONFORMANCE_PRODUCT_BIN";
+
+/// The fronted agent's registration name.
+const AGENT_ID: &str = "conformance";
+
+/// The protected-resource metadata path the plane mounts when it serves.
+const METADATA: &str = "/.well-known/oauth-protected-resource/a2a";
+
+/// Busbar's own agent card, at the protocol's well-known path on the public base.
+const CARD: &str = "/.well-known/agent-card.json";
+
+/// One TCK run's budget.
+const TCK_BUDGET: Duration = Duration::from_secs(20 * 60);
+
+type Res<T> = Result<T, String>;
+
+/// The pinned instrument as the image provides it.
+struct Instrument {
+    tck: PathBuf,
+    python: PathBuf,
+    sut_python: PathBuf,
+    /// The 0.3 kit (tag 0.3.0.beta6): its own tree and venv.
+    tck03: PathBuf,
+    python03: PathBuf,
+}
+
+impl Instrument {
+    fn find() -> Res<Self> {
+        let home = std::env::var_os("A2A_CONFORMANCE_HOME")
+            .map_or_else(|| PathBuf::from(INSTRUMENT_HOME), PathBuf::from);
+        let stated = std::fs::read_to_string(home.join("tck-ref")).map_err(|e| {
+            format!(
+                "the pinned a2a-tck is not provisioned at {} ({e}); the CI image provides it",
+                home.display()
+            )
+        })?;
+        if stated.trim() != TCK_REF {
+            return Err(format!(
+                "the image provides a2a-tck {}, this suite pins {TCK_REF}",
+                stated.trim()
+            ));
+        }
+        let stated03 = std::fs::read_to_string(home.join("tck03-ref")).map_err(|e| {
+            format!(
+                "the pinned a2a-tck 0.3 (tag 0.3.0.beta6) is not provisioned at {} ({e}); the CI image provides it",
+                home.display()
+            )
+        })?;
+        if stated03.trim() != TCK03_REF {
+            return Err(format!(
+                "the image provides a2a-tck 0.3 {}, this suite pins {TCK03_REF}",
+                stated03.trim()
+            ));
+        }
+        let i = Self {
+            tck: home.join("tck"),
+            python: home.join("venv/bin/python"),
+            sut_python: home.join("sut-venv/bin/python"),
+            tck03: home.join("tck03"),
+            python03: home.join("venv03/bin/python"),
+        };
+        for needed in [
+            i.tck.join("run_tck.py"),
+            i.tck.join("tests/compatibility"),
+            i.tck.join("sut/a2a-python/sut_agent.py"),
+            i.python.clone(),
+            i.sut_python.clone(),
+            i.tck03.join("run_tck.py"),
+            i.tck03.join("tests"),
+            i.python03.clone(),
+        ] {
+            if !needed.exists() {
+                return Err(format!(
+                    "the a2a instrument at {} lacks {}",
+                    home.display(),
+                    needed.display()
+                ));
+            }
+        }
+        Ok(i)
+    }
+}
+
+/// A child process, killed and reaped when it drops: a failed leg never leaks one.
+struct Proc {
+    child: Child,
+    what: String,
+    log: PathBuf,
+}
+
+impl Proc {
+    fn spawn(mut cmd: Command, what: &str, log: PathBuf) -> Res<Self> {
+        let out = std::fs::File::create(&log)
+            .map_err(|e| format!("{what}: no log at {}: {e}", log.display()))?;
+        let err = out.try_clone().map_err(|e| format!("{what}: {e}"))?;
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .map_err(|e| format!("{what} did not start: {e}"))?;
+        Ok(Self {
+            child,
+            what: what.to_owned(),
+            log,
+        })
+    }
+
+    fn alive(&mut self) -> Res<()> {
+        match self.child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => Err(format!(
+                "{} exited ({status}): {}",
+                self.what,
+                tail(&self.log)
+            )),
+            Err(e) => Err(format!("{} could not be polled: {e}", self.what)),
+        }
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The last few KiB of a log, cut at a character boundary.
+fn tail(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let start = text.len().saturating_sub(6000);
+    let start = (start..=text.len())
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(0);
+    text[start..].to_owned()
+}
+
+/// Poll `ready` until it holds, `proc` (if any) still running, for at most `secs`.
+fn wait_until(
+    what: &str,
+    secs: u64,
+    mut proc: Option<&mut Proc>,
+    mut ready: impl FnMut() -> bool,
+) -> Res<()> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(p) = proc.as_deref_mut() {
+            p.alive()?;
+        }
+        if ready() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let log = proc.map(|p| tail(&p.log)).unwrap_or_default();
+            return Err(format!("{what} did not happen within {secs}s. {log}"));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The first port of the range a shared machine gave this run (`A2A_CONFORMANCE_PORT_BASE`), and the
+/// next one to try. Unset: the system picks every port.
+const PORT_BASE: &str = "A2A_CONFORMANCE_PORT_BASE";
+
+/// How many ports past the base the run may use.
+const PORT_SPAN: u16 = 400;
+
+fn port_range() -> Option<&'static (u16, AtomicU16)> {
+    static RANGE: OnceLock<Option<(u16, AtomicU16)>> = OnceLock::new();
+    RANGE
+        .get_or_init(|| {
+            let base = std::env::var(PORT_BASE).ok()?.trim().parse::<u16>().ok()?;
+            Some((base, AtomicU16::new(base)))
+        })
+        .as_ref()
+}
+
+fn listener() -> Res<TcpListener> {
+    let Some((base, next)) = port_range() else {
+        return TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("no loopback port: {e}"));
+    };
+    let end = base.saturating_add(PORT_SPAN);
+    loop {
+        let p = next.fetch_add(1, Ordering::SeqCst);
+        if p >= end {
+            return Err(format!("no free loopback port in {base}..{end}"));
+        }
+        if let Ok(l) = TcpListener::bind((Ipv4Addr::LOCALHOST, p)) {
+            return Ok(l);
+        }
+    }
+}
+
+fn port_of(l: &TcpListener) -> Res<u16> {
+    l.local_addr()
+        .map(|a| a.port())
+        .map_err(|e| format!("a listener has no address: {e}"))
+}
+
+fn free_port() -> Res<u16> {
+    port_of(&listener()?)
+}
+
+/// A port `p` with `p + 1` free as well (the SUT serves gRPC on the next one).
+fn port_pair() -> Res<u16> {
+    for _ in 0..64 {
+        let first = listener()?;
+        let p = port_of(&first)?;
+        if p < u16::MAX && TcpListener::bind((Ipv4Addr::UNSPECIFIED, p + 1)).is_ok() {
+            // The SUT takes `p + 1` too: no later listener of this run is given it.
+            if let Some((_, next)) = port_range() {
+                next.fetch_max(p + 2, Ordering::SeqCst);
+            }
+            return Ok(p);
+        }
+    }
+    Err("no two adjacent free loopback ports".to_owned())
+}
+
+fn get(port: u16, path: &str, bearer: Option<&str>) -> std::io::Result<http::Response> {
+    let auth = bearer.map(|b| format!("Bearer {b}"));
+    let headers: Vec<(&str, &str)> = auth.iter().map(|a| ("authorization", a.as_str())).collect();
+    http::call(port, "GET", path, &headers, b"", 15)
+}
+
+fn status(port: u16, path: &str, bearer: Option<&str>) -> u16 {
+    get(port, path, bearer).map_or(0, |r| r.status)
+}
+
+fn post_json(port: u16, path: &str, headers: &[(&str, &str)], body: &Value) -> Res<(u16, Value)> {
+    let mut all = vec![("content-type", "application/json")];
+    all.extend_from_slice(headers);
+    let bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let r = http::call(port, "POST", path, &all, &bytes, 60)
+        .map_err(|e| format!("POST {path} failed outright: {e}"))?;
+    let v = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+    Ok((r.status, v))
+}
+
+fn show(v: &Value) -> String {
+    let s = v.to_string();
+    s.chars().take(600).collect()
+}
+
+/// An absolute file named by `var`: unset or missing is a failure, never a skip.
+fn named(var: &str) -> Res<PathBuf> {
+    let path = std::env::var_os(var).map(PathBuf::from).ok_or_else(|| {
+        format!(
+            "{var} is unset: plugin CI exports it for core at .busbar-ref (HARNESS-SIGN: a core \
+             published without busbar-testharness-x86_64 leaves BUSBAR_TEST_HARNESS_BIN and \
+             BUSBAR_CONFORMANCE_SELF_PACK unset, and this suite cannot judge the plane)"
+        )
+    })?;
+    if path.is_absolute() && path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "{var}={} does not name an absolute file",
+            path.display()
+        ))
+    }
+}
+
+/// The public half of the job's throwaway first-party key (`BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY`), which
+/// the harness build trusts and which signed every pack this suite drops in. Unset is a failure.
+fn first_party_key() -> Res<String> {
+    std::env::var("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY")
+        .ok()
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            "BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY is unset: plugin CI exports it beside \
+             BUSBAR_TEST_HARNESS_BIN (HARNESS-SIGN), and without it the harness build trusts no pack \
+             as first-party"
+                .to_owned()
+        })
+}
+
+/// Every string in `v` that is `from` or a path under it, rebased onto `to`.
+fn rebase(v: &mut Value, from: &str, to: &str) {
+    match v {
+        Value::String(s) => {
+            if s.as_str() == from || s.starts_with(&format!("{from}/")) {
+                *s = format!("{to}{}", &s[from.len()..]);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|i| rebase(i, from, to)),
+        Value::Object(map) => map.values_mut().for_each(|i| rebase(i, from, to)),
+        _ => {}
+    }
+}
+
+/// The backend's card as the front publishes it: its addresses the front's, and (for the vendor)
+/// signed by the issuer.
+fn fronted_card(sut: u16, front: u16, issuer: Option<&sign::Issuer>) -> Res<Vec<u8>> {
+    let r = get(sut, "/.well-known/agent-card.json", None)
+        .map_err(|e| format!("the backend's card could not be read: {e}"))?;
+    if r.status != 200 {
+        return Err(format!("the backend answered its card with {}", r.status));
+    }
+    let mut card: Value = serde_json::from_slice(&r.body)
+        .map_err(|e| format!("the backend's card is not JSON: {e}"))?;
+    rebase(
+        &mut card,
+        &format!("http://127.0.0.1:{sut}"),
+        &format!("http://127.0.0.1:{front}"),
+    );
+    if let Some(issuer) = issuer {
+        issuer.sign_card(&mut card)?;
+    }
+    serde_json::to_vec(&card).map_err(|e| e.to_string())
+}
+
+/// A front for the backend on a fresh port: its card rebased (and signed, given an issuer), its
+/// answers corrupted when asked.
+fn front_backend(sut: u16, issuer: Option<sign::Issuer>, corrupt_version: bool) -> Res<u16> {
+    let l = listener()?;
+    let port = port_of(&l)?;
+    http::serve(
+        l,
+        http::Front {
+            upstream: sut,
+            bearer: None,
+            card: Some(Box::new(move || fronted_card(sut, port, issuer.as_ref()))),
+            corrupt_version,
+            replace_authorization: false,
+        },
+    );
+    Ok(port)
+}
+
+/// The TCK's own SUT agent (`sut/a2a-python`), serving its card.
+fn start_sut(i: &Instrument, dir: &Path) -> Res<(Proc, u16)> {
+    start_sut_at(&i.tck, &i.sut_python, dir)
+}
+
+/// [`start_sut`] for a tree and interpreter named directly (another bundle carries the same SUT).
+fn start_sut_at(tck: &Path, sut_python: &Path, dir: &Path) -> Res<(Proc, u16)> {
+    let port = port_pair()?;
+    let mut cmd = Command::new(sut_python);
+    cmd.arg(tck.join("sut/a2a-python/sut_agent.py"))
+        .env("SUT_HOST", format!("127.0.0.1:{port}"))
+        .env("GRPC_PORT", (port + 1).to_string())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .current_dir(dir);
+    let mut sut = Proc::spawn(cmd, "the TCK's SUT agent", dir.join("sut.log"))?;
+    wait_until(
+        "the TCK's SUT agent serving its card",
+        120,
+        Some(&mut sut),
+        || status(port, "/.well-known/agent-card.json", None) == 200,
+    )?;
+    Ok((sut, port))
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_name().to_str() == Some(".git") {
+            continue;
+        }
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        if std::fs::metadata(&src)?.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else {
+            std::fs::copy(src, dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// One TCK run against `sut_host` from a private copy of the pinned tree (the suite writes its
+/// reports beside itself): its exit code and its fresh compatibility report.
+fn run_tck(i: &Instrument, dir: &Path, sut_host: &str, args: &[&str]) -> Res<(i32, Value)> {
+    run_tck_as(i, dir, sut_host, args, true)
+}
+
+/// [`run_tck`]; with `strict` false a report whose requirements all skipped, or whose statuses the
+/// instrument words differently (SHOULD rows are expected-failures there), is still returned and counted.
+fn run_tck_as(
+    i: &Instrument,
+    dir: &Path,
+    sut_host: &str,
+    args: &[&str],
+    strict: bool,
+) -> Res<(i32, Value)> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("no TCK work directory at {}: {e}", dir.display()))?;
+    let tree = dir.join("a2a-tck");
+    let _ = std::fs::remove_dir_all(&tree);
+    copy_tree(&i.tck, &tree).map_err(|e| format!("the pinned a2a-tck could not be staged: {e}"))?;
+    // No report but this run's may be read as its evidence.
+    let _ = std::fs::remove_dir_all(tree.join("reports"));
+    let mut cmd = Command::new(&i.python);
+    cmd.arg("run_tck.py")
+        .arg("--sut-host")
+        .arg(sut_host)
+        .args(args)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .current_dir(&tree);
+    let log = dir.join("tck.txt");
+    let mut tck = Proc::spawn(cmd, "a2a-tck", log.clone())?;
+    let deadline = Instant::now() + TCK_BUDGET;
+    let code = loop {
+        match tck.child.try_wait() {
+            Ok(Some(s)) => break s.code().unwrap_or(-1),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(500)),
+            Ok(None) => return Err(format!("a2a-tck ran past {}s", TCK_BUDGET.as_secs())),
+            Err(e) => return Err(format!("a2a-tck could not be polled: {e}")),
+        }
+    };
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let summary = text
+        .find("A2A TCK Compatibility Report")
+        .map_or_else(|| tail(&log), |at| text[at..].to_owned());
+    eprintln!("a2a: TCK against {sut_host} exited {code}:\n{summary}");
+    let report_path = tree.join("reports/compatibility.json");
+    let raw = std::fs::read(&report_path).map_err(|_| {
+        format!(
+            "a2a-tck (exit {code}) wrote no compatibility report: {}",
+            tail(&log)
+        )
+    })?;
+    let _ = std::fs::copy(report_path, dir.join("compatibility.json"));
+    let report: Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("the compatibility report is not JSON: {e}"))?;
+    let per = report
+        .get("per_requirement")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .ok_or("the compatibility report has no requirement results")?;
+    let mut executed = false;
+    for (id, row) in per {
+        match row.get("status").and_then(Value::as_str) {
+            Some("PASS" | "FAIL") => executed = true,
+            Some("SKIPPED" | "NOT TESTED") => {}
+            _ if !strict => {}
+            other => {
+                return Err(format!(
+                    "requirement {id} has the malformed verdict {other:?}"
+                ))
+            }
+        }
+    }
+    if strict && !executed {
+        return Err("the compatibility report records no executed requirement".to_owned());
+    }
+    Ok((code, report))
+}
+
+/// The MUST rows the report records as failed: `(id, errors)`.
+fn failed_musts(report: &Value) -> Vec<(String, Vec<String>)> {
+    report
+        .get("per_requirement")
+        .and_then(Value::as_object)
+        .map(|per| {
+            per.iter()
+                .filter(|(_, row)| {
+                    row.get("level").and_then(Value::as_str) == Some("MUST")
+                        && row.get("status").and_then(Value::as_str) == Some("FAIL")
+                })
+                .map(|(id, row)| {
+                    let errors: Vec<String> = row
+                        .get("errors")
+                        .and_then(Value::as_array)
+                        .map(|e| {
+                            e.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (id.clone(), errors)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `MUST: <n> PASS, <n> FAIL, ...` over the report's MUST rows.
+fn must_tally(report: &Value) -> String {
+    let mut tally: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    if let Some(per) = report.get("per_requirement").and_then(Value::as_object) {
+        for row in per.values() {
+            if row.get("level").and_then(Value::as_str) == Some("MUST") {
+                let s = row.get("status").and_then(Value::as_str).unwrap_or("?");
+                *tally.entry(s).or_default() += 1;
+            }
+        }
+    }
+    let parts: Vec<String> = tally.iter().map(|(s, n)| format!("{n} {s}")).collect();
+    format!("MUST: {}", parts.join(", "))
+}
+
+/// One level's true counts from a compatibility report: the requirement rows of that level by
+/// status (and the failed ids), and the instrument's own per-binding test counts. `exit` is the
+/// kit's exit status. An instrument that did not report is `{"error": ...}`: never a zero count.
+fn counted(run: Res<(i32, Value)>, level: &str) -> Value {
+    let (exit, report) = match run {
+        Ok(done) => done,
+        Err(why) => return json!({ "error": why }),
+    };
+    let mut rows: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut failed = Vec::new();
+    if let Some(per) = report.get("per_requirement").and_then(Value::as_object) {
+        for (id, row) in per {
+            if row.get("level").and_then(Value::as_str) == Some(level) {
+                let status = row.get("status").and_then(Value::as_str).unwrap_or("?");
+                *rows.entry(status.to_owned()).or_default() += 1;
+                if status == "FAIL" {
+                    failed.push(id.clone());
+                }
+            }
+        }
+    }
+    json!({
+        "exit": exit,
+        "level": level,
+        "requirements": rows,
+        "failed": failed,
+        "per_binding": report.get("per_transport").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// Keep the counts as an artifact (`$CONFORMANCE_OUT/counts.json`) after every step, so a run that
+/// stops early still shows what it counted.
+fn write_counts(counts: &serde_json::Map<String, Value>) {
+    if let Some(out) = std::env::var_os("CONFORMANCE_OUT") {
+        let text = serde_json::to_string_pretty(&Value::Object(counts.clone())).unwrap_or_default();
+        let _ = std::fs::write(PathBuf::from(out).join("counts.json"), text);
+    }
+}
+
+/// The 0.3 kit's budget (it runs every category once per binding, then the equivalence category).
+const TCK03_BUDGET: Duration = Duration::from_secs(30 * 60);
+
+/// The 0.3 kit (tag 0.3.0.beta6) once, by its own entry command, over JSON-RPC and HTTP+JSON:
+/// `run_tck.py --sut-url <base> --category all --transports jsonrpc,rest`. Its exit status and the
+/// kit's own per-category, per-binding pytest summaries (`reports/*_results.json`) are the result;
+/// nothing is excluded. gRPC is not armed: A2A 0.3 over gRPC is not spoken (the plane's gRPC is the
+/// lf.a2a.v1 service only).
+fn run_tck03(i: &Instrument, dir: &Path, sut_url: &str) -> Res<(i32, Value)> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("no 0.3 TCK work directory at {}: {e}", dir.display()))?;
+    let tree = dir.join("a2a-tck03");
+    let _ = std::fs::remove_dir_all(&tree);
+    copy_tree(&i.tck03, &tree)
+        .map_err(|e| format!("the pinned a2a-tck 0.3 could not be staged: {e}"))?;
+    let _ = std::fs::remove_dir_all(tree.join("reports"));
+    let mut cmd = Command::new(&i.python03);
+    cmd.arg("run_tck.py")
+        .arg("--sut-url")
+        .arg(sut_url)
+        .args(["--category", "all", "--transports", "jsonrpc,rest"])
+        .args(["--compliance-report", "compliance.json"])
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .current_dir(&tree);
+    let log = dir.join("tck03.txt");
+    let mut tck = Proc::spawn(cmd, "a2a-tck 0.3", log.clone())?;
+    let deadline = Instant::now() + TCK03_BUDGET;
+    let code = loop {
+        match tck.child.try_wait() {
+            Ok(Some(s)) => break s.code().unwrap_or(-1),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(500)),
+            Ok(None) => return Err(format!("a2a-tck 0.3 ran past {}s", TCK03_BUDGET.as_secs())),
+            Err(e) => return Err(format!("a2a-tck 0.3 could not be polled: {e}")),
+        }
+    };
+    eprintln!(
+        "a2a: TCK 0.3 against {sut_url} exited {code}:\n{}",
+        tail(&log)
+    );
+    let kept = dir.join("reports");
+    let _ = std::fs::create_dir_all(&kept);
+    let mut summaries = serde_json::Map::new();
+    let mut failed = Vec::new();
+    let entries = std::fs::read_dir(tree.join("reports"))
+        .map_err(|e| format!("a2a-tck 0.3 (exit {code}) wrote no reports directory: {e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let _ = std::fs::copy(&path, kept.join(&name));
+        let Some(stem) = name.strip_suffix("_results.json") else {
+            continue;
+        };
+        let Ok(report) = std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()))
+        else {
+            summaries.insert(stem.to_owned(), json!({ "error": "unreadable report" }));
+            continue;
+        };
+        summaries.insert(
+            stem.to_owned(),
+            report.get("summary").cloned().unwrap_or(Value::Null),
+        );
+        for t in report
+            .get("tests")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if matches!(
+                t.get("outcome").and_then(Value::as_str),
+                Some("failed" | "error")
+            ) {
+                if let Some(id) = t.get("nodeid").and_then(Value::as_str) {
+                    failed.push(format!("{stem}: {id}"));
+                }
+            }
+        }
+    }
+    if summaries.is_empty() {
+        return Err(format!(
+            "a2a-tck 0.3 (exit {code}) wrote no per-category summary: {}",
+            tail(&log)
+        ));
+    }
+    Ok((
+        code,
+        json!({
+            "exit": code,
+            "kit": "a2aproject/a2a-tck tag 0.3.0.beta6",
+            "bindings": "jsonrpc, rest (HTTP+JSON); grpc not armed: A2A 0.3 over gRPC is not spoken",
+            "per_category_and_binding": summaries,
+            "failed": failed,
+        }),
+    ))
+}
+
+// ------------------------------------------------------------------------------------------------
+// NEGATIVE CONTROL
+// ------------------------------------------------------------------------------------------------
+
+fn negative_control(i: &Instrument, work: &Path) -> Res<String> {
+    let dir = work.join("negative-control");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let (_sut, sut) = start_sut(i, &dir)?;
+    let front = front_backend(sut, None, true)?;
+    wait_until("the corrupting front serving the card", 30, None, || {
+        status(front, "/.well-known/agent-card.json", None) == 200
+    })?;
+    let (code, report) = run_tck(
+        i,
+        &dir,
+        &format!("http://127.0.0.1:{front}"),
+        &["--transport", "jsonrpc", "--level", "must"],
+    )?;
+    if code == 0 {
+        return Err("the TCK passed a peer that answers JSON-RPC 1.0".to_owned());
+    }
+    let attributed: Vec<String> = failed_musts(&report)
+        .into_iter()
+        .filter(|(_, errors)| {
+            errors.iter().any(|e| {
+                e.contains("$.jsonrpc: expected '2.0', got '1.0'")
+                    || (e.contains("jsonrpc") && e.contains("'1.0'"))
+            })
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if attributed.is_empty() {
+        return Err(format!(
+            "the TCK failed the broken peer (exit {code}) but no failed MUST names the injected JSON-RPC 1.0 ({})",
+            must_tally(&report)
+        ));
+    }
+    Ok(format!(
+        "the TCK graded the JSON-RPC 1.0 peer red: {}",
+        attributed.join(", ")
+    ))
+}
+
+// ------------------------------------------------------------------------------------------------
+// SUBJECT
+// ------------------------------------------------------------------------------------------------
+
+struct Ports {
+    data: u16,
+    admin: u16,
+    public: u16,
+    vendor: u16,
+}
+
+/// The two packs in `plugins.dir`, each by its complete-archive pin: this plane and the `file`
+/// secret source the signing key is read through. Both are harness-signed (no `allow_unsigned`).
+struct Pins {
+    plane: String,
+    secret_file: String,
+}
+
+/// The `plugins:` block that drops the two harness-signed packs in, each by its pin.
+fn plugins_block(plugins: &Path, pins: &Pins) -> String {
+    format!(
+        "plugins:\n  enabled: true\n  dir: \"{plugins}\"\n  fetch:\n    - url: \"https://plugins.example/busbar-plane-a2a.tar.gz\"\n      sha256: \"{plane}\"\n    - url: \"https://plugins.example/busbar-secret-file.tar.gz\"\n      sha256: \"{secret_file}\"\n",
+        plugins = plugins.display(),
+        plane = pins.plane,
+        secret_file = pins.secret_file,
+    )
+}
+
+/// How the registration is written: the plane's section key, and where the issuer key lives.
+#[derive(Clone, Copy)]
+struct Form {
+    /// The top-level key of the plane's section.
+    section: &'static str,
+    /// `Some(k)`: `pin: jws_issuer_key` with the key at `trust.<k>.<agent>.root`; `None`: the key
+    /// inline in the pin, `pin: {mechanism: jws_issuer_key, key}`.
+    trust: Option<&'static str>,
+    /// Where this form is written down, for the report.
+    source: &'static str,
+}
+
+/// The forms tried, in order; the first that boots is judged. The first is the current one, so a
+/// binary that refuses it is reported; the others are what earlier 1.6 builds booted.
+const FORMS: [Form; 3] = [
+    Form {
+        section: "agents",
+        trust: Some("agents"),
+        source: "engine docs/configuration.md `trust` (section key `agents`, key at trust.agents.<agent>.root)",
+    },
+    Form {
+        section: "a2a",
+        trust: Some("a2a"),
+        source: "section `a2a`, key at trust.a2a.<agent>.root",
+    },
+    Form {
+        section: "a2a",
+        trust: None,
+        source: "section `a2a`, plane docs/a2a.md inline `pin: {mechanism, key}`",
+    },
+];
+
+/// The reason written beside each loopback plaintext acceptance (the 1.6 grammar asks for one).
+const PLAINTEXT_REASON: &str =
+    "a2a conformance run on loopback: the TCK and its SUT speak plain HTTP";
+
+/// The subject's settings, in the 1.6 grammar (docs/configuration.md; docs/a2a.md): both loopback
+/// listeners accept plaintext with a stated reason, the operator credential is the digest of its
+/// token, and the plane's section (`format: 2`) registers the vendor-fronted agent under its JWS
+/// issuer key, reached on loopback (`allow_private`) over plaintext (`insecure_transport`), written
+/// in `form`. `plugins_block` is [`plugins_block`]'s text for the harness build and empty for the
+/// assembled product, which carries its plugins.
+fn config(
+    p: &Ports,
+    plugins_block: &str,
+    key: &Path,
+    issuer_key: &str,
+    operator_sha256: &str,
+    form: Form,
+) -> String {
+    let (pin, trust) = match form.trust {
+        None => (
+            format!("{{ mechanism: jws_issuer_key, key: \"{issuer_key}\" }}"),
+            String::new(),
+        ),
+        Some(at) => (
+            "jws_issuer_key".to_owned(),
+            format!(
+                "trust:\n  {at}:\n    {AGENT_ID}:\n      \
+                 root: {{ mechanism: jws_issuer_key, key: \"{issuer_key}\" }}\n"
+            ),
+        ),
+    };
+    format!(
+        "config_version: 1\n\
+         listen: \"127.0.0.1:{data}\"\n\
+         listen_insecure_transport: {{ accept: [plaintext], reason: \"{PLAINTEXT_REASON}\" }}\n\
+         admin_listen: \"127.0.0.1:{admin}\"\n\
+         admin_listen_insecure_transport: {{ accept: [plaintext], reason: \"{PLAINTEXT_REASON}\" }}\n\
+         admin_require_mtls: false\n\
+         public_url: \"http://127.0.0.1:{public}\"\n\
+         store: {{ module: memory }}\n\
+         {plugins_block}\
+         identity-providers:\n  admin-tokens: {{ module: admin-tokens, settings: {{ sha256: \"{operator_sha256}\" }} }}\n\
+         auth:\n  chain: [keys]\n  signing_key: {{ file: \"{key}\" }}\n  admin_auth: [admin-tokens]\n\
+         {section}:\n  insecure_transport: {{ accept: plaintext, reason: \"{PLAINTEXT_REASON}\" }}\n  format: 2\n  \
+         agents:\n    {AGENT_ID}:\n      url: \"http://127.0.0.1:{vendor}/\"\n      \
+         pin: {pin}\n      allow_private: true\n\
+         {trust}",
+        section = form.section,
+        data = p.data,
+        admin = p.admin,
+        public = p.public,
+        vendor = p.vendor,
+        key = key.display(),
+    )
+}
+
+/// The line of a log that says why busbar stopped: its last `[error]` line, else its last line.
+fn refusal(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| l.contains("[error]"))
+        .or_else(|| text.lines().rev().find(|l| !l.trim().is_empty()))
+        .unwrap_or("no log line");
+    line.chars().take(400).collect()
+}
+
+/// The caller's key, minted by busbar over its admin API: bound to `audience` (RFC 8707) and
+/// granted the one fronted agent (`allowed_agents`).
+fn mint(admin: u16, operator: &str, name: &str, audience: &str) -> Res<String> {
+    let auth = format!("Bearer {operator}");
+    let (code, v) = post_json(
+        admin,
+        "/api/v1/admin/keys",
+        &[("authorization", auth.as_str())],
+        &json!({ "name": name, "audience": audience, "allowed_agents": [AGENT_ID] }),
+    )?;
+    v.get("token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            let mut shown = v.clone();
+            if let Some(map) = shown.as_object_mut() {
+                map.remove("token");
+            }
+            format!("the admin API minted no key ({code}): {}", show(&shown))
+        })
+}
+
+/// Connect, then approve the fingerprint `connect` reported: the operator's two acts, in order.
+fn promote(admin: u16, operator: &str, dir: &Path) -> Res<String> {
+    let base = format!("/api/v1/admin/agents/{AGENT_ID}");
+    let auth = format!("Bearer {operator}");
+    let headers = [("authorization", auth.as_str())];
+    // `connect` takes no body: it fetches, verifies and reports, and approves nothing.
+    let connected = http::call(admin, "POST", &format!("{base}/connect"), &headers, b"", 60)
+        .map_err(|e| format!("`connect` failed outright: {e}"))?;
+    let (code, preview) = (
+        connected.status,
+        serde_json::from_slice::<Value>(&connected.body).unwrap_or(Value::Null),
+    );
+    let _ = std::fs::write(dir.join("connect.json"), preview.to_string());
+    let fingerprint = preview
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .filter(|f| !f.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "`connect` reported no fingerprint ({code}): {}",
+                String::from_utf8_lossy(&connected.body)
+                    .chars()
+                    .take(600)
+                    .collect::<String>()
+            )
+        })?
+        .to_owned();
+    let (code, approved) = post_json(
+        admin,
+        &format!("{base}/approve"),
+        &headers,
+        &json!({ "fingerprint": fingerprint }),
+    )?;
+    let _ = std::fs::write(dir.join("approve.json"), approved.to_string());
+    match approved.get("state").and_then(Value::as_str) {
+        Some("approved") => Ok(fingerprint),
+        _ => Err(format!(
+            "`approve` did not approve `{AGENT_ID}` ({code}): {}",
+            show(&approved)
+        )),
+    }
+}
+
+/// The extended card in both live spellings of its name: it states the capability, names the
+/// caller's agents, and never the backend's authority.
+fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
+    let auth = format!("Bearer {bound}");
+    for method in ["GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard"] {
+        let (code, doc) = post_json(
+            data,
+            "/a2a",
+            &[("authorization", auth.as_str()), ("a2a-version", "1.0")],
+            &json!({ "jsonrpc": "2.0", "id": "xcard", "method": method }),
+        )?;
+        if doc.get("error").is_some() {
+            return Err(format!("{method} -> {code}: {}", show(&doc)));
+        }
+        let card = doc.get("result").cloned().unwrap_or(Value::Null);
+        if card.pointer("/capabilities/extendedAgentCard") != Some(&Value::Bool(true)) {
+            return Err(format!(
+                "{method}: the extended card denies the capability that served it"
+            ));
+        }
+        if card
+            .get("skills")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        {
+            return Err(format!(
+                "{method}: the caller is entitled to an agent and the card names none"
+            ));
+        }
+        let text = card.to_string();
+        if let Some(port) = backends
+            .iter()
+            .find(|p| text.contains(&format!("127.0.0.1:{p}")))
+        {
+            return Err(format!(
+                "{method}: the extended card names the backend authority 127.0.0.1:{port}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The binary the subject leg boots, the `plugins:` block of its settings, and (harness build
+/// only) the throwaway first-party key it is told to trust.
+struct Build {
+    bin: PathBuf,
+    plugins_block: String,
+    first_party: Option<String>,
+}
+
+/// THE PRODUCT STAGE (`A2A_CONFORMANCE_PRODUCT_BIN`): the assembled product, as released. It already
+/// holds this plane and its secret source, signed by the release key, so nothing is dropped in, no
+/// key is injected and the settings carry no `plugins:` block. An unset variable means plugin CI.
+fn product_build() -> Res<Option<Build>> {
+    let Some(path) = std::env::var_os(PRODUCT_BIN).map(PathBuf::from) else {
+        return Ok(None);
+    };
+    if !(path.is_absolute() && path.is_file()) {
+        return Err(format!(
+            "{PRODUCT_BIN}={} does not name an absolute file",
+            path.display()
+        ));
+    }
+    Ok(Some(Build {
+        bin: path,
+        plugins_block: String::new(),
+        first_party: None,
+    }))
+}
+
+/// PLUGIN CI (HARNESS-SIGN): the harness build at .busbar-ref, the key it trusts as first-party,
+/// and this plane's own pack signed with it (made by the conformance job from this repo's release
+/// cdylib), dropped into `<dir>/plugins` beside the `file` secret source's pack.
+fn harness_build(dir: &Path) -> Res<Build> {
+    let bin = named("BUSBAR_TEST_HARNESS_BIN")?;
+    let first_party = first_party_key()?;
+    let self_pack = named("BUSBAR_CONFORMANCE_SELF_PACK")?;
+    let plugins = dir.join("plugins");
+    std::fs::create_dir_all(&plugins).map_err(|e| e.to_string())?;
+    let archive = plugins.join("busbar-plane-a2a.tar.gz");
+    std::fs::copy(&self_pack, &archive)
+        .map_err(|e| format!("this plane's signed pack {}: {e}", self_pack.display()))?;
+    // Core declares no secret source of its own, so the signing key's `{ file: … }` reference is
+    // served by busbar-secret-file: the conformance job provides its pack
+    // (`testing/conformance/plugins`, harness-signed beside this one), and it is dropped in beside
+    // this plane under its own pin.
+    let provided = named("BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE")?;
+    let secret_file = plugins.join("busbar-secret-file.tar.gz");
+    std::fs::copy(&provided, &secret_file)
+        .map_err(|e| format!("the busbar-secret-file pack {}: {e}", provided.display()))?;
+    let pins = Pins {
+        plane: sha256_hex(&std::fs::read(archive).map_err(|e| format!("the plane's pack: {e}"))?),
+        secret_file: sha256_hex(
+            &std::fs::read(&secret_file)
+                .map_err(|e| format!("the busbar-secret-file pack: {e}"))?,
+        ),
+    };
+    Ok(Build {
+        bin,
+        plugins_block: plugins_block(&plugins, &pins),
+        first_party: Some(first_party),
+    })
+}
+
+/// A booted busbar fronting one registered agent, as an operator sets it up: what a judge is pointed at.
+struct Deployed {
+    busbar: Proc,
+    ports: Ports,
+    dir: PathBuf,
+    /// The operator steps busbar got wrong (the run goes on: the judge still judges what busbar serves).
+    findings: Vec<String>,
+    _backend: Proc,
+}
+
+/// Boot busbar (the product, or the harness build with this plane dropped in), register the backend agent that
+/// `start` starts (its card signed by a vendor front), connect and approve it over the admin API, and put the
+/// credential front (`ports.public`) before it. With `third_party` (a judge that sends a token of its own) the front replaces a credential the
+/// caller itself sends (HTTP/1.1) instead of only supplying a missing one.
+fn deploy(
+    start: &dyn Fn(&Path) -> Res<(Proc, u16)>,
+    work: &Path,
+    third_party: bool,
+) -> Res<Deployed> {
+    let dir = work.join("subject");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let build = match product_build()? {
+        Some(product) => product,
+        None => harness_build(&dir)?,
+    };
+    let bin = build.bin.clone();
+
+    // The backend agent, behind the vendor that signs its card.
+    let (backend, sut) = start(&dir)?;
+    let issuer = sign::Issuer::generate()?;
+    let issuer_key = issuer.key_info();
+    let vendor = front_backend(sut, Some(issuer), false)?;
+    wait_until("the vendor serving the signed card", 30, None, || {
+        status(vendor, "/.well-known/agent-card.json", None) == 200
+    })?;
+
+    // The deployment's signing key, generated by busbar itself.
+    let generated = Command::new(&bin)
+        .arg("--generate-signing-key")
+        .output()
+        .map_err(|e| format!("busbar --generate-signing-key did not run: {e}"))?;
+    if !generated.status.success() {
+        return Err(format!(
+            "busbar --generate-signing-key exited {}: {}",
+            generated.status,
+            String::from_utf8_lossy(&generated.stderr)
+        ));
+    }
+    let key_file = dir.join("signing.key");
+    std::fs::write(&key_file, &generated.stdout).map_err(|e| e.to_string())?;
+    // The operator's admin credential: busbar holds only its digest.
+    let operator = sign::random_hex(24)?;
+    let operator_sha256 = sha256_hex(operator.as_bytes());
+
+    // The suite-facing front is bound now, so `public_url` names the address the TCK will post to.
+    let shim = listener()?;
+    let p = Ports {
+        data: free_port()?,
+        admin: free_port()?,
+        public: port_of(&shim)?,
+        vendor,
+    };
+    std::fs::write(dir.join("providers.yaml"), "{}\n").map_err(|e| e.to_string())?;
+    // Every documented operator step is taken and judged, but a step busbar gets wrong does not
+    // stop the run: the TCK still judges what busbar serves, and the step is reported beside it.
+    let mut findings: Vec<String> = Vec::new();
+    let mut booted = None;
+    let mut refused: Vec<String> = Vec::new();
+    for (n, form) in FORMS.iter().copied().enumerate() {
+        let name = format!("config-{n}.yaml");
+        std::fs::write(
+            dir.join(&name),
+            config(
+                &p,
+                &build.plugins_block,
+                &key_file,
+                &issuer_key,
+                &operator_sha256,
+                form,
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-c")
+            .arg(dir.join(&name))
+            .arg("--providers")
+            .arg(dir.join("providers.yaml"))
+            .current_dir(&dir);
+        match &build.first_party {
+            Some(first_party) => cmd.env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", first_party),
+            // The released product is never told to trust a throwaway key, whatever the job exports.
+            None => cmd.env_remove("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY"),
+        };
+        let log = dir.join(format!("busbar-{n}.log"));
+        let mut busbar = Proc::spawn(cmd, "busbar", log.clone())?;
+        // Busbar's own card (docs/a2a.md "The three bindings"): public, served once the plane
+        // claims its routes. It is the document the TCK starts from.
+        let up = wait_until(
+            "busbar serving its own agent card",
+            90,
+            Some(&mut busbar),
+            || status(p.data, CARD, None) == 200,
+        );
+        if up.is_ok() {
+            eprintln!(
+                "a2a: subject: booted with the registration form {}",
+                form.source
+            );
+            if n > 0 {
+                findings.push(format!(
+                    "the current registration form ({}) does not boot: {}; judged under {}",
+                    FORMS[0].source,
+                    refused.first().map_or("", String::as_str),
+                    form.source
+                ));
+            }
+            booted = Some(busbar);
+            break;
+        }
+        drop(busbar);
+        refused.push(refusal(&log));
+    }
+    let Some(mut busbar) = booted else {
+        return Err(format!(
+            "busbar booted under no registration form: {}",
+            FORMS
+                .iter()
+                .zip(&refused)
+                .map(|(f, why)| format!("{}: {why}", f.source))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    };
+    wait_until(
+        "busbar listening on its admin port",
+        30,
+        Some(&mut busbar),
+        || TcpStream::connect((Ipv4Addr::LOCALHOST, p.admin)).is_ok(),
+    )?;
+
+    // The audience is derived, never configured (docs/a2a.md "The audience"): `<public_url>/a2a`.
+    let canonical = format!("http://127.0.0.1:{}/a2a", p.public);
+    let bound = mint(p.admin, &operator, "a2a-conformance-subject", &canonical)?;
+
+    // RFC 9728 metadata: unauthenticated, naming the derived audience.
+    match get(p.data, METADATA, None) {
+        Ok(r) if r.status == 200 => {
+            let named = serde_json::from_slice::<Value>(&r.body)
+                .ok()
+                .and_then(|v| v.get("resource").and_then(Value::as_str).map(str::to_owned));
+            if named.as_deref() != Some(canonical.as_str()) {
+                findings.push(format!(
+                    "{METADATA} names the resource {named:?}, the audience is {canonical}"
+                ));
+            }
+        }
+        Ok(r) => findings.push(format!(
+            "{METADATA} answered {} (documented: unauthenticated): {}",
+            r.status,
+            String::from_utf8_lossy(&r.body)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        )),
+        Err(e) => findings.push(format!("{METADATA} could not be read: {e}")),
+    }
+
+    let direct = format!("/a2a/agents/{AGENT_ID}");
+    match promote(p.admin, &operator, &dir) {
+        Ok(fingerprint) => {
+            eprintln!("a2a: subject: `{AGENT_ID}` approved at fingerprint {fingerprint}");
+            let served = wait_until(
+                "busbar serving the fronted agent's card",
+                120,
+                Some(&mut busbar),
+                || {
+                    get(p.data, &direct, Some(&bound)).is_ok_and(|r| {
+                        let body = String::from_utf8_lossy(&r.body);
+                        r.status == 200
+                            && (body.contains("supportedInterfaces")
+                                || body.contains("protocolVersion"))
+                    })
+                },
+            );
+            if let Err(why) = served {
+                busbar.alive()?;
+                let answer = get(p.data, &direct, Some(&bound)).map_or_else(
+                    |e| e.to_string(),
+                    |r| {
+                        format!(
+                            "{} {}",
+                            r.status,
+                            String::from_utf8_lossy(&r.body)
+                                .chars()
+                                .take(300)
+                                .collect::<String>()
+                        )
+                    },
+                );
+                findings.push(format!("GET {direct}: {why} (last answer: {answer})"));
+            }
+            if let Err(why) = (!third_party)
+                .then(|| read_the_extended_card(p.data, &bound, &[vendor, sut]))
+                .unwrap_or(Ok(()))
+            {
+                findings.push(format!("the extended card: {why}"));
+            }
+        }
+        Err(why) => findings.push(format!("connect and approve: {why}")),
+    }
+
+    http::serve(
+        shim,
+        http::Front {
+            upstream: p.data,
+            bearer: Some(bound.clone()),
+            card: None,
+            corrupt_version: false,
+            replace_authorization: third_party,
+        },
+    );
+    let admitted = status(p.data, CARD, None);
+    wait_until(
+        "the credential front reproducing busbar's own answer",
+        30,
+        Some(&mut busbar),
+        || status(p.public, CARD, None) == admitted,
+    )?;
+    Ok(Deployed {
+        busbar,
+        ports: p,
+        dir,
+        findings,
+        _backend: backend,
+    })
+}
+
+fn subject(i: &Instrument, work: &Path) -> Res<String> {
+    let Deployed {
+        mut busbar,
+        ports: p,
+        dir,
+        findings,
+        _backend,
+    } = deploy(&|dir| start_sut(i, dir), work, false)?;
+
+    // The TCK starts at busbar's own card on the public base (the credential front), over every
+    // binding the card offers (JSON-RPC, HTTP+JSON, gRPC). The 1.0 kit runs once at each level:
+    // MUST decides the verdict; SHOULD and MAY are published as they are. The raw row (no
+    // credential, straight at the data port) is kept beside the proxied one. Then the 0.3 kit runs
+    // once over JSON-RPC and HTTP+JSON. Every count is the instrument's own.
+    let base = format!("http://127.0.0.1:{}", p.public);
+    let bindings = "jsonrpc,http_json,grpc";
+    let mut counts = serde_json::Map::new();
+    let raw = run_tck_as(
+        i,
+        &dir.join("tck-raw"),
+        &format!("http://127.0.0.1:{}", p.data),
+        &["--transport", bindings, "--level", "must"],
+        false,
+    );
+    counts.insert(
+        "v1_0_must_raw_no_credential".to_owned(),
+        counted(raw, "MUST"),
+    );
+    write_counts(&counts);
+    let mut must: Option<(i32, Value)> = None;
+    for level in ["must", "should", "may"] {
+        let run = run_tck_as(
+            i,
+            &dir.join(format!("tck-{level}")),
+            &base,
+            &["--transport", bindings, "--level", level],
+            level == "must",
+        );
+        busbar.alive()?;
+        counts.insert(
+            format!("v1_0_{level}"),
+            counted(run.clone(), &level.to_uppercase()),
+        );
+        write_counts(&counts);
+        if level == "must" {
+            must = Some(run?);
+        }
+    }
+    let (code, report) = must.ok_or("the MUST run did not happen")?;
+    let r03 = run_tck03(i, &dir.join("tck03"), &base);
+    busbar.alive()?;
+    let note03 = match &r03 {
+        Ok((code03, summary)) => {
+            counts.insert("v0_3".to_owned(), summary.clone());
+            format!("the 0.3 kit (tag 0.3.0.beta6) exited {code03}")
+        }
+        Err(why) => {
+            counts.insert("v0_3".to_owned(), json!({ "error": why }));
+            format!("the 0.3 kit (tag 0.3.0.beta6) did not report: {why}")
+        }
+    };
+    write_counts(&counts);
+    let code03 = r03.as_ref().map_or(-1, |(c, _)| *c);
+    let tally = must_tally(&report);
+    let failed: Vec<String> = failed_musts(&report)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let steps = if findings.is_empty() {
+        String::new()
+    } else {
+        format!("; operator steps busbar got wrong: {}", findings.join("; "))
+    };
+    if code == 0 && code03 == 0 && findings.is_empty() {
+        return Ok(format!(
+            "the 1.0 TCK passed busbar fronting the approved agent: {tally}; {note03}"
+        ));
+    }
+    Err(format!(
+        "the 1.0 TCK exited {code} against busbar; failed MUSTs: {}; {tally}; {note03}{steps}",
+        if failed.is_empty() {
+            "none recorded".to_owned()
+        } else {
+            failed.join(", ")
+        }
+    ))
+}
+
+// ------------------------------------------------------------------------------------------------
+
+fn main() -> ExitCode {
+    let Some(out) = std::env::var_os("CONFORMANCE_OUT").map(PathBuf::from) else {
+        eprintln!("a2a: CONFORMANCE_OUT names the verdict directory");
+        return ExitCode::from(2);
+    };
+    let suite = std::env::var("CONFORMANCE_SUITE").unwrap_or_else(|_| "a2a".to_owned());
+    let work = out.join("work");
+    let _ = std::fs::remove_dir_all(&work);
+    if let Err(e) = std::fs::create_dir_all(&work) {
+        eprintln!("a2a: no work directory at {}: {e}", work.display());
+        return ExitCode::from(2);
+    }
+    let mut legs: Vec<(&str, Res<String>)> = Vec::new();
+    let mut third_party = None;
+    if let Some((l, counts, standard, spec)) = judges::judge(&suite, &work) {
+        legs = l;
+        write_counts(&counts);
+        third_party = Some((standard, spec));
+    } else {
+        match Instrument::find() {
+            Ok(i) => {
+                legs.push(("negative-control", negative_control(&i, &work)));
+                legs.push(("subject", subject(&i, &work)));
+            }
+            Err(why) => {
+                legs.push(("instrument", Err(why)));
+                legs.push((
+                    "subject",
+                    Err("not judged: the pinned instrument is unavailable".to_owned()),
+                ));
+            }
+        }
+    }
+    let mut failed = Vec::new();
+    for (name, result) in &legs {
+        match result {
+            Ok(note) => eprintln!("a2a: ok  {name}: {note}"),
+            Err(why) => {
+                eprintln!("a2a: RED {name}: {why}");
+                failed.push(format!("{name}: {why}"));
+            }
+        }
+    }
+    let pass = failed.is_empty();
+    // Which subject was judged is part of the verdict: the two are never described alike.
+    let product = std::env::var_os(PRODUCT_BIN).is_some();
+    let (subject_was, plan_subject) = if product {
+        (
+            "the assembled product, as released",
+            "the assembled product (A2A_CONFORMANCE_PRODUCT_BIN), which carries this plane signed by the release key; nothing dropped in, no key injected",
+        )
+    } else {
+        (
+            "core's published test-harness build with this plane's signed pack dropped in",
+            "core's published test-harness build at .busbar-ref (HARNESS-SIGN) with this plane's harness-signed pack dropped in (no allow_unsigned)",
+        )
+    };
+    let reason = if pass {
+        match &third_party {
+            Some(_) => format!("the judge graded the broken peer red and passed {subject_was}"),
+            None => format!("the TCK graded the broken peer red with the injected violation named, and passed {subject_was}, fronting the TCK's own SUT agent, on every binding"),
+        }
+    } else {
+        failed.join("; ")
+    };
+    let verdict = json!({
+        "suite": suite,
+        "status": if pass { "pass" } else { "fail" },
+        "armed": true,
+        "standard": third_party.as_ref().map_or("Agent2Agent (A2A) protocol, specification v1.0", |t| t.0.as_str()),
+        "plan": if third_party.is_some() { format!("a third-party A2A judge, run as its authors ship it (its pinned revision is the spec_version), against {plan_subject}; control: the judge against a known-good agent directly; negative control: the same judge must grade a JSON-RPC 1.0 peer red; its credential goes in through the credential front, and the raw no-credential row is kept in counts.json") } else { format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red") },
+        "spec_version": third_party.as_ref().map_or_else(|| format!("a2a-tck@{TCK_REF} (A2A 1.0, tag 1.0.0.alpha3); a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)"), |t| t.1.clone()),
+        "reason": reason,
+    });
+    let text = serde_json::to_string_pretty(&verdict).unwrap_or_default();
+    if let Err(e) = std::fs::write(out.join("verdict.json"), &text) {
+        eprintln!("a2a: the verdict could not be written: {e}");
+        return ExitCode::from(2);
+    }
+    println!("{text}");
+    if pass {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Lowercase hex of the SHA-256 of `bytes`: the pin a signed pack is dropped in under.
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}

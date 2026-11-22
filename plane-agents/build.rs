@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE gRPC LINE'S MESSAGES, generated from the a2aproject's own `a2a.proto` (vendored verbatim in `proto/`, with the minimal `google.api` option stubs it imports, from the `a2a-pb` 0.2.0 crate, Apache-2.0), as `a2a-pb` generated them: the prost messages with the well-known types mapped to the plane's own (`crate::wkt`, `pbjson-types`' mapping without its calendar crate), and pbjson's ProtoJSON serde for the `lf.a2a.v1` package, patched as `a2a-pb` patched it so a JSON `null` for a repeated or map member reads as empty (ARCHITECT ruling Q1 (C), 2026-10-04: the plane generates its messages; no gRPC server stack in a plane's closure).
+
+use std::error::Error;
+use std::path::PathBuf;
+
+const PROTO_FILES: &[&str] = &["proto/a2a.proto"];
+const PROTO_INCLUDES: &[&str] = &["proto"];
+const PROTOJSON_PACKAGES: &[&str] = &[".lf.a2a.v1"];
+
+/// The repeated members a `null` reads as empty for (`a2a-pb`'s own patch list).
+const NULL_REPEATED: &[&str] = &[
+    "extensions",
+    "supported_interfaces",
+    "security_requirements",
+    "default_input_modes",
+    "default_output_modes",
+    "skills",
+    "signatures",
+    "tags",
+    "examples",
+    "input_modes",
+    "output_modes",
+    "parts",
+    "reference_task_ids",
+    "accepted_output_modes",
+    "list",
+    "configs",
+    "tasks",
+    "artifacts",
+    "history",
+];
+
+const NULL_MAP: (&str, &str) = (
+    "map_.next_value::<std::collections::HashMap<_, _>>()?",
+    "map_.next_value::<Option<std::collections::HashMap<_, _>>>()?.unwrap_or_default()",
+);
+
+/// How many map fields the vendored proto has: the null-map patch must match each.
+const NULL_MAP_FIELDS: usize = 7;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    println!("cargo::rerun-if-changed=proto");
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
+    let descriptor_path = out_dir.join("a2a-descriptor.bin");
+    let mut config = prost_build::Config::new();
+    config
+        .protoc_executable(protoc_bin_vendored::protoc_bin_path()?)
+        .out_dir(&out_dir)
+        .file_descriptor_set_path(&descriptor_path)
+        .compile_well_known_types()
+        .extern_path(".google.protobuf", "crate::wkt");
+    config.compile_protos(PROTO_FILES, PROTO_INCLUDES)?;
+
+    let descriptor_set = std::fs::read(&descriptor_path)?;
+    pbjson_build::Builder::new()
+        .out_dir(&out_dir)
+        .register_descriptors(&descriptor_set)?
+        .build(PROTOJSON_PACKAGES)?;
+
+    let serde_path = out_dir.join("lf.a2a.v1.serde.rs");
+    let mut generated = std::fs::read_to_string(&serde_path)?;
+
+    let proto = std::fs::read_to_string(PROTO_FILES[0])?;
+    let maps = generated.matches(NULL_MAP.0).count();
+    if maps != NULL_MAP_FIELDS {
+        return Err(format!(
+            "the null-map patch matched {maps} map field(s), not the vendored proto's {NULL_MAP_FIELDS}"
+        )
+        .into());
+    }
+    generated = generated.replace(NULL_MAP.0, NULL_MAP.1);
+    for member in NULL_REPEATED {
+        let needle = format!("{member}__ = Some(map_.next_value()?);");
+        let patch =
+            format!("{member}__ = Some(map_.next_value::<Option<_>>()?.unwrap_or_default());");
+        let (patched, hits) = replace_whole(&generated, &needle, &patch);
+        let declared = repeated_fields(&proto, member);
+        if declared == 0 || hits != declared {
+            return Err(format!(
+                "the null-repeated patch for `{member}` matched {hits} field(s), not the vendored \
+                 proto's {declared}"
+            )
+            .into());
+        }
+        generated = patched;
+    }
+    // pbjson writes its visitors' expectation as `write!(.., "{:?}", &FIELDS)`: the borrow is
+    // redundant (`FIELDS` is already a reference), and clippy says so over the included file.
+    generated = generated.replace("&FIELDS)", "FIELDS)");
+    // The generators write lint allowances; the crate bans every `#[allow]` (lint rule LR-110),
+    // so the generated text is made not to need one. Each allowance the generators are known to
+    // write is dropped, and the code it covered is made right here instead.
+    let (generated, _) = without_allows(&generated, "pbjson-build")?;
+    let prost_path = out_dir.join("lf.a2a.v1.rs");
+    let messages = std::fs::read_to_string(&prost_path)?;
+    // `#[allow(deprecated)]` covered pbjson's reading and writing of the proto's two
+    // `[deprecated = true]` fields (OAuthFlows `implicit` and `password`), which prost marks
+    // `#[deprecated]`. The plane must still carry them on the wire (the deprecation is the
+    // protocol's, not a reason to drop the member), so the Rust marker goes, each one matched
+    // to a field the proto declares deprecated.
+    let (messages, marked) = replace_lines(&messages, "#[deprecated]");
+    let declared = proto.matches("deprecated = true").count();
+    if marked != declared {
+        return Err(format!(
+            "prost marked {marked} item(s) `#[deprecated]`, not the vendored proto's {declared}"
+        )
+        .into());
+    }
+    let (messages, _) = without_allows(&messages, "prost-build")?;
+    std::fs::write(&prost_path, messages)?;
+    std::fs::write(serde_path, generated)?;
+    Ok(())
+}
+
+/// `text` without its lines that are exactly `needle` (once trimmed), and how many were.
+fn replace_lines(text: &str, needle: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut hits = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == needle {
+            hits += 1;
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out, hits)
+}
+
+/// How many fields named `name` the proto source `proto` declares `repeated`: every line `repeated <type> <name> = <tag>;`.
+fn repeated_fields(proto: &str, name: &str) -> usize {
+    proto
+        .lines()
+        .filter(|line| {
+            let mut words = line.split_whitespace();
+            words.next() == Some("repeated")
+                && words.next().is_some()
+                && words
+                    .next()
+                    .is_some_and(|field| field.split('=').next() == Some(name))
+        })
+        .count()
+}
+
+/// `text` with every `needle` that starts a whole identifier replaced by `with`, and how many were:
+fn replace_whole(text: &str, needle: &str, with: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let (mut at, mut hits) = (0, 0);
+    while let Some(found) = text[at..].find(needle) {
+        let start = at + found;
+        let whole = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        out.push_str(&text[at..start]);
+        if whole {
+            out.push_str(with);
+            hits += 1;
+        } else {
+            out.push_str(needle);
+        }
+        at = start + needle.len();
+    }
+    out.push_str(&text[at..]);
+    (out, hits)
+}
+
+/// The lints the generators are known to allow, one `#[allow(..)]` line each. Dropping one of
+/// these is safe: `deprecated` is answered by `replace_lines` above; the others only silence
+/// style or unused-name lints over code the generator writes (`needless_borrow*` over a borrow
+/// that generic argument position needs, `unused_variables` over a visitor argument,
+/// `enum_variant_names` over the field-name enum).
+const KNOWN_ALLOWS: &[&str] = &[
+    "deprecated",
+    "unused_variables",
+    "clippy::enum_variant_names",
+    "clippy::needless_borrow",
+    "clippy::needless_borrows_for_generic_args",
+];
+
+/// `text` without every `#[allow(..)]` line the generator `tool` wrote, and how many were.
+/// Errors on an allowance that is not one line naming only `KNOWN_ALLOWS`: the generator's
+/// output changed shape and the pass must be read again, never guessed through.
+fn without_allows(text: &str, tool: &str) -> Result<(String, usize), Box<dyn Error>> {
+    let mut out = String::with_capacity(text.len());
+    let mut hits = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !trimmed.contains("#[allow(") {
+            out.push_str(line);
+            continue;
+        }
+        let names = trimmed
+            .strip_prefix("#[allow(")
+            .and_then(|rest| rest.strip_suffix(")]"));
+        match names {
+            Some(names) if names.split(',').all(|n| KNOWN_ALLOWS.contains(&n.trim())) => {
+                hits += 1;
+            }
+            _ => {
+                return Err(format!(
+                    "{tool} wrote an allowance this pass does not know: `{trimmed}`"
+                )
+                .into());
+            }
+        }
+    }
+    Ok((out, hits))
+}
