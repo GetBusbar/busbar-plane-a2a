@@ -505,7 +505,7 @@ impl Open for A2a {
 /// `D_DIALECT`: the one upstream dialect word this plane declares, the `protocol` of a library entry it owns.
 pub(crate) const UPSTREAM_DIALECT: &str = "a2a";
 
-busbar_plugin_abi::plugin!(Plane, A2a, former_names: "a2a");
+busbar_plugin_abi::plugin!(Plane, A2a, former_names: "agents");
 
 #[cfg(test)]
 #[path = "tests/route_record_tests.rs"]
