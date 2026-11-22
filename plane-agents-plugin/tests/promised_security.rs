@@ -13,7 +13,7 @@
 //! **The vendor's signature is removed, and Busbar's replaces it.**"
 //! Existing: `suites::the_plane_never_relays_a_card_or_a_client_set_push_callback` and
 //! `push_tests::a_card_fetch_is_refused_and_never_relayed` prove the backend's own card never leaves the plane
-//! as sent; `plane-a2a/src/fronted.rs` serves it rewritten (ARCH-X03, which turned this red green; its unit cases are
+//! as sent; `plane-agents/src/fronted.rs` serves it rewritten (ARCH-X03, which turned this red green; its unit cases are
 //! `fronted_tests`). Proof: [`c15_a_fronted_agents_card_is_served_rewritten`].
 //!
 //! **C16** (docs/a2a.mdx:470-492): "**The callback must be `https`.** ... an `http://` callback is refused by
@@ -257,7 +257,7 @@ fn check_of(detail: &[u8]) -> u32 {
 }
 
 fn harness() -> Harness {
-    Harness::admit(&busbar_plane_a2a::PLUGIN, FakeNeeds::new())
+    Harness::admit(&busbar_plane_agents::PLUGIN, FakeNeeds::new())
         .expect("the native host admits the A2A image")
 }
 

@@ -21,13 +21,18 @@ const OLDER: &[u8] = br#"{"vendor": {"url": "https://agent.example.com/a2a",
 
 #[test]
 fn the_plane_suite() {
-    suites::plane(&busbar_plane_a2a::PLUGIN, CANONICAL, FakeNeeds::new(), &[]);
+    suites::plane(
+        &busbar_plane_agents::PLUGIN,
+        CANONICAL,
+        FakeNeeds::new(),
+        &[],
+    );
 }
 
 #[test]
 fn a_canonical_bag_opens_with_nothing_to_write_back() {
     suites::migrate_case(
-        &busbar_plane_a2a::PLUGIN,
+        &busbar_plane_agents::PLUGIN,
         MigrateCase {
             bag: CANONICAL,
             purpose: OpenPurpose::Canonical,
@@ -44,7 +49,7 @@ fn a_canonical_bag_opens_with_nothing_to_write_back() {
 #[test]
 fn an_older_bag_converts_and_hands_its_urls_to_core() {
     suites::migrate(
-        &busbar_plane_a2a::PLUGIN,
+        &busbar_plane_agents::PLUGIN,
         OLDER,
         FakeNeeds::new(),
         MigrateExpect::Settled {
@@ -59,7 +64,7 @@ fn an_older_bag_converts_and_hands_its_urls_to_core() {
 #[test]
 fn settings_newer_than_the_plugin_are_refused() {
     suites::migrate(
-        &busbar_plane_a2a::PLUGIN,
+        &busbar_plane_agents::PLUGIN,
         br#"{"format": 3, "agents": {}}"#,
         FakeNeeds::new(),
         MigrateExpect::Refused(refused::R_VERSION),
@@ -70,16 +75,16 @@ fn settings_newer_than_the_plugin_are_refused() {
 fn the_declared_error_numbers_are_the_diagnostics_file() {
     let file = errors::diagnostics(
         include_bytes!("../../docs/diagnostics.json"),
-        "busbar-plane-a2a",
+        "busbar-plane-agents",
     )
     .expect("docs/diagnostics.json is well formed");
-    assert_eq!(file, busbar_plane_a2a::ERRORS);
+    assert_eq!(file, busbar_plane_agents::ERRORS);
 }
 
 // ------------------------------------------------------------------------------------------------
 // The hostile-client cases of the former Python battery (#17) that the plane answers itself, end to end through
 // the port on the safe test host: the status the client sees. Route ids are the plane's route table
-// (`busbar_plane_a2a` lib.rs `route`).
+// (`busbar_plane_agents` lib.rs `route`).
 // ------------------------------------------------------------------------------------------------
 
 /// `route::AGENT_REST`: `/a2a/agents/{agent_id}/{*rest}`.
@@ -133,7 +138,7 @@ fn case<'a>(
 #[test]
 fn the_plane_answers_hostile_requests_itself() {
     suites::plane(
-        &busbar_plane_a2a::PLUGIN,
+        &busbar_plane_agents::PLUGIN,
         CANONICAL,
         FakeNeeds::new(),
         &[
@@ -195,7 +200,7 @@ fn the_plane_never_relays_a_card_or_a_client_set_push_callback() {
     let mut needs = FakeNeeds::new();
     needs.grant("alice", "agent:vendor");
     suites::plane(
-        &busbar_plane_a2a::PLUGIN,
+        &busbar_plane_agents::PLUGIN,
         CANONICAL,
         needs,
         &[
@@ -236,7 +241,7 @@ const PUBLISHED: &[u8] = br#"{"format": 2, "public_url": "https://gw.example",
 #[test]
 fn busbar_serves_its_own_card_where_public_url_is_bound() {
     suites::plane(
-        &busbar_plane_a2a::PLUGIN,
+        &busbar_plane_agents::PLUGIN,
         PUBLISHED,
         FakeNeeds::new(),
         &[
@@ -255,7 +260,7 @@ fn busbar_serves_its_own_card_where_public_url_is_bound() {
 #[test]
 fn the_image_declares_only_its_own_registration_maps() {
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
-        &busbar_plane_a2a::PLUGIN,
+        &busbar_plane_agents::PLUGIN,
         FakeNeeds::new(),
     )
     .expect("admitted");

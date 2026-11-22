@@ -1,7 +1,7 @@
 # The A2A documents this plane is held to, each kept verbatim beside this file (Apache-2.0, notice in
 # A2A-LICENSE.txt). Source: https://github.com/a2aproject/A2A at the tag's commit; fetched 20 Nov 2026 from
 # https://raw.githubusercontent.com/a2aproject/A2A/<commit>/<source path>. xdialect_table.rs checks every digest
-# and that plane-a2a/proto/a2a.proto (the file the plane builds from) is a2a-1.0.0.proto byte for byte.
+# and that plane-agents/proto/a2a.proto (the file the plane builds from) is a2a-1.0.0.proto byte for byte.
 # A2A 1.0 publishes no committed JSON Schema: specification/json/README.md at v1.0.0 calls a2a.json a
 # non-normative build artifact, and the bundle the site serves (a2a-protocol.org/v1.0.0/spec/a2a.json) refers
 # to lf.a2a.v1.*.jsonschema.json files it does not contain, so it does not compile offline. The 1.0 shapes are
