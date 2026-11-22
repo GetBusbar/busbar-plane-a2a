@@ -77,7 +77,7 @@ Naming an agent `hooks` or `upstream_credentials` is refused by the shared secti
 | `placement` | `bearer` \| `{ header: <name> }` | no | `bearer` | `bearer` sends `Authorization: Bearer <secret>`; `header:` sends the named header carrying the secret verbatim, which is several vendors' `APIKey` scheme. It is an enum precisely so a secret cannot be placed in a query string, which lands in every access log on the path. |
 | `lease_ttl_ms` | u64 milliseconds | **yes** | — | Must be > 0: a lease that expires at the instant it is minted is a credential that can never be presented. |
 
-The credential is **busbar's own**, never the caller's, and the plane never holds it: minting and presenting a lease is the host's. The plane's Statement lists `settings.*.upstream_credential.secret`, `settings.*.client_identity.cert` and `settings.*.client_identity.key` as the section's secret references, so `--validate` and boot resolve each one. A hop the host refuses because the agent's credential could not be leased is refused and logged as `BUSBAR-busbar-plane-a2a-7013`. The host-side cause is logged beside it: `BUSBAR-8026` while a renewal fails (the held credential is still presented until its lease ends) and `BUSBAR-8027` when the lease ends unrenewed or the source confirms the credential revoked (not found or permission denied twice, one second apart). The door's public card fetch carries no credential.
+The credential is **busbar's own**, never the caller's, and the plane never holds it: minting and presenting a lease is the host's. The plane's Statement lists `settings.*.upstream_credential.secret`, `settings.*.client_identity.cert` and `settings.*.client_identity.key` as the section's secret references, so `--validate` and boot resolve each one. A hop the host refuses because the agent's credential could not be leased is refused and logged as `BUSBAR-busbar-plane-agents-7013`. The host-side cause is logged beside it: `BUSBAR-8026` while a renewal fails (the held credential is still presented until its lease ends) and `BUSBAR-8027` when the lease ends unrenewed or the source confirms the credential revoked (not found or permission denied twice, one second apart). The door's public card fetch carries no credential.
 
 ```yaml
 public_url: https://gateway.example.com     # REQUIRED for the receiving side
@@ -163,7 +163,7 @@ agents:
       members: [planner-eu, planner-us]
 ```
 
-**Interchangeability is checked, not asserted.** A fresh submission the walk places on a member whose approved card fingerprint is not the pool primary's is refused rather than relayed, logged as `BUSBAR-busbar-plane-a2a-7003`. You are asserting only *"these names are the same deployment"*.
+**Interchangeability is checked, not asserted.** A fresh submission the walk places on a member whose approved card fingerprint is not the pool primary's is refused rather than relayed, logged as `BUSBAR-busbar-plane-agents-7003`. You are asserting only *"these names are the same deployment"*.
 
 Reroute never means Busbar found somewhere else to send a task on its own: there is no discovery, and no member you did not write down. It also applies to **fresh submissions only**: a request naming an existing task — or resuming an interrupted one under its `contextId` — goes to the member that holds it.
 
@@ -353,10 +353,10 @@ A fresh task is submitted and its dispatch recorded before the hop; a task that 
 
 When the plane's instance opens it restores (`tasks::restore`):
 
-- unreadable rows are counted, never silently skipped (`BUSBAR-busbar-plane-a2a-7024`); a store that cannot be listed at all is `BUSBAR-busbar-plane-a2a-7025`;
+- unreadable rows are counted, never silently skipped (`BUSBAR-busbar-plane-agents-7024`); a store that cannot be listed at all is `BUSBAR-busbar-plane-agents-7025`;
 - **terminal tasks are counted and their chains not read back**;
 - each in-flight task's chain is read back through the host, which verifies it;
-- **a chain the host reports broken is still held.** A break is named (`BUSBAR-busbar-plane-a2a-2030`), never a deletion: refusing to restore it would let anyone able to corrupt one event erase a task.
+- **a chain the host reports broken is still held.** A break is named (`BUSBAR-busbar-plane-agents-2030`), never a deletion: refusing to restore it would let anyone able to corrupt one event erase a task.
 
 Serving does not wait on the restore: each task is read from its own record when a request names it.
 
@@ -453,25 +453,25 @@ Requests on the plane are counted by the host's shared plane request families, l
 
 | Code | Slug |
 |---|---|
-| `BUSBAR-busbar-plane-a2a-2030` | `a2a-task-chain-verify-failed` |
-| `BUSBAR-busbar-plane-a2a-7003` | `a2a-pool-not-interchangeable` |
-| `BUSBAR-busbar-plane-a2a-7013` | `a2a-outbound-cred-unleased` |
-| `BUSBAR-busbar-plane-a2a-7018` | `a2a-relayed-stream-refused` |
-| `BUSBAR-busbar-plane-a2a-7020` | `a2a-relayed-outcome-unrecorded` |
-| `BUSBAR-busbar-plane-a2a-7021` | `a2a-relayed-submission-failed` |
-| `BUSBAR-busbar-plane-a2a-7023` | `a2a-failure-unrecorded` |
-| `BUSBAR-busbar-plane-a2a-7024` | `a2a-task-rows-unreadable` |
-| `BUSBAR-busbar-plane-a2a-7025` | `a2a-task-state-unread` |
-| `BUSBAR-busbar-plane-a2a-7031` | `a2a-split-record-unread` |
-| `BUSBAR-busbar-plane-a2a-7032` | `a2a-split-record-stray-parts` |
-| `BUSBAR-busbar-plane-a2a-7040` | `a2a-backend-task-id-unheld` |
-| `BUSBAR-busbar-plane-a2a-7041` | `a2a-relay-endpoint-refused` |
-| `BUSBAR-busbar-plane-a2a-7042` | `a2a-trust-sighting-unrecorded` |
-| `BUSBAR-busbar-plane-a2a-7044` | `a2a-card-record-unread` |
-| `BUSBAR-busbar-plane-a2a-7045` | `a2a-hook-rewrite-not-applied` |
-| `BUSBAR-busbar-plane-a2a-7046` | `a2a-hook-rewrite-unreadable` |
-| `BUSBAR-busbar-plane-a2a-7050` | `a2a-push-check-unavailable` |
-| `BUSBAR-busbar-plane-a2a-7104` | `plane-sse-frame-not-utf8` |
+| `BUSBAR-busbar-plane-agents-2030` | `a2a-task-chain-verify-failed` |
+| `BUSBAR-busbar-plane-agents-7003` | `a2a-pool-not-interchangeable` |
+| `BUSBAR-busbar-plane-agents-7013` | `a2a-outbound-cred-unleased` |
+| `BUSBAR-busbar-plane-agents-7018` | `a2a-relayed-stream-refused` |
+| `BUSBAR-busbar-plane-agents-7020` | `a2a-relayed-outcome-unrecorded` |
+| `BUSBAR-busbar-plane-agents-7021` | `a2a-relayed-submission-failed` |
+| `BUSBAR-busbar-plane-agents-7023` | `a2a-failure-unrecorded` |
+| `BUSBAR-busbar-plane-agents-7024` | `a2a-task-rows-unreadable` |
+| `BUSBAR-busbar-plane-agents-7025` | `a2a-task-state-unread` |
+| `BUSBAR-busbar-plane-agents-7031` | `a2a-split-record-unread` |
+| `BUSBAR-busbar-plane-agents-7032` | `a2a-split-record-stray-parts` |
+| `BUSBAR-busbar-plane-agents-7040` | `a2a-backend-task-id-unheld` |
+| `BUSBAR-busbar-plane-agents-7041` | `a2a-relay-endpoint-refused` |
+| `BUSBAR-busbar-plane-agents-7042` | `a2a-trust-sighting-unrecorded` |
+| `BUSBAR-busbar-plane-agents-7044` | `a2a-card-record-unread` |
+| `BUSBAR-busbar-plane-agents-7045` | `a2a-hook-rewrite-not-applied` |
+| `BUSBAR-busbar-plane-agents-7046` | `a2a-hook-rewrite-unreadable` |
+| `BUSBAR-busbar-plane-agents-7050` | `a2a-push-check-unavailable` |
+| `BUSBAR-busbar-plane-agents-7104` | `plane-sse-frame-not-utf8` |
 
 Codes the plane no longer raises stay reserved in its catalogue and are never reissued to another meaning.
 

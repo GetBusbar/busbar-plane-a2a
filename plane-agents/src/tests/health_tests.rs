@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `health` admin verb over the task event chains (C-PLANE-CHAIN plane-a2a arm, IF 8.6 / 12.5): a fake of
+//! The `health` admin verb over the task event chains (C-PLANE-CHAIN plane-agents arm, IF 8.6 / 12.5): a fake of
 //! core's chain read (LOOKUP `LK_CHAIN` in pages of `limit`, then one CHAIN_STATE) answers the plane, and the
 //! plane's health reports a planted break and a missing tail from CHAIN_STATE, never computing a hash itself.
 

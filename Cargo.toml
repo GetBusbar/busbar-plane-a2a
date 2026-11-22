@@ -8,7 +8,7 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: plane` plugin
-# (crate `busbar-plane-a2a-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
+# (crate `busbar-plane-agents-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
 # is dev-only (the SDK safe test host and the kind suites). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
@@ -23,8 +23,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "plane-a2a",
-    "plane-a2a-plugin",
+    "plane-agents",
+    "plane-agents-plugin",
 ]
 
 [workspace.package]

@@ -16,7 +16,7 @@ const SUBJECT: &[u8] = &[
 ];
 
 pub fn harness() -> Harness {
-    Harness::admit(&busbar_plane_a2a::PLUGIN, FakeNeeds::new())
+    Harness::admit(&busbar_plane_agents::PLUGIN, FakeNeeds::new())
         .expect("the native host admits the A2A image")
 }
 

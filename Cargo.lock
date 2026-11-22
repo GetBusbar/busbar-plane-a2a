@@ -339,7 +339,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "busbar-plane-a2a"
+name = "busbar-plane-agents"
 version = "1.6.0"
 dependencies = [
  "busbar-plugin-abi",
@@ -356,12 +356,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "busbar-plane-a2a-plugin"
+name = "busbar-plane-agents-plugin"
 version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
- "busbar-plane-a2a",
- "busbar-plane-a2a-plugin",
+ "busbar-plane-agents",
+ "busbar-plane-agents-plugin",
  "busbar-plugin-abi",
  "busbar-plugin-test",
  "ring",
