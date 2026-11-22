@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+//! HTTP+JSON request paths and Status errors shared by the two route prefixes.
+use super::{bytes_of, never, Codec, Input, Outbound};
+use crate::ir::{wire::J, Op, Request, RpcFail};
+use crate::json::Value;
+mod v03;
+mod v10;
+pub(crate) use v03::{
+    respell_answer as respell_answer_v03, rest_v03, send_body as send_body_v03,
+    send_body_proto as send_body_v03_proto, REST_V03_PREFIX,
+};
+
+pub(super) const V03: Codec = v03::CODEC;
+pub(super) const V10: Codec = v10::CODEC;
+
+fn blank(body: &[u8]) -> bool {
+    body.iter().all(u8::is_ascii_whitespace)
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(key, value)| {
+            super::unpercent(key.as_bytes())
+                .eq_ignore_ascii_case(name)
+                .then(|| super::unpercent(value.as_bytes()))
+        })
+}
+
+fn rest_params(op: Op, body: &[u8], tail: &str) -> Result<Value, RpcFail> {
+    let read = |bytes: &[u8]| super::parse(bytes).map_err(|e| RpcFail::unread(&e));
+    match op {
+        Op::Send | Op::Stream | Op::PushSet if blank(body) => Ok(Value::new_object()),
+        Op::Send | Op::Stream | Op::PushSet => read(body),
+        Op::GetTask | Op::CancelTask | Op::Subscribe => {
+            let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
+            let id = path
+                .strip_prefix("/tasks/")
+                .and_then(|rest| rest.split([':', '/']).next())
+                .filter(|id| !id.is_empty())
+                .map(|id| super::unpercent(id.as_bytes()))
+                .ok_or_else(|| RpcFail::invalid_params("the request names no task"))?;
+            let held = if op == Op::CancelTask && !blank(body) {
+                Some(read(body)?)
+            } else {
+                None
+            };
+            let mut out = vec![("id", J::Text(id))];
+            if op == Op::GetTask {
+                if let Some(n) = query_param(query, "historyLength").and_then(|n| n.parse().ok()) {
+                    out.push(("historyLength", J::Num(n)));
+                }
+            }
+            if let Some(metadata) = held.as_ref().and_then(|held| held.get("metadata")) {
+                out.push(("metadata", J::Raw(metadata)));
+            }
+            read(&bytes_of(&J::Obj(out))?)
+        }
+        _ => Err(never()),
+    }
+}
+
+fn push_segment(out: &mut String, segment: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+    }
+}
+
+// A2A 1.0 §11.3 / A2A 0.3.0 §3.2 HTTP+JSON route encoding.
+fn rest_outbound(request: Request<'_>, prefix: &str, v1: bool) -> Result<Outbound, RpcFail> {
+    let mut path = String::from(prefix);
+    if let Some(tenant) = request.route_tenant().filter(|_| v1) {
+        let tenant = tenant
+            .as_str()
+            .ok_or_else(|| RpcFail::invalid_params("tenant must be a string"))?;
+        if matches!(tenant, "." | "..") {
+            return Err(RpcFail::invalid_params(
+                "tenant cannot be a dot path segment",
+            ));
+        }
+        if !tenant.is_empty() {
+            path.push('/');
+            push_segment(&mut path, tenant);
+        }
+    }
+    fn task<'r>(request: &'r Request<'_>) -> Result<&'r str, RpcFail> {
+        let id = request
+            .id()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| RpcFail::invalid_params("the request names no task"))?;
+        if matches!(id, "." | "..") {
+            return Err(RpcFail::invalid_params(
+                "a task id cannot be a dot path segment",
+            ));
+        }
+        Ok(id)
+    }
+    let json = |body: Vec<u8>| (Some("application/json"), body);
+    let (method, (content_type, body)) = match request.op {
+        Op::Send => {
+            path.push_str("/message:send");
+            ("POST", json(bytes_of(&request.write(v1))?))
+        }
+        Op::Stream => {
+            path.push_str("/message:stream");
+            ("POST", json(bytes_of(&request.write(v1))?))
+        }
+        Op::GetTask => {
+            path.push_str("/tasks/");
+            push_segment(&mut path, task(&request)?);
+            if let Some(n) = request.history_length() {
+                path.push_str("?historyLength=");
+                path.push_str(&n.to_string());
+            }
+            ("GET", (None, Vec::new()))
+        }
+        Op::CancelTask => {
+            path.push_str("/tasks/");
+            push_segment(&mut path, task(&request)?);
+            path.push_str(":cancel");
+            let body = match request.metadata() {
+                Some(metadata) => json(bytes_of(&J::Obj(vec![("metadata", J::Raw(metadata))]))?),
+                None => (None, Vec::new()),
+            };
+            ("POST", body)
+        }
+        Op::Subscribe => {
+            path.push_str("/tasks/");
+            push_segment(&mut path, task(&request)?);
+            path.push_str(":subscribe");
+            ("POST", (None, Vec::new()))
+        }
+
+        Op::PushSet => {
+            path.push_str("/tasks/");
+            push_segment(&mut path, task(&request)?);
+            path.push_str("/pushNotificationConfigs");
+            let body = request.write(v1);
+            let encoded = if v1 {
+                bytes_of(&body)?
+            } else {
+                bytes_of(&J::Obj(vec![("config", body)]))?
+            };
+            ("POST", json(encoded))
+        }
+        _ => return Err(never()),
+    };
+    Ok(Outbound {
+        method,
+        path,
+        content_type,
+        body,
+    })
+}
