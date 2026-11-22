@@ -329,3 +329,25 @@ fn the_push_ca_is_a_bound_trust_handle_and_a_reserved_key() {
     assert_eq!(canonical["push"], json!({"ca": {"$trust": 2}}));
     assert!(settle(br#"{"push": {"ca": "pem"}}"#).is_err());
 }
+
+#[test]
+fn protocol_version_and_egress_scopes_are_refused_in_either_format() {
+    for (key, value) in [
+        ("protocol_version", json!("1.0")),
+        ("egress_scopes", json!(["x"])),
+    ] {
+        let mut current = json!({"format": 2, "agents": {"a": {"pin": "unpinned"}}});
+        current["agents"]["a"][key] = value.clone();
+        let refused_current =
+            settle(&serde_json::to_vec(&current).unwrap()).expect_err("format 2 names neither key");
+        assert_eq!(refused_current.code(), refused::R_CONFIG, "{key}");
+        assert!(refused_current.text().contains(key), "{key}");
+
+        let mut old = json!({"a": {"url": "https://a/", "pin": {"mechanism": "unpinned"}}});
+        old["a"][key] = value;
+        let refused_old = settle(&serde_json::to_vec(&old).unwrap())
+            .expect_err("a 1.5 registration is refused the same way");
+        assert_eq!(refused_old.code(), refused::R_CONFIG, "{key}");
+        assert!(refused_old.text().contains(key), "{key}");
+    }
+}
