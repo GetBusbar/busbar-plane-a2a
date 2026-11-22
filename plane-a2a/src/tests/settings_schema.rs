@@ -140,3 +140,27 @@ fn actual_native_migration_produces_the_authored_registration_shape() {
     assert_eq!(config["agents"]["vendor"]["allow_private"], false);
     assert!(raw_validator().is_valid(&json!({"a2a":config})));
 }
+
+#[test]
+fn authored_agent_names_a_library_provider_instead_of_a_url() {
+    let validator = raw_validator();
+    let reference = json!({"a2a":{"format":2,"agents":{"vendor":{
+        "provider":"own-a2a", "pin":"cert_spki"
+    }}}});
+    assert!(validator.is_valid(&reference), "{reference}");
+    let mut without_pin = reference.clone();
+    without_pin["a2a"]["agents"]["vendor"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pin");
+    assert!(!validator.is_valid(&without_pin), "pin stays required");
+    let mut not_a_string = reference.clone();
+    not_a_string["a2a"]["agents"]["vendor"]["provider"] = json!(4);
+    assert!(!validator.is_valid(&not_a_string), "provider is a string");
+    let neither = json!({"a2a":{"format":2,"agents":{"vendor":{"pin":"unpinned"}}}});
+    assert!(
+        !validator.is_valid(&neither),
+        "an entry with no provider still needs a url"
+    );
+    assert!(validator.is_valid(&authored()), "inline url entry unchanged");
+}
