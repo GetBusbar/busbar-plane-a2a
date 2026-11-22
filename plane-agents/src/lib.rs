@@ -505,7 +505,9 @@ impl Open for A2a {
 /// `D_DIALECT`: the one upstream dialect word this plane declares, the `protocol` of a library entry it owns.
 pub(crate) const UPSTREAM_DIALECT: &str = "a2a";
 
-busbar_plugin_abi::plugin!(Plane, A2a, former_names: "a2a");
+// Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
+// plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
+busbar_plugin_abi::plugin!(Plane, A2a, former_names: "agents,a2a,busbar-plane-a2a");
 
 #[cfg(test)]
 #[path = "tests/route_record_tests.rs"]

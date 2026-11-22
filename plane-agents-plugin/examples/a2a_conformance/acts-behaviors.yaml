@@ -4,7 +4,7 @@
 #
 # Busbar is a gateway: it answers none of these itself. Each one is a message whose first text part names an outcome,
 # produced by the registered agent (the a2a-python SDK's itk agent, pinned in ci/instruments.tsv) and relayed unchanged
-# by the plane over the JSON-RPC and HTTP+JSON bindings. The plane's own card (plane-a2a/src/card.rs) declares streaming,
+# by the plane over the JSON-RPC and HTTP+JSON bindings. The plane's own card (plane-agents/src/card.rs) declares streaming,
 # so the two streaming prefixes are claimed; it declares no extended agent card and push notifications only over https, so
 # the tests that need those are skipped by ACTS on the card, not claimed here. No prefix the agent does not implement is
 # listed, and no behaviour of the gateway is claimed that the plane does not have.

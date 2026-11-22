@@ -20,7 +20,7 @@ use busbar_plugin_test::suites::{self, MigrateExpect};
 
 fn described() -> Vec<(u16, Vec<u8>)> {
     let harness =
-        Harness::admit_linked(&busbar_plane_a2a::PLUGIN, FakeNeeds::new()).expect("admitted");
+        Harness::admit_linked(&busbar_plane_agents::PLUGIN, FakeNeeds::new()).expect("admitted");
     harness
         .registry()
         .described(harness.identity())
@@ -62,7 +62,7 @@ fn a_registration_naming_a_library_entry_opens_on_plane_keys_alone() {
         assert!(!std::str::from_utf8(bag).unwrap().contains(banned));
     }
     suites::migrate(
-        &busbar_plane_a2a::PLUGIN,
+        &busbar_plane_agents::PLUGIN,
         bag,
         FakeNeeds::new(),
         MigrateExpect::Settled {
@@ -77,7 +77,7 @@ fn a_registration_naming_a_library_entry_opens_on_plane_keys_alone() {
 #[test]
 fn an_inline_registration_hands_its_connection_to_core_like_an_entry() {
     suites::migrate(
-        &busbar_plane_a2a::PLUGIN,
+        &busbar_plane_agents::PLUGIN,
         br#"{"planner": {"url": "https://planner.vendor.example/a2a",
             "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}"#,
         FakeNeeds::new(),
