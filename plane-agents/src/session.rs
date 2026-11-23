@@ -403,15 +403,16 @@ fn query_param(query: &str, name: &str) -> Option<String> {
 /// The dialect of an unversioned HTTP+JSON route. The header takes precedence over the query.
 fn rest_version(header: Option<&[u8]>, query: &str) -> Result<bool, RpcFail> {
     let named = header
+        .map(Cow::Borrowed)
         .or_else(|| {
             query
                 .split('&')
                 .filter_map(|pair| pair.split_once('='))
-                .find(|(key, _)| key.eq_ignore_ascii_case("a2a-version"))
-                .map(|(_, value)| value.as_bytes())
+                .find(|(key, _)| list::unquery(key).eq_ignore_ascii_case("a2a-version"))
+                .map(|(_, value)| Cow::Owned(list::unquery(value).into_bytes()))
         })
-        .unwrap_or_default()
-        .trim_ascii();
+        .unwrap_or_default();
+    let named = named.trim_ascii();
     if named.is_empty() {
         return Ok(false);
     }

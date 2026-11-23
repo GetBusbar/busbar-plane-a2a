@@ -771,23 +771,29 @@ fn list_tasks_uses_the_rest_request_dialect() {
             &[][..],
             "TASK_STATE_WORKING",
         ),
+        (
+            "/a2a/tasks",
+            "A2A%2dVersion=1%2E0",
+            &[][..],
+            "TASK_STATE_WORKING",
+        ),
         ("/a2a/tasks", "", &[][..], "working"),
         ("/a2a/tasks", "A2A-Version=", &[][..], "working"),
         ("/a2a/tasks", "A2A-Version=0.3", &[][..], "working"),
         (
             "/a2a/tasks",
-            "A2A-Version=1.0",
+            "A2A%2DVersion=1%2E0",
             empty_header.as_slice(),
             "working",
         ),
         (
             "/a2a/tasks",
-            "A2A-Version=10.0",
+            "A2A%2DVersion=10.0",
             v1_header.as_slice(),
             "TASK_STATE_WORKING",
         ),
         ("/a2a/v1/tasks", "", v1_header.as_slice(), "working"),
-        ("/a2a/v1/tasks", "A2A-Version=10.0", &[][..], "working"),
+        ("/a2a/v1/tasks", "A2A%2DVersion=10.0", &[][..], "working"),
     ] {
         let mut req = request(ROOT_REST, "GET", path);
         req.query = query;
@@ -842,6 +848,8 @@ fn unversioned_rest_routes_refuse_an_unsupported_version() {
         (None, "A2A-Version=10.0"),
         (None, "A2A-Version=2.0"),
         (None, "A2A-Version=1invalid"),
+        (None, "A2A%2DVersion=2%2E0"),
+        (None, "A2A-Version=1%252E0"),
     ] {
         let headers = version.map(|value| Pair {
             name: Str::new("A2A-Version"),
