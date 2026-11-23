@@ -41,13 +41,13 @@ const CARD_JSONRPC_V03: &[u8] = br#"{"name":"vendor","description":"d","version"
 const CARD_HTTP_JSON_V03: &[u8] = br#"{"name":"vendor","description":"d","version":"1","protocolVersion":"0.3.0","url":"https://vendor.example/peer","preferredTransport":"HTTP+JSON","capabilities":{"streaming":true},"defaultInputModes":["text/plain"],"defaultOutputModes":["text/plain"],"skills":[]}"#;
 
 /// The XD-5 `send` case's message, in each version's own spelling (A2A 1.0 ProtoJSON; A2A 0.3.0 `kind`-tagged).
-const SEND_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+const SEND_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}}"#;
 const SEND_V10_PARAMS: &[u8] =
-    br#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
-const SEND_V03_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}}"#;
-const SEND_V03_PARAMS: &[u8] = br#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#;
-/// What a v1.0 JSON-RPC agent is sent for the `send` case, byte for byte (154 bytes, the case's request units).
-const SENT_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+    br#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}"#;
+const SEND_V03_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]},"configuration":{"blocking":false}}}"#;
+const SEND_V03_PARAMS: &[u8] = br#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]},"configuration":{"blocking":false}}"#;
+/// What a v1.0 JSON-RPC agent is sent for the `send` case, byte for byte (197 bytes, the case's request units).
+const SENT_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}}"#;
 
 /// The agent's completed task, in each version's spelling.
 const TASK_V10: &str = r#"{"id":"far-task-1","contextId":"ctx-1","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"a-1","parts":[{"text":"hi back"}]}]}"#;
@@ -585,7 +585,7 @@ fn a_1_0_http_json_caller_reaches_an_a2a_0_3_json_rpc_agent_in_0_3() {
     assert_eq!(
         String::from_utf8_lossy(&call.body),
         String::from_utf8_lossy(SEND_V03_RPC),
-        "the agent is sent A2A 0.3 JSON-RPC (181 bytes, the case's request units)"
+        "the agent is sent A2A 0.3 JSON-RPC (216 bytes, the case's request units)"
     );
     let agent = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{TASK_V03}}}"#);
     answer!(
@@ -962,7 +962,7 @@ fn a_stream_from_an_a2a_0_3_http_json_agent_reaches_a_1_0_json_rpc_caller() {
     let call = seen.call();
     assert_eq!(call.path.as_deref(), Some("/peer/v1/message:stream"));
     assert_eq!(call.header("accept"), Some(&b"text/event-stream"[..]));
-    assert_eq!(call.body, SEND_V03_PARAMS, "the agent is sent A2A 0.3");
+    assert_eq!(call.body, br#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#);
     let first = "data: {\"kind\":\"task\",\"id\":\"far-task-1\",\"contextId\":\"ctx-1\",\"status\":{\"state\":\"working\"}}\n\n";
     let last = "data: {\"kind\":\"status-update\",\"taskId\":\"far-task-1\",\"contextId\":\"ctx-1\",\"status\":{\"state\":\"completed\"},\"final\":true}\n\n";
     let stream = format!("{first}{last}");

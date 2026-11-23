@@ -276,12 +276,18 @@ fn answer_payload(op: Op, value: &Value, v1: bool) -> J<'_> {
 
 /// A send's `configuration`: A2A 0.3's `blocking` is A2A 1.0's `returnImmediately` negated. A push config set
 /// inline is never forwarded (the request is refused before), so none is carried.
-fn configuration(value: &Value, v1: bool) -> J<'_> {
-    ir::write_configuration(ir::read_configuration(value), v1)
+fn configuration(value: Option<&Value>, source_v1: bool, v1: bool, include_default: bool) -> J<'_> {
+    ir::write_configuration(
+        ir::read_configuration(value, source_v1, include_default),
+        v1,
+    )
 }
 
 /// A call's params at the target version, only the members the target's request carries.
-fn params(op: Op, value: &Value, v1: bool) -> J<'_> {
+fn params(op: Op, value: &Value, source_v1: bool, v1: bool) -> J<'_> {
+    // Execution mode affects only unary sends. 1.0 waits by default, while
+    // the default value of the legacy blocking flag is false.
+    let include_default = op == Op::Send && source_v1 != v1;
     let keep: &[&str] = match op {
         Op::Send | Op::Stream => &["tenant", "metadata"],
         Op::GetTask => &["tenant", "id", "historyLength"],
@@ -294,12 +300,18 @@ fn params(op: Op, value: &Value, v1: bool) -> J<'_> {
         match name {
             "message" if op.creates_task() => out.push(("message", message(member, v1))),
             "configuration" if op.creates_task() => {
-                out.push(("configuration", configuration(member, v1)));
+                out.push((
+                    "configuration",
+                    configuration(Some(member), source_v1, v1, include_default),
+                ));
             }
             "tenant" if !v1 => {}
             _ if keep.contains(&name) => out.push((name, J::Raw(member))),
             _ => {}
         }
+    }
+    if include_default && value.get("configuration").is_none() {
+        out.push(("configuration", configuration(None, source_v1, v1, true)));
     }
     J::Obj(out)
 }
@@ -448,7 +460,7 @@ pub(crate) fn request(
             params.insert("id", id);
         }
     }
-    let mapped = params(op, held, to.v1);
+    let mapped = params(op, held, relay.v1, to.v1);
     match to.binding {
         Binding::JsonRpc => {
             let method = method_name(op, to.v1).ok_or_else(never)?;
@@ -1058,6 +1070,7 @@ impl Answer {
             Binding::JsonRpc | Binding::Grpc => envelope(&self.id, "result", None, &mapped),
             Binding::Rest => bytes_of(&mapped),
         }
+        .map_err(|fail| grpc::invalid_answer(&fail.message))
     }
 
     fn error_body(&self, fail: &RpcFail) -> Vec<u8> {
@@ -1174,6 +1187,7 @@ fn output_part(value: &Value) -> crate::output::Part<'_> {
             Some(text) => Part::Text { text },
             None => Part::Unread,
         },
+        Some("data") if !value.get("data").is_object() => Part::Unread,
         Some("data") | None if value.get("data").is_some() => Part::Data {
             value: &value["data"],
         },

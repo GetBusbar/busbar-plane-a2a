@@ -5,7 +5,7 @@
 use super::{wire::J, File, FileField, Message, MessageField, Part, PartField, Role};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
-use sonic_rs::Value;
+use sonic_rs::{JsonValueTrait, Value};
 
 pub(crate) fn write_message(message: Message<'_>, v1: bool) -> J<'_> {
     J::Message(message, v1)
@@ -238,6 +238,11 @@ pub(super) fn part<S: Serializer>(
                 },
             )?;
         } else if let Some(data) = data {
+            if !data.is_object() {
+                return Err(serde::ser::Error::custom(
+                    "A2A 0.3 requires the data in a DataPart to be an object",
+                ));
+            }
             map.serialize_entry("kind", "data")?;
             map.serialize_entry("data", data)?;
         } else {
@@ -424,8 +429,7 @@ pub(super) fn status_update<S: Serializer>(
                             _ => None,
                         })
                         .is_some_and(|state| {
-                            crate::task::is_terminal(state)
-                                || matches!(state, "input-required" | "auth-required")
+                            state == "input-required" || crate::task::is_terminal(state)
                         }),
                 ),
                 _ => None,
@@ -474,18 +478,11 @@ pub(super) fn configuration<S: Serializer>(
             ConfigurationField::HistoryLength(member) => {
                 map.serialize_entry("historyLength", member)?
             }
-            ConfigurationField::Blocking(member) => {
-                if !v1 {
-                    map.serialize_entry("blocking", member)?;
-                } else if let Some(flag) = sonic_rs::JsonValueTrait::as_bool(*member) {
-                    map.serialize_entry("returnImmediately", &!flag)?;
-                }
-            }
-            ConfigurationField::Immediate(member) => {
+            ConfigurationField::Blocking(blocking) => {
                 if v1 {
-                    map.serialize_entry("returnImmediately", member)?;
-                } else if let Some(flag) = sonic_rs::JsonValueTrait::as_bool(*member) {
-                    map.serialize_entry("blocking", &!flag)?;
+                    map.serialize_entry("returnImmediately", &!blocking)?;
+                } else {
+                    map.serialize_entry("blocking", blocking)?;
                 }
             }
         }

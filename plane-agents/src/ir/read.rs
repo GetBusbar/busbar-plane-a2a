@@ -198,18 +198,32 @@ pub(crate) fn read_artifact_update(value: &Value) -> ArtifactUpdate<'_> {
     )
 }
 
-pub(crate) fn read_configuration(value: &Value) -> Configuration<'_> {
-    Configuration(
-        members(value)
-            .filter_map(|(name, value)| {
-                Some(match name {
-                    "acceptedOutputModes" => ConfigurationField::OutputModes(value),
-                    "historyLength" => ConfigurationField::HistoryLength(value),
-                    "blocking" => ConfigurationField::Blocking(value),
-                    "returnImmediately" => ConfigurationField::Immediate(value),
-                    _ => return None,
-                })
-            })
-            .collect(),
-    )
+pub(crate) fn read_configuration(
+    value: Option<&Value>,
+    source_v1: bool,
+    include_default: bool,
+) -> Configuration<'_> {
+    let mut fields = Vec::new();
+    let mut has_mode = false;
+    for (name, member) in value.into_iter().flat_map(members) {
+        let field = match name {
+            "acceptedOutputModes" => ConfigurationField::OutputModes(member),
+            "historyLength" => ConfigurationField::HistoryLength(member),
+            "blocking" if !source_v1 => match member.as_bool() {
+                Some(blocking) => ConfigurationField::Blocking(blocking),
+                None => continue,
+            },
+            "returnImmediately" | "return_immediately" if source_v1 => match member.as_bool() {
+                Some(immediate) => ConfigurationField::Blocking(!immediate),
+                None => continue,
+            },
+            _ => continue,
+        };
+        has_mode |= matches!(field, ConfigurationField::Blocking(_));
+        fields.push(field);
+    }
+    if include_default && !has_mode {
+        fields.push(ConfigurationField::Blocking(source_v1));
+    }
+    Configuration(fields)
 }
