@@ -196,40 +196,34 @@ pub(crate) fn compose(path: &str, body: &[u8]) -> Result<Vec<u8>, RpcFail> {
     let method = method(path).ok_or_else(|| RpcFail::method_not_found(path))?;
     let op = crate::proto::op_of(method).ok_or_else(|| RpcFail::method_not_found(method))?;
     let bytes = unframe_one(body)?;
-    let params = match op {
+    match op {
         crate::proto::Op::Send | crate::proto::Op::Stream => {
-            decode::<pb::SendMessageRequest>(bytes)
+            compose_message::<pb::SendMessageRequest>(method, bytes)
         }
-        crate::proto::Op::GetTask => decode::<pb::GetTaskRequest>(bytes),
-        crate::proto::Op::ListTasks => decode::<pb::ListTasksRequest>(bytes),
-        crate::proto::Op::CancelTask => decode::<pb::CancelTaskRequest>(bytes),
-        crate::proto::Op::Subscribe => decode::<pb::SubscribeToTaskRequest>(bytes),
-        crate::proto::Op::PushSet => decode::<pb::TaskPushNotificationConfig>(bytes),
-        crate::proto::Op::PushGet => decode::<pb::GetTaskPushNotificationConfigRequest>(bytes),
-        crate::proto::Op::PushList => decode::<pb::ListTaskPushNotificationConfigsRequest>(bytes),
+        crate::proto::Op::GetTask => compose_message::<pb::GetTaskRequest>(method, bytes),
+        crate::proto::Op::ListTasks => compose_message::<pb::ListTasksRequest>(method, bytes),
+        crate::proto::Op::CancelTask => compose_message::<pb::CancelTaskRequest>(method, bytes),
+        crate::proto::Op::Subscribe => compose_message::<pb::SubscribeToTaskRequest>(method, bytes),
+        crate::proto::Op::PushSet => {
+            compose_message::<pb::TaskPushNotificationConfig>(method, bytes)
+        }
+        crate::proto::Op::PushGet => {
+            compose_message::<pb::GetTaskPushNotificationConfigRequest>(method, bytes)
+        }
+        crate::proto::Op::PushList => {
+            compose_message::<pb::ListTaskPushNotificationConfigsRequest>(method, bytes)
+        }
         crate::proto::Op::PushDelete => {
-            decode::<pb::DeleteTaskPushNotificationConfigRequest>(bytes)
+            compose_message::<pb::DeleteTaskPushNotificationConfigRequest>(method, bytes)
         }
-        crate::proto::Op::ExtendedCard => decode::<pb::GetExtendedAgentCardRequest>(bytes),
+        crate::proto::Op::ExtendedCard => {
+            compose_message::<pb::GetExtendedAgentCardRequest>(method, bytes)
+        }
         crate::proto::Op::Card => unreachable!(),
-    }?;
-    #[derive(serde::Serialize)]
-    struct Request<'a> {
-        jsonrpc: &'static str,
-        id: u32,
-        method: &'a str,
-        params: sonic_rs::Value,
     }
-    sonic_rs::to_vec(&Request {
-        jsonrpc: "2.0",
-        id: 1,
-        method,
-        params,
-    })
-    .map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
 
-fn decode<M>(bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail>
+fn compose_message<M>(method: &str, bytes: &[u8]) -> Result<Vec<u8>, RpcFail>
 where
     M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
 {
@@ -237,7 +231,20 @@ where
     message
         .normal()
         .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    proto_json(&message)
+    #[derive(serde::Serialize)]
+    struct Request<'a, M> {
+        jsonrpc: &'static str,
+        id: u32,
+        method: &'a str,
+        params: M,
+    }
+    sonic_rs::to_vec(&Request {
+        jsonrpc: "2.0",
+        id: 1,
+        method,
+        params: message,
+    })
+    .map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
 
 fn decode_message<M: prost::Message + Default>(bytes: &[u8]) -> Result<M, RpcFail> {
