@@ -19,6 +19,8 @@
 //!
 //! Every map is pure and writes its members in a fixed order ([`J`]), so one call is always spelled the same bytes.
 
+use std::borrow::Cow;
+
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use busbar_plugin_abi::fail::Fail;
@@ -704,7 +706,7 @@ pub(crate) enum End {
     Events(Vec<Vec<u8>>),
     Whole {
         status: u16,
-        content_type: &'static str,
+        content_type: Cow<'static, str>,
         body: Vec<u8>,
     },
 }
@@ -719,6 +721,7 @@ pub(crate) struct Answer {
     /// The caller's JSON-RPC id as JSON text (`null` when it had none).
     id: String,
     status: u16,
+    relay_media: Option<String>,
     stream: bool,
     held: Vec<u8>,
     searched: usize,
@@ -809,6 +812,7 @@ impl Answer {
             to,
             id: rpc_id.unwrap_or("null").to_owned(),
             status: 0,
+            relay_media: None,
             stream: false,
             held: Vec::new(),
             searched: 0,
@@ -843,6 +847,9 @@ impl Answer {
                         .any(|w| w.eq_ignore_ascii_case(b"event-stream"))
                 }),
             };
+        if !self.stream && self.from == self.to && self.output.is_some() {
+            self.relay_media = content_type.map(str::to_owned);
+        }
         self.stream
     }
 
@@ -945,24 +952,33 @@ impl Answer {
             }
             return End::Events(events);
         }
+        if let Some(output) = self
+            .output
+            .as_mut()
+            .filter(|_| !self.over && self.from == self.to && self.from.binding != Binding::Grpc)
+        {
+            output.relay_json(self.from.binding, &held);
+            let media = self
+                .relay_media
+                .take()
+                .map_or(Cow::Borrowed("application/json"), Cow::Owned);
+            output.unread |= !proto::json_media(media.as_bytes());
+            return End::Whole {
+                status: self.status,
+                content_type: media,
+                body: held,
+            };
+        }
         let (status, body) = if self.over {
             self.render(Err(grpc::invalid_answer(
                 "the agent answered more than busbar reads",
             )))
-        } else if self.from == self.to
-            && self.from.binding != Binding::Grpc
-            && self.output.is_some()
-        {
-            if let Some(output) = &mut self.output {
-                output.relay_json(self.from.binding, &held);
-            }
-            (self.status, held)
         } else {
             self.whole(&held)
         };
         End::Whole {
             status,
-            content_type: "application/json",
+            content_type: Cow::Borrowed("application/json"),
             body,
         }
     }

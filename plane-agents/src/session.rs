@@ -1577,7 +1577,16 @@ fn translated<W: Writer>(
             .as_mut()
             .is_some_and(|answer| answer.head(status, content_type.as_deref(), bytes));
         if streams {
-            head_ok(s, 200, "text/event-stream", out)?;
+            if s.far.is_none() && s.binding != Binding::Grpc {
+                head_ok(
+                    s,
+                    status,
+                    content_type.as_deref().unwrap_or("text/event-stream"),
+                    out,
+                )?;
+            } else {
+                head_ok(s, 200, "text/event-stream", out)?;
+            }
         }
         return Ok(());
     }
@@ -1617,7 +1626,10 @@ fn translated<W: Writer>(
                 content_type,
                 body,
             } => {
-                if s.op.streams() && (s.binding == Binding::Grpc || (200..300).contains(&status)) {
+                if s.op.streams()
+                    && (s.binding == Binding::Grpc
+                        || (s.far.is_some() && (200..300).contains(&status)))
+                {
                     // A stream verb the agent answered whole: one event, the stream's only.
                     let mut event = Vec::with_capacity(body.len() + 8);
                     event.extend_from_slice(b"data: ");
@@ -1631,7 +1643,7 @@ fn translated<W: Writer>(
                     } else {
                         status
                     };
-                    head_ok(s, status, content_type, out)?;
+                    head_ok(s, status, &content_type, out)?;
                     relayed(h, s, plane::P_BODY, &body, out)?;
                 }
             }
