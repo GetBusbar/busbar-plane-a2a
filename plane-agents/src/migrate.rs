@@ -30,6 +30,8 @@ const PUBLIC_URL: &str = "public_url";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AgentCfg {
+    #[serde(default)]
+    pub browser_origins: Vec<String>,
     /// The pin mechanism word: `jws_issuer_key`, `cert_spki`, `mtls` or `unpinned`.
     pub pin: Mechanism,
     /// `<n><s|m|h|d>`: the longest a card verification is reused.
@@ -260,8 +262,25 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
     }
     let current: Current = sonic_rs::from_slice(bag)
         .map_err(|e| config_error(format!("the a2a plane's settings: {e}")))?;
-    for name in current.agents.keys() {
+    for (name, agent) in &current.agents {
         check_name(name)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for origin in &agent.browser_origins {
+            let authority = busbar_contract::net::url_authority(origin);
+            if !matches!(authority.scheme, Some("http" | "https"))
+                || authority.userinfo.is_some()
+                || !authority.tail.is_empty()
+                || authority.host_port.ends_with(':')
+                || !authority
+                    .host_port
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_[]:".contains(&b))
+                || busbar_contract::net::parse_url(origin).is_err()
+                || !seen.insert(origin)
+            {
+                return Err(config_error(format!("agents.{name}.browser_origins must contain distinct, exact HTTP or HTTPS origins")));
+            }
+        }
     }
     debug_assert_eq!(current.format, FORMAT);
     Ok(Settled {
@@ -518,6 +537,7 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
             .map(|fp| to_bytes(&json!({"fingerprint": fp})).unwrap_or_default()),
     };
     let agent = AgentCfg {
+        browser_origins: Vec::new(),
         pin: mechanism,
         reverify_ttl: old.reverify_ttl,
         recovery_backoff: old.recovery_backoff,

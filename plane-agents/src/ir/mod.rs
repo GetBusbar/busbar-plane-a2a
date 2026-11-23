@@ -74,6 +74,10 @@ pub(crate) use write::{
     write_artifact_update, write_configuration, write_status_update, write_task,
 };
 
+pub(crate) use crate::output::{
+    Answer as OutputAnswer, Message as OutputMessage, Part as OutputPart,
+};
+
 mod operation;
 pub(crate) use operation::{Op, RpcFail, CODE_REFUSED};
 mod exchange;

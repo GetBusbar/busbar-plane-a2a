@@ -38,7 +38,7 @@ use busbar_plugin_abi::plane::{
     self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, SightRec,
     StoreRec, Target, TrustAns, TrustRec, UpNew,
 };
-use busbar_plugin_abi::records::{tag as generic, FactRec, Out, Records, Reply, U32Rec, Writer};
+use busbar_plugin_abi::records::{tag as generic, FactRec, Out, Records, Reply, Writer};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
 use sonic_rs::{JsonValueTrait, Value};
@@ -46,6 +46,7 @@ use sonic_rs::{JsonValueTrait, Value};
 use crate::attempt::{classify, Verdict};
 use crate::card_verify::{self, Asked};
 use crate::connect::{self, Connect};
+use crate::dialect::BrowserLine;
 use crate::fronted::{self, Signature};
 use crate::grpc;
 use crate::health::{self, Health};
@@ -58,7 +59,7 @@ use crate::projection::{self, Projection, Unfit};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
 use crate::task;
-use crate::wire;
+use crate::wire::{self, commit, upstream_head};
 use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
 /// The most of a response's head the plane holds to find the task it names.
@@ -125,6 +126,7 @@ enum Stage {
 /// One A2A request in flight (the session type of IF 6.5).
 #[derive(Debug, Default)]
 pub struct Call {
+    browser_line: Option<BrowserLine>,
     binding: Binding,
     screen_output: bool,
     op: Op,
@@ -293,12 +295,74 @@ impl Call {
         if self.screen_output {
             state_error(out, fail)?;
         }
+        if self.browser_line.is_some() {
+            return wire::respond(
+                out,
+                fail.http,
+                "application/json",
+                &BrowserLine::error(fail),
+            );
+        }
         if self.binding == Binding::Grpc {
             return grpc::refuse(out, fail);
         }
         let id = fail.id.clone().or_else(|| self.rpc_id_value());
         let body = proto::error_body(self.binding, id.as_ref(), fail);
         wire::respond(out, fail.http, "application/json", &body)
+    }
+}
+
+fn entitle_agent(call: &mut Call, out: &mut impl Writer) -> Result<(), Fail> {
+    let agent = call.agent.as_deref().ok_or_else(Fail::unsupported)?;
+    out.put_pod_tail(
+        tag::ENTITLE,
+        &EntitleRec { check: 1, _r: 0 },
+        grant(agent).as_bytes(),
+    )?;
+    call.stage = Stage::Entitling;
+    Ok(())
+}
+
+impl A2a {
+    fn browser_request(
+        &self,
+        req: &PlaneReq<'_>,
+        line: BrowserLine,
+        out: &mut impl Writer,
+    ) -> Result<Call, Fail> {
+        let mut call = Call {
+            browser_line: Some(line),
+            ..Call::default()
+        };
+        let registered = line
+            .agent(req.path.get())
+            .and_then(|name| self.agents.get_key_value(name));
+        let Some((name, agent)) = registered else {
+            call.refuse(out, &RpcFail::refused(404, "no such agent"))?;
+            return Ok(call);
+        };
+        let mut origins = req
+            .headers
+            .get()
+            .iter()
+            .filter(|pair| pair.name.get().eq_ignore_ascii_case("origin"))
+            .map(|pair| pair.value.get());
+        if let Some(origin) = origins.next() {
+            if origins.next().is_some()
+                || !std::str::from_utf8(origin).is_ok_and(|value| {
+                    crate::dialect::origin_admitted(value, &agent.browser_origins)
+                })
+            {
+                call.refuse(
+                    out,
+                    &RpcFail::refused(403, "origin is not allowed for this agent"),
+                )?;
+                return Ok(call);
+            }
+        }
+        call.agent = Some(name.clone());
+        entitle_agent(&mut call, out)?;
+        Ok(call)
     }
 }
 
@@ -430,37 +494,6 @@ fn verb(method: &str) -> Option<&'static str> {
         .find(|verb| method.eq_ignore_ascii_case(verb))
 }
 
-/// A header value an upstream sent, lent from the head it came in.
-type Sent<'a> = Option<Cow<'a, str>>;
-
-/// The head an upstream answered with: status, content type and `retry-after`.
-fn upstream_head(bytes: &[u8]) -> Option<(u16, Sent<'_>, Sent<'_>)> {
-    let mut status = None;
-    let mut content_type = None;
-    let mut retry_after = None;
-    for rec in Records::new(bytes).flatten() {
-        match rec.tag {
-            generic::H_STATUS => {
-                status = rec
-                    .pod::<U32Rec>()
-                    .ok()
-                    .and_then(|r| u16::try_from(r.value).ok());
-            }
-            generic::PAIR => {
-                if let Ok((name, value)) = rec.pair() {
-                    if name.eq_ignore_ascii_case("content-type") {
-                        content_type = Some(String::from_utf8_lossy(value));
-                    } else if name.eq_ignore_ascii_case("retry-after") {
-                        retry_after = Some(String::from_utf8_lossy(value));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    status.map(|s| (s, content_type, retry_after))
-}
-
 impl A2a {
     fn read_request<W: Writer>(
         &self,
@@ -471,6 +504,9 @@ impl A2a {
     ) -> Result<Call, Fail> {
         if req.route == route::PUSH_IN {
             return self.push_in(h, req, body.get(), out);
+        }
+        if let Some(line) = BrowserLine::at(req.route) {
+            return self.browser_request(req, line, out);
         }
         let path = req.path.get();
         let loc = proto::locate(path);
@@ -616,16 +652,23 @@ impl A2a {
                     // No route takes any other method: the refusal names it as the routes spell methods.
                     None => proto::parse_rest(&req.method.get().to_ascii_uppercase(), loc.rest),
                 };
-                parsed.map(|mut p| {
+                parsed.and_then(|mut p| {
                     if p.op.creates_task() {
-                        p.task = read().as_ref().ok().and_then(proto::message_task);
+                        let root = read().as_ref().ok();
+                        if let Some(line) = root.and_then(BrowserLine::submission) {
+                            return Err(line.incompatible(crate::UPSTREAM_DIALECT));
+                        }
+                        p.task = root.and_then(proto::message_task);
                     }
-                    p
+                    Ok(p)
                 })
             }
             (Binding::Rest, _) => Err(RpcFail::method_not_found(path)),
             (Binding::JsonRpc | Binding::Grpc, _) => match read() {
-                Ok(root) => proto::parse_rpc(root),
+                Ok(root) => proto::parse_rpc(root).map_err(|fail| {
+                    BrowserLine::submission(root)
+                        .map_or(fail, |line| line.incompatible(crate::UPSTREAM_DIALECT))
+                }),
                 Err(why) => Err(RpcFail::unread(why)),
             },
         };
@@ -792,12 +835,7 @@ impl A2a {
                     }
                 }
             }
-            out.put_pod_tail(
-                tag::ENTITLE,
-                &EntitleRec { check: 1, _r: 0 },
-                grant(agent).as_bytes(),
-            )?;
-            call.stage = Stage::Entitling;
+            entitle_agent(&mut call, out)?;
         }
         project(req.flags, &call, text, read, out)?;
         // What the agent is sent. A request that sets a push callback is never forwarded: its body is not kept.
@@ -1014,6 +1052,9 @@ impl Plane for A2a {
         }
         let (status, text) = refusal_of(arg.get());
         let fail = RpcFail::refused(status, &text);
+        if BrowserLine::at(req.route).is_some() {
+            return wire::respond(out, status, "application/json", &BrowserLine::error(&fail));
+        }
         if grpc::method(req.path.get()).is_some() {
             return grpc::refuse(out, &fail);
         }
@@ -1949,28 +1990,6 @@ fn chain<W: Writer>(
     store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)
 }
 
-/// The held head of a streamed answer, written as the caller's once the stream's first bytes are relayed (or it
-/// ends): from then on the caller's answer is committed to the stream.
-fn commit<W: Writer>(
-    held: &mut Option<(u16, String)>,
-    responded: &mut bool,
-    out: &mut W,
-) -> Result<(), Fail> {
-    let Some((status, content_type)) = held.take() else {
-        return Ok(());
-    };
-    *responded = true;
-    out.put_pod(
-        tag::RESPOND,
-        &plane::Respond {
-            status: u32::from(status),
-            flags: 0,
-        },
-    )?;
-    out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
-    Ok(())
-}
-
 /// The agent's answer broke after the caller's answer began (core's `P_ERROR`: the hop failed mid-answer, or core
 /// cut it at the plane's stream ceiling, [`task::STREAM_CEILING_S`]). What was held of an unfinished event is
 /// dropped; a stream ends with one event stating the failure in the binding's error shape; the answer ends; and a
@@ -2165,6 +2184,9 @@ impl A2a {
                     return list_granted(s, granted == Some(true), out);
                 }
                 if granted == Some(true) {
+                    if let Some(line) = s.browser_line {
+                        return s.refuse(out, &line.incompatible(crate::UPSTREAM_DIALECT));
+                    }
                     return admit(s, out);
                 }
                 let agent = s.agent.as_deref().unwrap_or_default();

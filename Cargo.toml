@@ -8,7 +8,7 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: plane` plugin
-# (crate `busbar-plane-agents-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
+# (crate `busbar-plane-agents-plugin`). Its runtime busbar dependencies are busbar-plugin-abi and busbar-contract; busbar-plugin-test
 # is dev-only (the SDK safe test host and the kind suites). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
@@ -55,7 +55,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
+agui-sdk = { version = "=0.9.1", default-features = false }
 # Core's pin: core line 0e55e95a92 (the plugin SDK and the safe test facade), the rev in `.busbar-ref`.
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "3efc8c67c0380b8a80c383b3f895245de2753865" }
 busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "3efc8c67c0380b8a80c383b3f895245de2753865" }
 busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "3efc8c67c0380b8a80c383b3f895245de2753865" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba

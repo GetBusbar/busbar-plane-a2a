@@ -167,3 +167,27 @@ fn authored_agent_names_a_library_provider_instead_of_a_url() {
         "inline url entry unchanged"
     );
 }
+
+#[test]
+fn browser_origins_are_exact_web_origins_in_both_settings_paths() {
+    let validator = raw_validator();
+    for (origins, valid) in [
+        (json!(["https://app.example", "http://[::1]:3000"]), true),
+        (json!(["null"]), false),
+        (json!(["*"]), false),
+        (json!(["https://*.example"]), false),
+        (json!(["https://app.example/elsewhere"]), false),
+        (json!(["https://me@app.example"]), false),
+        (json!(["https://a", "https://a"]), false),
+    ] {
+        let mut raw = authored();
+        raw["a2a"]["agents"]["vendor"]["browser_origins"] = origins.clone();
+        assert_eq!(validator.is_valid(&raw), valid, "{origins}");
+        let bag =
+            json!({"format":2, "agents":{"vendor":{"pin":"unpinned", "browser_origins":origins}}});
+        assert_eq!(
+            crate::migrate::settle(&serde_json::to_vec(&bag).unwrap()).is_ok(),
+            valid
+        );
+    }
+}
