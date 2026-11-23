@@ -8,6 +8,7 @@ type Reports = Vec<(String, Value)>;
 
 fn reports(dir: &Path) -> Res<Reports> {
     let mut reports = Vec::new();
+    let report_dir = dir.join(TCK03_TREE).join("reports");
     // These are the nine files run_all_categories writes for jsonrpc,rest at TCK03_REF.
     let stems = [
         "mandatory_jsonrpc",
@@ -21,7 +22,7 @@ fn reports(dir: &Path) -> Res<Reports> {
         "transport-equivalence",
     ];
     for stem in stems {
-        let path = dir.join("reports").join(format!("{stem}_results.json"));
+        let path = report_dir.join(format!("{stem}_results.json"));
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let report: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if !matches!(report["exitcode"].as_i64(), Some(0 | 1)) {
@@ -147,6 +148,19 @@ fn negative(i: &Instrument, work: &Path) -> Res<String> {
     ))
 }
 
+fn binding_passes(reports: &Reports, binding: &str) -> usize {
+    let suffix = format!("_{binding}");
+    reports
+        .iter()
+        .filter(|(stem, _)| stem.ends_with(&suffix))
+        .flat_map(|(_, report)| report["tests"].as_array().into_iter().flatten())
+        .filter(|test| {
+            matches!(test["outcome"].as_str(), Some("passed" | "xpassed"))
+                && test["nodeid"].as_str().is_some_and(|id| !id.is_empty())
+        })
+        .count()
+}
+
 fn subject(i: &Instrument, work: &Path) -> Res<String> {
     // Preserve the product's registered backend and operator flow. Only the selected kit changes.
     let Deployed {
@@ -162,17 +176,34 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         &format!("http://127.0.0.1:{}/a2a", ports.public),
     )?;
     busbar.alive()?;
-    reports(&dir.join("tck03"))?;
-    let failed = summary["failed"]
+    let emitted_failure = summary["failed"]
         .as_array()
         .is_none_or(|rows| !rows.is_empty());
     let mut counts = serde_json::Map::new();
     counts.insert("v0_3".into(), summary);
     write_counts(&counts);
-    if exit != 0 || failed || !findings.is_empty() {
+    let reports = reports(&dir.join("tck03"))?;
+    let failed = reports.iter().any(|(_, report)| {
+        report["tests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|test| matches!(test["outcome"].as_str(), Some("failed" | "error")))
+    });
+    if exit != 0 || emitted_failure || failed || !findings.is_empty() {
         return Err(format!(
             "the 0.3 kit exited {exit}; operator findings: {}",
             findings.join("; ")
+        ));
+    }
+    let missing: Vec<_> = ["jsonrpc", "rest"]
+        .into_iter()
+        .filter(|binding| binding_passes(&reports, binding) == 0)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "the 0.3 kit recorded no passing subject cases on {}",
+            missing.join(", ")
         ));
     }
     Ok("the full 0.3 kit passed the product".into())
