@@ -33,10 +33,12 @@ impl Seen {
             PlaneOut::Body(bytes) => json!(["body", STANDARD.encode(bytes)]),
             PlaneOut::Msg { flags, bytes } => json!(["msg", flags, STANDARD.encode(bytes)]),
             PlaneOut::End => json!(["end"]),
-            PlaneOut::UpCarrier { carrier, .. } => json!(["up_carrier", carrier]),
+            PlaneOut::UpCarrier { carrier, outbound } => json!(["up_carrier", carrier, outbound]),
             PlaneOut::UpNew {
-                exchange, carrier, ..
-            } => json!(["up_new", exchange, carrier]),
+                exchange,
+                carrier,
+                outbound,
+            } => json!(["up_new", exchange, carrier, outbound]),
             PlaneOut::UpMethod(method) => json!(["up_method", method]),
             PlaneOut::UpPath(path) => json!(["up_path", path]),
             PlaneOut::UpBody(bytes) => json!(["up_body", STANDARD.encode(bytes)]),
@@ -321,6 +323,7 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
             .expect("trailers");
         }
         inputs.push(json!(["piece", CALL, plane::P_END, ""]));
+        inputs.push(json!(["piece", CALL, plane::P_END, ""]));
         port.piece(
             &mut session,
             plane::FROM_UPSTREAM,
@@ -388,6 +391,32 @@ fn every_cell_records_both_wires_as_a_ci_artifact() {
         150,
         "six callers by five upstreams by five operations"
     );
+    let revision = std::env::var("CI_COMMIT_SHA").unwrap_or_else(|_| {
+        let result = std::process::Command::new("git")
+            .args(["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"])
+            .output()
+            .expect("recording revision");
+        assert!(result.status.success(), "recording revision must be known");
+        String::from_utf8(result.stdout)
+            .expect("revision UTF-8")
+            .trim()
+            .to_owned()
+    });
+    let capture = json!({
+        "format": 1,
+        "recording_revision": revision,
+        "pipeline": std::env::var("CI_PIPELINE_URL").ok(),
+        "job": std::env::var("CI_JOB_URL").ok(),
+        "table": table,
+        "ids": "Raw host-minted IDs are retained in effects and task_records; no response byte is normalized. Golden replay must use the recorded task mapping.",
+        "cells": cells,
+    });
+    std::fs::create_dir_all(output()).expect("create artifact directory");
+    std::fs::write(
+        output().join("capture.json"),
+        serde_json::to_vec_pretty(&capture).expect("serialize capture"),
+    )
+    .expect("persist actual wire capture");
     let manifest = output().join("capture.json");
     let bytes = std::fs::read(&manifest)
         .expect("all actual gate captures must be persisted for artifact retrieval");
