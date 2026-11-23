@@ -55,7 +55,7 @@ use serde_json::{json, Value};
 
 /// `a2aproject/a2a-tck`, by commit (a tag is mutable; a commit is not). The suite defines what
 /// "conformant" means here, so a silent upgrade would silently change the answer.
-const TCK_REF: &str = "5996b79f9cefa6fc390980e383e358a66fb9e49e";
+const TCK_REF: &str = "38ab89eb41e9b309c1ac0a75c8de4962d08bf546";
 
 /// `a2aproject/a2a-tck` tag `0.3.0.beta6` (the A2A 0.3 line), by commit. `1.0.0.alpha3` is the tag that
 /// contains [`TCK_REF`]; the two kits are different generations of the instrument.
