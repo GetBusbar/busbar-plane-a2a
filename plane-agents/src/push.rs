@@ -209,11 +209,15 @@ impl Callback {
     /// The refusal text: a URL with a userinfo, no scheme, no host, a control byte, a space or a backslash, or
     /// longer than core judges.
     pub(crate) fn read(url: &str) -> Result<Callback, String> {
+        if url.len() > DEST_MAX {
+            return Err(format!(
+                "push callback URL is malformed: exceeds {DEST_MAX} bytes"
+            ));
+        }
         let malformed = || format!("push callback URL is malformed: `{}`", redacted(url));
-        if url.len() > DEST_MAX
-            || url
-                .bytes()
-                .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+        if url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
         {
             return Err(malformed());
         }
