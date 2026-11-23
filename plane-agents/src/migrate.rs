@@ -525,3 +525,7 @@ fn auth(credential: &OldCredential) -> Value {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/ladder_goldens.rs"]
+mod ladder_goldens;
