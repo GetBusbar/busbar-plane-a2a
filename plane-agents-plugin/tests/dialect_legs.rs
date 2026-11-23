@@ -712,6 +712,68 @@ fn a_grpc_only_agent_is_reached_over_grpc() {
 }
 
 #[test]
+fn a_grpc_caller_receives_unavailable_from_a_grpc_agent() {
+    // GetTaskRequest and SubscribeToTaskRequest both carry the caller's task id in field 2.
+    let request_body = framed(&field(2, b"t1"));
+    let mut task = field(1, b"far-t1");
+    task.extend(field(2, b"c1"));
+    task.extend(field(3, &[0x08, 2])); // TaskStatus { state: TASK_STATE_WORKING }
+    let event = framed(&field(1, &task)); // StreamResponse { task }
+
+    for (method, send_event) in [
+        ("GetTask", false),
+        ("SubscribeToTask", false),
+        ("SubscribeToTask", true),
+    ] {
+        let host = harness();
+        let port = host
+            .open_plane("legs-grpc-unavailable", CANONICAL)
+            .expect("open");
+        let headers = [pair("content-type", b"application/grpc")];
+        let path = format!("/lf.a2a.v1.A2AService/{method}");
+        let mut req = request(GRPC, "POST", &path);
+        req.headers = &headers;
+        let (mut session, mut seen) = called!(
+            port,
+            req,
+            &request_body,
+            Some(("t1", "vendor\nworking\nfar-t1")),
+            CARD_GRPC_V10,
+        );
+        assert_eq!(seen.call().carrier, plane::CARRIER_GRPC);
+        assert_eq!(seen.call().body, framed(&field(2, b"far-t1")));
+
+        let trailers = grpc_trailers("14");
+        let mut pieces = Vec::new();
+        if send_event {
+            pieces.push((plane::P_BODY, event.as_slice()));
+        }
+        pieces.push((plane::P_TRAILERS, trailers.as_bytes()));
+        answer!(
+            port,
+            session,
+            seen,
+            &head(200, &[("content-type", "application/grpc")]),
+            &pieces,
+        );
+        port.end(session, &mut |item| seen.take(item)).expect("end");
+
+        assert_eq!(seen.statuses, [200]);
+        assert!(seen.body.is_empty());
+        assert_eq!(seen.msgs.len(), usize::from(send_event));
+        let statuses: Vec<_> = seen
+            .trailers
+            .iter()
+            .filter(|(name, _)| name == "grpc-status")
+            .map(|(_, value)| value.as_slice())
+            .collect();
+        assert_eq!(statuses, [b"14".as_slice()]);
+        assert_eq!(seen.ends, 1);
+        host.assert_needs_declared("legs-grpc-unavailable");
+    }
+}
+
+#[test]
 fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
     let headers = [pair("content-type", b"application/grpc")];
     let mut req = request(GRPC, "POST", "/lf.a2a.v1.A2AService/SendStreamingMessage");
