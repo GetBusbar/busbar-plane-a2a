@@ -666,13 +666,17 @@ fn code_of_reason(reason: &str) -> Option<i64> {
 }
 
 /// A JSON-RPC `error` member, as the A2A error it names.
-fn rpc_error(error: &Value) -> RpcFail {
+fn rpc_error(error: &Value, status: u16) -> RpcFail {
     let code = error.get("code").as_i64().unwrap_or(-32603);
     let message = error
         .get("message")
         .and_then(|m| m.as_str())
         .unwrap_or("the agent refused the request");
-    fail_of(code, message)
+    if code == proto::CODE_REFUSED && (400..600).contains(&status) {
+        RpcFail::refused(status, message)
+    } else {
+        fail_of(code, message)
+    }
 }
 
 /// An HTTP+JSON error (`google.rpc.Status` as JSON, A2A 1.0 section 11.6) at `status`, as the A2A error its
@@ -988,7 +992,15 @@ impl Answer {
         match self.from.binding {
             Binding::JsonRpc => {
                 if let Some(error) = root.get("error").filter(|e| !e.is_null()) {
-                    return Err(rpc_error(error));
+                    return Err(rpc_error(error, status));
+                }
+                if !(200..300).contains(&status) {
+                    let http = if (400..600).contains(&status) {
+                        status
+                    } else {
+                        502
+                    };
+                    return Err(RpcFail::refused(http, "the agent refused the request"));
                 }
                 root.get("result").ok_or_else(|| {
                     grpc::invalid_answer("the agent's JSON-RPC answer carries no result")

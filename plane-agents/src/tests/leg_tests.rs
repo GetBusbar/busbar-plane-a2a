@@ -349,6 +349,24 @@ fn an_answer_is_read_back_into_every_relay_form() {
 }
 
 #[test]
+fn json_rpc_result_cannot_turn_an_http_refusal_into_success() {
+    let result = br#"{"jsonrpc":"2.0","id":7,"result":{"id":"t"}}"#;
+    let (status, body) = whole(Op::GetTask, JSONRPC_V10, REST_V10, 404, result);
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["code"], 404);
+
+    let error = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32002,"message":"already done"}}"#;
+    let (status, body) = whole(Op::GetTask, JSONRPC_V10, REST_V10, 404, error);
+    assert_eq!(status, 409);
+    assert_eq!(body["error"]["details"][0]["reason"], "TASK_NOT_CANCELABLE");
+
+    let refusal = br#"{"error":{"code":-32000,"message":"gateway refusal"}}"#;
+    let (status, body) = whole(Op::GetTask, JSONRPC_V10, REST_V10, 404, refusal);
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["message"], "gateway refusal");
+}
+
+#[test]
 fn rest_error_selects_a_recognized_a2a_error_info() {
     let mut refusal = serde_json::json!({"error": {"message": "missing", "details": [
         {"@type":"type.googleapis.com/google.rpc.ResourceInfo", "domain":"a2a-protocol.org", "reason":"UNSUPPORTED_OPERATION"},
