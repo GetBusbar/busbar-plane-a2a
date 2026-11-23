@@ -239,7 +239,7 @@ What is mapped, both ways, is the A2A data model the two versions share: the req
 
 ### What Busbar publishes
 
-Busbar's own card advertises every binding the plane serves at its mount — `JSONRPC`, `HTTP+JSON`, `GRPC` — and the gRPC entry's address is the authority of `public_url`. A *fronted agent's* rewritten card advertises **`JSONRPC` only**, because the only thing mounted at `/a2a/agents/{id}` is the JSON-RPC endpoint: an interface entry busbar cannot serve there is dropped, and a card that offers no binding busbar serves there is refused. The rewrite sweeps every URL whose host is the backend's and refuses a card that still names the backend authority afterwards, so the backend endpoint is never published.
+Busbar's own card advertises every binding the plane serves at its mount — `JSONRPC`, `HTTP+JSON`, `GRPC` — and the gRPC entry's address is the authority of `public_url`. A *fronted agent's* rewritten card advertises **`JSONRPC` only**, because the only thing mounted at `/a2a/agents/{id}` is the JSON-RPC endpoint: an interface entry busbar cannot serve there is dropped, and a card that offers no binding busbar serves there is refused. The rewrite collects the hosts of every declared endpoint, including bare gRPC authorities. It rewrites URLs on those hosts and refuses a card that still names one in a member name or text. The exact published gateway URL may appear in prose even when the backend shares the gateway host. Fronted cards omit both versions’ extended-card capability because the gateway declines extended-card requests for fronted agents.
 
 ### A gRPC-specific limit, stated
 
@@ -255,7 +255,7 @@ The A2A plane's RFC 8707 resource indicator is **`<public_url>/a2a`**, derived r
 
 ### The scheme Busbar advertises
 
-Every card Busbar serves advertises exactly one security scheme, **`busbarA2aInbound`**, on the `authorization` header with RFC 7235 scheme `Bearer`, in the normative proto spelling. The backend's own security schemes describe how to reach the backend and are replaced. The credential kind an inbound caller presents is `a2a_inbound`.
+A fronted card advertises exactly one security scheme, **`busbarA2aInbound`**, on the `authorization` header with RFC 7235 scheme `Bearer`. Cards with a 1.0 `supportedInterfaces` list use `httpAuthSecurityScheme` and `securityRequirements`. Legacy 0.3 cards use `type: "http"`, `scheme: "Bearer"` and `security`. The rewrite replaces the backend’s schemes and requirements, and each skill inherits the gateway requirement. The credential kind an inbound caller presents is `a2a_inbound`.
 
 ### What Busbar signs, and what it does not
 
