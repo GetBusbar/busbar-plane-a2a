@@ -442,7 +442,11 @@ pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -
         Binding::Rest => sonic_rs::to_vec(&RestErrorBody {
             error: RestError {
                 code: fail.http,
-                status: status_word(fail.http),
+                status: match fail.reason {
+                    // TaskNotCancelable (A2A v1.0 section 5.4).
+                    "TASK_NOT_CANCELABLE" => "FAILED_PRECONDITION",
+                    _ => status_word(fail.http),
+                },
                 message,
                 details: detail,
             },

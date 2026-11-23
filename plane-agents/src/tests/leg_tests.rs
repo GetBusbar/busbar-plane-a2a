@@ -277,6 +277,15 @@ fn an_agent_s_error_is_the_caller_s_a2a_error() {
     assert_eq!(answered["id"], 7);
     assert_eq!(answered["error"]["code"], -32002);
     assert_eq!(answered["error"]["message"], "done already");
+    let rpc = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"done already"}}"#;
+    let (status, answered) = whole(Op::CancelTask, JSONRPC_V03, REST_V10, 200, rpc);
+    assert_eq!(status, 409);
+    assert_eq!(answered["error"]["code"], 409);
+    assert_eq!(answered["error"]["status"], "FAILED_PRECONDITION");
+    assert_eq!(
+        answered["error"]["details"][0]["reason"],
+        "TASK_NOT_CANCELABLE"
+    );
     let rpc = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"no such task"}}"#;
     let (status, answered) = whole(Op::GetTask, JSONRPC_V03, REST_V10, 200, rpc);
     assert_eq!(status, 404);
