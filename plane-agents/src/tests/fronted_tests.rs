@@ -130,6 +130,46 @@ fn a_v03_card_keeps_its_json_rpc_interface_only() {
 }
 
 #[test]
+fn a_dual_version_card_keeps_json_rpc_in_both_lists() {
+    let card = served(
+        br#"{
+          "supportedInterfaces": [
+            {"url": "https://planner.example/rpc", "protocolBinding": "JSONRPC"},
+            {"url": "https://planner.example/rest", "protocolBinding": "HTTP+JSON"}
+          ],
+          "additionalInterfaces": [
+            {"url": "https://planner.example/legacy-rpc", "transport": "JSONRPC"},
+            {"url": "https://planner.example/legacy-rest", "transport": "HTTP+JSON"}
+          ]
+        }"#,
+        AT,
+    );
+    for (list, binding) in [
+        ("supportedInterfaces", "protocolBinding"),
+        ("additionalInterfaces", "transport"),
+    ] {
+        let interfaces = card.get(list).and_then(|v| v.as_array()).expect(list);
+        assert_eq!(interfaces.len(), 1);
+        assert_eq!(
+            interfaces[0].get(binding).and_then(|v| v.as_str()),
+            Some("JSONRPC")
+        );
+        assert_eq!(interfaces[0].get("url").and_then(|v| v.as_str()), Some(AT));
+    }
+}
+
+#[test]
+fn the_modern_list_decides_whether_a_dual_version_card_is_served() {
+    let card = br#"{
+      "supportedInterfaces": [{"url": "https://planner.example/rest", "protocolBinding": "HTTP+JSON"}],
+      "url": "https://planner.example/rpc",
+      "preferredTransport": "JSONRPC",
+      "additionalInterfaces": [{"url": "https://planner.example/legacy-rpc", "transport": "JSONRPC"}]
+    }"#;
+    assert_eq!(fronted::rewrite(card, AT), Err(fronted::NO_BINDING));
+}
+
+#[test]
 fn a_backend_address_that_survives_the_rewrite_refuses_the_card() {
     for card in [
         br#"{"name":"s","url":"https://b.example/a2a","description":"also at b.example/a2a"}"#.as_slice(),

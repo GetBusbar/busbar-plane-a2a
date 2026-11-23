@@ -74,20 +74,16 @@ pub(crate) fn rewrite(card: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
     }
     let hosts: Vec<String> = authorities.iter().map(|a| host(a).to_owned()).collect();
 
-    // v1.0's ordered list decides when the card states one; else v0.3's main endpoint and its further interfaces.
-    let offered = match keep_jsonrpc(&mut card, SUPPORTED, SUPPORTED_BINDING, at) {
-        Some(offered) => offered,
-        None => {
-            let main = card.get(URL).is_some()
-                && card
-                    .get(PREFERRED)
-                    .and_then(|t| t.as_str())
-                    .is_none_or(|t| t.eq_ignore_ascii_case(JSONRPC));
-            let further =
-                keep_jsonrpc(&mut card, ADDITIONAL, ADDITIONAL_BINDING, at).unwrap_or(false);
-            main || further
-        }
-    };
+    // Filter both lists; v1.0's ordered list decides eligibility when present.
+    let further = keep_jsonrpc(&mut card, ADDITIONAL, ADDITIONAL_BINDING, at).unwrap_or(false);
+    let offered = keep_jsonrpc(&mut card, SUPPORTED, SUPPORTED_BINDING, at).unwrap_or_else(|| {
+        let main = card.get(URL).is_some()
+            && card
+                .get(PREFERRED)
+                .and_then(|t| t.as_str())
+                .is_none_or(|t| t.eq_ignore_ascii_case(JSONRPC));
+        main || further
+    });
     if !offered {
         return Err(NO_BINDING);
     }
