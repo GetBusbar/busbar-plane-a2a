@@ -728,6 +728,13 @@ fn at_most_4096_finished_tasks_are_kept_and_the_oldest_goes_first() {
 
 // ---- 5. a tripped agent ------------------------------------------------------------------------------------
 
+#[test]
+fn the_plane_requests_that_agents_stay_eligible_below_the_trip_threshold() {
+    let host = harness();
+    let port = host.open_plane("ps8-trip-only", CANONICAL).expect("open");
+    assert_ne!(port.facts() & plane::FB_TRIP_ONLY, 0);
+}
+
 /// The contrast case 5 is drawn against: an agent the trust book does not serve is refused by the plane before
 /// any FORWARD (403, its state named); no submission was admitted, so no task is made.
 #[test]
