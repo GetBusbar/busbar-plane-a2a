@@ -188,6 +188,52 @@ fn a_task_verb_names_its_task_by_path_on_http_json_and_by_params_elsewhere() {
 }
 
 #[test]
+fn translated_task_verbs_use_the_rewritten_resource_name_or_the_explicit_id() {
+    for (method, op, suffix) in [
+        ("GetTask", Op::GetTask, ""),
+        ("CancelTask", Op::CancelTask, ":cancel"),
+        ("SubscribeToTask", Op::Subscribe, ":subscribe"),
+    ] {
+        for (explicit, held_task, far_task) in [
+            (None, "local-task", "far-task"),
+            (Some(serde_json::json!(7)), "local-task", "far-task"),
+            (
+                Some(serde_json::json!("direct-task")),
+                "direct-task",
+                "far-direct",
+            ),
+        ] {
+            let mut call = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": method,
+                "params": {"name": "tasks/local-task/child"}
+            });
+            if let Some(id) = explicit {
+                call["params"]["id"] = id;
+            }
+            let body = serde_json::to_vec(&call).expect("JSON");
+            let parsed = proto::parse_rpc(&json::parse(&body).expect("request")).expect("task");
+            assert_eq!(parsed.task.as_deref(), Some(held_task));
+            let spliced = crate::task::to_agent(true, &body, held_task, far_task)
+                .expect("rewritten to agent task");
+            let send = |to| request(op, JSONRPC_V10, to, &spliced, "", Some("1")).expect("spelled");
+
+            let rest = send(REST_V10);
+            assert_eq!(rest.path, format!("/tasks/{far_task}{suffix}"));
+
+            let rpc = send(JSONRPC_V03);
+            let decoded: serde_json::Value = serde_json::from_slice(&rpc.body).expect("JSON-RPC");
+            assert_eq!(decoded["params"]["id"], far_task);
+            assert!(decoded["params"].get("name").is_none());
+
+            let grpc = send(GRPC_V10);
+            let composed = crate::grpc::compose(&grpc.path, &grpc.body).expect("gRPC request");
+            let decoded: serde_json::Value = serde_json::from_slice(&composed).expect("JSON");
+            assert_eq!(decoded["params"]["id"], far_task);
+        }
+    }
+}
+
+#[test]
 fn a_rest_get_task_preserves_decoded_history_length_on_other_bindings() {
     for (tail, expected) in [
         ("/tasks/far-task-1?historyLength=%30", Some(0)),

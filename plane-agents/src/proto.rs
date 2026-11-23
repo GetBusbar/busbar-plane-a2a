@@ -228,6 +228,16 @@ fn task_of_name(name: &str) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
+/// A task reference in request params. A string `id` takes precedence over a resource `name`.
+pub(crate) fn task_reference(params: &Value) -> Option<&str> {
+    params.get("id").and_then(|v| v.as_str()).or_else(|| {
+        params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .and_then(task_of_name)
+    })
+}
+
 /// The task a message continues (`message.taskId`).
 pub(crate) fn message_task(root: &Value) -> Option<String> {
     root.get("message")?
@@ -272,11 +282,7 @@ pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
             let task_id = p.get("taskId").filter(|_| op.is_push_config());
             let task = match task_id {
                 Some(v) => v.as_str().filter(|s| !s.is_empty()),
-                None => p.get("id").and_then(|v| v.as_str()).or_else(|| {
-                    p.get("name")
-                        .and_then(|v| v.as_str())
-                        .and_then(task_of_name)
-                }),
+                None => task_reference(p),
             };
             task.map(str::to_owned)
         })

@@ -19,7 +19,7 @@
 //!
 //! Every map is pure and writes its members in a fixed order ([`J`]), so one call is always spelled the same bytes.
 
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value};
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::records::{tag as generic, Records};
@@ -417,19 +417,28 @@ pub(crate) fn request(
     tail: &str,
     rpc_id: Option<&str>,
 ) -> Result<Outbound, RpcFail> {
-    let empty = Value::new_object();
-    let root;
-    let built;
-    let held: &Value = match relay.binding {
+    let mut empty = Value::new_object();
+    let mut root;
+    let mut built;
+    let held = match relay.binding {
         Binding::JsonRpc | Binding::Grpc => {
             root = json::parse(body).map_err(|e| RpcFail::unread(&e))?;
-            root.get("params").unwrap_or(&empty)
+            root.get_mut("params").unwrap_or(&mut empty)
         }
         Binding::Rest => {
             built = rest_params(op, body, tail)?;
-            &built
+            &mut built
         }
     };
+    // All target bindings take a bare id. Resolve it from the relay params after any task rewrite.
+    if matches!(op, Op::GetTask | Op::CancelTask | Op::Subscribe)
+        && held.get("id").as_str().is_none()
+    {
+        let id = proto::task_reference(held).map(Value::from);
+        if let (Some(params), Some(id)) = (held.as_object_mut(), id) {
+            params.insert("id", id);
+        }
+    }
     let mapped = params(op, held, to.v1);
     match to.binding {
         Binding::JsonRpc => {
