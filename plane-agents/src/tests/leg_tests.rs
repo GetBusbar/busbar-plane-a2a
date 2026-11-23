@@ -327,6 +327,8 @@ fn grpc_answers_need_valid_completion_status_after_complete_messages() {
         Some(b"".as_slice()),
         Some(b"invalid"),
         Some(b"+0"),
+        Some(b"00"),
+        Some(b"05"),
         Some(b"17"),
         Some(b"0"),
     ] {

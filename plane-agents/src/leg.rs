@@ -695,7 +695,10 @@ fn grpc_status(bytes: &[u8]) -> GrpcStatus {
         }
         if let Ok((name, value)) = rec.pair() {
             if name.eq_ignore_ascii_case("grpc-status") {
-                if code.is_some() || !value.iter().all(u8::is_ascii_digit) {
+                if code.is_some()
+                    || (value.len() > 1 && value[0] == b'0')
+                    || !value.iter().all(u8::is_ascii_digit)
+                {
                     return GrpcStatus::Malformed;
                 }
                 let Some(parsed) = std::str::from_utf8(value)
