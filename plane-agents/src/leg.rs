@@ -597,7 +597,7 @@ pub(crate) fn mirror(to: Leg, far: &str, callback: &str, token: &str) -> Result<
 pub(crate) const HELD_MAX: usize = 16 * 1024 * 1024;
 
 /// The A2A error a JSON-RPC error code names (A2A 1.0 section 5.4), with the agent's message.
-fn fail_of(code: i64, message: &str) -> RpcFail {
+pub(crate) fn fail_of(code: i64, message: &str) -> RpcFail {
     let (reason, http) = match code {
         -32001 => ("TASK_NOT_FOUND", 404),
         -32002 => ("TASK_NOT_CANCELABLE", 409),
