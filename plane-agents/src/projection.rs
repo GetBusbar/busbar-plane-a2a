@@ -119,16 +119,16 @@ pub(crate) fn path_params(task: &str, query: &str) -> Option<Params<'static>> {
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = decoded(name)?;
-        let value = decoded(value)?;
         text.push(',');
         text.push_str(&sonic_rs::to_string(name.as_str()).ok()?);
+        if !names.insert(name) {
+            return None;
+        }
+        let value = decoded(value)?;
         text.push(':');
         match value.parse::<i64>() {
             Ok(number) => text.push_str(&number.to_string()),
             Err(_) => text.push_str(&sonic_rs::to_string(value.as_str()).ok()?),
-        }
-        if !names.insert(name) {
-            return None;
         }
     }
     text.push('}');
