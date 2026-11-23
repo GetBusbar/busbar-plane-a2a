@@ -59,6 +59,5 @@ pub(crate) struct Configuration<'a>(pub(crate) Vec<ConfigurationField<'a>>);
 pub(crate) enum ConfigurationField<'a> {
     OutputModes(&'a Value),
     HistoryLength(&'a Value),
-    Blocking(&'a Value),
-    Immediate(&'a Value),
+    Blocking(bool),
 }

@@ -14,10 +14,10 @@ const REST_V03: Leg = Leg::new(Binding::Rest, false);
 const REST_V10: Leg = Leg::new(Binding::Rest, true);
 const GRPC_V10: Leg = Leg::new(Binding::Grpc, true);
 
-const SEND_V03_RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}}"#;
-const SEND_V10_RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
-const SEND_V03_REST: &str = r#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#;
-const SEND_V10_REST: &str = r#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
+const SEND_V03_RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]},"configuration":{"blocking":false}}}"#;
+const SEND_V10_RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}}"#;
+const SEND_V03_REST: &str = r#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]},"configuration":{"blocking":false}}"#;
+const SEND_V10_REST: &str = r#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}"#;
 
 fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("text")
@@ -111,21 +111,21 @@ fn a_send_is_spelled_on_every_leg_as_the_case_far_ends_take_it() {
         let sent = on(JSONRPC_V03);
         assert_eq!((sent.method, sent.path.as_str()), ("POST", ""));
         assert_eq!(text(&sent.body), SEND_V03_RPC);
-        assert_eq!(sent.body.len(), 181);
+        assert_eq!(sent.body.len(), 216);
         let sent = on(JSONRPC_V10);
         assert_eq!(text(&sent.body), SEND_V10_RPC);
-        assert_eq!(sent.body.len(), 154);
+        assert_eq!(sent.body.len(), 197);
         let sent = on(REST_V03);
         assert_eq!(
             (sent.method, sent.path.as_str()),
             ("POST", "/v1/message:send")
         );
         assert_eq!(text(&sent.body), SEND_V03_REST);
-        assert_eq!(sent.body.len(), 123);
+        assert_eq!(sent.body.len(), 158);
         let sent = on(REST_V10);
         assert_eq!((sent.method, sent.path.as_str()), ("POST", "/message:send"));
         assert_eq!(text(&sent.body), SEND_V10_REST);
-        assert_eq!(sent.body.len(), 97);
+        assert_eq!(sent.body.len(), 140);
         let sent = on(GRPC_V10);
         assert_eq!(sent.path, "/lf.a2a.v1.A2AService/SendMessage");
         assert_eq!(sent.content_type, Some("application/grpc"));
@@ -136,6 +136,7 @@ fn a_send_is_spelled_on_every_leg_as_the_case_far_ends_take_it() {
         message.extend_from_slice(b"ctx-1");
         message.extend_from_slice(&[0x20, 1, 0x2a, 7, 0x0a, 5]);
         message.extend_from_slice(b"hello");
+        message.extend_from_slice(&[0x1a, 2, 0x20, 1]); // configuration.return_immediately
         assert_eq!(sent.body, grpc::frame(&message));
     }
 }
@@ -308,6 +309,87 @@ fn a_send_s_configuration_maps_blocking_to_return_immediately() {
         text(&back.body),
         r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m","role":"agent","parts":[{"kind":"file","file":{"uri":"https://f/x","mimeType":"text/plain","name":"x"}},{"kind":"data","data":{"a":1}}]},"configuration":{"blocking":true,"historyLength":2}}}"#
     );
+}
+
+#[test]
+fn unary_sends_carry_the_callers_default_across_versions() {
+    for (source, to, key) in [
+        (REST_V10, REST_V03, "blocking"),
+        (REST_V03, REST_V10, "returnImmediately"),
+    ] {
+        for body in [
+            br#"{"message":{}}"#.as_slice(),
+            br#"{"message":{},"configuration":{}}"#,
+            br#"{"message":{},"configuration":{"historyLength":2}}"#,
+        ] {
+            let send = request(Op::Send, source, to, body, "", None, None).expect("unary send");
+            let params: serde_json::Value = serde_json::from_slice(&send.body).expect("params");
+            assert_eq!(params["configuration"][key].as_bool(), Some(true));
+            let stream = request(Op::Stream, source, to, body, "", None, None).expect("stream");
+            let params: serde_json::Value = serde_json::from_slice(&stream.body).expect("params");
+            assert!(params["configuration"].get(key).is_none());
+        }
+    }
+
+    // Proto3 drops an explicitly false scalar when the request is decoded back to ProtoJSON.
+    let (_, frame) = grpc::request_frame(
+        Op::Send,
+        br#"{"message":{},"configuration":{"returnImmediately":false}}"#,
+    )
+    .expect("frame");
+    let rpc = grpc::compose("/lf.a2a.v1.A2AService/SendMessage", &frame).expect("gRPC caller");
+    let send =
+        request(Op::Send, JSONRPC_V10, REST_V03, &rpc, "", None, None).expect("legacy request");
+    let params: serde_json::Value = serde_json::from_slice(&send.body).expect("params");
+    assert_eq!(params["configuration"]["blocking"].as_bool(), Some(true));
+}
+
+#[test]
+fn part_data_null_survives_both_grpc_encoders_as_a_selected_oneof() {
+    let message = br#"{"message":{"parts":[{"data":null},{}]}}"#;
+    let (_, frame) = grpc::request_frame(Op::Send, message).expect("request frame");
+    let rpc = grpc::compose("/lf.a2a.v1.A2AService/SendMessage", &frame).expect("gRPC caller");
+    let params: serde_json::Value = serde_json::from_slice(&rpc).expect("JSON");
+    let expected = serde_json::json!([{"data":null},{"text":""}]);
+    assert_eq!(params["params"]["message"]["parts"], expected);
+    let bytes = grpc::answer(Op::Send, message).expect("answer bytes");
+    let reply = grpc::answer_message(Op::Send, &bytes).expect("reply");
+    let parts: serde_json::Value = serde_json::to_value(&reply["message"]["parts"]).expect("parts");
+    assert_eq!(parts, expected);
+    let conflict = br#"{"message":{"parts":[{"data":null,"text":"other"}]}}"#;
+    assert!(grpc::request_frame(Op::Send, conflict).is_err());
+}
+
+#[test]
+fn non_object_data_is_unrepresentable_on_a_legacy_leg() {
+    for value in ["null", "true", "7", "[]", r#""data""#] {
+        let message = format!(r#"{{"message":{{"parts":[{{"data":{value}}}]}}}}"#);
+        let fail = request(
+            Op::Send,
+            REST_V10,
+            REST_V03,
+            message.as_bytes(),
+            "",
+            None,
+            None,
+        )
+        .expect_err("unrepresentable request");
+        assert_eq!((fail.http, fail.code), (400, -32602));
+        let (status, reply) = whole(Op::Send, REST_V10, JSONRPC_V03, 200, message.as_bytes());
+        assert_eq!(status, 502);
+        assert_eq!(reply["error"]["code"], -32006);
+        assert!(reply.get("result").is_none());
+
+        let tagged: Value = sonic_rs::from_str(&format!(r#"{{"kind":"data","data":{value}}}"#))
+            .expect("legacy part");
+        assert!(matches!(output_part(&tagged), crate::output::Part::Unread));
+        let untagged: Value =
+            sonic_rs::from_str(&format!(r#"{{"data":{value}}}"#)).expect("v1 part");
+        assert!(matches!(
+            output_part(&untagged),
+            crate::output::Part::Data { .. }
+        ));
+    }
 }
 
 fn whole(op: Op, from: Leg, to: Leg, status: u16, body: &[u8]) -> (u16, serde_json::Value) {
@@ -500,6 +582,32 @@ fn a_stream_is_read_back_event_by_event() {
         text(&events[0]),
         "data: {\"kind\":\"status-update\",\"taskId\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"completed\"},\"final\":true}\n\n"
     );
+}
+
+#[test]
+fn an_authentication_pause_reaches_the_legacy_client_before_the_stream_resumes() {
+    let mut answer = Answer::new(Op::Subscribe, REST_V10, REST_V03, None);
+    assert!(answer.head(200, Some("text/event-stream"), &[]));
+    for (state, final_event) in [
+        ("TASK_STATE_AUTH_REQUIRED", false),
+        ("TASK_STATE_WORKING", false),
+        ("TASK_STATE_COMPLETED", true),
+    ] {
+        let upstream = format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "statusUpdate":{"taskId":"t","contextId":"c","status":{"state":state}}
+            })
+        );
+        let mut events = Vec::new();
+        answer.body(upstream.as_bytes(), &mut events);
+        let [event] = events.as_slice() else {
+            panic!("one immediate event");
+        };
+        let legacy: serde_json::Value =
+            serde_json::from_slice(event.strip_prefix(b"data: ").expect("SSE")).expect("JSON");
+        assert_eq!(legacy["final"].as_bool(), Some(final_event));
+    }
 }
 
 #[test]

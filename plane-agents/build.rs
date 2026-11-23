@@ -38,6 +38,13 @@ const NULL_MAP: (&str, &str) = (
     "map_.next_value::<Option<std::collections::BTreeMap<_, _>>>()?.unwrap_or_default()",
 );
 
+/// A null google.protobuf.Value is a selected oneof arm. Read it with Value's
+/// deserializer before the surrounding Option can interpret it as an absent field.
+const PART_DATA: (&str, &str) = (
+    "map_.next_value::<::std::option::Option<_>>()?.map(part::Content::Data)",
+    "Some(part::Content::Data(map_.next_value()?))",
+);
+
 /// Every proto `map` field becomes a `BTreeMap`, in prost's messages and in pbjson's serde alike:
 /// the request-path module that includes them bans `std::collections::HashMap` (SipHash), and
 /// neither generator can name another hasher. A map's members are the same; only the order they
@@ -82,6 +89,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut generated = std::fs::read_to_string(&serde_path)?;
 
     let proto = std::fs::read_to_string(PROTO_FILES[0])?;
+    if generated.matches(PART_DATA.0).count() != 1 {
+        return Err("expected one generated Part.data oneof deserializer".into());
+    }
+    generated = generated.replace(PART_DATA.0, PART_DATA.1);
     let maps = generated.matches(NULL_MAP.0).count();
     if maps != NULL_MAP_FIELDS {
         return Err(format!(
