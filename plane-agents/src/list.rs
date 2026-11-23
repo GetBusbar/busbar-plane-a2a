@@ -324,7 +324,7 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
             tasks.push(Listed {
                 id: id.to_owned(),
                 state: held.state,
-                at: held.at,
+                at: held.at.filter(|at| stamp(Some(*at)).is_some()),
                 context: held.context,
             });
         }
@@ -531,6 +531,7 @@ struct StatusOut {
 /// A status time (UNIX seconds) as a protobuf timestamp.
 fn stamp(at: Option<u64>) -> Option<Timestamp> {
     at.and_then(|s| i64::try_from(s).ok())
+        .filter(|seconds| crate::wkt::representable(*seconds, 0))
         .map(|seconds| Timestamp { seconds, nanos: 0 })
 }
 
@@ -544,7 +545,7 @@ struct RpcAnswer<'a> {
 
 /// The answer's JSON: the JSON-RPC response echoing `rpc_id` (Some), or the bare `ListTasksResponse` (None, the
 /// HTTP+JSON body).
-pub(crate) fn render(page: &Page, v1: bool, rpc_id: Option<&Value>) -> Vec<u8> {
+pub(crate) fn render(page: &Page, v1: bool, rpc_id: Option<&Value>) -> Result<Vec<u8>, Fail> {
     let answer = Answer {
         tasks: page
             .tasks
@@ -570,12 +571,19 @@ pub(crate) fn render(page: &Page, v1: bool, rpc_id: Option<&Value>) -> Vec<u8> {
         }),
         None => sonic_rs::to_vec(&answer),
     };
-    rendered.unwrap_or_default()
+    rendered.map_err(|_| Fail::unsupported())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_timestamp_beyond_the_protobuf_calendar_is_omitted() {
+        assert!(stamp(Some(253_402_300_799)).is_some());
+        assert!(stamp(Some(253_402_300_800)).is_none());
+        assert!(stamp(Some(u64::MAX)).is_none());
+    }
 
     #[test]
     fn list_tasks_token_round_trips_and_refuses_what_it_did_not_issue() {

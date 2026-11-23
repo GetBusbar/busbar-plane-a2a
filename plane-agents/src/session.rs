@@ -2252,6 +2252,11 @@ fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
         return refuse_list(s, out, &list::over_bound());
     }
     let page = list::page(&s.list, tasks);
+    let body = match s.binding {
+        Binding::Rest => list::render(&page, s.v1, None)?,
+        Binding::JsonRpc => list::render(&page, s.v1, Some(&s.rpc_id_value().unwrap_or_default()))?,
+        Binding::Grpc => list::message(&page),
+    };
     wire::audit(
         out,
         plane::AUDIT_APPLIED,
@@ -2260,27 +2265,9 @@ fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
     )?;
     s.stage = Stage::Answered;
     s.responded = true;
-    match s.binding {
-        Binding::Rest => {
-            return wire::respond(
-                out,
-                200,
-                "application/json",
-                &list::render(&page, s.v1, None),
-            )
-        }
-        Binding::JsonRpc => {
-            let id = s.rpc_id_value().unwrap_or_default();
-            return wire::respond(
-                out,
-                200,
-                "application/json",
-                &list::render(&page, s.v1, Some(&id)),
-            );
-        }
-        Binding::Grpc => {}
+    if s.binding != Binding::Grpc {
+        return wire::respond(out, 200, "application/json", &body);
     }
-    let message = list::message(&page);
     out.put_pod(
         tag::RESPOND,
         &plane::Respond {
@@ -2289,7 +2276,7 @@ fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
         },
     )?;
     out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
-    grpc_message(out, &message)?;
+    grpc_message(out, &body)?;
     out.put(tag::TRAILERS, &[])?;
     out.put_pair(generic::PAIR, "grpc-status", b"0")?;
     out.put(tag::END, &[])?;
