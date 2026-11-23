@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
-name = "busbar-plane-a2a-plugin"
+name = "busbar-plane-agents-plugin"
 version = "1.6.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -24,12 +24,12 @@ dropped-in = []
 
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
-busbar-plane-a2a = { path = "../plane-a2a" }
+busbar-plane-agents = { path = "../plane-agents" }
 busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
 # The suites open this crate's own cdylib WITH the entry on.
-busbar-plane-a2a-plugin = { path = ".", features = ["dropped-in"] }
+busbar-plane-agents-plugin = { path = ".", features = ["dropped-in"] }
 # The safe test host and the conformance suites; the only busbar dev-dependency (IF section 15.1b).
 busbar-plugin-test = { workspace = true }
 # The A2A conformance driver (`examples/a2a_conformance`) signs the fronted agent's card (Ed25519 JWS) and the

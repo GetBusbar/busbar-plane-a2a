@@ -107,6 +107,8 @@ pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
 
 /// D_ROOT_TERM: the one root config key this plane owns; core hands the whole `agents:` block to it.
 pub(crate) const ROOT_TERM: &str = "agents";
+/// D_MOUNT: the path below core's `public_url` at which this plane instance is one protected resource.
+pub(crate) const MOUNT: &str = "/a2a";
 
 /// The billable class of the request body bytes an agent was sent.
 pub(crate) const CLASS_REQUEST_BYTES: &str = "a2a.request_bytes";
@@ -491,6 +493,7 @@ impl Open for A2a {
                 &wire::route_caller_body(*id, plane::CALLER_HOLDER),
             );
         }
+        d.item_text(plane::tag::D_MOUNT, MOUNT);
         d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
         for class in [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES] {
@@ -505,7 +508,9 @@ impl Open for A2a {
 /// `D_DIALECT`: the one upstream dialect word this plane declares, the `protocol` of a library entry it owns.
 pub(crate) const UPSTREAM_DIALECT: &str = "a2a";
 
-busbar_plugin_abi::plugin!(Plane, A2a, former_names: "a2a");
+// Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
+// plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
+busbar_plugin_abi::plugin!(Plane, A2a, former_names: "agents,a2a,busbar-plane-a2a");
 
 #[cfg(test)]
 #[path = "tests/route_record_tests.rs"]

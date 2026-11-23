@@ -38,7 +38,7 @@ struct Declared {
 /// The plane's data routes (its admin verbs are mounted under the admin listener, not here).
 fn declared() -> Vec<Declared> {
     let harness =
-        Harness::admit_linked(&busbar_plane_a2a::PLUGIN, FakeNeeds::new()).expect("admitted");
+        Harness::admit_linked(&busbar_plane_agents::PLUGIN, FakeNeeds::new()).expect("admitted");
     let described = harness
         .registry()
         .described(harness.identity())

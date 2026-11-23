@@ -7,7 +7,7 @@
 //!   a2a-acts        the A2A project's own ACTS corpus (`a2aproject/a2a-itk`, its `run_acts.py --sut-url`), over
 //!                   JSON-RPC, gRPC and REST. ACTS needs an agent that answers its `tck-*` behaviours, which a
 //!                   gateway cannot, so the registered agent is the a2a-python SDK's own itk agent. The behaviours
-//!                   file is `acts-behaviors.yaml`, written from the plane's card (plane-a2a/src/card.rs).
+//!                   file is `acts-behaviors.yaml`, written from the plane's card (plane-agents/src/card.rs).
 //!   a2a-compliance  `@a2a-compliance/cli` (UltraSkye/a2a-compliance, MIT): `run <address>`, JSON-RPC 2.0 for A2A
 //!                   0.3 and 1.0, agent-card and security probes. The registered agent is the TCK's own SUT.
 //!

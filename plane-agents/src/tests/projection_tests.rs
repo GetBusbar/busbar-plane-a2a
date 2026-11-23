@@ -3,7 +3,7 @@
 
 //! The hook projection of an A2A request: one `user` turn whose text is the params as JSON, the size facts a
 //! hook screens on, and a hook's rewrite read back as the params (core #460; the boundary is
-//! `plane-a2a-plugin/tests/native_hooks.rs`).
+//! `plane-agents-plugin/tests/native_hooks.rs`).
 
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
