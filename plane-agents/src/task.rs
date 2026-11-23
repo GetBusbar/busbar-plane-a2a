@@ -14,6 +14,8 @@
 //!   caller and a caller's id never reaches the agent. For an anonymous caller the id is the whole capability
 //!   to the task, so its entropy is the host's, never the agent's.
 
+use std::borrow::Cow;
+
 use busbar_plugin_abi::plane;
 use sonic_rs::{JsonValueMutTrait, JsonValueTrait, Value};
 
@@ -332,7 +334,7 @@ pub(crate) fn tail_to_agent(tail: &str, ours: &str, far: &str) -> Option<String>
 }
 
 /// An agent's answer (a JSON body, or one event's data) as the caller reads it: every task id it states, in
-/// every shape the protocol answers with ([`heard`]'s), is busbar's id `ids.ours`; a context id that is the
+/// every shape the protocol answers with, is busbar's id `ids.ours`; a context id that is the
 /// agent's task id is too, and a task reference other than this task is not relayed. The first task id the
 /// answer states is the agent's, held in `ids.far` when it was not known. The JSON-RPC envelope's `id`, an error
 /// and a part's content are left as the agent wrote them. When given, `seen` reads task metadata before the
@@ -357,16 +359,17 @@ pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids, seen: Option<&mut See
     let Ok(text) = std::str::from_utf8(event) else {
         return event.to_vec();
     };
-    let mut data: Option<String> = None;
+    let mut data: Option<Cow<'_, str>> = None;
     for line in text.lines() {
         if let Some(part) = line.strip_prefix("data:") {
             let part = part.strip_prefix(' ').unwrap_or(part);
             match data.as_mut() {
                 Some(all) => {
+                    let all = all.to_mut();
                     all.push('\n');
                     all.push_str(part);
                 }
-                None => data = Some(part.to_owned()),
+                None => data = Some(Cow::Borrowed(part)),
             }
         }
     }
@@ -592,6 +595,13 @@ pub(crate) struct Seen {
     pub state: Option<&'static str>,
 }
 
+/// Task metadata in one already parsed JSON answer.
+pub(crate) fn seen(root: &Value) -> Seen {
+    let mut seen = Seen::default();
+    note(root, &mut seen, None);
+    seen
+}
+
 /// What an agent's answer says about the task it answers about, in every shape the protocol answers with: a
 /// JSON-RPC result or an HTTP+JSON body (a task, v1.0's `{task}` or `{statusUpdate}`, v0.3's `kind:
 /// status-update`), or the events of an SSE stream, where the last event to state a value is the one that stands.
@@ -601,6 +611,7 @@ pub(crate) struct Seen {
 ///
 /// The second value is an `id` the answer carries where a task's would be in a shape that names no task (the
 /// first such in `head`), which [`to_caller`] reads as the task's too.
+#[cfg(test)]
 pub(crate) fn heard(head: &[u8], tail: &[u8]) -> (Seen, Option<String>) {
     let mut seen = Seen::default();
     let mut loose = None;
@@ -612,6 +623,7 @@ pub(crate) fn heard(head: &[u8], tail: &[u8]) -> (Seen, Option<String>) {
 /// Fill what `seen` lacks from `body`. A stream's events are read last first and only until nothing is lacking,
 /// so a long stream costs its last event, not every one. Lines are split as bytes: a stream cut at a byte bound
 /// loses the line it was cut in, never the lines before it.
+#[cfg(test)]
 fn read(body: &[u8], seen: &mut Seen, mut loose: Option<&mut Option<String>>) {
     if let Ok(root) = crate::json::parse(body) {
         return note(&root, seen, loose);

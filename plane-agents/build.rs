@@ -4,7 +4,7 @@
 //! THE gRPC LINE'S MESSAGES, generated from the a2aproject's own `a2a.proto` (vendored verbatim in `proto/`, with the minimal `google.api` option stubs it imports, from the `a2a-pb` 0.2.0 crate, Apache-2.0), as `a2a-pb` generated them: the prost messages with the well-known types mapped to the plane's own (`crate::wkt`, `pbjson-types`' mapping without its calendar crate), and pbjson's ProtoJSON serde for the `lf.a2a.v1` package, patched as `a2a-pb` patched it so a JSON `null` for a repeated or map member reads as empty (ARCHITECT ruling Q1 (C), 2026-10-04: the plane generates its messages; no gRPC server stack in a plane's closure).
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const PROTO_FILES: &[&str] = &["proto/a2a.proto"];
 const PROTO_INCLUDES: &[&str] = &["proto"];
@@ -56,6 +56,11 @@ const INVALID_VARIANT: (&str, &str) = (
 /// How many map fields the vendored proto has: the null-map patch must match each.
 const NULL_MAP_FIELDS: usize = 7;
 
+/// Preserve the OS error along with the stage and file that produced it.
+fn file_error(stage: &str, path: &Path, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{stage} {}: {error}", path.display()))
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rerun-if-changed=proto");
 
@@ -71,7 +76,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .btree_map(BTREE_MAP_PATHS);
     config.compile_protos(PROTO_FILES, PROTO_INCLUDES)?;
 
-    let descriptor_set = std::fs::read(&descriptor_path)?;
+    let descriptor_set = std::fs::read(&descriptor_path)
+        .map_err(|e| file_error("read descriptor", &descriptor_path, e))?;
     pbjson_build::Builder::new()
         .out_dir(&out_dir)
         .register_descriptors(&descriptor_set)?
@@ -79,9 +85,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .build(PROTOJSON_PACKAGES)?;
 
     let serde_path = out_dir.join("lf.a2a.v1.serde.rs");
-    let mut generated = std::fs::read_to_string(&serde_path)?;
+    let mut generated = std::fs::read_to_string(&serde_path)
+        .map_err(|e| file_error("read generated serde", &serde_path, e))?;
 
-    let proto = std::fs::read_to_string(PROTO_FILES[0])?;
+    let proto = std::fs::read_to_string(PROTO_FILES[0])
+        .map_err(|e| file_error("read vendored proto", Path::new(PROTO_FILES[0]), e))?;
     let maps = generated.matches(NULL_MAP.0).count();
     if maps != NULL_MAP_FIELDS {
         return Err(format!(
@@ -125,7 +133,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // write is dropped, and the code it covered is made right here instead.
     let (generated, _) = without_allows(&generated, "pbjson-build")?;
     let prost_path = out_dir.join("lf.a2a.v1.rs");
-    let messages = std::fs::read_to_string(&prost_path)?;
+    let messages = std::fs::read_to_string(&prost_path)
+        .map_err(|e| file_error("read generated messages", &prost_path, e))?;
     // `#[allow(deprecated)]` covered pbjson's reading and writing of the proto's two
     // `[deprecated = true]` fields (OAuthFlows `implicit` and `password`), which prost marks
     // `#[deprecated]`. The plane must still carry them on the wire (the deprecation is the
@@ -140,8 +149,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
     let (messages, _) = without_allows(&messages, "prost-build")?;
-    std::fs::write(&prost_path, messages)?;
-    std::fs::write(serde_path, generated)?;
+    std::fs::write(&prost_path, messages)
+        .map_err(|e| file_error("write patched messages", &prost_path, e))?;
+    std::fs::write(&serde_path, generated)
+        .map_err(|e| file_error("write patched serde", &serde_path, e))?;
     Ok(())
 }
 

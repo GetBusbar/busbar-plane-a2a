@@ -1191,10 +1191,10 @@ pub(crate) fn inbound<'b>(
         if body.len() > BODY_MAX {
             return Inbound::refused(413, "a push body is at most 64 KiB");
         }
-        if crate::json::parse(body).is_err() {
+        let Ok(root) = crate::json::parse(body) else {
             return Inbound::refused(400, "a push body is one JSON value");
-        }
-        let (seen, _) = task::heard(body, &[]);
+        };
+        let seen = task::seen(&root);
         // A push about another task than the token's, or with no state this build reads, moves nothing.
         let Some(state) = seen
             .state
