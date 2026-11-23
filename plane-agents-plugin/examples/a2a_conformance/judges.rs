@@ -9,7 +9,8 @@
 //!                   gateway cannot, so the registered agent is the a2a-python SDK's own itk agent. The behaviours
 //!                   file is `acts-behaviors.yaml`, written from the plane's card (plane-agents/src/card.rs).
 //!   a2a-compliance  `@a2a-compliance/cli` (UltraSkye/a2a-compliance, MIT): `run <address>`, JSON-RPC 2.0 for A2A
-//!                   0.3 and 1.0, agent-card and security probes. The registered agent is the TCK's own SUT.
+//!                   0.3 and 1.0, agent-card and security probes. The registered agent is that CLI release's own
+//!                   reference agent; the pinned CLI cannot parse the TCK's proto-first A2A 1.0 card.
 //!
 //! Neither tool documents a credential option (read from each tool's own `--help` at its pin: ACTS has
 //! `--sut-url`, `--behaviors`, `--reduced-sut-url`, `--auth-sut-url` and a fixed `Bearer itk-valid-token` of its own;
@@ -30,6 +31,8 @@ const ITK_REF: &str = "604239c697f03f9b1c012c918caf3bb543c8e4ed";
 const A2A_PYTHON_REF: &str = "a01d990fba5053e475b2689b2960389051b585f7";
 /// The published `@a2a-compliance/cli` version.
 const COMPLIANCE_VERSION: &str = "0.3.3";
+/// UltraSkye/a2a-compliance v0.3.3, including the unmodified reference peer for that CLI.
+const COMPLIANCE_REFERENCE_REF: &str = "d5415ceb1fefcfcaf522a342cf35d9b67f161e2f";
 
 const ACTS_HOME: &str = "/opt/busbar-conformance/a2a-acts";
 const COMPLIANCE_HOME: &str = "/opt/busbar-conformance/a2a-compliance";
@@ -384,8 +387,7 @@ fn acts(work: &Path) -> (Legs, Counts) {
 
 struct Compliance {
     cli: PathBuf,
-    tck: PathBuf,
-    sut_python: PathBuf,
+    reference: PathBuf,
 }
 
 impl Compliance {
@@ -397,17 +399,17 @@ impl Compliance {
             COMPLIANCE_VERSION,
             "@a2a-compliance/cli",
         )?;
-        stated(&h, "tck-ref", TCK_REF, "a2a-tck (the control's agent)")?;
+        stated(
+            &h,
+            "reference-ref",
+            COMPLIANCE_REFERENCE_REF,
+            "a2a-compliance reference agent",
+        )?;
         let c = Self {
             cli: h.join("cli/node_modules/@a2a-compliance/cli/dist/index.js"),
-            tck: h.join("tck"),
-            sut_python: h.join("sut-venv/bin/python"),
+            reference: h.join("reference/examples/reference-agent/server.js"),
         };
-        for needed in [
-            c.cli.clone(),
-            c.tck.join("sut/a2a-python/sut_agent.py"),
-            c.sut_python.clone(),
-        ] {
+        for needed in [&c.cli, &c.reference] {
             if !needed.exists() {
                 return Err(format!(
                     "the a2a-compliance bundle lacks {}; the CI image stages it",
@@ -416,6 +418,24 @@ impl Compliance {
             }
         }
         Ok(c)
+    }
+
+    /// Launch the pinned CLI's own peer, with the same public address on every leg.
+    fn agent(&self, dir: &Path) -> Res<(Proc, u16)> {
+        let port = port_pair()?;
+        let mut cmd = Command::new("node");
+        cmd.arg(&self.reference)
+            .env("HOST", "127.0.0.1")
+            .env("PORT", port.to_string())
+            .env("PUBLIC_BASE", format!("http://127.0.0.1:{port}"));
+        let mut agent = Proc::spawn(cmd, "a2a-compliance's reference agent", dir.join("sut.log"))?;
+        wait_until(
+            "a2a-compliance's reference agent serving its card",
+            120,
+            Some(&mut agent),
+            || status(port, CARD, None) == 200,
+        )?;
+        Ok((agent, port))
     }
 
     /// `a2a-compliance run <base> --json --junit <file>`: its own summary and failed MUST ids.
@@ -459,7 +479,7 @@ fn compliance(work: &Path) -> (Legs, Counts) {
     let dir = work.join("control");
     let control = (|| -> Res<Value> {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let (_sut, port) = start_sut_at(&c.tck, &c.sut_python, &dir)?;
+        let (_sut, port) = c.agent(&dir)?;
         c.run(&dir, &format!("http://127.0.0.1:{port}"))
     })();
     legs.push((
@@ -468,7 +488,7 @@ fn compliance(work: &Path) -> (Legs, Counts) {
             .as_ref()
             .map(|r| {
                 format!(
-                    "a2a-compliance against the TCK's own SUT exited {}",
+                    "a2a-compliance against its own reference agent exited {}",
                     exit_of(r)
                 )
             })
@@ -482,7 +502,7 @@ fn compliance(work: &Path) -> (Legs, Counts) {
     let neg_dir = work.join("negative-control");
     let negative = (|| -> Res<String> {
         std::fs::create_dir_all(&neg_dir).map_err(|e| e.to_string())?;
-        let (_sut, port) = start_sut_at(&c.tck, &c.sut_python, &neg_dir)?;
+        let (_sut, port) = c.agent(&neg_dir)?;
         let front = front_backend(port, None, true)?;
         wait_until("the corrupting front serving the card", 30, None, || {
             status(front, CARD, None) == 200
@@ -498,7 +518,7 @@ fn compliance(work: &Path) -> (Legs, Counts) {
         };
         if exit_of(&red) == 0 || count(&red) <= count(base) {
             return Err(format!(
-                "a2a-compliance did not grade the JSON-RPC 1.0 peer worse than the TCK's own SUT (exit {}, failed MUSTs {} against {})",
+                "a2a-compliance did not grade the JSON-RPC 1.0 peer worse than its own reference agent (exit {}, failed MUSTs {} against {})",
                 exit_of(&red),
                 count(&red),
                 count(base)
@@ -513,7 +533,7 @@ fn compliance(work: &Path) -> (Legs, Counts) {
     legs.push(("negative-control", negative));
 
     let subject = (|| -> Res<String> {
-        let start = |dir: &Path| start_sut_at(&c.tck, &c.sut_python, dir);
+        let start = |dir: &Path| c.agent(dir);
         let Deployed {
             mut busbar,
             ports: p,
