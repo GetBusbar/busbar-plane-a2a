@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE A2A PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_abi`,
-//! IF section 8.6): the agent-to-agent protocol, spelled two ways (v0.3 and v1.0) over its JSON-RPC and HTTP+JSON
-//! bindings.
+//! IF section 8.6): A2A 0.3 and 1.0 over JSON-RPC and HTTP+JSON, and A2A 1.0 over gRPC.
 //!
 //! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
 //! dials a push, owns a socket or keeps state across replicas: core does. The one secret it holds is a caller's
