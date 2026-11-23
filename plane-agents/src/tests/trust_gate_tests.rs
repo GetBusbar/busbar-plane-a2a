@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
-    self, tag, AuditRec, EntitleAns, TrustAns, TrustItemState, TrustRec, UpNew,
+    self, tag, AuditRec, EntitleAns, LookupHit, TrustAns, TrustItemState, TrustRec, UpNew,
 };
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
 
@@ -134,6 +134,97 @@ fn answered(out: &Reply) -> String {
         .find(|r| r.tag == tag::BODY)
         .map(|r| String::from_utf8_lossy(r.body).into_owned())
         .expect("the caller is answered")
+}
+
+#[test]
+fn cancel_answers_locally_for_a_terminal_task_in_the_callers_scope() {
+    let a2a = a2a("cert_spki", "0s");
+    let cancel = |binding, v1, agent: Option<&str>, row: Option<&str>| {
+        let mut s = Call {
+            binding,
+            v1,
+            op: Op::CancelTask,
+            rpc_id: Some("7".to_owned()),
+            agent: agent.map(str::to_owned),
+            task: Some("t1".to_owned()),
+            stage: Stage::Looking,
+            ..Call::default()
+        };
+        let mut lookup = Reply::new();
+        if let Some(row) = row {
+            lookup
+                .put_pod_tail(
+                    tag::LOOKUP_HIT,
+                    &LookupHit {
+                        lookup: 0,
+                        key_len: 7,
+                    },
+                    format!("task/t1{row}").as_bytes(),
+                )
+                .expect("a scoped lookup result");
+        }
+        let mut out = Reply::new();
+        a2a.core_answer(
+            &mut s,
+            plane::P_LOOKUP,
+            lookup.as_bytes(),
+            &mut out,
+            &not_hashed,
+            super::unexpected_push_nonce,
+        )
+        .expect("answered");
+        out
+    };
+    let status = |out: &Reply| {
+        Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == tag::RESPOND)
+            .and_then(|r| r.pod::<plane::Respond>().ok())
+            .expect("a local response")
+            .status
+    };
+    for row in ["vendor\ncompleted\nfar-1", "vendor\nTASK_STATE_CANCELED"] {
+        for (binding, v1) in [
+            (Binding::JsonRpc, false),
+            (Binding::JsonRpc, true),
+            (Binding::Rest, true),
+        ] {
+            let out = cancel(binding, v1, Some("vendor"), Some(row));
+            assert_eq!(status(&out), 409);
+            assert_eq!(count(&out, tag::TRUST), 0);
+            assert_eq!(count(&out, tag::FORWARD), 0);
+            let body: serde_json::Value = serde_json::from_str(&answered(&out)).expect("JSON");
+            match binding {
+                Binding::JsonRpc => {
+                    assert_eq!(body["id"], 7);
+                    assert_eq!(body["error"]["code"], -32002);
+                    assert_eq!(body["error"]["data"][0]["reason"], "TASK_NOT_CANCELABLE");
+                }
+                Binding::Rest => {
+                    assert_eq!(body["error"]["code"], 409);
+                    assert_eq!(body["error"]["status"], "FAILED_PRECONDITION");
+                    assert_eq!(body["error"]["details"][0]["reason"], "TASK_NOT_CANCELABLE");
+                }
+                Binding::Grpc => unreachable!(),
+            }
+        }
+    }
+    let missing = cancel(Binding::JsonRpc, true, Some("vendor"), None);
+    assert_eq!(status(&missing), 404);
+    for (agent, row) in [
+        (Some("another"), "vendor\ncompleted\nfar-1"),
+        (None, "unregistered\ncompleted\nfar-1"),
+    ] {
+        let out = cancel(Binding::JsonRpc, true, agent, Some(row));
+        assert_eq!(out.as_bytes(), missing.as_bytes());
+    }
+    let live = cancel(
+        Binding::JsonRpc,
+        true,
+        Some("vendor"),
+        Some("vendor\nworking\nfar-1"),
+    );
+    assert_eq!(tags(&live), vec![tag::TRUST]);
 }
 
 /// The verdicts of the AUDIT rows in `out`.

@@ -2014,31 +2014,17 @@ impl A2a {
             }
         }
         match s.stage {
-            // A record that names no agent's id holds a task nothing may be sent to the agent about: only a
-            // request that is never relayed (one setting a push callback) is admitted on it.
+            // Without an agent task id, answer only operations that can be handled locally.
             Stage::Looking if flags & plane::P_LOOKUP != 0 => match hit {
-                // A finished task that never reached an agent is read from the caller's own record.
-                Some(task::Held {
-                    agent,
-                    state: Some(state),
-                    far: None,
-                    ..
-                }) if s.op == Op::GetTask
-                    && task::is_terminal(state)
-                    && self.agents.contains_key(&agent)
-                    && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
-                {
-                    if let Some(ours) = &s.task {
-                        self.push_lookups.retire(ours);
-                    }
-                    s.agent = Some(agent);
-                    answer_unreached(s, state, out)
-                }
                 Some(held)
                     if self.agents.contains_key(&held.agent)
                         && s.agent.as_deref().is_none_or(|hint| hint == held.agent)
-                        && (held.far.is_some() || s.callback.is_some()) =>
+                        && (held.far.is_some()
+                            || s.callback.is_some()
+                            || (matches!(s.op, Op::GetTask | Op::CancelTask)
+                                && held.state.is_some_and(task::is_terminal))) =>
                 {
+                    let unreached = held.far.is_none();
                     s.ids = s
                         .task
                         .clone()
@@ -2051,8 +2037,13 @@ impl A2a {
                         } else if let Some(ours) = &s.task {
                             self.push_lookups.retire(ours);
                         }
-                        if s.op == Op::PushSet {
-                            return s.refuse(out, &push::task_ended());
+                        match s.op {
+                            Op::CancelTask => {
+                                return s.refuse(out, &RpcFail::task_not_cancelable())
+                            }
+                            Op::GetTask if unreached => return answer_unreached(s, state, out),
+                            Op::PushSet => return s.refuse(out, &push::task_ended()),
+                            _ => {}
                         }
                     }
                     if s.op.is_push_config() {
