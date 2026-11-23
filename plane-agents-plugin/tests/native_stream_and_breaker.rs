@@ -53,7 +53,7 @@ struct Caller {
     body: Vec<u8>,
     ends: usize,
     forwards: Vec<bool>,
-    facts: Vec<u32>,
+    facts: Vec<String>,
     grants: Vec<(u32, String)>,
     lookups: Vec<(u32, u32, Vec<u8>)>,
     stores: Vec<(u32, u64, Vec<u8>, Vec<u8>)>,
@@ -86,9 +86,9 @@ impl Caller {
             PlaneOut::End => self.ends += 1,
             PlaneOut::Forward { stream } => self.forwards.push(stream),
             PlaneOut::Want(key, _) => assert_eq!(key, plane::W_UPSTREAM),
-            PlaneOut::Fact(key, _) => {
+            PlaneOut::Fact(key, value) => {
                 assert_eq!(key, plane::F_TASK_ID);
-                self.facts.push(key);
+                self.facts.push(format!("{value:?}"));
             }
             PlaneOut::Entitle { check, grant } => self.grants.push((check, grant.to_owned())),
             PlaneOut::Lookup { flags, limit, key } => {
@@ -105,7 +105,7 @@ impl Caller {
                 value,
             } => self
                 .stores
-                .push((flags, ttl_s, key.to_vec(), unstamped::unstamped(key, value))),
+                .push((flags, ttl_s, key.to_vec(), value.to_vec())),
             PlaneOut::Delete { key, .. } => self.deletes.push(key.to_vec()),
             PlaneOut::Usage { class, amount, .. } => self.usage.push((class.to_owned(), amount)),
             PlaneOut::Attempt {
@@ -133,8 +133,12 @@ impl Caller {
             .iter()
             .filter(|(flags, ..)| *flags & !plane::LK_RETAIN == plane::LK_CALLER)
             .filter_map(|(_, ttl, key, value)| {
-                let key = std::str::from_utf8(key).ok()?.strip_prefix("task/")?;
-                Some((key.to_owned(), *ttl, String::from_utf8(value.clone()).ok()?))
+                let id = std::str::from_utf8(key).ok()?.strip_prefix("task/")?;
+                Some((
+                    id.to_owned(),
+                    *ttl,
+                    String::from_utf8(unstamped::unstamped(key, value)).ok()?,
+                ))
             })
             .collect()
     }
@@ -465,7 +469,7 @@ fn a_stream_records_each_delivered_transition_in_order() {
         agent!(port, session, out, plane::P_END, &[]);
         port.end(session, &mut |item| out.take(item)).expect("end");
         assert_eq!(out.ends, 1);
-        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        assert_eq!(out.facts, [format!("Text({ours:?})")]);
         let transitions = [
             ("task.submitted", "submitted"),
             ("task.working", "working"),
@@ -486,7 +490,7 @@ fn a_stream_records_each_delivered_transition_in_order() {
             );
             assert_eq!(stored.as_slice(), key.as_bytes());
             assert_eq!(
-                value.as_slice(),
+                unstamped::unstamped(stored, value),
                 format!("vendor\n{state}\n{FAR}").as_bytes()
             );
 
@@ -820,11 +824,23 @@ fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
         1,
         "the task is recorded at its first event: {records:?}"
     );
-    let (ours, ttl, value) = records[0].clone();
-    assert_eq!(value, format!("vendor\nworking\n{FAR}"));
+    let (ours, ttl, _) = records[0].clone();
+    let stored_key = format!("task/{ours}");
+    let (_, _, _, value) = out
+        .stores
+        .iter()
+        .find(|(_, _, key, _)| key == stored_key.as_bytes())
+        .expect("task STORE");
+    let value = std::str::from_utf8(value).expect("task record");
+    let at = value
+        .strip_prefix("vendor\nworking\x1f")
+        .and_then(|s| s.strip_suffix("\x1fc1\nfar-1"))
+        .expect("state, context and upstream ID in the emitted record");
+    assert!(at.parse::<u64>().is_ok(), "the stored status time: {at}");
+    let lookup = task_hit(&ours, value);
     assert_eq!(ttl, 0, "an active task has no expiry");
     assert_eq!(out.chain(&ours), 1, "its provenance: one event");
-    assert_eq!(out.facts, [plane::F_TASK_ID]);
+    assert_eq!(out.facts, [format!("Text({ours:?})")]);
     // The process stops mid-stream: the session is dropped, never ended.
     drop(session);
     drop(port);
@@ -845,13 +861,7 @@ fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
         [(plane::LK_CALLER, 1, format!("task/{ours}").into_bytes())]
     );
     out.lookups.clear();
-    from_core!(
-        port,
-        session,
-        out,
-        plane::P_LOOKUP,
-        task_hit(&ours, &value).as_bytes()
-    );
+    from_core!(port, session, out, plane::P_LOOKUP, lookup.as_bytes());
     assert_eq!(out.asks, [ask(GATE)]);
     out.asks.clear();
     gate!(port, session, Book::Approved, &mut |item| out.take(item));
@@ -862,10 +872,8 @@ fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
         Some(format!("/peer/tasks/{FAR}").as_str()),
         "the task is picked up at its agent, under the agent's own id"
     );
-    let done = serde_json::to_vec(
-        &json!({"id": FAR, "contextId": "c1", "status": {"state": "TASK_STATE_COMPLETED"}}),
-    )
-    .expect("JSON");
+    let done = serde_json::to_vec(&json!({"id": FAR, "status": {"state": "TASK_STATE_COMPLETED"}}))
+        .expect("JSON");
     agent!(
         port,
         session,
@@ -881,6 +889,15 @@ fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
     assert_eq!(
         out.records(),
         [(ours.clone(), 300, format!("vendor\ncompleted\n{FAR}"))]
+    );
+    let (_, _, _, value) = out
+        .stores
+        .iter()
+        .find(|(_, _, key, _)| key == stored_key.as_bytes())
+        .expect("completed task STORE");
+    assert!(
+        value.ends_with(b"\x1fc1\nfar-1"),
+        "the restored context survives a reply that omits it"
     );
     assert_eq!(out.chain(&ours), 1, "one more event: completed");
     second.assert_needs_declared("ps8-after");
@@ -1066,7 +1083,7 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
             "the task ends rejected, not failed, and is kept as a finished task"
         );
         assert_eq!(out.chain(&ours), 1);
-        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        assert_eq!(out.facts, [format!("Text({ours:?})")]);
 
         // The caller polls the task: busbar answers it from the caller's record, and still reaches no agent.
         let mut read = Caller::default();
