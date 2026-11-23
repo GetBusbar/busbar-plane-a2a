@@ -424,11 +424,17 @@ impl BackendHosts {
         if self.mentions_address(url.authority) || self.contains_authority(url.authority) {
             return true;
         }
+        // A link in a documentation query can percent-encode the separators before
+        // its host. Inspect that spelling too, while keeping the published URL intact.
+        self.mentions_in_url_tail(url.tail)
+            || (url.tail.contains('%')
+                && self.mentions_in_url_tail(&crate::grpc::unpercent(url.tail.as_bytes())))
+    }
+
+    fn mentions_in_url_tail(&self, tail: &str) -> bool {
         // A single DNS label like "rpc" in a public URL's path is just a path
         // component. Check other address-shaped components and the entire query/fragment.
-        let (path, suffix) = url
-            .tail
-            .split_at(url.tail.find(['?', '#']).unwrap_or(url.tail.len()));
+        let (path, suffix) = tail.split_at(tail.find(['?', '#']).unwrap_or(tail.len()));
         let mut previous_empty = false;
         for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
             let simple_label = !segment.is_empty() && segment.chars().all(label_character);
