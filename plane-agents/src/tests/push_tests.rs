@@ -18,6 +18,43 @@ use crate::proto::{parse_rest, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
 use crate::A2a;
 
+#[test]
+fn named_config_checks_both_the_parent_and_the_child() {
+    for (v1, params, ok) in [
+        (true, r#"{"taskId":"a","id":"c"}"#, true),
+        (
+            true,
+            r#"{"taskId":"a","name":"tasks/b/pushNotificationConfigs/c"}"#,
+            false,
+        ),
+        (true, r#"{"taskId":"a","id":null}"#, false),
+        (true, r#"{"taskId":"a"}"#, false),
+        (false, r#"{"id":"a"}"#, true),
+        (
+            false,
+            r#"{"id":"a","name":"tasks/a/pushNotificationConfigs/"}"#,
+            false,
+        ),
+        (
+            false,
+            r#"{"id":"a","pushNotificationConfigId":null}"#,
+            false,
+        ),
+    ] {
+        let root =
+            crate::json::parse(format!(r#"{{"params":{params}}}"#).as_bytes()).expect("request");
+        let selected = push::named_config(
+            Op::PushGet,
+            v1,
+            Binding::JsonRpc,
+            Some(&root),
+            "",
+            Some("a"),
+        );
+        assert_eq!(selected.transpose().is_ok(), ok, "{params}");
+    }
+}
+
 /// One JSON-RPC request body, read and understood as `request` does.
 fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
     let root = crate::json::parse(body).map_err(|e| RpcFail::unread(&e))?;

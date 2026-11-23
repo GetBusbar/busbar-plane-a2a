@@ -505,26 +505,71 @@ pub(crate) fn set_fields(
     Ok(SetCfg { id, credential })
 }
 
-/// The config id a get or delete names: the REST path's last segment, or `params.id` beside a `taskId` (v1.0),
-/// else `params.pushNotificationConfigId` (v0.3). None names no particular config.
-pub(crate) fn named_config(binding: Binding, read: Option<&Value>, tail: &str) -> Option<String> {
-    match binding {
-        Binding::Rest => {
-            let path = tail.split_once('?').map_or(tail, |(path, _)| path);
-            let (_, id) = path.rsplit_once("/pushNotificationConfigs/")?;
-            (!id.is_empty()).then(|| id.to_owned())
+/// A missing selector is supported only by the legacy get operation. Keep malformed and required
+/// selectors distinct until the task lookup has established ownership.
+pub(crate) fn named_config(
+    op: Op,
+    v1: bool,
+    binding: Binding,
+    read: Option<&Value>,
+    tail: &str,
+    task: Option<&str>,
+) -> Option<Result<String, RpcFail>> {
+    if !matches!(op, Op::PushGet | Op::PushDelete) {
+        return None;
+    }
+    let invalid =
+        || RpcFail::invalid_params("the request must name a nonempty push notification config id");
+    if binding == Binding::Rest {
+        let path = tail.split_once('?').map_or(tail, |(path, _)| path);
+        let id = path
+            .rsplit_once("/pushNotificationConfigs/")
+            .map(|(_, id)| id)
+            .filter(|id| !id.is_empty());
+        return Some(id.map(str::to_owned).ok_or_else(invalid));
+    }
+    let params = read.and_then(|root| root.get("params"));
+    let optional = !v1 && op == Op::PushGet;
+    let mut child = None;
+    let name = params.and_then(|p| p.get("name"));
+    if let Some(name) = name {
+        let Some(path) = name.as_str().and_then(|name| name.strip_prefix("tasks/")) else {
+            return Some(Err(invalid()));
+        };
+        let (parent, suffix) = path
+            .split_once('/')
+            .map_or((path, None), |(parent, suffix)| (parent, Some(suffix)));
+        if parent.is_empty() || Some(parent) != task {
+            return Some(Err(invalid()));
         }
-        Binding::JsonRpc | Binding::Grpc => {
-            let params = read?.get("params")?;
-            let id = if params.get("taskId").is_some() {
-                params.get("id")
-            } else {
-                params.get("pushNotificationConfigId")
-            };
-            id.and_then(|id| id.as_str())
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
+        if let Some(suffix) = suffix {
+            child = suffix
+                .strip_prefix("pushNotificationConfigs/")
+                .filter(|id| !id.is_empty() && !id.contains('/'));
+            if child.is_none() {
+                return Some(Err(invalid()));
+            }
         }
+    }
+    let canonical_parent = if v1 { "taskId" } else { "id" };
+    if let Some(parent) = params.and_then(|p| p.get(canonical_parent)) {
+        if parent.as_str() != task {
+            return Some(Err(invalid()));
+        }
+    } else if name.is_none() {
+        return Some(Err(invalid()));
+    }
+    let field = if v1 { "id" } else { "pushNotificationConfigId" };
+    if let Some(value) = params.and_then(|p| p.get(field)) {
+        let id = value
+            .as_str()
+            .filter(|id| !id.is_empty() && child.is_none_or(|named| named == *id));
+        return Some(id.map(str::to_owned).ok_or_else(invalid));
+    }
+    match child {
+        Some(id) => Some(Ok(id.to_owned())),
+        None if optional => None,
+        None => Some(Err(invalid())),
     }
 }
 

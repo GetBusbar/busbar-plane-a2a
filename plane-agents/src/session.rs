@@ -189,7 +189,7 @@ pub struct Call {
     /// A push-config set's id and credential, read with the request (never relayed).
     push_set: Option<push::SetCfg>,
     /// The config id a push-config get or delete names.
-    push_named: Option<String>,
+    push_named: Option<Result<String, RpcFail>>,
     /// Watches for terminal state while the caller-scoped lookup is outstanding.
     push_lookup: Option<push::Lookup>,
     /// The remote task reserved by a push-config set until its mirror finishes.
@@ -753,8 +753,14 @@ impl Plane for A2a {
                     }
                 }
             } else {
-                call.push_named =
-                    push::named_config(call.binding, read().as_ref().ok(), &call.tail);
+                call.push_named = push::named_config(
+                    call.op,
+                    call.v1,
+                    call.binding,
+                    read().as_ref().ok(),
+                    &call.tail,
+                    call.task.as_deref(),
+                );
             }
         }
 
@@ -2385,7 +2391,10 @@ impl A2a {
             let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
             return s.refuse(out, &fail);
         };
-        let named = s.push_named.clone();
+        let named = match s.push_named.take().transpose() {
+            Ok(named) => named,
+            Err(fail) => return s.refuse(out, &fail),
+        };
         let found = || {
             agent
                 .pushes
