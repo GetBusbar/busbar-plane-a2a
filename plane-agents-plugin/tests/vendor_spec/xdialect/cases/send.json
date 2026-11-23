@@ -611,7 +611,8 @@
     }
   ],
   "units": {
-    "per_request": 1
+    "per_request": 1,
+    "tasks": 1
   },
   "units_by_upstream": {
     "jsonrpc-v03": {

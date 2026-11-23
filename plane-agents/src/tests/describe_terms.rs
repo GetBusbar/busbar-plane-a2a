@@ -52,18 +52,30 @@ fn the_stream_ceiling_is_600_seconds() {
 
 /// THE PLANE'S UNIT SET (GENERIC UNITS): every usage class it declares is a unit, priced, limited and
 /// budgeted under its own name with no further item. The set is exactly the two byte classes the exchange
-/// reports, each named once, each declared in `UNIT_BYTES`.
+/// reports, in `UNIT_BYTES`, and `tasks`, the fresh tasks the plane accepted, in `UNIT_COUNT`; each is named
+/// once and none states an expected amount (NaN: a submission's task count is not known before its answer).
 #[test]
-fn the_unit_set_is_the_two_byte_classes() {
+fn the_unit_set_is_the_two_byte_classes_and_tasks() {
     use crate::wire::usage_class_body;
     assert_eq!(
         crate::USAGE_CLASSES,
-        ["a2a.request_bytes", "a2a.response_bytes"]
+        [
+            (plane::UNIT_BYTES, "a2a.request_bytes"),
+            (plane::UNIT_BYTES, "a2a.response_bytes"),
+            (plane::UNIT_COUNT, "tasks"),
+        ]
     );
-    assert_ne!(crate::USAGE_CLASSES[0], crate::USAGE_CLASSES[1]);
-    for class in crate::USAGE_CLASSES {
-        let body = usage_class_body(plane::UNIT_BYTES, class);
-        assert_eq!(body[..4], plane::UNIT_BYTES.to_le_bytes(), "{class}");
-        assert_eq!(&body[body.len() - class.len()..], class.as_bytes());
+    assert_eq!(crate::CLASS_TASKS, "tasks");
+    for (i, (_, class)) in crate::USAGE_CLASSES.iter().enumerate() {
+        for (_, other) in &crate::USAGE_CLASSES[i + 1..] {
+            assert_ne!(class, other, "a class is named once");
+        }
+    }
+    for (unit, class) in crate::USAGE_CLASSES {
+        let body = usage_class_body(unit, class);
+        assert_eq!(body[..4], unit.to_le_bytes(), "{class}");
+        let expected = f64::from_le_bytes(body[8..16].try_into().expect("eight bytes"));
+        assert!(expected.is_nan(), "{class}: no expected amount");
+        assert_eq!(&body[16..], class.as_bytes());
     }
 }

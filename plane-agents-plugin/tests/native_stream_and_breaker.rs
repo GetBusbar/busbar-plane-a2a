@@ -58,7 +58,7 @@ struct Caller {
     lookups: Vec<(u32, u32, Vec<u8>)>,
     stores: Vec<(u32, u64, Vec<u8>, Vec<u8>)>,
     deletes: Vec<Vec<u8>>,
-    usage: Vec<(String, u64)>,
+    usage: Vec<(String, u64, u32, u32)>,
     attempts: Vec<(u32, u32, u64, String)>,
     audits: Vec<(u32, String, String)>,
     asks: Vec<Ask>,
@@ -107,7 +107,12 @@ impl Caller {
                 .stores
                 .push((flags, ttl_s, key.to_vec(), value.to_vec())),
             PlaneOut::Delete { key, .. } => self.deletes.push(key.to_vec()),
-            PlaneOut::Usage { class, amount, .. } => self.usage.push((class.to_owned(), amount)),
+            PlaneOut::Usage {
+                class,
+                amount,
+                scale,
+                source,
+            } => self.usage.push((class.to_owned(), amount, scale, source)),
             PlaneOut::Attempt {
                 verdict,
                 class,
@@ -166,6 +171,15 @@ impl Caller {
         assert_eq!(id.len(), 22, "busbar's own id: {id}");
         assert_ne!(id, FAR, "the agent's id never stands as the task's");
         id
+    }
+
+    /// Every USAGE of the `tasks` class the plane stated: amount, scale, source.
+    fn tasks(&self) -> Vec<(u64, u32, u32)> {
+        self.usage
+            .iter()
+            .filter(|(class, ..)| class == "tasks")
+            .map(|(_, amount, scale, source)| (*amount, *scale, *source))
+            .collect()
     }
 
     /// The events the caller has read so far, each one JSON text.
@@ -1139,5 +1153,215 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
             assert_eq!(task["kind"], "task");
         }
         host.assert_needs_declared("ps8-tripped");
+    }
+}
+
+// ---- 6. a task is a counted unit ---------------------------------------------------------------------------
+
+/// The one USAGE a fresh task states: `tasks` = 1, scale 0, reported by the plane.
+const ONE_TASK: (u64, u32, u32) = (1, 0, plane::SRC_REPORTED);
+
+/// GENERIC UNITS: `tasks` is a unit an operator can price, limit and budget. A fresh task the agent accepts is
+/// counted once, as the running total 1 (USAGE is cumulative), when the agent's answer first names it: a stream
+/// at its first event (later events and the end state no more), a unary answer when it ends. An answer that
+/// names no task (the agent answered with a message) makes none.
+#[test]
+fn a_fresh_task_reports_one_task_once() {
+    for rpc in [false, true] {
+        // A stream: counted at the first event that names the task, and never again.
+        let host = harness();
+        let port = host.open_plane("tasks-stream", CANONICAL).expect("open");
+        let mut out = Caller::default();
+        let mut session = submitted!(port, rpc, true, out);
+        let _far = dialled!(port, session);
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_HEAD,
+            head(200, "text/event-stream").as_bytes()
+        );
+        assert!(out.tasks().is_empty(), "no task is named yet");
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_BODY,
+            &event(rpc, &opened("TASK_STATE_WORKING"))
+        );
+        assert_eq!(out.tasks(), [ONE_TASK], "counted at the first event");
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_BODY,
+            &event(rpc, &moved("TASK_STATE_COMPLETED", true))
+        );
+        agent!(port, session, out, plane::P_END, &[]);
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(out.tasks(), [ONE_TASK], "one task, stated once");
+        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        host.assert_needs_declared("tasks-stream");
+
+        // A unary send: counted when the answer that names the task ends.
+        let host = harness();
+        let port = host.open_plane("tasks-send", CANONICAL).expect("open");
+        let mut out = Caller::default();
+        let mut session = submitted!(port, rpc, false, out);
+        let _far = dialled!(port, session);
+        let task = opened("TASK_STATE_COMPLETED");
+        let answer = if rpc {
+            json!({"jsonrpc": "2.0", "id": 7, "result": task})
+        } else {
+            task
+        };
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_HEAD,
+            head(200, "application/json").as_bytes()
+        );
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_BODY | plane::P_END,
+            &serde_json::to_vec(&answer).expect("JSON")
+        );
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(out.statuses, [200]);
+        assert_eq!(out.tasks(), [ONE_TASK]);
+        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        host.assert_needs_declared("tasks-send");
+
+        // A send the agent answers with a message: no task was made, so none is counted.
+        let host = harness();
+        let port = host.open_plane("tasks-message", CANONICAL).expect("open");
+        let mut out = Caller::default();
+        let mut session = submitted!(port, rpc, false, out);
+        let _far = dialled!(port, session);
+        let message = json!({"message": {"messageId": "r1", "role": "ROLE_AGENT", "parts": [{"text": "hi"}]}});
+        let answer = if rpc {
+            json!({"jsonrpc": "2.0", "id": 7, "result": message})
+        } else {
+            message
+        };
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_HEAD,
+            head(200, "application/json").as_bytes()
+        );
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_BODY | plane::P_END,
+            &serde_json::to_vec(&answer).expect("JSON")
+        );
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert!(out.tasks().is_empty(), "an answer naming no task made none");
+        assert!(out.facts.is_empty());
+        host.assert_needs_declared("tasks-message");
+    }
+}
+
+/// A message continuing a task the caller holds opens no task: the agent is reached under its own id for it, the
+/// task's record moves, and no `tasks` is stated.
+#[test]
+fn a_continued_task_reports_no_task() {
+    const CONTINUE_REST: &[u8] =
+        br#"{"message":{"messageId":"m2","role":"ROLE_USER","taskId":"t1","parts":[{"text":"more"}]}}"#;
+    const CONTINUE_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"messageId":"m2","role":"ROLE_USER","taskId":"t1","parts":[{"text":"more"}]}}}"#;
+    for rpc in [false, true] {
+        let host = harness();
+        let port = host.open_plane("tasks-continued", CANONICAL).expect("open");
+        let mut out = Caller::default();
+        let (req, body) = if rpc {
+            (request(ROOT_RPC, "POST", "/a2a"), CONTINUE_RPC)
+        } else {
+            (
+                request(ROOT_REST, "POST", "/a2a/message:send"),
+                CONTINUE_REST,
+            )
+        };
+        let mut session = port
+            .request(&req, body, &mut |item| out.take(item))
+            .expect("request");
+        assert_eq!(out.lookups, [(plane::LK_CALLER, 1, b"task/t1".to_vec())]);
+        out.lookups.clear();
+        from_core!(
+            port,
+            session,
+            out,
+            plane::P_LOOKUP,
+            task_hit("t1", &format!("vendor\nworking\n{FAR}")).as_bytes()
+        );
+        assert_eq!(out.asks, [ask(GATE)]);
+        out.asks.clear();
+        gate!(port, session, Book::Approved, &mut |item| out.take(item));
+        assert_eq!(out.forwards, [false]);
+        let _far = dialled!(port, session);
+        let task = opened("TASK_STATE_COMPLETED");
+        let answer = if rpc {
+            json!({"jsonrpc": "2.0", "id": 7, "result": task})
+        } else {
+            task
+        };
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_HEAD,
+            head(200, "application/json").as_bytes()
+        );
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_BODY | plane::P_END,
+            &serde_json::to_vec(&answer).expect("JSON")
+        );
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(out.statuses, [200]);
+        assert!(
+            out.facts.is_empty(),
+            "a continued task's id is the caller's already"
+        );
+        assert!(out.tasks().is_empty(), "a continued task is not a new one");
+        assert!(
+            out.usage
+                .iter()
+                .any(|(class, ..)| class == "a2a.response_bytes"),
+            "the exchange itself is still metered"
+        );
+        host.assert_needs_declared("tasks-continued");
+    }
+}
+
+/// A fresh submission refused before it reached the agent (a tripped agent: core's walk refuses it unsent) ends
+/// `rejected` under a task id of busbar's, but the agent accepted no task, so no `tasks` is stated.
+#[test]
+fn a_submission_rejected_before_the_agent_reports_no_task() {
+    for (rpc, stream) in [(false, false), (true, false), (false, true), (true, true)] {
+        let host = harness();
+        let port = host.open_plane("tasks-rejected", CANONICAL).expect("open");
+        let mut out = Caller::default();
+        let mut session = submitted!(port, rpc, stream, out);
+        from_core!(
+            port,
+            session,
+            out,
+            plane::P_EXHAUSTED,
+            refusal(503, "no upstream is available for this request").as_bytes()
+        );
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(out.statuses, [503]);
+        assert_eq!(out.facts, [plane::F_TASK_ID], "the rejected task is named");
+        assert!(out.tasks().is_empty(), "a rejected submission made no task");
+        assert!(out.usage.is_empty(), "nothing reached the agent");
+        host.assert_needs_declared("tasks-rejected");
     }
 }
