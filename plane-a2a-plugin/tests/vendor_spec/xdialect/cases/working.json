@@ -590,6 +590,10 @@
     "http_json-v10": {
       "a2a.request_bytes": 97,
       "a2a.response_bytes": 152
+    },
+    "grpc-v10": {
+      "a2a.request_bytes": 30,
+      "a2a.response_bytes": 48
     }
   }
 }

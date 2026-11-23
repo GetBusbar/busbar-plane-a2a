@@ -112,7 +112,7 @@
         },
         "messages": [
           {
-            "id": "{task}"
+            "id": "far-task-1"
           }
         ],
         "content_type": "application/grpc",
@@ -418,6 +418,10 @@
     "http_json-v10": {
       "a2a.request_bytes": 0,
       "a2a.response_bytes": 145
+    },
+    "grpc-v10": {
+      "a2a.request_bytes": 17,
+      "a2a.response_bytes": 46
     }
   }
 }
