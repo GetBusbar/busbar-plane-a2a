@@ -1011,6 +1011,13 @@ pub(crate) struct Answer {
     searched: usize,
     grpc: Option<(u32, String)>,
     over: bool,
+    output: Option<Output>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Output {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) unread: bool,
 }
 
 impl Answer {
@@ -1026,7 +1033,16 @@ impl Answer {
             searched: 0,
             grpc: None,
             over: false,
+            output: None,
         }
+    }
+
+    pub(crate) fn screen_output(&mut self) {
+        self.output = Some(Output::default());
+    }
+
+    pub(crate) fn take_output(&mut self) -> Option<Output> {
+        self.output.as_mut().map(std::mem::take)
     }
 
     /// The agent's head, served or relayed by the attempt rule: whether its answer is a stream of events (a stream
@@ -1150,7 +1166,7 @@ impl Answer {
     }
 
     /// A whole answer, in the relay form.
-    fn whole(&self, held: &[u8]) -> (u16, Vec<u8>) {
+    fn whole(&mut self, held: &[u8]) -> (u16, Vec<u8>) {
         if self.from.binding == Binding::Grpc {
             if let Some(fail) = self.grpc_fail() {
                 return self.render(Err(fail));
@@ -1183,7 +1199,7 @@ impl Answer {
     }
 
     /// One event's data from a JSON agent, as the relay form's event.
-    fn read_event(&self, data: &[u8]) -> Vec<u8> {
+    fn read_event(&mut self, data: &[u8]) -> Vec<u8> {
         match json::parse(data) {
             Ok(root) => self.event(self.payload(&root, 200)),
             Err(_) => self.event(Err(grpc::invalid_answer(
@@ -1214,8 +1230,22 @@ impl Answer {
     }
 
     /// One answer in the relay form: its status and body.
-    fn render(&self, read: Result<&Value, RpcFail>) -> (u16, Vec<u8>) {
+    fn render(&mut self, read: Result<&Value, RpcFail>) -> (u16, Vec<u8>) {
+        if let Some(output) = &mut self.output {
+            let facts = match &read {
+                Ok(payload) => output_answer(payload),
+                Err(fail) => crate::output::Answer::Error {
+                    code: fail.code,
+                    message: &fail.message,
+                },
+            };
+            output.unread |= facts.unread();
+            if facts.write(&mut output.bytes).is_err() {
+                output.unread = true;
+            }
+        }
         let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
+
         let fail = match read {
             Ok(payload) => {
                 let mapped = answer_payload(self.op, payload, self.to.v1);
@@ -1241,7 +1271,7 @@ impl Answer {
     }
 
     /// One event in the relay form: `data: <json>` and a blank line.
-    fn event(&self, read: Result<&Value, RpcFail>) -> Vec<u8> {
+    fn event(&mut self, read: Result<&Value, RpcFail>) -> Vec<u8> {
         let (_, body) = self.render(read);
         let mut out = Vec::with_capacity(body.len() + 8);
         out.extend_from_slice(b"data: ");
@@ -1274,3 +1304,120 @@ fn sse_data(event: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 #[path = "tests/leg_tests.rs"]
 mod leg_tests;
+
+/// Read content once at the binding boundary, before rendering it into the caller's dialect.
+/// Unknown or ill-typed parts stay explicitly unread rather than disappearing from the projection.
+fn output_part(value: &Value) -> crate::output::Part<'_> {
+    use crate::output::Part;
+    let metadata = |name| value.get(name).and_then(Value::as_str);
+    let kind = value.get("kind").as_str();
+    let file = value.get("file");
+    let alternatives = ["text", "data", "raw", "url", "file"]
+        .iter()
+        .filter(|name| value.get(**name).is_some())
+        .count();
+    if alternatives != 1 {
+        return Part::Unread;
+    }
+
+    let media_type = metadata("mediaType")
+        .or_else(|| file.and_then(|f| f.get("mimeType")).and_then(Value::as_str));
+    let name =
+        metadata("filename").or_else(|| file.and_then(|f| f.get("name")).and_then(Value::as_str));
+    match kind {
+        Some("text") | None if value.get("text").is_some() => match metadata("text") {
+            Some(text) => Part::Text { text },
+            None => Part::Unread,
+        },
+        Some("data") | None if value.get("data").is_some() => Part::Data {
+            value: &value["data"],
+        },
+        Some("file") | None => {
+            let bytes = metadata("raw")
+                .or_else(|| file.and_then(|f| f.get("bytes")).and_then(Value::as_str));
+            let uri =
+                metadata("url").or_else(|| file.and_then(|f| f.get("uri")).and_then(Value::as_str));
+            match (bytes, uri) {
+                (Some(bytes), None) => Part::FileInline {
+                    bytes,
+                    media_type,
+                    name,
+                },
+                (None, Some(uri)) => Part::FileReference {
+                    uri,
+                    media_type,
+                    name,
+                },
+                _ => Part::Unread,
+            }
+        }
+        _ => Part::Unread,
+    }
+}
+
+fn output_parts(value: &Value) -> Vec<crate::output::Part<'_>> {
+    match value.get("parts").and_then(Value::as_array) {
+        Some(parts) => parts.iter().map(output_part).collect(),
+        None => vec![crate::output::Part::Unread],
+    }
+}
+
+fn output_message(value: &Value) -> crate::output::Message<'_> {
+    crate::output::Message {
+        parts: output_parts(value),
+    }
+}
+
+fn output_artifact(value: &Value) -> crate::output::Artifact<'_> {
+    crate::output::Artifact {
+        name: value.get("name").as_str(),
+        description: value.get("description").as_str(),
+        parts: output_parts(value),
+    }
+}
+
+/// Both versions' envelopes converge here; the output serializer only sees semantic IR.
+fn output_answer(value: &Value) -> crate::output::Answer<'_> {
+    use crate::output::Answer;
+    let (kind, value) = payload_of(value);
+    let status = value.get("status");
+    let message = status.and_then(|s| s.get("message")).map(output_message);
+    let state = status
+        .and_then(|s| s.get("state"))
+        .and_then(Value::as_str)
+        .and_then(task::state_word);
+    match kind {
+        Payload::Message => Answer::Message {
+            message: output_message(value),
+        },
+        Payload::Task if state.is_none() => Answer::Unread,
+        Payload::StatusUpdate if state.is_none() => Answer::Unread,
+        Payload::Task => Answer::Task {
+            state,
+            message,
+            history: value
+                .get("history")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flat_map(|a| a.iter())
+                .map(output_message)
+                .collect(),
+            artifacts: value
+                .get("artifacts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flat_map(|a| a.iter())
+                .map(output_artifact)
+                .collect(),
+        },
+        Payload::StatusUpdate => Answer::Status { state, message },
+        Payload::ArtifactUpdate => match value.get("artifact") {
+            Some(artifact) => Answer::Artifact {
+                artifact: output_artifact(artifact),
+                append: value.get("append").as_bool().unwrap_or(false),
+                last_chunk: value.get("lastChunk").as_bool().unwrap_or(false),
+            },
+            None => Answer::Unread,
+        },
+    }
+}

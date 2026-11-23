@@ -127,6 +127,7 @@ enum Stage {
 #[derive(Debug, Default)]
 pub struct Call {
     binding: Binding,
+    screen_output: bool,
     op: Op,
     task: Option<String>,
     /// The JSON-RPC `id`, as JSON text.
@@ -498,6 +499,7 @@ impl Plane for A2a {
         let is_grpc = grpc::method(path).is_some();
         let mut call = Call {
             binding: binding_of(req.route, req.method.get(), path),
+            screen_output: req.flags & plane::RQ_OUTPUT != 0,
             op: Op::Card,
             agent: loc
                 .agent
@@ -868,6 +870,15 @@ impl Plane for A2a {
             }
             plane::FROM_UPSTREAM => {
                 from_upstream(h, s, flags, bytes, out)?;
+                if let Some(output) = s.answer.as_mut().and_then(leg::Answer::take_output) {
+                    if !output.bytes.is_empty() {
+                        out.put(tag::OUTPUT, &output.bytes)?;
+                        if output.unread {
+                            out.put(tag::OUTPUT_UNREAD, &[])?;
+                        }
+                    }
+                }
+
                 self.keep_finished(s, out)?;
                 if flags & plane::P_END != 0 {
                     self.push_observe(s);
@@ -1125,7 +1136,12 @@ fn encode_call<W: Writer>(
             s.extensions.as_deref(),
         )?;
         s.sent_bytes = s.sent_bytes.saturating_add(sent.body.len() as u64);
-        s.answer = Some(leg::Answer::new(s.op, to, s.relay(), s.rpc_id.as_deref()));
+        let mut answer = leg::Answer::new(s.op, to, s.relay(), s.rpc_id.as_deref());
+        if s.screen_output {
+            answer.screen_output();
+        }
+        s.answer = Some(answer);
+
         return Ok(());
     }
     if let Some(mirror) = &s.mirror {
@@ -1202,6 +1218,11 @@ fn encode_call<W: Writer>(
     out.put(tag::UP_BODY, body)?;
     let sent = body.len() as u64;
     s.sent_bytes = s.sent_bytes.saturating_add(sent);
+    if s.screen_output {
+        let mut answer = leg::Answer::new(s.op, s.relay(), s.relay(), s.rpc_id.as_deref());
+        answer.screen_output();
+        s.answer = Some(answer);
+    }
     Ok(())
 }
 
