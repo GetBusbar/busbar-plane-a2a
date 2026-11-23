@@ -405,7 +405,8 @@ fn push_segment(out: &mut String, segment: &str) {
 
 /// The call `op` the caller made, held in its `relay` form (`body`, and for HTTP+JSON its `tail`: the path after
 /// the agent, the agent's own task id in it), as the agent's leg `to` takes it. `rpc_id` is the caller's JSON-RPC
-/// id as JSON text (a call that had none is sent id `1`).
+/// id as JSON text (a call that had none is sent id `1`). `resolved_task` is the agent's opaque id from the
+/// caller's task record, if the caller named the task by resource name.
 ///
 /// # Errors
 /// The caller's call cannot be stated on the leg (a member the leg's message cannot hold): `INVALID_PARAMS`.
@@ -416,6 +417,7 @@ pub(crate) fn request(
     body: &[u8],
     tail: &str,
     rpc_id: Option<&str>,
+    resolved_task: Option<&str>,
 ) -> Result<Outbound, RpcFail> {
     let mut empty = Value::new_object();
     let mut root;
@@ -430,11 +432,14 @@ pub(crate) fn request(
             &mut built
         }
     };
-    // All target bindings take a bare id. Resolve it from the relay params after any task rewrite.
+    // All target bindings take a bare id. Resource names may have child segments, so prefer the opaque
+    // id from the task record to parsing the rewritten name.
     if matches!(op, Op::GetTask | Op::CancelTask | Op::Subscribe)
         && held.get("id").as_str().is_none()
     {
-        let id = proto::task_reference(held).map(Value::from);
+        let id = resolved_task
+            .or_else(|| proto::task_reference(held))
+            .map(Value::from);
         if let (Some(params), Some(id)) = (held.as_object_mut(), id) {
             params.insert("id", id);
         }

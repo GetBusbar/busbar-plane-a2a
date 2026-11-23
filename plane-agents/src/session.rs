@@ -270,6 +270,7 @@ impl Call {
                         &self.body,
                         &self.tail,
                         self.rpc_id.as_deref(),
+                        None,
                     )?;
                 }
                 self.far = Some(leg);
@@ -1092,7 +1093,15 @@ fn encode_call<W: Writer>(
         let spliced = named
             .and_then(|(ours, far)| task::to_agent(s.binding != Binding::Rest, &s.body, ours, far));
         let body = spliced.as_deref().unwrap_or(s.body.as_slice());
-        let sent = match leg::request(s.op, s.relay(), to, body, tail, s.rpc_id.as_deref()) {
+        let sent = match leg::request(
+            s.op,
+            s.relay(),
+            to,
+            body,
+            tail,
+            s.rpc_id.as_deref(),
+            named.map(|(_, far)| far),
+        ) {
             Ok(sent) => sent,
             Err(fail) => {
                 // Only a hook's rewrite can make the call one the leg cannot hold (it was checked when the leg
@@ -3356,6 +3365,78 @@ fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
         s.grpc_pending.len()
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod translated_tasks {
+    use super::*;
+
+    #[test]
+    fn encoding_a_resolved_task_uses_the_entire_agent_id() {
+        for (method, suffix) in [
+            ("GetTask", ""),
+            ("CancelTask", ":cancel"),
+            ("SubscribeToTask", ":subscribe"),
+        ] {
+            for (explicit, ours, far) in [
+                (None, "local-task", "team/task"),
+                (Some("direct-task"), "direct-task", "batch/direct"),
+            ] {
+                let mut request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": method,
+                    "params": {"name": "tasks/local-task/child"}
+                });
+                if let Some(id) = explicit {
+                    request["params"]["id"] = serde_json::json!(id);
+                }
+                let body = serde_json::to_vec(&request).expect("JSON");
+                let parsed = proto::parse_rpc(&json::parse(&body).expect("request")).expect("task");
+                assert_eq!(parsed.task.as_deref(), Some(ours));
+
+                for leg in [
+                    Leg::new(Binding::Rest, true),
+                    Leg::new(Binding::JsonRpc, false),
+                    Leg::new(Binding::Grpc, true),
+                ] {
+                    let mut call = Call {
+                        binding: Binding::JsonRpc,
+                        v1: true,
+                        op: parsed.op,
+                        rpc_id: Some("1".to_owned()),
+                        body: body.clone(),
+                        ids: Some(task::Ids::held(ours.to_owned(), far.to_owned())),
+                        far: Some(leg),
+                        ..Call::default()
+                    };
+                    let mut out = Reply::new();
+                    encode_call(&mut call, "", &mut out, true).expect("encode");
+                    let field = |tag| {
+                        Records::new(out.as_bytes())
+                            .map(|record| record.expect("record"))
+                            .find(|record| record.tag == tag)
+                            .expect("field")
+                    };
+                    let path = field(generic::H_PATH).text().expect("path");
+                    if leg.binding == Binding::Rest {
+                        let encoded = far.replace('/', "%2F");
+                        assert_eq!(path, format!("/tasks/{encoded}{suffix}"));
+                        continue;
+                    }
+                    let body = field(tag::UP_BODY).body;
+                    let composed;
+                    let body = if leg.binding == Binding::Grpc {
+                        composed = grpc::compose(path, body).expect("gRPC request");
+                        composed.as_slice()
+                    } else {
+                        body
+                    };
+                    let sent: serde_json::Value = serde_json::from_slice(body).expect("JSON");
+                    assert_eq!(sent["params"]["id"], far);
+                    assert!(sent["params"].get("name").is_none());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
