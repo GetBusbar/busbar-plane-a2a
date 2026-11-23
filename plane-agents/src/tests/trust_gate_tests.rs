@@ -486,6 +486,7 @@ fn a_zero_reverify_ttl_fetches_the_card_before_every_call() {
         let (s, out) = looked(&a2a, NOW + round, plane::DISTRUST_NONE);
         assert_call_sent(&out);
         assert_eq!(s.look.as_ref().map(|l| l.step), Some(Step::Passed));
+        assert_eq!(s.look.as_ref().map(|l| l.card.capacity()), Some(0));
         assert_eq!(verified(&a2a), NOW + round);
     }
 }
