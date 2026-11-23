@@ -104,6 +104,15 @@ fn dependencies(path: &str, source: &str, dialects: &BTreeSet<String>) -> BTreeS
     } else if let Some(rest) = path.strip_prefix("dialect/") {
         let own = rest.split('/').next().expect("dialect directory");
         forbidden.remove(own);
+        match rest.rsplit('/').next() {
+            Some("v03.rs") => {
+                forbidden.insert("v10".to_owned());
+            }
+            Some("v10.rs") => {
+                forbidden.insert("v03".to_owned());
+            }
+            _ => {}
+        }
     }
     names.retain(|name| forbidden.contains(name));
     names
@@ -188,6 +197,14 @@ fn dialects_can_name_themselves_but_cannot_import_a_sibling() {
         ),
         BTreeSet::from(["dialect/jsonrpc_v03/read.rs\tgrpc_v10".to_owned()])
     );
+    assert_eq!(
+        dependencies(
+            "dialect/jsonrpc/v03.rs",
+            "use super::v10::CODEC;",
+            &dialects
+        ),
+        BTreeSet::from(["dialect/jsonrpc/v03.rs\tv10".to_owned()])
+    );
     assert!(dependencies(
         "dialect/mod.rs",
         "mod jsonrpc_v03; mod grpc_v10;",
@@ -196,66 +213,94 @@ fn dialects_can_name_themselves_but_cannot_import_a_sibling() {
     .is_empty());
 }
 
-#[test]
-fn message_and_part_mapping_crosses_the_plane_owned_ir() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plane-agents/src");
-    for (path, name, required) in [
-        ("leg.rs", "message", "ir"),
-        ("ir/write.rs", "write_part", "Part"),
-    ] {
-        let source = std::fs::read_to_string(src.join(path)).expect("mapper source");
-        let file = syn::parse_file(&source).expect("Rust source");
-        let function = file
-            .items
-            .iter()
-            .find_map(|item| match item {
-                syn::Item::Fn(function) if function.sig.ident == name => Some(function),
-                _ => None,
-            })
-            .expect("mapper exists");
-        let mut names = Names(BTreeSet::new());
-        names.visit_block(&function.block);
-        assert!(
-            names.0.contains(required),
-            "{name} must read and write the plane IR"
-        );
-        assert_eq!(
-            (names.0.contains("members"), names.0.contains("get")),
-            (false, false),
-            "{name} must not inspect or map wire fields directly"
-        );
-    }
+fn source(path: &str) -> syn::File {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plane-agents/src");
+    syn::parse_file(&std::fs::read_to_string(root.join(path)).expect("mapper source"))
+        .expect("Rust source")
+}
+
+fn function(file: &syn::File, name: &str) -> BTreeSet<String> {
+    let function = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Fn(f) if f.sig.ident == name => Some(f),
+            _ => None,
+        })
+        .expect("codec function");
+    let mut names = Names(BTreeSet::new());
+    names.visit_item_fn(function);
+    names.0
 }
 
 #[test]
-fn task_updates_and_configuration_cross_the_plane_owned_ir() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plane-agents/src");
-    let source = std::fs::read_to_string(src.join("leg.rs")).expect("leg source");
-    let file = syn::parse_file(&source).expect("Rust source");
-    for name in [
-        "task_object",
-        "status_update",
-        "artifact_update",
-        "configuration",
+fn binding_writers_accept_only_typed_request_and_event_content() {
+    for binding in BINDINGS.iter().filter(|&&binding| binding != "grpc_v03") {
+        let path = match binding.rsplit_once('_') {
+            Some((family @ ("jsonrpc" | "http_json"), version)) => {
+                format!("dialect/{family}/{version}.rs")
+            }
+            _ => format!("dialect/{binding}.rs"),
+        };
+        let file = source(&path);
+        for (name, input) in [("write", "Request"), ("answer", "Event")] {
+            let names = function(&file, name);
+            assert!(names.contains(input), "{binding} {name} must take {input}");
+            for raw in ["Value", "Input", "get", "members", "from_slice"] {
+                assert!(!names.contains(raw), "{binding} {name} reads {raw}");
+            }
+        }
+    }
+    assert!(function(&source("dialect/grpc_v03.rs"), "refusal").contains("version_not_supported"));
+}
+
+#[test]
+fn request_and_event_writers_dispatch_all_content_through_the_ir() {
+    let file = source("ir/exchange.rs");
+    for (ty, method_name, required) in [
+        (
+            "Request",
+            "serialize",
+            &["WrittenMessage", "write_configuration", "registration"][..],
+        ),
+        (
+            "Event",
+            "write",
+            &[
+                "write_message",
+                "write_task",
+                "write_status_update",
+                "write_artifact_update",
+            ][..],
+        ),
     ] {
-        let function = file
+        let writer = file
             .items
             .iter()
-            .find_map(|item| match item {
-                syn::Item::Fn(function) if function.sig.ident == name => Some(function),
-                _ => None,
+            .find_map(|item| {
+                let syn::Item::Impl(item) = item else {
+                    return None;
+                };
+                let syn::Type::Path(path) = item.self_ty.as_ref() else {
+                    return None;
+                };
+                if path.path.segments.last().is_none_or(|s| s.ident != ty) {
+                    return None;
+                }
+                item.items.iter().find_map(|method| match method {
+                    syn::ImplItem::Fn(f) if f.sig.ident == method_name => Some(f),
+                    _ => None,
+                })
             })
-            .expect("mapper exists");
+            .expect("IR writer");
         let mut names = Names(BTreeSet::new());
-        names.visit_block(&function.block);
-        assert!(
-            names.0.contains("ir"),
-            "{name} must read and write the plane IR"
-        );
-        assert_eq!(
-            (names.0.contains("members"), names.0.contains("get")),
-            (false, false),
-            "{name} must not inspect or map wire fields directly"
-        );
+        names.visit_block(&writer.block);
+        for field in required {
+            assert!(names.0.contains(*field), "{ty} does not use {field}");
+        }
+        assert!(!names.0.contains("members") && !names.0.contains("get"));
     }
+
+    let part = function(&source("ir/write.rs"), "write_part");
+    assert!(part.contains("Part") && !part.contains("Value") && !part.contains("get"));
 }

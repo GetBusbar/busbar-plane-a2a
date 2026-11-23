@@ -73,3 +73,10 @@ pub(crate) use read::{read_artifact_update, read_configuration, read_status_upda
 pub(crate) use write::{
     write_artifact_update, write_configuration, write_status_update, write_task,
 };
+
+mod operation;
+pub(crate) use operation::{Op, RpcFail, CODE_REFUSED};
+mod exchange;
+pub(crate) use exchange::*;
+mod push;
+pub(crate) use push::{Authentication, PushConfig, WirePush};

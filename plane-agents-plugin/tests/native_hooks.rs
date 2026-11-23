@@ -23,13 +23,15 @@ const AGENT_RPC: u32 = 3;
 const AGENT_REST: u32 = 4;
 
 /// The PJ_* keys a one-turn projection answers.
-const SIZE_FACTS: [u32; 6] = [
+const SIZE_FACTS: [u32; 8] = [
     fact::PJ_TOTAL_CHARS,
     fact::PJ_MESSAGE_COUNT,
     fact::PJ_TOOL_COUNT,
     fact::PJ_SYSTEM_CHARS,
     fact::PJ_STREAM,
     fact::PJ_TEXT_COMPLETE,
+    plane::FACT_KEY_FIRST,
+    plane::FACT_KEY_FIRST + 1,
 ];
 
 /// The params of the submission the tests send, as the caller wrote them (compact, so the projection's text is

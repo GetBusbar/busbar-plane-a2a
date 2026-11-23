@@ -146,7 +146,7 @@ fn status_trailers<W: Writer>(out: &mut W, fail: &RpcFail, more: &[u8]) -> Resul
     .map_err(Fail::from)
 }
 
-const SERVICE: &str = "/lf.a2a.v1.A2AService/";
+pub(crate) const SERVICE: &str = "/lf.a2a.v1.A2AService/";
 
 pub(crate) fn method(path: &str) -> Option<&str> {
     path.rsplit_once(SERVICE).map(|(_, name)| name)
@@ -177,27 +177,9 @@ pub(crate) fn unframe_one(body: &[u8]) -> Result<&[u8], RpcFail> {
 }
 
 pub(crate) fn compose(path: &str, body: &[u8]) -> Result<Vec<u8>, RpcFail> {
-    use crate::grpc_model::pb;
     let method = method(path).ok_or_else(|| RpcFail::method_not_found(path))?;
     let op = crate::proto::op_of(method).ok_or_else(|| RpcFail::method_not_found(method))?;
-    let bytes = unframe_one(body)?;
-    let params = match op {
-        crate::proto::Op::Send | crate::proto::Op::Stream => {
-            decode::<pb::SendMessageRequest>(bytes)
-        }
-        crate::proto::Op::GetTask => decode::<pb::GetTaskRequest>(bytes),
-        crate::proto::Op::ListTasks => decode::<pb::ListTasksRequest>(bytes),
-        crate::proto::Op::CancelTask => decode::<pb::CancelTaskRequest>(bytes),
-        crate::proto::Op::Subscribe => decode::<pb::SubscribeToTaskRequest>(bytes),
-        crate::proto::Op::PushSet => decode::<pb::TaskPushNotificationConfig>(bytes),
-        crate::proto::Op::PushGet => decode::<pb::GetTaskPushNotificationConfigRequest>(bytes),
-        crate::proto::Op::PushList => decode::<pb::ListTaskPushNotificationConfigsRequest>(bytes),
-        crate::proto::Op::PushDelete => {
-            decode::<pb::DeleteTaskPushNotificationConfigRequest>(bytes)
-        }
-        crate::proto::Op::ExtendedCard => decode::<pb::GetExtendedAgentCardRequest>(bytes),
-        crate::proto::Op::Card => unreachable!(),
-    }?;
+    let params = crate::dialect::protobuf_params(op, body)?;
     #[derive(serde::Serialize)]
     struct Request<'a> {
         jsonrpc: &'static str,
@@ -212,80 +194,6 @@ pub(crate) fn compose(path: &str, body: &[u8]) -> Result<Vec<u8>, RpcFail> {
         params,
     })
     .map_err(|e| RpcFail::invalid_params(&e.to_string()))
-}
-
-fn decode<M>(bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail>
-where
-    M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
-{
-    // A message that is not the method's request is the caller's fault: INVALID_ARGUMENT, never INTERNAL.
-    let mut message = M::decode(bytes).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    message
-        .normal()
-        .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    let json = sonic_rs::to_vec(&message).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    sonic_rs::from_slice(&json).map_err(|e| RpcFail::invalid_params(&e.to_string()))
-}
-
-fn encode<M>(value: &sonic_rs::Value) -> Result<Vec<u8>, RpcFail>
-where
-    M: prost::Message + crate::grpc_model::Normal + serde::de::DeserializeOwned,
-{
-    let bytes = sonic_rs::to_vec(value).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    let mut message: M = sonic_rs::from_slice(&bytes)
-        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
-    message
-        .normal()
-        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
-    Ok(message.encode_to_vec())
-}
-
-/// The client leg's request (docs/a2a.md "Reaching an agent over the binding its card declares"): `json`, the
-/// call's A2A 1.0 ProtoJSON params, as the `lf.a2a.v1` request message its method takes, and the method's name.
-///
-/// # Errors
-/// `INVALID_PARAMS` for params the message cannot hold, or an operation that is never relayed.
-pub(crate) fn request_message(
-    op: crate::proto::Op,
-    json: &[u8],
-) -> Result<(&'static str, Vec<u8>), RpcFail> {
-    use crate::{grpc_model::pb, proto::Op};
-    Ok(match op {
-        Op::Send => ("SendMessage", to_proto::<pb::SendMessageRequest>(json)?),
-        Op::Stream => (
-            "SendStreamingMessage",
-            to_proto::<pb::SendMessageRequest>(json)?,
-        ),
-        Op::GetTask => ("GetTask", to_proto::<pb::GetTaskRequest>(json)?),
-        Op::CancelTask => ("CancelTask", to_proto::<pb::CancelTaskRequest>(json)?),
-        Op::Subscribe => (
-            "SubscribeToTask",
-            to_proto::<pb::SubscribeToTaskRequest>(json)?,
-        ),
-        Op::PushSet => (
-            "CreateTaskPushNotificationConfig",
-            to_proto::<pb::TaskPushNotificationConfig>(json)?,
-        ),
-        _ => {
-            return Err(RpcFail::invalid_params(
-                "this operation is never sent to an agent",
-            ))
-        }
-    })
-}
-
-fn to_proto<M>(json: &[u8]) -> Result<Vec<u8>, RpcFail>
-where
-    M: prost::Message + crate::grpc_model::Normal + serde::de::DeserializeOwned,
-{
-    let refused = |why: &dyn std::fmt::Display| {
-        RpcFail::invalid_params(&format!(
-            "the request cannot be stated on the agent's gRPC interface: {why}"
-        ))
-    };
-    let mut message: M = sonic_rs::from_slice(json).map_err(|e| refused(&e))?;
-    message.normal().map_err(|e| refused(&e))?;
-    Ok(message.encode_to_vec())
 }
 
 /// The client leg's answer: one `lf.a2a.v1` message an agent answered `op` with, as its A2A 1.0 ProtoJSON.
@@ -423,7 +331,6 @@ pub(crate) fn unpercent(text: &[u8]) -> String {
 }
 
 pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcFail> {
-    use crate::{grpc_model::pb, proto::Op};
     use sonic_rs::JsonValueTrait;
     let root = crate::json::parse(bytes).map_err(|e| match e {
         crate::json::Unread::TooDeep => RpcFail::refused(
@@ -460,16 +367,7 @@ pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcF
         return Err(fail);
     }
     let value = root.get("result").unwrap_or(&root);
-    match op {
-        Op::Send => encode::<pb::SendMessageResponse>(value),
-        Op::Stream | Op::Subscribe => encode::<pb::StreamResponse>(value),
-        Op::GetTask | Op::CancelTask => encode::<pb::Task>(value),
-        Op::ListTasks => encode::<pb::ListTasksResponse>(value),
-        Op::PushSet | Op::PushGet => encode::<pb::TaskPushNotificationConfig>(value),
-        Op::PushList => encode::<pb::ListTaskPushNotificationConfigsResponse>(value),
-        Op::ExtendedCard | Op::Card => encode::<pb::AgentCard>(value),
-        Op::PushDelete => Ok(Vec::new()),
-    }
+    crate::grpc_model::write_answer(op, value)
 }
 
 #[cfg(test)]

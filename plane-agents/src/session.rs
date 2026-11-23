@@ -49,6 +49,7 @@ use crate::connect::{self, Connect};
 use crate::fronted::{self, Signature};
 use crate::grpc;
 use crate::health::{self, Health};
+use crate::ir::ContentFacts;
 use crate::json::{self, Unread};
 use crate::leg::{self, Leg, Reach};
 use crate::list;
@@ -396,23 +397,6 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         .find_map(|(k, v)| (k == name).then(|| v.to_owned()))
 }
 
-/// The refusal of a gRPC call that names an A2A version other than 1.x in `a2a-version` (docs/a2a.md "The three
-/// bindings"): the line serves `lf.a2a.v1`, A2A 1.0, only. A call that names none is a 1.0 call.
-fn grpc_version(version: Option<&[u8]>) -> Option<RpcFail> {
-    let named = version?.trim_ascii();
-    if named.is_empty() || named.starts_with(b"1") {
-        return None;
-    }
-    // The version is the caller's own text: it is repeated only when it is a short `major.minor`.
-    let shown = std::str::from_utf8(named)
-        .ok()
-        .filter(|v| v.len() <= 16 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
-    Some(RpcFail::version_not_supported(&match shown {
-        Some(v) => format!("A2A version {v} is not served on the gRPC binding"),
-        None => "the A2A version named is not served on the gRPC binding".to_owned(),
-    }))
-}
-
 /// The query of a REST tail (`<path>?<query>`); empty when it has none.
 fn query_of(tail: &str) -> &str {
     tail.split_once('?').map_or("", |(_, query)| query)
@@ -590,7 +574,7 @@ impl Plane for A2a {
         // The gRPC line is A2A 1.0's `lf.a2a.v1` service: a call naming another version (A2A 0.3.0's gRPC binding
         // is its own `a2a.v1` service) is refused VersionNotSupported, never translated, with nothing asked of core.
         if is_grpc {
-            if let Some(fail) = grpc_version(call.version.as_deref()) {
+            if let Some(fail) = crate::dialect::grpc_version(call.version.as_deref()) {
                 call.refuse(out, &fail)?;
                 wire::audit(
                     out,
@@ -946,7 +930,7 @@ impl Plane for A2a {
                 .and_then(|task| projection::path_params(task, query_of(&s.tail)));
             return match held {
                 Some(held) if projection::same_params(&held, &params) => {
-                    put_facts(held.chars(), s.op.streams(), out)
+                    put_facts(held.chars(), s.op.streams(), ContentFacts::default(), out)
                 }
                 _ => Err(not_applied(
                     "a request without a body takes its params from its path, which a rewrite does not change",
@@ -977,9 +961,10 @@ impl Plane for A2a {
         }
         let chars =
             projection::params(s.binding, &body, None, "", || &read).map(|held| held.chars());
+        let content = submission(s.binding, s.op, || &read);
         s.body = body;
         match chars {
-            Some(chars) => put_facts(chars, s.op.streams(), out),
+            Some(chars) => put_facts(chars, s.op.streams(), content, out),
             None => Ok(()),
         }
     }
@@ -1231,23 +1216,48 @@ fn project<'r, W: Writer>(
     flags: u32,
     s: &Call,
     body: &[u8],
-    read: impl FnOnce() -> &'r Result<Value, Unread>,
+    read: impl Fn() -> &'r Result<Value, Unread>,
     out: &mut W,
 ) -> Result<(), Fail> {
-    if flags & plane::RQ_PROJECT == 0 || s.callback.is_some() {
+    if s.callback.is_some() {
+        return Ok(());
+    }
+    let content = submission(s.binding, s.op, &read);
+    content.observe(out)?;
+    if flags & plane::RQ_PROJECT == 0 {
         return Ok(());
     }
     let params = projection::params(s.binding, body, s.task.as_deref(), query_of(&s.tail), read);
     let Some(p) = params.and_then(|params| projection::project(&params, s.op)) else {
         return Ok(());
     };
-    put_facts(p.total_chars, p.stream, out)?;
+    put_facts(p.total_chars, p.stream, content, out)?;
     out.put(generic::CONVERSATION, &p.conversation)?;
     Ok(())
 }
 
+fn submission<'a>(
+    binding: Binding,
+    op: Op,
+    read: impl FnOnce() -> &'a Result<Value, Unread>,
+) -> ContentFacts {
+    if !op.creates_task() {
+        return ContentFacts::default();
+    }
+    let params = read().as_ref().ok().and_then(|root| match binding {
+        Binding::Rest => Some(root),
+        Binding::JsonRpc | Binding::Grpc => root.get("params"),
+    });
+    ContentFacts::submission(op, params)
+}
+
 /// The PJ_* size facts of a request whose params are `total_chars` long as JSON text.
-fn put_facts<W: Writer>(total_chars: u64, stream: bool, out: &mut W) -> Result<(), Fail> {
+fn put_facts<W: Writer>(
+    total_chars: u64,
+    stream: bool,
+    content: ContentFacts,
+    out: &mut W,
+) -> Result<(), Fail> {
     out.put_fact(fact::PJ_TOTAL_CHARS, total_chars)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, Projection::MESSAGES)?;
     out.put_fact(fact::PJ_TOOL_COUNT, Projection::TOOLS)?;
@@ -1255,7 +1265,7 @@ fn put_facts<W: Writer>(total_chars: u64, stream: bool, out: &mut W) -> Result<(
     out.put_fact(fact::PJ_STREAM, u64::from(stream))?;
     // The params as JSON text, read back whole by `projection::rewritten`: the conversation is lossless.
     out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
-    Ok(())
+    content.project(out)
 }
 
 /// A rewrite that does not fit this request: REFUSED R_INVALID, and core keeps the original.
@@ -2439,13 +2449,12 @@ impl A2a {
             return set_answer(s, out);
         };
         let token = push::token(&far, &mac);
-        s.mirror = Some(push::mirror(
-            s.binding != Binding::Rest,
-            s.push_v1,
-            &far,
-            at,
-            &token,
-        )?);
+        let binding = if s.binding == Binding::Grpc {
+            Binding::JsonRpc
+        } else {
+            s.binding
+        };
+        s.mirror = Some(leg::mirror(Leg::new(binding, s.push_v1), &far, at, &token)?.body);
         // Spelled again on the agent's own leg once its card is read, when that is another ([`encode_call`]).
         s.mirror_of = Some((far, at.to_owned(), token));
         serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
@@ -3442,5 +3451,55 @@ mod grpc_conformance {
                 .tag,
             tag::MSG
         );
+    }
+}
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+    use busbar_plugin_abi::records::{metric, MetricObs};
+
+    #[test]
+    fn submitted_parts_are_observed_once_with_or_without_a_hook() {
+        let body = br#"{"message":{"parts":[{"text":"hello"},{"data":{"parts":[1,2]}}]}}"#;
+        let read = json::parse(body);
+        let call = Call {
+            binding: Binding::Rest,
+            op: Op::Send,
+            ..Call::default()
+        };
+        for flags in [0, plane::RQ_PROJECT] {
+            let mut out = Reply::new();
+            project(flags, &call, body, || &read, &mut out).expect("submission");
+            let mut facts = Vec::new();
+            let mut counters = Vec::new();
+            for rec in Records::new(out.as_bytes()) {
+                let rec = rec.expect("valid record");
+                match rec.tag {
+                    generic::FACT => {
+                        let fact = rec.pod::<FactRec>().expect("numeric fact");
+                        if fact.key >= plane::FACT_KEY_FIRST {
+                            facts.push((fact.key, fact.value));
+                        }
+                    }
+                    generic::METRIC => {
+                        let (obs, labels) = rec.pod_tail::<MetricObs>().expect("counter");
+                        assert_eq!(obs.op, metric::MX_ADD);
+                        assert!(labels.is_empty());
+                        counters.push((obs.id, obs.value));
+                    }
+                    tag::USAGE => panic!("submitted content is not a usage class"),
+                    _ => {}
+                }
+            }
+            let messages = plane::FACT_KEY_FIRST;
+            let parts = messages + 1;
+            assert_eq!(counters, [(messages, 1.0), (parts, 2.0)]);
+            if flags == 0 {
+                assert!(facts.is_empty());
+            } else {
+                assert_eq!(facts, [(messages, 1), (parts, 2)]);
+            }
+        }
     }
 }

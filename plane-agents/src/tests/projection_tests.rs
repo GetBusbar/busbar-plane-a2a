@@ -181,8 +181,9 @@ fn same_params_ignore_member_order_only() {
 
 #[test]
 fn content_facts_count_the_submitted_message_and_its_own_parts() {
-    let params = crate::json::parse(br#"{"message":{"parts":[{"text":"a"},{"data":{"parts":[1,2]}}]}}"#)
-        .expect("params");
+    let params =
+        crate::json::parse(br#"{"message":{"parts":[{"text":"a"},{"data":{"parts":[1,2]}}]}}"#)
+            .expect("params");
     let facts = crate::ir::ContentFacts::submission(Op::Send, Some(&params));
     assert_eq!((facts.messages, facts.parts), (1, 2));
     let facts = crate::ir::ContentFacts::submission(Op::GetTask, Some(&params));
