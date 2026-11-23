@@ -289,6 +289,9 @@ impl Call {
     fn refuse<W: Writer>(&mut self, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
         self.stage = Stage::Answered;
         self.responded = true;
+        if self.screen_output {
+            state_error(out, fail)?;
+        }
         if self.binding == Binding::Grpc {
             return grpc::refuse(out, fail);
         }
@@ -474,15 +477,13 @@ fn upstream_head(bytes: &[u8]) -> Option<(u16, Sent<'_>, Sent<'_>)> {
     status.map(|s| (s, content_type, retry_after))
 }
 
-impl Plane for A2a {
-    type Session = Call;
-
-    fn request(
+impl A2a {
+    fn read_request<W: Writer>(
         &self,
         h: &Host,
         req: &PlaneReq<'_>,
         body: Bytes<'_>,
-        out: &mut Out<'_>,
+        out: &mut W,
     ) -> Result<Call, Fail> {
         if req.route == route::PUSH_IN {
             return self.push_in(h, req, body.get(), out);
@@ -822,6 +823,60 @@ impl Plane for A2a {
         Ok(call)
     }
 
+    fn read_piece<W: Writer>(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        from: u32,
+        exchange: u32,
+        flags: u32,
+        bytes: Bytes<'_>,
+        out: &mut W,
+    ) -> Result<(), Fail> {
+        let bytes = bytes.get();
+        let sha256 = |card: &[u8]| connect::sha256(h, card);
+        match from {
+            // Exchange 0 of a look is the agent's card, never the call.
+            plane::FROM_UPSTREAM
+                if exchange == 0 && s.look.as_ref().is_some_and(Look::fetching) =>
+            {
+                self.look_upstream(s, flags, bytes, out, &sha256)
+            }
+            plane::FROM_UPSTREAM => {
+                from_upstream(h, s, flags, bytes, out)?;
+                if flags & plane::P_END != 0 {
+                    self.push_observe(s);
+                }
+                Ok(())
+            }
+            plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
+                reject(h, s, bytes, out)
+            }
+            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Plane for A2a {
+    type Session = Call;
+
+    fn request(
+        &self,
+        h: &Host,
+        req: &PlaneReq<'_>,
+        body: Bytes<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<Call, Fail> {
+        if req.flags & plane::RQ_OUTPUT == 0 {
+            return self.read_request(h, req, body, out);
+        }
+        let mut records = Reply::new();
+        let call = self.read_request(h, req, body, &mut records)?;
+        finish_output(out, &records, None)?;
+        Ok(call)
+    }
+
     fn upstream(
         &self,
         _h: &Host,
@@ -854,36 +909,13 @@ impl Plane for A2a {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let bytes = bytes.get();
-        let sha256 = |card: &[u8]| connect::sha256(h, card);
-        match from {
-            // Exchange 0 of a look is the agent's card, never the call.
-            plane::FROM_UPSTREAM
-                if exchange == 0 && s.look.as_ref().is_some_and(Look::fetching) =>
-            {
-                self.look_upstream(s, flags, bytes, out, &sha256)
-            }
-            plane::FROM_UPSTREAM => {
-                from_upstream(h, s, flags, bytes, out)?;
-                if let Some(output) = s.answer.as_mut().and_then(leg::Answer::take_output) {
-                    if !output.bytes.is_empty() {
-                        out.put(tag::OUTPUT, &output.bytes)?;
-                        if output.unread {
-                            out.put(tag::OUTPUT_UNREAD, &[])?;
-                        }
-                    }
-                }
-                if flags & plane::P_END != 0 {
-                    self.push_observe(s);
-                }
-                Ok(())
-            }
-            plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
-                reject(h, s, bytes, out)
-            }
-            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
-            _ => Ok(()),
+        if !s.screen_output {
+            return self.read_piece(h, s, from, exchange, flags, bytes, out);
         }
+        let mut records = Reply::new();
+        self.read_piece(h, s, from, exchange, flags, bytes, &mut records)?;
+        let facts = s.answer.as_mut().and_then(leg::Answer::take_output);
+        finish_output(out, &records, facts)
     }
 
     /// Core's sighting probe (TGT_SIGHT: the trust book says this agent is due): the same look as a call's, on
@@ -1004,6 +1036,63 @@ impl Plane for A2a {
         let body = proto::error_body(binding, None, &fail);
         wire::respond(out, status, "application/json", &body)
     }
+}
+
+/// Couple the semantic delta to the records that actually leave this native call. A head,
+/// an intent or a partial event has no output. A local response without a content reader
+/// explicitly marks its content unread. An empty END has no hidden content.
+fn finish_output<W: Writer>(
+    out: &mut W,
+    records: &Reply,
+    facts: Option<leg::Output>,
+) -> Result<(), Fail> {
+    let mut payload = false;
+    let mut ended = false;
+    let mut stated = false;
+    for rec in Records::new(records.as_bytes()) {
+        let rec = rec?;
+        payload |= matches!(rec.tag, tag::BODY | tag::MSG);
+        ended |= rec.tag == tag::END;
+        stated |= rec.tag == tag::OUTPUT;
+        out.put(rec.tag, rec.body)?;
+    }
+    if stated || !(payload || ended) {
+        return Ok(());
+    }
+    if let Some(facts) = facts.filter(|facts| !facts.bytes.is_empty()) {
+        out.put(tag::OUTPUT, &facts.bytes)?;
+        if facts.unread {
+            out.put(tag::OUTPUT_UNREAD, &[])?;
+        }
+    } else {
+        let answer = if payload {
+            crate::output::Answer::Unread
+        } else {
+            crate::output::Answer::End
+        };
+        state_output(out, &answer)?;
+    }
+    Ok(())
+}
+
+fn state_output<W: Writer>(out: &mut W, answer: &crate::output::Answer<'_>) -> Result<(), Fail> {
+    let mut bytes = Vec::new();
+    answer.write(&mut bytes).map_err(|_| Fail::unsupported())?;
+    out.put(tag::OUTPUT, &bytes)?;
+    if answer.unread() {
+        out.put(tag::OUTPUT_UNREAD, &[])?;
+    }
+    Ok(())
+}
+
+fn state_error<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+    state_output(
+        out,
+        &crate::output::Answer::Error {
+            code: fail.code,
+            message: &fail.message,
+        },
+    )
 }
 
 /// Exchange 0 for the agent at `base`: a `connect`'s card fetch, a look's card fetch (afresh on each attempt), or
@@ -1312,7 +1401,7 @@ fn unaccepted(s: &Call, bytes: &[u8]) -> bool {
 /// [`proto::CODE_REFUSED`], naming busbar's task as a `google.rpc.ResourceInfo` in the error's details. The task
 /// ends `rejected`, not `failed`: its record (no agent's id: nothing reached the agent) is kept for the terminal
 /// TTL like any finished task, its chain says so, and its id is stated, so the caller has a task to read.
-fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+fn reject<W: Writer>(h: &Host, s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
     const REJECTED: &str = "rejected";
     let (status, text) = refusal_of(bytes);
     let fail = RpcFail::refused(status, &text);
@@ -1409,12 +1498,12 @@ fn answer_unreached<W: Writer>(s: &mut Call, state: &str, out: &mut W) -> Result
 }
 
 /// The agent's answer, piece by piece (IF 8.6 attempt rule).
-fn from_upstream(
+fn from_upstream<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
     if s.connect.is_some() {
         return connect_piece(h, s, flags, bytes, out);
@@ -1437,12 +1526,12 @@ fn from_upstream(
 /// answer on the caller's own leg is ([`relayed`]): a head the attempt rule fails is the attempt's, as ever; a
 /// stream's events are relayed as each arrives; a whole answer once it has ended. What is billed is what the agent
 /// answered.
-fn translated(
+fn translated<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
@@ -1554,12 +1643,12 @@ fn head_ok<W: Writer>(
 }
 
 /// The agent's answer as it is relayed to the caller, piece by piece, in the caller's own leg.
-fn relayed(
+fn relayed<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
@@ -1702,10 +1791,10 @@ const fn tracks(op: Op) -> bool {
 /// at the first event that names it (the caller holds its id from then on, so a restart finds it) and again at
 /// each later state; `ended` is the state the plane ends the task in whatever the agent said (`failed`, a hop
 /// that broke after the caller's answer began).
-fn record_task(
+fn record_task<W: Writer>(
     h: &Host,
     s: &mut Call,
-    out: &mut Out<'_>,
+    out: &mut W,
     ended: Option<&'static str>,
 ) -> Result<(), Fail> {
     let (true, Some(agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
@@ -1827,7 +1916,7 @@ fn commit<W: Writer>(
 /// cut it at the plane's stream ceiling, [`task::STREAM_CEILING_S`]). What was held of an unfinished event is
 /// dropped; a stream ends with one event stating the failure in the binding's error shape; the answer ends; and a
 /// submission's task ends `failed` rather than being left in its last state (docs/a2a.md "Delegating work").
-fn cut(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+fn cut<W: Writer>(h: &Host, s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
     if s.cut {
         return Ok(());
     }
@@ -2239,12 +2328,12 @@ impl A2a {
     /// `POST /a2a/push`, busbar's own callback endpoint (docs/a2a.md "Busbar's callback endpoint"): public, the
     /// agent presenting the per-task token. A refusal costs nothing further; a push that moves its task asks core
     /// to judge the caller's callback again before the delivery is queued ([`push::inbound`]).
-    fn push_in(
+    fn push_in<W: Writer>(
         &self,
         h: &Host,
         req: &PlaneReq<'_>,
         body: &[u8],
-        out: &mut Out<'_>,
+        out: &mut W,
     ) -> Result<Call, Fail> {
         let authorization = req
             .headers
@@ -2254,6 +2343,7 @@ impl A2a {
             .map(|pair| pair.value.get());
         let mut call = Call {
             binding: Binding::Rest,
+            screen_output: req.flags & plane::RQ_OUTPUT != 0,
             responded: true,
             ..Call::default()
         };
@@ -2704,12 +2794,12 @@ impl A2a {
     /// Exchange 0 of a look: the agent's card, piece by piece. A head core may retry (the agent is down or
     /// throttling, or refused busbar's credential) is core's to decide, as for any call; a probe states no attempt
     /// and sights nothing.
-    fn look_upstream(
+    fn look_upstream<W: Writer>(
         &self,
         s: &mut Call,
         flags: u32,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut W,
         sha256: Sha256<'_>,
     ) -> Result<(), Fail> {
         let failed = if flags & plane::P_HEAD != 0 {
@@ -2959,12 +3049,12 @@ fn card_signed<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
 
 /// The agent's answer to a `connect` card fetch, piece by piece. Nothing is relayed to the
 /// operator: the card is held, and the verb answers with its report (or the fetch's failure).
-fn connect_piece(
+fn connect_piece<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
     if flags & plane::P_HEAD != 0 {
         let Some((status, _, retry_after)) = upstream_head(bytes) else {
