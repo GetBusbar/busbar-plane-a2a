@@ -63,6 +63,7 @@ use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 const ERR_REWRITE_NOT_APPLIED: u16 = 7045;
 /// `a2a-hook-rewrite-unreadable`: a hook's rewrite is not a conversation's messages list.
 const ERR_REWRITE_UNREADABLE: u16 = 7046;
+const ERR_PUSH_MINT: u16 = 7050;
 /// The `check` words of the delegation path's trust intents: the gate before any FORWARD, the card's signature
 /// on a look, and the book's word on the card a look just sighted.
 const CHECK_GATE: u32 = 1;
@@ -879,7 +880,24 @@ impl Plane for A2a {
             plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
                 reject(h, s, bytes, out)
             }
-            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256, || h.random()),
+            plane::FROM_CORE
+                if s.stage == Stage::Minting
+                    && flags & plane::P_SIGNED != 0
+                    && flags & plane::P_EXHAUSTED == 0 =>
+            {
+                self.push_signed(s, bytes, out, |stage| {
+                    h.log_error(busbar_plugin_abi::host::level::WARN, ERR_PUSH_MINT, stage)
+                })
+            }
+            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256, || {
+                h.random().inspect_err(|_| {
+                    h.log_error(
+                        busbar_plugin_abi::host::level::WARN,
+                        ERR_PUSH_MINT,
+                        "push token randomness unavailable",
+                    )
+                })
+            }),
             _ => Ok(()),
         }
     }
@@ -2144,9 +2162,6 @@ impl A2a {
                     .map_or_else(push::not_served, |callback| callback.answer(verdict));
                 s.refuse(out, &fail)
             }
-            Stage::Minting if flags & plane::P_SIGNED != 0 => {
-                self.push_minted(s, push::mac_in(bytes), out)
-            }
             Stage::Signing if flags & plane::P_SIGNED != 0 => card_signed(s, bytes, out),
             Stage::Delivering if flags & plane::P_JUDGED != 0 => {
                 // The caller's callback is judged again for every delivery: a host that turned private (or a
@@ -2513,6 +2528,21 @@ impl A2a {
         let far = ids.far.clone()?;
         let agent = self.agents.get(s.agent.as_deref()?)?;
         Some((agent, ids.ours.clone(), far))
+    }
+
+    /// An unusable host signing reply refuses the pending registration and identifies the stage.
+    fn push_signed<W: Writer>(
+        &self,
+        s: &mut Call,
+        bytes: &[u8],
+        out: &mut W,
+        warn: impl FnOnce(&'static str),
+    ) -> Result<(), Fail> {
+        let mac = push::mac_in(bytes);
+        if mac.is_none() {
+            warn("push token signature unavailable");
+        }
+        self.push_minted(s, mac, out)
     }
 
     /// The host answered with the task's token (`mac` its first 32 bytes). A live task's config is registered

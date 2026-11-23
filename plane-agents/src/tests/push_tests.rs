@@ -619,15 +619,12 @@ fn failed_push_token_mint_preserves_the_held_registration() {
         if signing_requested {
             assert!(tags(&out).contains(&tag::SIGN));
             out = Reply::new();
-            a2a.core_answer(
-                &mut replacement,
-                plane::P_SIGNED,
-                &[],
-                &mut out,
-                &super::unhashed,
-                super::unexpected_push_nonce,
-            )
+            let mut warning = None;
+            a2a.push_signed(&mut replacement, &[], &mut out, |stage| {
+                warning = Some(stage)
+            })
             .expect("missing signature refused");
+            assert_eq!(warning, Some("push token signature unavailable"));
         }
 
         assert_eq!(response_status(&out), 503);

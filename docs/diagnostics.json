@@ -4,11 +4,11 @@
     "number": 2030,
     "plugin": "busbar-plane-agents",
     "slug": "a2a-task-chain-verify-failed",
-    "title": "A2A per-task provenance chain failed verification on restore (tamper evidence)",
-    "summary": "When the plane restored its task records after its instance opened, an in-flight task's per-task provenance chain did NOT verify: the host reported a break on that task's chain. This is distinct from a row that merely could not be read (BUSBAR-7024): the bytes were read and the chain does not add up, which is tamper evidence — the durable task state was altered out from under busbar, or its store is corrupt. The task is still held and served: a break is reported, never a deletion, because deleting on a break would let anyone able to write the store erase a caller's task. Emitted once per affected in-flight task on each restore.",
-    "action": "Treat the durable A2A task store as compromised until explained: capture it for forensic review before it is overwritten, and restore it from a trusted backup once the cause is understood. The named task stays held; other tasks are unaffected.",
+    "title": "Legacy instance-open task-chain verification warning",
+    "summary": "The earlier restore path emitted this warning for a broken task provenance chain. The current plane verifies chains during a caller-scoped health read and reports breaks in the response.",
+    "action": "Read the health report and investigate any chain_breaks against the durable task store and trusted backups.",
     "since": "1.6.0",
-    "retired": false
+    "retired": true
   },
   {
     "code": "BUSBAR-busbar-plane-agents-7003",
@@ -191,9 +191,9 @@
     "number": 7050,
     "plugin": "busbar-plane-agents",
     "slug": "a2a-push-check-unavailable",
-    "title": "A2A push callback check or task transition could not complete",
-    "summary": "A push callback could not complete a required host verification, durable task transition, store, or signer operation. This is an internal availability fault, not a caller or token refusal. The diagnostic names the failed stage so an operator can distinguish the fault from a malformed or unauthorized callback. Emitted on each such failure.",
-    "action": "Check the named host service and durable task store, including signer availability and the surrounding fault diagnostic; restore service before relying on callback delivery.",
+    "title": "A2A push registration could not mint its callback token",
+    "summary": "The gateway could not obtain randomness for the callback token or the host returned an unusable signing result. The registration returns 503. The warning identifies the failed stage.",
+    "action": "Check the host random or signature service named in the warning and retry the registration.",
     "since": "1.6.0",
     "retired": false
   },
@@ -202,10 +202,10 @@
     "number": 7104,
     "plugin": "busbar-plane-agents",
     "slug": "plane-sse-frame-not-utf8",
-    "title": "A relayed SSE frame was not valid UTF-8 and was dropped",
-    "summary": "The shared SSE frame reader (the JSON-RPC plane relays) assembled a complete event whose bytes are not valid UTF-8. The event-stream format is UTF-8 BY DEFINITION, so this is a malformed backend; the frame is DROPPED rather than lossily transcoded, which would hand the client a corrupted payload. The stream itself continues, so a client sees a missing event, not a failure. The `bytes` field carries the size of the frame that was dropped.",
-    "action": "Investigate the named backend agent: its event stream is emitting non-UTF-8 bytes, which no conforming event-stream consumer can read. Until it is fixed the affected events are lost; busbar relays every well-formed event around them.",
+    "title": "Legacy dropped SSE frame warning",
+    "summary": "The current plane does not emit this warning. Same-binding task-ID rewriting preserves a complete non-UTF-8 SSE frame as received. A translated binding reports an unreadable event through its response path.",
+    "action": "Inspect the upstream event encoding if a client cannot read a relayed event.",
     "since": "1.6.0",
-    "retired": false
+    "retired": true
   }
 ]
