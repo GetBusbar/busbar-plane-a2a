@@ -28,6 +28,9 @@ busbar-plane-agents = { path = "../plane-agents" }
 busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
+# A2A-IR source architecture guard: parse Rust rather than matching comments and fixtures.
+syn = { workspace = true }
+proc-macro2 = { workspace = true }
 # The suites open this crate's own cdylib WITH the entry on.
 busbar-plane-agents-plugin = { path = ".", features = ["dropped-in"] }
 # The safe test host and the conformance suites; the only busbar dev-dependency (IF section 15.1b).

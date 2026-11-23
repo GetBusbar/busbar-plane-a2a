@@ -364,8 +364,10 @@ dependencies = [
  "busbar-plane-agents-plugin",
  "busbar-plugin-abi",
  "busbar-plugin-test",
+ "proc-macro2",
  "ring",
  "serde_json",
+ "syn 2.0.117",
 ]
 
 [[package]]
