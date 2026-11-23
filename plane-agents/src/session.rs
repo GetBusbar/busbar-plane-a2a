@@ -526,7 +526,7 @@ impl Plane for A2a {
         let loc = proto::locate(path);
         let query = req.query.get();
         let body = body.get();
-        let is_grpc = grpc::method(path).is_some();
+        let grpc_method = grpc::method(path);
         let mut call = Call {
             binding: binding_of(req.route, req.method.get(), path),
             screen_output: req.flags & plane::RQ_OUTPUT != 0,
@@ -624,7 +624,7 @@ impl Plane for A2a {
 
         // The gRPC line is A2A 1.0's `lf.a2a.v1` service: a call naming another version (A2A 0.3.0's gRPC binding
         // is its own `a2a.v1` service) is refused VersionNotSupported, never translated, with nothing asked of core.
-        if is_grpc {
+        if let Some(method) = grpc_method {
             if let Some(fail) = grpc_version(call.version.as_deref()) {
                 call.refuse(out, &fail)?;
                 wire::audit(
@@ -635,10 +635,14 @@ impl Plane for A2a {
                 )?;
                 return Ok(call);
             }
+            if proto::op_of(method) == Some(Op::ListTasks) {
+                self.list_grpc(&mut call, body, out)?;
+                return Ok(call);
+            }
         }
 
-        // A gRPC call is composed to the JSON-RPC request it states; any other body is JSON as it came.
-        let composed = match is_grpc.then(|| grpc::compose(path, body)) {
+        // Other gRPC calls are composed to the JSON-RPC request they state. JSON bodies are read as they came.
+        let composed = match grpc_method.map(|_| grpc::compose(path, body)) {
             Some(Err(fail)) => {
                 call.refuse(out, &fail)?;
                 return Ok(call);
@@ -734,11 +738,7 @@ impl Plane for A2a {
                     Err(why) => Err(RpcFail::unread(why)),
                 },
             };
-            match parsed {
-                Ok(query) => call.list = query,
-                Err(fail) => call.list_refused = Some(fail),
-            }
-            self.list_entitle(&mut call, out)?;
+            self.list_entitle(&mut call, parsed, out)?;
             return Ok(call);
         }
         // A card that says `pushNotifications: false` answers every push-config verb PushNotificationNotSupported
@@ -2193,10 +2193,30 @@ fn answered_here(op: Op) -> Option<RpcFail> {
 }
 
 impl A2a {
+    fn list_grpc<W: Writer>(&self, s: &mut Call, body: &[u8], out: &mut W) -> Result<(), Fail> {
+        // Framing and protobuf decode are transport checks. Filter errors follow the grant.
+        let request = match grpc::list_request(body) {
+            Ok(request) => request,
+            Err(fail) => return s.refuse(out, &fail),
+        };
+        s.op = Op::ListTasks;
+        s.v1 = true;
+        self.list_entitle(s, grpc::list_query(&request), out)
+    }
+
     /// A `ListTasks` (docs/a2a.md "ListTasks"): the agent it names must be one this plane registers, and the
     /// caller's grant for it is asked first, by the same ENTITLE every verb asks. No upstream is selected and
     /// nothing is dialled, now or later.
-    fn list_entitle<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    fn list_entitle<W: Writer>(
+        &self,
+        s: &mut Call,
+        query: Result<list::Query, RpcFail>,
+        out: &mut W,
+    ) -> Result<(), Fail> {
+        match query {
+            Ok(query) => s.list = query,
+            Err(fail) => s.list_refused = Some(fail),
+        }
         let Some(agent) = s.agent.as_deref() else {
             let fail = RpcFail::invalid_params("name the agent: /a2a/agents/{agent} (or ?agent=)");
             return refuse_list(s, out, &fail);

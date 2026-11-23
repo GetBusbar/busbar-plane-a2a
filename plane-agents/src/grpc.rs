@@ -176,6 +176,21 @@ pub(crate) fn unframe_one(body: &[u8]) -> Result<&[u8], RpcFail> {
     Ok(message)
 }
 
+/// Decode the inbound ListTasks message without changing the filters it supplied.
+pub(crate) fn list_request(
+    body: &[u8],
+) -> Result<crate::grpc_model::pb::ListTasksRequest, RpcFail> {
+    decode_message(unframe_one(body)?)
+}
+
+/// Interpret the filters through the same validator as JSON-RPC, including ProtoJSON conversion errors.
+pub(crate) fn list_query(
+    request: &crate::grpc_model::pb::ListTasksRequest,
+) -> Result<crate::list::Query, RpcFail> {
+    let params = proto_json(request)?;
+    crate::list::query_json(Some(&params))
+}
+
 pub(crate) fn compose(path: &str, body: &[u8]) -> Result<Vec<u8>, RpcFail> {
     use crate::grpc_model::pb;
     let method = method(path).ok_or_else(|| RpcFail::method_not_found(path))?;
@@ -218,12 +233,19 @@ fn decode<M>(bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail>
 where
     M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
 {
-    // A message that is not the method's request is the caller's fault: INVALID_ARGUMENT, never INTERNAL.
-    let mut message = M::decode(bytes).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
+    let mut message: M = decode_message(bytes)?;
     message
         .normal()
         .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    let json = sonic_rs::to_vec(&message).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
+    proto_json(&message)
+}
+
+fn decode_message<M: prost::Message + Default>(bytes: &[u8]) -> Result<M, RpcFail> {
+    M::decode(bytes).map_err(|e| RpcFail::invalid_params(&e.to_string()))
+}
+
+fn proto_json(message: &impl serde::Serialize) -> Result<sonic_rs::Value, RpcFail> {
+    let json = sonic_rs::to_vec(message).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
     sonic_rs::from_slice(&json).map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
 

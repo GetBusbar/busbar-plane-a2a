@@ -12,10 +12,12 @@
 use busbar_plugin_abi::plane::{
     self, tag, AuditRec, EntitleAns, LookupHit, LookupRec, Respond, TrustAns,
 };
-use busbar_plugin_abi::records::{Records, Reply, Writer};
+use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
+use prost::Message;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use super::{unhashed, Call, Stage, CHECK_GATE};
+use crate::grpc_model::pb;
 use crate::list;
 use crate::proto::{Binding, Op};
 use crate::{task, A2a};
@@ -793,7 +795,6 @@ fn list_tasks_never_carries_artifacts_and_accepts_the_flag() {
 /// On the gRPC line the listed task carries its context and status timestamp.
 #[test]
 fn list_tasks_on_grpc_carries_context_and_status_time() {
-    use crate::grpc_model::pb;
     use busbar_plugin_abi::plane::MsgRec;
 
     let a2a = a2a();
@@ -909,6 +910,138 @@ fn list_tasks_judges_its_parameters_after_the_grant() {
     );
 }
 
+fn list_grpc_frame(message: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0];
+    frame.extend_from_slice(&u32::try_from(message.len()).expect("short").to_be_bytes());
+    frame.extend_from_slice(message);
+    frame
+}
+
+fn request_grpc_list(a2a: &A2a, frame: &[u8]) -> (Call, Reply) {
+    let mut s = Call {
+        binding: Binding::Grpc,
+        agent: Some("billing".to_owned()),
+        ..Call::default()
+    };
+    let mut out = Reply::new();
+    a2a.list_grpc(&mut s, frame, &mut out)
+        .expect("request processed");
+    (s, out)
+}
+
+fn answer_grpc_list_grant(a2a: &A2a, s: &mut Call, granted: bool) -> Reply {
+    let mut out = Reply::new();
+    a2a.core_answer(
+        s,
+        plane::P_ENTITLE,
+        &entitled(u32::from(granted)),
+        &mut out,
+        &unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("grant answered");
+    out
+}
+
+fn grpc_status(out: &Reply, expected: &[u8]) {
+    assert!(Records::new(out.as_bytes())
+        .flatten()
+        .filter(|rec| rec.tag == generic::PAIR)
+        .filter_map(|rec| rec.pair().ok())
+        .any(|(name, value)| name == "grpc-status" && value == expected));
+}
+
+#[test]
+fn grpc_list_preserves_valid_filters() {
+    let a2a = a2a();
+    for (size, expected) in [(None, 50), (Some(12), 12)] {
+        let message = pb::ListTasksRequest {
+            page_size: size,
+            status: pb::TaskState::Working as i32,
+            context_id: "billing-quarter".to_owned(),
+            status_timestamp_after: Some(crate::wkt::Timestamp {
+                seconds: 1_776_542_400,
+                nanos: 500_000_000,
+            }),
+            ..Default::default()
+        };
+        let (mut s, out) = request_grpc_list(&a2a, &list_grpc_frame(&message.encode_to_vec()));
+        assert_eq!(count(out.as_bytes(), tag::ENTITLE), 1);
+        assert_eq!(count(out.as_bytes(), tag::RESPOND), 0);
+        assert!(s.v1);
+        assert_eq!(s.list.page_size, expected);
+        assert_eq!(s.list.status, Some("working"));
+        assert_eq!(s.list.context.as_deref(), Some("billing-quarter"));
+        assert_eq!(s.list.changed_after, Some((1_776_542_400, 500_000_000)));
+
+        let out = answer_grpc_list_grant(&a2a, &mut s, true);
+        assert_eq!(count(out.as_bytes(), tag::LOOKUP), 1);
+    }
+}
+
+#[test]
+fn grpc_list_filter_errors_follow_the_grant() {
+    let a2a = a2a();
+    let requests = [
+        pb::ListTasksRequest {
+            page_size: Some(0),
+            ..Default::default()
+        },
+        pb::ListTasksRequest {
+            page_size: Some(-1),
+            ..Default::default()
+        },
+        pb::ListTasksRequest {
+            page_size: Some(101),
+            ..Default::default()
+        },
+        pb::ListTasksRequest {
+            status: i32::MAX,
+            ..Default::default()
+        },
+        pb::ListTasksRequest {
+            status_timestamp_after: Some(crate::wkt::Timestamp {
+                seconds: 0,
+                nanos: 1_000_000_000,
+            }),
+            ..Default::default()
+        },
+    ];
+    for request in requests {
+        let frame = list_grpc_frame(&request.encode_to_vec());
+        for (granted, expected) in [(false, &b"7"[..]), (true, &b"3"[..])] {
+            let (mut s, out) = request_grpc_list(&a2a, &frame);
+            assert_eq!(count(out.as_bytes(), tag::ENTITLE), 1);
+            assert_eq!(count(out.as_bytes(), tag::RESPOND), 0);
+            assert_eq!(count(out.as_bytes(), tag::LOOKUP), 0);
+
+            let out = answer_grpc_list_grant(&a2a, &mut s, granted);
+            grpc_status(&out, expected);
+            assert_eq!(count(out.as_bytes(), tag::LOOKUP), 0);
+            assert_eq!(
+                audits(out.as_bytes()),
+                [(
+                    plane::AUDIT_REJECTED,
+                    ACTION.to_owned(),
+                    "billing".to_owned()
+                )]
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_grpc_list_messages_are_refused_before_entitlement() {
+    let a2a = a2a();
+    let truncated_protobuf = list_grpc_frame(&[0x20]); // Page size field tag without its value.
+    for frame in [&[0, 0, 0, 0, 1][..], truncated_protobuf.as_slice()] {
+        let (_, out) = request_grpc_list(&a2a, frame);
+        grpc_status(&out, b"3");
+        assert_eq!(count(out.as_bytes(), tag::ENTITLE), 0);
+        assert_eq!(count(out.as_bytes(), tag::LOOKUP), 0);
+    }
+}
+
 /// A v1.0 request reads its states in v1.0's spelling, `TASK_STATE_UNSPECIFIED` for one Busbar has seen none of.
 #[test]
 fn list_tasks_spells_states_as_the_request_version_does() {
@@ -932,9 +1065,7 @@ fn list_tasks_spells_states_as_the_request_version_does() {
 /// the other lines.
 #[test]
 fn list_tasks_on_grpc_is_one_message_and_an_ok_status() {
-    use crate::grpc_model::pb;
     use busbar_plugin_abi::plane::MsgRec;
-    use busbar_plugin_abi::records::tag as generic;
 
     let a2a = a2a();
     let (mine, theirs) = (ours(40), ours(41));
