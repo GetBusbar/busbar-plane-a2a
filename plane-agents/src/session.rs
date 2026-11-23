@@ -81,7 +81,7 @@ const CHECK_CARD_SIGN: u32 = 4;
 const CARD_ACTION: &str = "agent.card";
 /// The upstream exchange a call goes out on once a look at the agent's card took exchange 0.
 const CALL_EXCHANGE: u32 = 1;
-/// The status of a call to an agent that is not serving (1.5.5's `UNTRUSTED_STATUS`).
+/// The status of a call to an agent that is not serving.
 const NOT_SERVING: u16 = 403;
 /// The audit action of a call to an agent (`wire::forward`'s row).
 const CALL_ACTION: &str = "agent.call";

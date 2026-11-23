@@ -3,12 +3,11 @@
 
 //! The `health` admin verb: does every task's event chain hold up (IF 8.6 / 12.5, WBS P r12 (d), C-PLANE-CHAIN).
 //!
-//! 1.5.5 read the `task_event` chains of the tasks it held when an instance opened and reported a break or a chain
-//! cut short at its end (`tasks.rs` `restore`, BUSBAR-2030). A MIN-3 plane has no records at open, so the same
-//! read is an operator verb: it lists the tasks the request's subject holds (`LOOKUP` `LK_PREFIX`), pages each
-//! task's chain with `LOOKUP` `LK_CHAIN` (`after`/`limit`) and reports what core's `CHAIN_STATE` says: `len` and
-//! `broken_at` (0 = intact; else the first entry that failed verification or is missing, a missing tail included,
-//! which is `broken_at == len`). Core frames, links and verifies; the plane computes no hash (I12).
+//! A MIN-3 plane has no records at open, so reading the task chains for a break or a chain cut short at its end
+//! (BUSBAR-2030) is an operator verb: it lists the tasks the request's subject holds (`LOOKUP` `LK_PREFIX`),
+//! pages each task's chain with `LOOKUP` `LK_CHAIN` (`after`/`limit`) and reports what core's `CHAIN_STATE`
+//! says: `len` and `broken_at` (0 = intact; else the first entry that failed verification or is missing, a missing
+//! tail included, which is `broken_at == len`). Core frames, links and verifies; the plane computes no hash (I12).
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{self, tag, ChainState, LookupHit, LookupRec};

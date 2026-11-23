@@ -15,8 +15,8 @@ use busbar_plugin_test::suites::{self, MigrateCase, MigrateExpect, PlaneCase, Pl
 const CANONICAL: &[u8] =
     br#"{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}"#;
 
-/// What an operator wrote in 1.5.x: `agents:` entries carrying url, pin and a leased credential.
-const OLDER: &[u8] = br#"{"vendor": {"url": "https://agent.example.com/a2a",
+/// An unmarked bag naming a registration: no busbar release wrote one, so it is refused, not converted.
+const UNMARKED: &[u8] = br#"{"vendor": {"url": "https://agent.example.com/a2a",
     "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}"#;
 
 #[test]
@@ -47,17 +47,12 @@ fn a_canonical_bag_opens_with_nothing_to_write_back() {
 }
 
 #[test]
-fn an_older_bag_converts_and_hands_its_urls_to_core() {
+fn an_unmarked_bag_naming_a_registration_is_refused() {
     suites::migrate(
         &busbar_plane_agents::PLUGIN,
-        OLDER,
+        UNMARKED,
         FakeNeeds::new(),
-        MigrateExpect::Settled {
-            config: Some(
-                br#"{"format": 2, "agents": {"vendor": {"pin": "cert_spki", "url": "https://agent.example.com/a2a", "tls": {"pin_spki": ["sha256:AAAA"]}}}}"#,
-            ),
-            core_cfg: &[],
-        },
+        MigrateExpect::Refused(refused::R_VERSION),
     );
 }
 

@@ -73,32 +73,20 @@ Naming an agent `hooks` or `upstream_credentials` is refused by the shared secti
 
 | Key | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `url` | string | **yes** | — | The agent's A2A endpoint. `http://` or `https://`, with a host and **no userinfo** (a `user@` or `user:password@` is refused without being repeated; the credential belongs under `upstream_credential:`). Never client-visible: callers reach it through Busbar. |
-| `pin` | object | **yes** | — | The out-of-band trust root. Required even when it is `unpinned`. A kernel-owned trust key: the kernel parses and judges it before the plane sees the section. |
-| `pin.mechanism` | `jws_issuer_key` \| `cert_spki` \| `mtls` \| `unpinned` | **yes** | — | The first three are authenticity roots; `unpinned` is not. Under `cert_spki` and `mtls` the pinned key is the far end's key, which the connector holds every connection to the agent to. `cert_spki`/`mtls` are checked on top of public-root chain validation; this build has no per-agent private root. |
-| `pin.key` | string | required for the three rooted mechanisms; refused for `unpinned` | — | JWS verification key, or a certificate SPKI hash. |
-| `pin.fingerprint` | string | no | absent | A canonical card fingerprint you already have. It is intent, not an approval: the registration still serves nothing until an operator runs `approve`. Absent is the normal first registration: capture the fingerprint at `connect` and approve it. |
-| `client_identity` | object | **required** when `pin.mechanism: mtls`; optional otherwise; **refused** on an `http://` URL | absent | The certificate Busbar PRESENTS to this endpoint. |
-| `client_identity.cert` | `SecretRef` | yes (within the block) | — | PEM chain, leaf first. |
-| `client_identity.key` | `SecretRef` | yes (within the block) | — | PEM private key (PKCS#8, PKCS#1 or SEC1). **There is deliberately no way to write PEM bytes here** — an inlined private key is a private key in every config dump, every `--validate` output and every admin GET. |
+| `url` | string | **yes**, unless the registration names a `provider:` | — | The agent's A2A endpoint. `http://` or `https://`, with a host and **no userinfo** (a `user@` or `user:password@` is refused without being repeated; the credential belongs under `auth:`). Never client-visible: callers reach it through Busbar. |
+| `pin` | `jws_issuer_key` \| `cert_spki` \| `mtls` \| `unpinned` | **yes** | — | The out-of-band trust root, as the bare mechanism word. Required even when it is `unpinned`. The first three are authenticity roots; `unpinned` is not. Under `jws_issuer_key` the verification key is the agent's root in core's `trust:` block. Under `cert_spki` and `mtls` the pinned key is the far end's key (`tls.pin_spki`), which the connector holds every connection to the agent to; it is checked on top of public-root chain validation, and this build has no per-agent private root. A `pin` object is refused. |
+| `tls.pin_spki` | list of strings | under `cert_spki` and `mtls` | absent | The far end's SubjectPublicKeyInfo hashes. Core-owned. |
+| `tls.client_identity` | `SecretRef` | **required** when `pin: mtls`; optional otherwise; **refused** on an `http://` URL | absent | The certificate Busbar PRESENTS to this endpoint: one reference holding the PEM chain (leaf first) and the private key (PKCS#8, PKCS#1 or SEC1). **There is deliberately no way to write PEM bytes here** — an inlined private key is a private key in every config dump, every `--validate` output and every admin GET. Core-owned. |
 | `reverify_ttl` | `<n><s\|m\|h\|d>` | no | `5s` | The longest a verification may be reused on the delegation path before the card is re-fetched and re-verified. `0` = strict-live; a larger value is an explicit security downgrade. A kernel-owned trust key. See [Tool and agent trust](/docs/tool-and-agent-trust/). |
 | `recovery_backoff` | `<n><s\|m\|h\|d>` | no | `15m` | How long after a DRIFT a clean answer is disbelieved. The only half of the cadence that is ever held. A kernel-owned trust key. |
-| `protocol_version` | string | no | absent | **Refused.** Neither the authored agent nor a 1.5 registration names this key, so a config that carries it fails to load with `unknown field` naming it. Remove it: the plane pins nothing on a version and fetches the card at both well-known paths, canonical first, whatever version the agent names. |
+| `protocol_version` | string | no | absent | **Refused.** The registration does not name this key, so a config that carries it fails to load with `unknown field` naming it. Remove it: the plane pins nothing on a version and fetches the card at both well-known paths, canonical first, whatever version the agent names. |
 | `allow_private` | bool | no | `false` | Lets this agent's own private, loopback or link-local host be reached. It is judged for this registration alone and widens nothing else; a cloud-metadata address stays refused whatever is written. |
 | `upstream_credentials` | `own` | no; **`passthrough` refused** | | |
-| `upstream_credential` | object | no | absent | Busbar's own credential for this agent. See below. Absent ⇒ the agent is dialled with no credential. |
-| `egress_scopes` | list of strings | no | `[]` | **Refused.** The authored agent does not name it (`unknown field`), and a 1.5 registration with a non-empty list is refused (`agents.<name>.egress_scopes is not enforced by this build`) rather than silently ignored; an empty list still migrates. What gates a hop is the caller key's own `agent:<id>` grant for the agent it reaches. |
+| `auth` | object | no | absent | Busbar's own credential for this agent, in core's outbound vocabulary: `bearer: <SecretRef>` sends `Authorization: Bearer <secret>`; `api_key: { header: <name>, secret: <SecretRef> }` sends the named header carrying the secret verbatim. `cache_max_s` bounds how long core reuses a resolved credential. Absent ⇒ the agent is dialled with no credential. Core-owned. |
+| `egress_scopes` | list of strings | no | `[]` | **Refused.** The registration does not name it (`unknown field`) rather than silently ignoring it. What gates a hop is the caller key's own `agent:<id>` grant for the agent it reaches. |
 | `hooks` | list of bare names | no | `[]` | Adds to `agents.hooks:`. |
 
-**`upstream_credential`**, `deny_unknown_fields`, three fields and no more:
-
-| Field | Type | Required | Default | Notes |
-|---|---|---|---|---|
-| `secret` | `SecretRef` | **yes** | — | A reference, never the secret, never the caller's. |
-| `placement` | `bearer` \| `{ header: <name> }` | no | `bearer` | `bearer` sends `Authorization: Bearer <secret>`; `header:` sends the named header carrying the secret verbatim, which is several vendors' `APIKey` scheme. It is an enum precisely so a secret cannot be placed in a query string, which lands in every access log on the path. |
-| `lease_ttl_ms` | u64 milliseconds | **yes** | — | Must be > 0: a lease that expires at the instant it is minted is a credential that can never be presented. |
-
-The credential is **busbar's own**, never the caller's, and the plane never holds it: minting and presenting a lease is the host's. The plane's Statement lists `settings.*.upstream_credential.secret`, `settings.*.client_identity.cert` and `settings.*.client_identity.key` as the section's secret references, so `--validate` and boot resolve each one. A hop the host refuses because the agent's credential could not be leased is refused and logged as `BUSBAR-busbar-plane-agents-7013`. The host-side cause is logged beside it: `BUSBAR-8026` while a renewal fails (the held credential is still presented until its lease ends) and `BUSBAR-8027` when the lease ends unrenewed or the source confirms the credential revoked (not found or permission denied twice, one second apart). The door's public card fetch carries no credential.
+The credential is **busbar's own**, never the caller's, and the plane never holds it: resolving and presenting it is core's. `--validate` and boot resolve every secret reference under a registration's `auth` and `tls.client_identity`. A hop the host refuses because the agent's credential could not be leased is refused and logged as `BUSBAR-busbar-plane-agents-7013`. The host-side cause is logged beside it: `BUSBAR-8026` while a renewal fails (the held credential is still presented until its lease ends) and `BUSBAR-8027` when the lease ends unrenewed or the source confirms the credential revoked (not found or permission denied twice, one second apart). The door's public card fetch carries no credential.
 
 ```yaml
 public_url: https://gateway.example.com     # REQUIRED for the receiving side
@@ -150,13 +138,11 @@ The inline form writes the same connection keys in the registration, as the exam
 | `url:` must name the agent's A2A endpoint | empty | `validate_agent` |
 | `url:` must be an http:// or https:// endpoint | any other scheme, checked at boot rather than at the first delegation | `validate_agent` |
 | `url:` carries a userinfo | `user@` or `user:password@` in the authority | `validate_agent` |
-| rooted `pin.mechanism` with no `pin.key`; `unpinned` carrying `pin.key`; an unparseable `reverify_ttl:` / `recovery_backoff:` | | the kernel (trust keys) |
-| `pin.mechanism: mtls` with no `client_identity:` | a client with nothing to present is refused at the handshake with `CertificateRequired`, not at the pin | `validate_agent` |
-| `client_identity:` on an `http://` URL | plaintext has no handshake to present a certificate in | `validate_agent` |
+| a `pin` that is not one of the four mechanism words; an unparseable `reverify_ttl:` / `recovery_backoff:` | | the kernel (trust keys) |
+| `pin: mtls` with no `tls.client_identity:` | a client with nothing to present is refused at the handshake with `CertificateRequired`, not at the pin | `validate_agent` |
+| `tls.client_identity:` on an `http://` URL | plaintext has no handshake to present a certificate in | `validate_agent` |
 | **`upstream_credentials: passthrough`** | per entry, and at the section level | `validate_agent`; the kernel for the section key |
-| `upstream_credential.lease_ttl_ms: 0` | | `validate_agent` |
-| `upstream_credential.placement.header:` empty | | `validate_agent` |
-| `egress_scopes:` present in an authored agent, or non-empty in a 1.5 registration | a scope that is written but never judged reads as though it grants something | the plane's settings parser (`migrate.rs`) |
+| `egress_scopes:` present in a registration | a scope that is written but never judged reads as though it grants something | the plane's settings parser (`migrate.rs`) |
 | a dotted `hooks:` reference | the kernel sees every section; the plane's validator sees only its own | the kernel |
 
 **The `passthrough` refusal is the one to understand.** `passthrough` means "forward the CALLER's credential upstream". On the delegation plane that would hand a third-party vendor a working Busbar credential belonging to somebody else — the caller's key authenticated them *to Busbar* and authorised them against *Busbar's* scopes, and it means nothing anywhere else. **Busbar delegates as itself.** The word stays reserved on every plane so the vocabulary is learned once; the value is refused loudly.

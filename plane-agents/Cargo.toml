@@ -39,7 +39,7 @@ pbjson-build = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
-# The ladder goldens drive the linked plugin boundary when this crate is tested on its own.
+# The linked-plugin tests (output_boundary) drive the plugin boundary when this crate is tested on its own.
 busbar-plugin-abi = { workspace = true, features = ["host"] }
 jsonschema = { workspace = true }
 # The reference SHA-256 the connect unit tests hash with in place of the host's crypto (tests only).

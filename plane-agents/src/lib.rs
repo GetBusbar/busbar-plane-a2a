@@ -27,7 +27,7 @@ use busbar_plugin_abi::host::Host;
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{self, tag, REQUIRED};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, Full, Out, Writer as _};
+use busbar_plugin_abi::records::{settled, Full, Out, Writer as _};
 
 mod attempt;
 mod card;
@@ -100,8 +100,9 @@ mod settings_schema_tests;
 #[path = "tests/task_tests.rs"]
 mod task_tests;
 
-/// D_SCHEMA: stripped lifecycle settings, older conversion inputs and an explicit raw authored
-/// entry point. Core splits converted CONFIG before validating its lifecycle shape.
+/// D_SCHEMA: stripped lifecycle settings, the unmarked bag `open` judges (and refuses unless it holds only
+/// core's `public_url`) and an explicit raw authored entry point. Core splits CONFIG before validating its
+/// lifecycle shape.
 pub const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The error numbers this plugin's refusals and log lines may carry (D_ERRORS), strictly ascending. Their docs
@@ -370,29 +371,16 @@ pub struct A2a {
     /// bound no usable `public_url` (the metadata route then answers 404, and no credential route is mounted).
     pub(crate) resource_metadata: Option<Vec<u8>>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
-    converted: Option<Converted>,
+    converted: Option<Vec<u8>>,
     /// `agents.push.ca` as core bound it (its `$trust` handle): every delivery to a caller's webhook names it
     /// (PUSH_TRUST), so core trusts only that CA for it; None = the public roots.
     pub(crate) push_ca: Option<u32>,
 }
 
-#[derive(Debug)]
-struct Converted {
-    config: Vec<u8>,
-
-    approvals: Vec<(String, Vec<u8>)>,
-}
-
 impl Open for A2a {
-    /// The bag is judged and, if older, converted on every load path (boot, reload, admin install).
+    /// The bag is judged on every load path (boot, reload, admin install).
     async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let s = config.with(migrate::settle)?;
-        debug_assert!(s.upstreams.is_empty());
-        let converted = s.config.map(|config| Converted {
-            config,
-
-            approvals: s.approvals,
-        });
         Ok(A2a {
             agents: registrations(&s.agents)?,
             card: s.public_url.as_deref().and_then(|url| {
@@ -403,21 +391,17 @@ impl Open for A2a {
                 })
             }),
             resource_metadata: s.public_url.as_deref().and_then(card::protected_resource),
-            converted,
+            converted: s.config,
             push_ca: s.push_ca,
         })
     }
 
-    /// Core's canonical settings and the core config an older bag held (round 31).
+    /// The canonical settings, written back as CONFIG (round 31).
     fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
-        let Some(c) = &self.converted else {
+        let Some(config) = &self.converted else {
             return Ok(());
         };
-        settled::config(w, &c.config)?;
-        for (name, approval) in &c.approvals {
-            settled::core_cfg(w, core_cfg::TRUST_APPROVAL, name, approval)?;
-        }
-        Ok(())
+        settled::config(w, config)
     }
 
     /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (an agent's url is core's
@@ -426,9 +410,6 @@ impl Open for A2a {
         let converted = migrate::settle(config).map_err(|_| Full)?;
         if let Some(bag) = converted.config {
             settled::config(w, &bag)?;
-            for (name, approval) in converted.approvals {
-                settled::core_cfg(w, core_cfg::TRUST_APPROVAL, &name, &approval)?;
-            }
         }
         Ok(())
     }

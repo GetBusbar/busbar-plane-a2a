@@ -93,24 +93,6 @@ fn a_registration_naming_a_library_entry_opens_on_plane_keys_alone() {
     );
 }
 
-/// The inline form: the connection written in the registration. The plane hands `url` and `tls` to core in the
-/// same keys an entry carries (one resolver), so the connection is core's either way.
-#[test]
-fn an_inline_registration_hands_its_connection_to_core_like_an_entry() {
-    suites::migrate(
-        &busbar_plane_agents::PLUGIN,
-        br#"{"planner": {"url": "https://planner.vendor.example/a2a",
-            "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}"#,
-        FakeNeeds::new(),
-        MigrateExpect::Settled {
-            config: Some(
-                br#"{"format": 2, "agents": {"planner": {"pin": "cert_spki", "url": "https://planner.vendor.example/a2a", "tls": {"pin_spki": ["sha256:AAAA"]}}}}"#,
-            ),
-            core_cfg: &[],
-        },
-    );
-}
-
 /// Every D_ROUTE the image states, as `(route, flags, auth)` (`RouteRec`: route, methods, flags, auth words).
 fn declared_routes(all: &[(u16, Vec<u8>)]) -> Vec<(u32, u32, u32)> {
     let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("a word"));

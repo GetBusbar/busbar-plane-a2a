@@ -68,13 +68,11 @@ The raw schema entry point is `#/$defs/user_configuration`; its `a2a` property i
 settings bag, with registrations at `/agents/*` relative to that bag. `resource` is optional,
 nullable core policy metadata, limited by canonical host validation to 128 UTF-8 bytes without
 control characters. It does not reach the lifecycle parser. The first example is canonical: `pin` is the
-bare mechanism word and an SPKI pin is the connection's `tls.pin_spki`. Older input, where `pin` is an
-object, is converted on open.
+bare mechanism word and an SPKI pin is the connection's `tls.pin_spki`. A `pin` object is refused.
 
-`open` converts older input and always returns normalized CONFIG. Converted dial facts stay inside the
-registration; no UPSTREAM fragment is emitted. TRUST_APPROVAL fragments for signing roots are unchanged.
-A client identity is one secret reference containing the certificate chain and private key PEM;
-separate certificate/key references refuse conversion with bundle guidance. Newer formats refuse R_VERSION.
+`open` reads format 2 and always returns normalized CONFIG; no UPSTREAM fragment is emitted. A client identity
+is one secret reference (`tls.client_identity`) containing the certificate chain and private key PEM. Newer
+formats refuse R_VERSION, and so does an unmarked bag naming anything but core's `public_url`.
 
 ## Errors
 
