@@ -188,6 +188,26 @@ fn a_task_verb_names_its_task_by_path_on_http_json_and_by_params_elsewhere() {
 }
 
 #[test]
+fn a_rest_get_task_preserves_decoded_history_length_on_other_bindings() {
+    for (tail, expected) in [
+        ("/tasks/far-task-1?historyLength=%30", Some(0)),
+        ("/tasks/far-task-1?%68istoryLength=2", Some(2)),
+        ("/tasks/far-task-1?hist%6fryLength=%31%32", Some(12)),
+        ("/tasks/far-task-1?historyLength=%GG", None),
+        ("/tasks/far-task-1", None),
+    ] {
+        let send = |to| request(Op::GetTask, REST_V10, to, b"", tail, None).expect("spelled");
+        let rpc: serde_json::Value = serde_json::from_slice(&send(JSONRPC_V10).body).expect("JSON");
+        assert_eq!(rpc["params"]["historyLength"].as_u64(), expected, "{tail}");
+
+        let sent = send(GRPC_V10);
+        let body = grpc::compose(&sent.path, &sent.body).expect("gRPC GetTask");
+        let rpc: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(rpc["params"]["historyLength"].as_u64(), expected, "{tail}");
+    }
+}
+
+#[test]
 fn a_send_s_configuration_maps_blocking_to_return_immediately() {
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m","role":"agent","parts":[{"kind":"file","file":{"uri":"https://f/x","mimeType":"text/plain","name":"x"}},{"kind":"data","data":{"a":1}}]},"configuration":{"blocking":true,"historyLength":2}}}"#;
     let sent = request(Op::Send, JSONRPC_V03, REST_V10, body, "", Some("1")).expect("spelled");
