@@ -1163,3 +1163,7 @@ mod ir_mapping_tests {
         assert_eq!(bytes_of(&message(&read, false)).expect("writer"), br#"{"kind":"message","role":"future-role","parts":[{"kind":"text","text":""},{"kind":"text"}]}"#);
     }
 }
+
+#[cfg(test)]
+#[path = "task_ir_tests.rs"]
+mod task_ir_tests;
