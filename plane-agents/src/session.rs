@@ -3287,18 +3287,21 @@ fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
     .map_err(Fail::from)
 }
 
-/// The length of the first whole SSE event of `bytes`, its blank line included: up to the first `\n\n` or, with
-/// none, the first `\r\n\r\n`. The first `searched` bytes are known to hold neither.
+/// The length of the first whole SSE event of `bytes`, including its blank line. Both line endings can be
+/// LF or CRLF. The first `searched` bytes have no complete separator, but can end with part of one.
 pub(crate) fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
-    let find = |end: &[u8]| {
-        let from = searched.saturating_sub(end.len() - 1);
-        let at = bytes
-            .get(from..)?
-            .windows(end.len())
-            .position(|w| w == end)?;
-        Some(from + at + end.len())
-    };
-    find(b"\n\n").or_else(|| find(b"\r\n\r\n"))
+    let from = searched.saturating_sub(2);
+    for (offset, &byte) in bytes.get(from..)?.iter().enumerate() {
+        if byte == b'\n' {
+            let next = from + offset + 1;
+            match &bytes[next..] {
+                [b'\n', ..] => return Some(next + 1),
+                [b'\r', b'\n', ..] => return Some(next + 2),
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// Relay every whole event the agent's stream holds so far as one gRPC message; what follows them waits for
@@ -3423,5 +3426,88 @@ mod grpc_conformance {
                 .tag,
             tag::MSG
         );
+    }
+
+    #[test]
+    fn sse_line_endings_preserve_event_order_and_caller_ids_across_chunks() {
+        let events = [
+            ("\r\n\r\n", "TASK_STATE_SUBMITTED"),
+            ("\n\n", "TASK_STATE_WORKING"),
+            ("\r\n\n", "TASK_STATE_INPUT_REQUIRED"),
+            ("\n\r\n", "TASK_STATE_COMPLETED"),
+        ];
+        let stream: String = events
+            .iter()
+            .enumerate()
+            .map(|(index, (end, state))| {
+                format!(
+                    "id: event-{index}\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\r\n\
+                     data: {{\"task\":{{\"id\":\"agent-task\",\"status\":{{\"state\":\"{state}\"}}}}}}}}{end}"
+                )
+            })
+            .collect();
+        for split in 0..=stream.len() {
+            let mut http = Call {
+                binding: Binding::JsonRpc,
+                op: Op::Stream,
+                ids: Some(task::Ids::fresh("caller-task".to_owned())),
+                ..Call::default()
+            };
+            let mut rpc = Call {
+                binding: Binding::Grpc,
+                op: Op::Stream,
+                ids: http.ids.clone(),
+                ..Call::default()
+            };
+            let mut http_out = Reply::new();
+            let mut rpc_out = Reply::new();
+            let (head, tail) = stream.as_bytes().split_at(split);
+            for chunk in [head, tail] {
+                http.withheld.extend_from_slice(chunk);
+                relay_events(&mut http, &mut http_out).expect("relay event");
+                rpc.grpc_pending.extend_from_slice(chunk);
+                grpc_events(&mut rpc, &mut rpc_out).expect("translate event");
+            }
+            let mut bodies = Records::new(http_out.as_bytes());
+            let mut messages = Records::new(rpc_out.as_bytes());
+            for (index, (_, state)) in events.into_iter().enumerate() {
+                let event = bodies.next().expect("SSE event").expect("body record");
+                assert_eq!(event.tag, tag::BODY, "split at {split}");
+                let event = std::str::from_utf8(event.body).expect("SSE text");
+                let mut lines = event.lines();
+                assert_eq!(
+                    lines.next(),
+                    Some(format!("id: event-{index}").as_str()),
+                    "split at {split}"
+                );
+                let data = lines
+                    .next()
+                    .and_then(|line| line.strip_prefix("data: "))
+                    .expect("SSE data");
+                assert_eq!(lines.next(), Some(""));
+                assert_eq!(lines.next(), None);
+                let data: Value = sonic_rs::from_str(data).expect("JSON-RPC answer");
+                assert_eq!(data["id"].as_u64(), Some(7));
+                assert_eq!(data["result"]["task"]["id"].as_str(), Some("caller-task"));
+                assert_eq!(
+                    data["result"]["task"]["status"]["state"].as_str(),
+                    Some(state)
+                );
+
+                let message = messages
+                    .next()
+                    .expect("gRPC message")
+                    .expect("message record");
+                assert_eq!(message.tag, tag::MSG, "split at {split}");
+                let (_, bytes) = message.pod_tail::<plane::MsgRec>().expect("message bytes");
+                let data = grpc::answer_message(Op::Stream, bytes).expect("decoded gRPC message");
+                assert_eq!(data["task"]["id"].as_str(), Some("caller-task"));
+                assert_eq!(data["task"]["status"]["state"].as_str(), Some(state));
+            }
+            assert!(bodies.next().is_none(), "split at {split}");
+            assert!(messages.next().is_none(), "split at {split}");
+            assert!(http.withheld.is_empty(), "split at {split}");
+            assert!(rpc.grpc_pending.is_empty(), "split at {split}");
+        }
     }
 }
