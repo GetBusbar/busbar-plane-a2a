@@ -145,13 +145,13 @@ pub struct Call {
     /// The attempt in progress was classified RETRY or HARD: no client record may follow it.
     failed: bool,
     responded: bool,
-    /// A streamed answer's head (status, content type), held until its first bytes are relayed: the caller's
+    /// A held answer's head (status, content type), emitted with the first event or whole body. The caller's
     /// answer is committed to a stream at the first event, so a hop that fails before it is still a failed
     /// attempt (docs/a2a.md "Delegating work").
     held_head: Option<(u16, String)>,
     /// The call itself went out to the agent (not only a look at its card).
     dialled: bool,
-    /// The agent's answer was cut after the caller's answer began: the stream is ended, nothing more is relayed.
+    /// A broken or oversized response was ended. Ignore further upstream pieces.
     cut: bool,
     /// A fresh task's record and its id fact were stated.
     recorded: bool,
@@ -887,27 +887,37 @@ impl Plane for A2a {
                 }
                 Ok(())
             }
-            plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
-                reject(h, s, bytes, out)
-            }
-            plane::FROM_CORE
+            plane::FROM_CORE => {
+                if flags & plane::P_EXHAUSTED != 0 {
+                    if s.responded {
+                        return Ok(());
+                    }
+                    if unaccepted(s, bytes) {
+                        return reject(h, s, bytes, out);
+                    }
+                    // A retryable partial call body still counts if the walk has no next attempt.
+                    if s.failed && s.dialled && s.mirror.is_none() && s.received_bytes > 0 {
+                        report_usage(s, out)?;
+                    }
+                }
                 if s.stage == Stage::Minting
                     && flags & plane::P_SIGNED != 0
-                    && flags & plane::P_EXHAUSTED == 0 =>
-            {
-                self.push_signed(s, bytes, out, |stage| {
-                    h.log_error(busbar_plugin_abi::host::level::WARN, ERR_PUSH_MINT, stage)
+                    && flags & plane::P_EXHAUSTED == 0
+                {
+                    return self.push_signed(s, bytes, out, |stage| {
+                        h.log_error(busbar_plugin_abi::host::level::WARN, ERR_PUSH_MINT, stage)
+                    });
+                }
+                self.core_answer(s, flags, bytes, out, &sha256, || {
+                    h.random().inspect_err(|_| {
+                        h.log_error(
+                            busbar_plugin_abi::host::level::WARN,
+                            ERR_PUSH_MINT,
+                            "push token randomness unavailable",
+                        )
+                    })
                 })
             }
-            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256, || {
-                h.random().inspect_err(|_| {
-                    h.log_error(
-                        busbar_plugin_abi::host::level::WARN,
-                        ERR_PUSH_MINT,
-                        "push token randomness unavailable",
-                    )
-                })
-            }),
             _ => Ok(()),
         }
     }
@@ -1499,6 +1509,9 @@ fn translated(
         }
         for event in &events {
             relayed(h, s, plane::P_BODY, event, out)?;
+            if s.grpc_ended {
+                return Ok(());
+            }
         }
     }
     if flags & plane::P_END != 0 {
@@ -1507,9 +1520,10 @@ fn translated(
         };
         match end {
             leg::End::GrpcFailure(fail) => {
-                if !s.responded {
+                if !s.responded && s.held_head.is_none() {
                     head_ok(s, 200, "application/grpc", out)?;
                 }
+                commit(&mut s.held_head, &mut s.responded, out)?;
                 grpc::trailers(out, &fail)?;
                 out.put(tag::END, &[])?;
                 s.grpc_ended = true;
@@ -1544,29 +1558,21 @@ fn translated(
     Ok(())
 }
 
-/// The answer's head is the caller's: a gRPC caller's response begins now; any other is held to a stream's first
-/// event, and a whole answer's goes out at once.
+/// Hold a stream's head to its first event. Also hold an HTTP task answer's head while
+/// its whole body is staged for rewriting, so a failure can still replace an incomplete reply.
 fn head_ok<W: Writer>(
     s: &mut Call,
     status: u16,
     content_type: &str,
     out: &mut W,
 ) -> Result<(), Fail> {
-    if s.binding == Binding::Grpc {
-        s.responded = true;
-        out.put_pod(
-            tag::RESPOND,
-            &plane::Respond {
-                status: u32::from(status),
-                flags: 0,
-            },
-        )?;
-        out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
-        return Ok(());
-    }
+    let content_type = if s.binding == Binding::Grpc {
+        "application/grpc"
+    } else {
+        content_type
+    };
     s.held_head = Some((status, content_type.to_owned()));
-    if !s.op.streams() {
-        // Only a stream is held to its first event; any other answer's head is the caller's now.
+    if !s.op.streams() && (s.binding == Binding::Grpc || s.ids.is_none()) {
         commit(&mut s.held_head, &mut s.responded, out)?;
     }
     Ok(())
@@ -1606,7 +1612,22 @@ fn relayed(
     }
     if flags & plane::P_ERROR != 0 {
         if s.responded {
-            return cut(h, s, bytes, out);
+            let (status, text) = refusal_of(bytes);
+            return end_broken(h, s, &RpcFail::refused(status, &text), out);
+        }
+        // The peer may already have acted on a unary SendMessage. A lost response
+        // after acceptance must not dispatch the same submission a second time.
+        if s.op == Op::Send
+            && (s
+                .held_head
+                .as_ref()
+                .is_some_and(|(status, _)| (200..300).contains(status))
+                || s.answer.as_ref().is_some_and(leg::Answer::accepted))
+        {
+            let fail = grpc::invalid_answer(
+                "the agent accepted the message but its reply was interrupted",
+            );
+            return end_broken(h, s, &fail, out);
         }
         s.failed = true;
         s.held_head = None;
@@ -1618,30 +1639,26 @@ fn relayed(
         return wire::attempt(out, v, "the exchange with the agent failed");
     }
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
-        if s.binding == Binding::Grpc {
-            s.grpc_pending.extend_from_slice(bytes);
-            if s.op.streams() {
-                grpc_events(h, s, out)?;
-            }
-        } else if s.ids.is_some() {
-            // The answer names the task under the agent's id: it leaves under busbar's, an event or the whole
-            // answer at a time.
-            s.withheld.extend_from_slice(bytes);
-            if s.op.streams() {
-                relay_events(h, s, out)?;
-            }
-        } else {
-            commit(&mut s.held_head, &mut s.responded, out)?;
-            out.put(tag::BODY, bytes)?;
-        }
-        if s.answer.is_none() {
-            // A translated answer is billed as the agent answered it, by [`translated`].
+        // Translated answers are billed on their incoming wire in translated().
+        let limit = if s.answer.is_none() {
             s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
+            leg::HELD_MAX
+        } else {
+            // A bounded input message may expand when rendered on the relay leg.
+            usize::MAX
+        };
+        if !relay_body(h, s, bytes, limit, out)? {
+            let fail = grpc::invalid_answer("the agent answered more than busbar reads");
+            return end_broken(h, s, &fail, out);
+        }
+        if s.grpc_ended {
+            return report_usage(s, out);
         }
     }
     if flags & plane::P_END != 0 {
         let mut seen = task::Seen::default();
-        if s.binding == Binding::Grpc && !s.grpc_ended {
+        if s.binding == Binding::Grpc {
+            commit(&mut s.held_head, &mut s.responded, out)?;
             if !s.op.streams() {
                 match grpc_unary(s) {
                     Ok((message, observation)) => {
@@ -1682,6 +1699,43 @@ fn relayed(
         }
     }
     Ok(())
+}
+
+/// Relay complete events as space fills. False means one unit exceeds the wire limit.
+fn relay_body<W: Writer>(
+    h: &Host,
+    s: &mut Call,
+    mut bytes: &[u8],
+    limit: usize,
+    out: &mut W,
+) -> Result<bool, Fail> {
+    if s.binding != Binding::Grpc && s.ids.is_none() {
+        commit(&mut s.held_head, &mut s.responded, out)?;
+        out.put(tag::BODY, bytes)?;
+        return Ok(true);
+    }
+    while !bytes.is_empty() {
+        let pending = if s.binding == Binding::Grpc {
+            &mut s.grpc_pending
+        } else {
+            &mut s.withheld
+        };
+        let Some(rest) = leg::stage_prefix(pending, bytes, limit) else {
+            return Ok(false);
+        };
+        bytes = rest;
+        if s.op.streams() {
+            if s.binding == Binding::Grpc {
+                grpc_events(h, s, out)?;
+                if s.grpc_ended {
+                    break;
+                }
+            } else {
+                relay_events(h, s, out)?;
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Render a unary gRPC reply and keep the metadata only when its protobuf message is valid.
@@ -1904,25 +1958,25 @@ fn commit<W: Writer>(
     Ok(())
 }
 
-/// The agent's answer broke after the caller's answer began (core's `P_ERROR`: the hop failed mid-answer, or core
-/// cut it at the plane's stream ceiling, [`task::STREAM_CEILING_S`]). What was held of an unfinished event is
-/// dropped. A gRPC answer ends with error trailers, and an HTTP event stream ends with one error event. An
-/// active submission's task ends `failed` (docs/a2a.md "Delegating work").
-fn cut(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+/// Finish a broken response with a refusal before commitment, or an error on the existing
+/// stream after commitment. Discard unfinished data and close an active submission's task.
+fn end_broken(h: &Host, s: &mut Call, fail: &RpcFail, out: &mut Out<'_>) -> Result<(), Fail> {
     s.cut = true;
-    s.withheld.clear();
+    s.withheld = Vec::new();
     s.withheld_searched = 0;
-    commit(&mut s.held_head, &mut s.responded, out)?;
+    s.grpc_pending = Vec::new();
+    s.grpc_searched = 0;
+    s.held_head = None;
+    if !s.responded {
+        s.answer = None;
+        s.refuse(out, fail)?;
+        return report_usage(s, out);
+    }
     if s.binding == Binding::Grpc {
-        s.grpc_pending.clear();
-        s.grpc_searched = 0;
-        let (status, text) = refusal_of(bytes);
-        grpc::trailers(out, &RpcFail::refused(status, &text))?;
+        grpc::trailers(out, fail)?;
         s.grpc_ended = true;
     } else if s.op.streams() {
-        let (status, text) = refusal_of(bytes);
-        let fail = RpcFail::refused(status, &text);
-        let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), &fail);
+        let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), fail);
         let mut event = Vec::with_capacity(body.len() + 8);
         event.extend_from_slice(b"data: ");
         event.extend_from_slice(&body);
@@ -3633,6 +3687,7 @@ fn grpc_events<W: Writer>(h: &Host, s: &mut Call, out: &mut W) -> Result<(), Fai
         if data.is_empty() {
             continue;
         }
+        commit(&mut s.held_head, &mut s.responded, out)?;
         // The event leaves under busbar's task id (docs/a2a.md "Task ids").
         let mut seen = task::Seen::default();
         let named = s
@@ -3652,12 +3707,12 @@ fn grpc_events<W: Writer>(h: &Host, s: &mut Call, out: &mut W) -> Result<(), Fai
             }
         }
     }
-    s.grpc_pending.drain(..done);
-    s.grpc_searched = if s.grpc_ended {
-        0
+    if s.grpc_ended {
+        s.grpc_pending = Vec::new();
     } else {
-        s.grpc_pending.len()
-    };
+        s.grpc_pending.drain(..done);
+    }
+    s.grpc_searched = s.grpc_pending.len();
     Ok(())
 }
 
@@ -4085,6 +4140,45 @@ mod grpc_conformance {
         };
         assert!(grpc_unary(&mut call).is_err());
         assert_eq!(call.ids.and_then(|ids| ids.far), None);
+    }
+
+    #[test]
+    fn same_leg_staging_bounds_each_unit_across_pieces() {
+        let event = b"data: {\"result\":{\"task\":{\"id\":\"t\"}}}\n\n";
+        for binding in [Binding::Grpc, Binding::JsonRpc] {
+            let mut call = Call {
+                binding,
+                op: Op::Subscribe,
+                ids: Some(task::Ids::fresh("ours".to_owned())),
+                ..Call::default()
+            };
+            let mut out = Reply::new();
+            let batch = event.repeat(3);
+            let limit = event.len();
+            assert!(
+                relay_body(&HOST, &mut call, &batch[..limit - 1], limit, &mut out)
+                    .expect("partial")
+            );
+            assert!(out.as_bytes().is_empty());
+            assert!(
+                relay_body(&HOST, &mut call, &batch[limit - 1..], limit, &mut out)
+                    .expect("complete")
+            );
+            assert_eq!(Records::new(out.as_bytes()).count(), 3);
+
+            for op in [Op::Subscribe, Op::GetTask] {
+                call.op = op;
+                let mut out = Reply::new();
+                assert!(relay_body(&HOST, &mut call, b"abcd", 4, &mut out).expect("at limit"));
+                assert!(!relay_body(&HOST, &mut call, b"e", 4, &mut out).expect("past limit"));
+                assert!(out.as_bytes().is_empty());
+                assert_eq!(call.grpc_pending.len() + call.withheld.len(), 4);
+                call.withheld.clear();
+                call.withheld_searched = 0;
+                call.grpc_pending.clear();
+                call.grpc_searched = 0;
+            }
+        }
     }
 
     #[test]
