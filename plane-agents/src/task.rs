@@ -197,13 +197,16 @@ pub(crate) struct Held {
 /// The separator of the state field's parts ([`record_stamped`]).
 const UNIT: char = '\u{1f}';
 
-/// A task record's value ([`record`]). None for a value that names no agent.
+/// A task record's value ([`record`]). None if the value is unreadable, names no agent, or names an unknown state.
 pub(crate) fn held(value: &[u8]) -> Option<Held> {
     let text = std::str::from_utf8(value).ok()?;
     let mut fields = text.splitn(3, '\n');
     let agent = fields.next().filter(|agent| !agent.is_empty())?;
     let mut parts = fields.next().unwrap_or_default().splitn(3, UNIT);
-    let state = parts.next().and_then(state_word);
+    let state = match parts.next().unwrap_or_default() {
+        "" => None,
+        word => Some(state_word(word)?),
+    };
     let at = parts.next().and_then(|at| at.parse().ok());
     let context = parts.next().filter(|c| !c.is_empty()).map(|c| {
         c.replace("%0A", "\n")
