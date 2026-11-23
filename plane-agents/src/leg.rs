@@ -1144,6 +1144,13 @@ impl Answer {
             } else if let Some(data) = sse_data(&held) {
                 events.push(self.read_event(&data));
             }
+            if let Some(output) = &mut self.output {
+                if output.bytes.is_empty()
+                    && crate::output::Answer::End.write(&mut output.bytes).is_err()
+                {
+                    output.unread = true;
+                }
+            }
             return End::Events(events);
         }
         let (status, body) = if self.over {
@@ -1379,7 +1386,23 @@ fn output_artifact(value: &Value) -> crate::output::Artifact<'_> {
 /// Both versions' envelopes converge here; the output serializer only sees semantic IR.
 fn output_answer(value: &Value) -> crate::output::Answer<'_> {
     use crate::output::Answer;
+    // A oneof must have one arm. Keep ambiguous or malformed arms unread instead of selecting
+    // the first one and silently hiding content in the others.
+    let arms = ["task", "message", "statusUpdate", "artifactUpdate"];
+    let mut present = arms.iter().filter_map(|name| value.get(*name));
+    if let Some(first) = present.next() {
+        if !first.is_object() || present.next().is_some() {
+            return Answer::Unread;
+        }
+    }
     let (kind, value) = payload_of(value);
+    if matches!(kind, Payload::Task)
+        && ["history", "artifacts"]
+            .iter()
+            .any(|name| value.get(*name).is_some_and(|v| !v.is_array()))
+    {
+        return Answer::Unread;
+    }
     let status = value.get("status");
     let message = status.and_then(|s| s.get("message")).map(output_message);
     let state = status

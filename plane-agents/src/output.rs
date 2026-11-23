@@ -80,6 +80,7 @@ pub(crate) enum Answer<'a> {
         code: i64,
         message: &'a str,
     },
+    End,
     Unread,
 }
 
@@ -106,7 +107,7 @@ impl Answer<'_> {
             }
             Self::Status { message: m, .. } => m.as_ref().is_some_and(message),
             Self::Artifact { artifact, .. } => parts(&artifact.parts),
-            Self::Error { .. } => false,
+            Self::Error { .. } | Self::End => false,
             Self::Unread => true,
         }
     }
