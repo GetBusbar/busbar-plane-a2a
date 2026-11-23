@@ -215,6 +215,20 @@ fn a_backend_address_that_survives_the_rewrite_refuses_the_card() {
         br#"{"name":"s","url":"https://b.example/a2a","description":"also at b.example/a2a"}"#.as_slice(),
         br#"{"name":"s","url":"https://b.example:8443/a2a","documentation":"ftp-ish b.example:8443"}"#.as_slice(),
         br#"{"name":"s","url":"https://b.example/a2a","x":{"b.example":1}}"#.as_slice(),
+        br#"{
+          "supportedInterfaces": [
+            {"url": "https://rpc-backend.example/rpc", "protocolBinding": "JSONRPC"},
+            {"url": "team_rpc.example.:7443", "protocolBinding": "GRPC"}
+          ],
+          "description": "See team_rpc.example for documentation."
+        }"#.as_slice(),
+        br#"{
+          "supportedInterfaces": [
+            {"url": "https://rpc-backend.example/rpc", "protocolBinding": "JSONRPC"},
+            {"url": "[2001:db8::2]:7443", "protocolBinding": "GRPC"}
+          ],
+          "description": "Documentation host [2001:0db8:0:0:0:0:0:2]."
+        }"#.as_slice(),
     ] {
         assert_eq!(
             fronted::rewrite(card, AT),
@@ -226,6 +240,167 @@ fn a_backend_address_that_survives_the_rewrite_refuses_the_card() {
 }
 
 #[test]
+fn a_single_label_host_is_matched_at_text_boundaries() {
+    let card = |description: &str| {
+        let backend = sonic_rs::json!({
+            "supportedInterfaces": [
+                {"url": "https://rpc-backend.example/rpc", "protocolBinding": "JSONRPC"},
+                {"url": "rpc:7443", "protocolBinding": "GRPC"}
+            ],
+            "description": description
+        });
+        sonic_rs::to_vec(&backend).expect("backend card")
+    };
+    let description = "JSONRPC support and rpc_tools";
+    let shown = served(&card(description), AT);
+    assert_eq!(
+        shown.get("description").and_then(|v| v.as_str()),
+        Some(description)
+    );
+
+    for description in ["See (RPC).", "See rpc:7443/guide."] {
+        assert_eq!(
+            fronted::rewrite(&card(description), AT),
+            Err(fronted::BACKEND_SURVIVES),
+            "{description}"
+        );
+    }
+}
+
+#[test]
+fn bare_ipv6_literals_in_metadata_are_matched_by_address() {
+    for (address, description) in [
+        ("[2001:db8::2]:7443", "2001:0DB8:0:0:0:0:0:2"),
+        (
+            "[2001:0db8:0:0:0:0:0:2]:7443",
+            "Documentation host 2001:db8::2.",
+        ),
+    ] {
+        let backend = sonic_rs::json!({
+            "supportedInterfaces": [
+                {"url": "https://rpc-backend.example/rpc", "protocolBinding": "JSONRPC"},
+                {"url": address, "protocolBinding": "GRPC"}
+            ],
+            "description": description
+        });
+        let bytes = sonic_rs::to_vec(&backend).expect("backend card");
+        assert_eq!(
+            fronted::rewrite(&bytes, AT),
+            Err(fronted::BACKEND_SURVIVES),
+            "{description}"
+        );
+    }
+}
+
+#[test]
+fn the_documentation_for_a_bare_grpc_endpoint_is_rewritten() {
+    for (address, documentation) in [
+        ("grpc-backend.example", "https://grpc-backend.example/guide"),
+        (
+            "GRPC-BACKEND.EXAMPLE:7443",
+            "https://grpc-backend.example/guide",
+        ),
+        ("team_rpc.example:7443", "https://team_rpc.example/guide"),
+        (
+            "grpc-backend.example.:7443",
+            "https://grpc-backend.example/guide",
+        ),
+        (
+            "grpc-backend.example:7443",
+            "https://grpc-backend.example./guide",
+        ),
+        ("[2001:DB8::2]:7443", "https://[2001:db8::2]/guide"),
+        (
+            "[2001:0db8:0:0:0:0:0:2]:7443",
+            "https://[2001:db8::2]/guide",
+        ),
+        (
+            "[2001:db8::2]:7443",
+            "https://[2001:0db8:0:0:0:0:0:2]/guide",
+        ),
+    ] {
+        let backend = sonic_rs::json!({
+            "supportedInterfaces": [
+                {"url": "https://rpc-backend.example/rpc", "protocolBinding": "JSONRPC"},
+                {"url": address, "protocolBinding": "GRPC"}
+            ],
+            "documentationUrl": documentation
+        });
+        let bytes = sonic_rs::to_vec(&backend).expect("backend card");
+        let card = served(&bytes, AT);
+        assert_eq!(
+            card.get("documentationUrl").and_then(|v| v.as_str()),
+            Some(AT),
+            "{address}"
+        );
+        let interfaces = card
+            .get("supportedInterfaces")
+            .and_then(|v| v.as_array())
+            .expect("interfaces");
+        assert_eq!(interfaces.len(), 1);
+    }
+}
+
+#[test]
+fn a_grpc_endpoint_with_no_identifiable_authority_refuses_the_card() {
+    let card = br#"{
+      "supportedInterfaces": [
+        {"url": "https://rpc-backend.example/rpc", "protocolBinding": "JSONRPC"},
+        {"url": "/a2a/grpc", "protocolBinding": "GRPC"}
+      ]
+    }"#;
+    assert_eq!(
+        fronted::rewrite(card, AT),
+        Err(fronted::INVALID_GRPC_ENDPOINT)
+    );
+}
+
+#[test]
+fn legacy_grpc_endpoints_also_contribute_their_bare_authorities() {
+    let card = served(
+        br#"{
+          "url": "preferred-grpc.example:7443",
+          "preferredTransport": "GRPC",
+          "additionalInterfaces": [
+            {"url": "https://rpc-backend.example/rpc", "transport": "JSONRPC"},
+            {"url": "extra-grpc.example", "transport": "GRPC"}
+          ],
+          "documentationUrl": "https://preferred-grpc.example/guide",
+          "provider": {"url": "https://extra-grpc.example/about"}
+        }"#,
+        AT,
+    );
+    assert_eq!(
+        card.get("documentationUrl").and_then(|v| v.as_str()),
+        Some(AT)
+    );
+    assert_eq!(
+        card.get("provider")
+            .and_then(|v| v.get("url"))
+            .and_then(|v| v.as_str()),
+        Some(AT)
+    );
+}
+
+#[test]
+fn a_bare_address_in_a_non_grpc_interface_leaves_the_documentation_alone() {
+    let card = served(
+        br#"{
+          "supportedInterfaces": [
+            {"url": "https://rpc-backend.example/rpc", "protocolBinding": "JSONRPC"},
+            {"url": "docs.example:7443", "protocolBinding": "HTTP+JSON"}
+          ],
+          "documentationUrl": "https://docs.example/guide"
+        }"#,
+        AT,
+    );
+    assert_eq!(
+        card.get("documentationUrl").and_then(|v| v.as_str()),
+        Some("https://docs.example/guide")
+    );
+}
+
+#[test]
 fn a_backend_on_busbars_own_host_at_another_port_is_served() {
     let at = "http://127.0.0.1:21000/a2a/agents/conformance";
     let card = served(
@@ -233,6 +408,45 @@ fn a_backend_on_busbars_own_host_at_another_port_is_served() {
         at,
     );
     assert_eq!(card.get("url").and_then(|v| v.as_str()), Some(at));
+}
+
+#[test]
+fn busbars_ipv6_address_can_use_a_different_spelling_from_the_backend() {
+    let at = "https://[2001:db8::2]:443/a2a/agents/planner";
+    let card = served(
+        br#"{"name":"planner","url":"https://[2001:0db8:0:0:0:0:0:2]:8443/a2a"}"#,
+        at,
+    );
+    assert_eq!(card.get("url").and_then(|v| v.as_str()), Some(at));
+}
+
+#[test]
+fn the_exact_public_url_is_exempt_in_metadata_prose() {
+    let at = "https://shared.example/a2a/agents/planner";
+    let card = |description: &str| {
+        let backend = sonic_rs::json!({
+            "url": "https://shared.example:8443/rpc",
+            "description": description
+        });
+        sonic_rs::to_vec(&backend).expect("backend card")
+    };
+    let description = format!("See <{at}>.");
+    let shown = served(&card(&description), at);
+    assert_eq!(
+        shown.get("description").and_then(|v| v.as_str()),
+        Some(description.as_str())
+    );
+
+    for description in [
+        format!("See {at}/guide."),
+        format!("See <{at}> or shared.example:8443."),
+    ] {
+        assert_eq!(
+            fronted::rewrite(&card(&description), at),
+            Err(fronted::BACKEND_SURVIVES),
+            "{description}"
+        );
+    }
 }
 
 #[test]
@@ -313,4 +527,109 @@ fn no_key_serves_unsigned_and_a_key_that_will_not_sign_refuses() {
         fronted::signature_in(&half, 4),
         Some(Signature::Refused(_))
     ));
+}
+
+#[test]
+fn public_documentation_may_name_a_short_backend_host_in_its_path() {
+    for doc in [
+        "https://public.example/docs/rpc",
+        "See https://public.example/docs/rpc.",
+    ] {
+        let bytes = sonic_rs::to_vec(&sonic_rs::json!({
+            "url": "https://primary.example/",
+            "additionalInterfaces": [{"url": "rpc:7443", "transport": "GRPC"}],
+            "documentation": doc,
+        }))
+        .expect("card");
+        assert_eq!(
+            served(&bytes, AT)
+                .get("documentation")
+                .and_then(|v| v.as_str()),
+            Some(doc)
+        );
+    }
+}
+
+#[test]
+fn the_public_url_in_prose_preserves_port_and_path_case() {
+    for (public, backend, allowed, refused) in [
+        (
+            "https://shared.example:443/a2a/Rpc",
+            "https://shared.example:8443/rpc",
+            "See endpoint=HTTPS://SHARED.EXAMPLE:443/a2a/Rpc.",
+            [
+                "See endpoint=https://shared.example:443/a2a/rpc.",
+                "See endpoint=https://shared.example:8443/a2a/Rpc.",
+            ],
+        ),
+        (
+            "https://[2001:db8::a]:443/a2a/Rpc",
+            "https://[2001:db8::a]:8443/rpc",
+            "See endpoint=HTTPS://[2001:DB8::A]:443/a2a/Rpc.",
+            [
+                "See endpoint=https://[2001:db8::a]:443/a2a/RPC.",
+                "See endpoint=https://[2001:db8::a]:8443/a2a/Rpc.",
+            ],
+        ),
+    ] {
+        let card = |description| {
+            sonic_rs::to_vec(&sonic_rs::json!({"url": backend, "description": description}))
+                .expect("card")
+        };
+        assert_eq!(
+            served(&card(allowed), public)
+                .get("description")
+                .and_then(|v| v.as_str()),
+            Some(allowed)
+        );
+        for description in refused {
+            assert_eq!(
+                fronted::rewrite(&card(description), public),
+                Err(fronted::BACKEND_SURVIVES)
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_cards_publish_the_gateway_security_in_the_legacy_schema() {
+    let card = served(
+        br#"{
+        "protocolVersion": "0.3.0", "url": "https://backend.example/",
+        "securitySchemes": {"old": {"type": "apiKey"}}, "securityRequirements": [],
+        "security": [{"old": []}], "skills": [{"security": [{"old": []}]}]
+    }"#,
+        AT,
+    );
+    let scheme = card
+        .get("securitySchemes")
+        .and_then(|schemes| schemes.get(fronted::SCHEME))
+        .expect("gateway scheme");
+    assert_eq!(scheme.get("type").and_then(|s| s.as_str()), Some("http"));
+    assert_eq!(
+        scheme.get("scheme").and_then(|s| s.as_str()),
+        Some("Bearer")
+    );
+    assert!(scheme.get("httpAuthSecurityScheme").is_none());
+    assert_eq!(
+        card.get("security"),
+        Some(&sonic_rs::json!([{"busbarA2aInbound": []}]))
+    );
+    assert!(card.get("securityRequirements").is_none());
+    assert_eq!(card.get("skills"), Some(&sonic_rs::json!([{}])));
+}
+
+#[test]
+fn fronted_cards_disable_both_extended_card_declarations_and_keep_other_capabilities() {
+    for input in [
+        br#"{"url":"https://legacy.example/","supportsAuthenticatedExtendedCard":true,"capabilities":{"streaming":true}}"#.as_slice(),
+        br#"{"supportedInterfaces":[{"url":"https://modern.example/","protocolBinding":"JSONRPC"}],"capabilities":{"streaming":true,"extendedAgentCard":true}}"#,
+        br#"{"url":"https://mixed.example/","supportsAuthenticatedExtendedCard":true,"supportedInterfaces":[{"url":"https://mixed.example/","protocolBinding":"JSONRPC"}],"capabilities":{"streaming":true,"extendedAgentCard":true}}"#,
+    ] {
+        let card = served(input, AT);
+        let caps = card.get("capabilities").expect("capabilities");
+        assert_ne!(caps.get("extendedAgentCard").and_then(|v| v.as_bool()), Some(true));
+        assert_ne!(card.get("supportsAuthenticatedExtendedCard").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(caps.get("streaming").and_then(|v| v.as_bool()), Some(true));
+    }
 }
