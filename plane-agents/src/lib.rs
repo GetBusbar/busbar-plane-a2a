@@ -379,8 +379,6 @@ pub struct A2a {
     /// `agents.push.ca` as core bound it (its `$trust` handle): every delivery to a caller's webhook names it
     /// (PUSH_TRUST), so core trusts only that CA for it; None = the public roots.
     pub(crate) push_ca: Option<u32>,
-    /// The ids of the finished tasks this instance holds, oldest first; past 4096 the oldest record is deleted.
-    pub(crate) finished: std::sync::Mutex<std::collections::VecDeque<String>>,
 }
 
 #[derive(Debug)]
@@ -412,7 +410,6 @@ impl Open for A2a {
             resource_metadata: s.public_url.as_deref().and_then(card::protected_resource),
             converted,
             push_ca: s.push_ca,
-            finished: std::sync::Mutex::default(),
         })
     }
 
@@ -461,6 +458,8 @@ impl Open for A2a {
             tag::D_SESSION_CEILING_S,
             &task::STREAM_CEILING_S.to_le_bytes(),
         );
+        // Finished tasks are stored `LK_RETAIN`; core keeps this many and deletes the oldest-written past it.
+        d.item(tag::D_RETAIN_MAX, &task::FINISHED_MAX.to_le_bytes());
         // M_PROBE: core's sighting probe (TGT_SIGHT) of an agent the trust book says is due. No FB_PROBES:
         // the plane runs no health probe.
         d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER | plane::M_PROBE)

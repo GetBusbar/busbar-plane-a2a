@@ -310,7 +310,7 @@ impl Seen {
         self.stores
             .iter()
             .find_map(|(flags, key, _)| {
-                (*flags == plane::LK_CALLER)
+                (*flags & !plane::LK_RETAIN == plane::LK_CALLER)
                     .then(|| std::str::from_utf8(key).ok()?.strip_prefix("task/"))
                     .flatten()
                     .map(str::to_owned)

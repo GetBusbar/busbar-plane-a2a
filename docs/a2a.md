@@ -365,7 +365,7 @@ Serving does not wait on the restore: each task is read from its own record when
 **There is a retention sweep, and it touches only settled tasks**. Its rule:
 
 - a terminal task stays readable for **300 seconds** after its last change; past that a read answers it as not found, and the sweep tombstones its `task` record, its event chain and its push config;
-- at most **4096** terminal tasks are kept; past that the oldest go first, whatever their age;
+- at most **4096** terminal tasks are kept (stored `LK_RETAIN`, bound stated as `D_RETAIN_MAX`); past that core deletes the oldest-written first, whatever their age;
 - **an active task — working or interrupted — is never touched**, however long it has been idle. Live tasks are bounded at admission by the kernel instead.
 
 The sweep **runs from a submission**, in the same record writes that open a fresh task, and never from a read, a callback or a timer. Each submission retires at most **32** settled tasks; the rest wait for the next. A sweep that fails retires nothing and fails no submission. These are constants: there is no configuration key for the window, the cap or the budget.

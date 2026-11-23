@@ -16,7 +16,7 @@
 //! 3. A task is a host record, not memory: one instance records a streamed task at its first event, and the next
 //!    instance (a restart) reads the record and picks the task up at its agent.
 //! 4. A finished task's record is kept 300 seconds (`ttl_s`, the store expires it); an active one has none; at
-//!    most 4,096 finished tasks are kept, oldest first.
+//!    most 4,096 finished tasks are kept, oldest first (core evicts: LK_RETAIN, D_RETAIN_MAX).
 //! 5. A fresh submission to a tripped agent is refused before any request goes out, 503 with core's text, an
 //!    error naming the task, and the task reads `rejected`.
 
@@ -130,7 +130,7 @@ impl Caller {
     fn records(&self) -> Vec<(String, u64, String)> {
         self.stores
             .iter()
-            .filter(|(flags, ..)| *flags == plane::LK_CALLER)
+            .filter(|(flags, ..)| *flags & !plane::LK_RETAIN == plane::LK_CALLER)
             .filter_map(|(_, ttl, key, value)| {
                 let key = std::str::from_utf8(key).ok()?.strip_prefix("task/")?;
                 Some((key.to_owned(), *ttl, String::from_utf8(value.clone()).ok()?))
@@ -699,23 +699,30 @@ fn a_finished_task_is_kept_300_seconds_and_an_active_one_never_expires() {
     host.assert_needs_declared("ps8-ttl");
 }
 
+/// Core keeps the 4,096 finished tasks: the plane states the bound (`D_RETAIN_MAX`) and stores every finished
+/// task's record with `LK_RETAIN`; core evicts the oldest-written in the same commit as the write that passes it
+/// (kernel proof: `plugin_records::tests::retain::at_most_4096_finished_tasks_are_kept_and_the_oldest_goes_first`).
+/// The plane deletes nothing itself.
 #[test]
 fn at_most_4096_finished_tasks_are_kept_and_the_oldest_goes_first() {
     let host = harness();
     let port = host.open_plane("ps8-cap", CANONICAL).expect("open");
-    let mut minted = Vec::with_capacity(4097);
-    let mut deleted = Vec::new();
+    assert_eq!(port.retain_max(), Some(4096));
     for _ in 0..4097 {
         let mut out = Caller::default();
         sent!(port, out, "TASK_STATE_COMPLETED");
-        minted.push(out.minted());
-        deleted.append(&mut out.deletes);
+        assert!(
+            out.deletes.is_empty(),
+            "the plane deletes no task: core evicts"
+        );
+        let finished: Vec<_> = out
+            .stores
+            .iter()
+            .filter(|(_, ttl, key, _)| *ttl == 300 && key.starts_with(b"task/"))
+            .collect();
+        assert_eq!(finished.len(), 1, "one finished record per task");
+        assert_eq!(finished[0].0, plane::LK_CALLER | plane::LK_RETAIN);
     }
-    assert_eq!(
-        deleted,
-        [format!("task/{}", minted[0]).into_bytes()],
-        "with 4,097 finished tasks the oldest is gone and the newest 4,096 remain"
-    );
     host.assert_needs_declared("ps8-cap");
 }
 

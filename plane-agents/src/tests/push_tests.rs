@@ -39,7 +39,6 @@ fn a2a() -> A2a {
         resource_metadata: None,
         converted: None,
         push_ca: None,
-        finished: Default::default(),
     }
 }
 
@@ -523,7 +522,6 @@ fn every_push_config_verb_is_not_supported_when_the_card_says_false() {
         resource_metadata: None,
         converted: None,
         push_ca: None,
-        finished: Default::default(),
     };
     for op in [Op::PushSet, Op::PushGet, Op::PushList, Op::PushDelete] {
         let fail = http
