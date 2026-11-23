@@ -755,7 +755,10 @@ fn list_tasks_sorts_by_status_time_descending_and_filters_by_it() {
     // Paging keeps the order: pages of one walk the whole list, the last page's token is empty.
     let mut walked = Vec::new();
     let mut token = String::new();
+    let mut requests = 0;
     loop {
+        requests += 1;
+        assert!(requests <= want.len(), "one request per expected task");
         let mut s = listing(Binding::Rest, "billing");
         s.list = list::query_rest(&format!("pageSize=1&pageToken={token}")).expect("page");
         let page = body(&drive(&a2a, &mut s, &core, Some("alice")));
@@ -768,7 +771,6 @@ fn list_tasks_sorts_by_status_time_descending_and_filters_by_it() {
         if token.is_empty() {
             break;
         }
-        assert!(walked.len() < 10, "the walk ends");
     }
     assert_eq!(walked, want);
 }
