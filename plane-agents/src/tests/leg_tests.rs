@@ -224,6 +224,137 @@ fn a_task_verb_names_its_task_by_path_on_http_json_and_by_params_elsewhere() {
 }
 
 #[test]
+fn translated_tenant_is_one_path_segment_on_the_v1_http_binding() {
+    for (op, tail) in [
+        (Op::GetTask, "/tasks/remote"),
+        (Op::CancelTask, "/tasks/remote:cancel"),
+        (Op::Subscribe, "/tasks/remote:subscribe"),
+        (Op::Send, "/message:send"),
+        (Op::Stream, "/message:stream"),
+    ] {
+        let request_body = br#"{"params":{"tenant":"team/a b","id":"remote","message":{"messageId":"m","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+        let sent = request(op, JSONRPC_V10, REST_V10, request_body, "", Some("7"), None)
+            .expect("tenant route");
+        assert_eq!(sent.path, format!("/team%2Fa%20b{tail}"));
+        let legacy_body = br#"{"params":{"tenant":"team/a b","id":"remote","message":{"kind":"message","messageId":"m","role":"user","parts":[{"kind":"text","text":"hello"}]}}}"#;
+        let legacy = request(op, JSONRPC_V03, REST_V10, legacy_body, "", Some("7"), None)
+            .expect("default route for the legacy request");
+        assert_eq!(legacy.path, tail);
+        if !sent.body.is_empty() {
+            let body: serde_json::Value = serde_json::from_slice(&sent.body).expect("body");
+            assert!(body.get("tenant").is_none());
+        }
+    }
+    let bad = br#"{"params":{"tenant":"..","id":"remote"}}"#;
+    assert!(request(Op::GetTask, JSONRPC_V10, REST_V10, bad, "", Some("7"), None).is_err());
+}
+
+#[test]
+fn output_screening_preserves_a_same_leg_rpc_error_on_unary_and_streams() {
+    let cases = [
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"vendor text","data":[{"origin":"peer","metadata":{"correlation":"keep"}}]}}"#.as_slice(),
+            true,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"vendor text","data":null}}"#,
+            true,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"vendor text","hint":"extra error member"}}"#,
+            true,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"vendor text"},"hint":"extra envelope member"}"#,
+            true,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":"remote-id","error":{"code":-32001,"message":"vendor text"}}"#,
+            false,
+        ),
+    ];
+    let assert_facts = |answer: &mut Answer, unread| {
+        let output = answer.take_output().expect("facts");
+        assert_eq!(output.unread, unread);
+        let facts: serde_json::Value = serde_json::from_slice(&output.bytes).expect("error facts");
+        assert_eq!(
+            facts,
+            serde_json::json!({"kind": "error", "code": -32001, "message": "vendor text"})
+        );
+    };
+    for leg in [JSONRPC_V03, JSONRPC_V10] {
+        let mut stream = Answer::new(Op::Subscribe, leg, leg, Some("7"));
+        stream.screen_output();
+        assert!(stream.head(200, Some("text/event-stream"), &[]));
+        for (raw, unread) in cases {
+            let mut unary = Answer::new(Op::GetTask, leg, leg, Some("7"));
+            unary.screen_output();
+            assert!(!unary.head(404, Some("application/json"), &[]));
+            unary.body(raw, &mut Vec::new());
+            let End::RpcError { status, body } = unary.end() else {
+                panic!("whole error")
+            };
+            assert_eq!(status, 404);
+            assert_eq!(body, raw);
+            assert_facts(&mut unary, unread);
+
+            let event = [b"data: ".as_slice(), raw, b"\n\n"].concat();
+            let mut events = Vec::new();
+            stream.body(&event, &mut events);
+            assert_eq!(events, [event]);
+            assert_facts(&mut stream, unread);
+        }
+    }
+}
+
+#[test]
+fn output_screening_normalizes_conflicting_or_malformed_rpc_errors() {
+    for (raw, code) in [
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"missing"},"result":{"id":"unrelated"}}"#.as_slice(),
+            -32001,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"missing"},"result":null}"#,
+            -32001,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":"invalid","message":"missing"}}"#,
+            -32603,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"missing","message":"other"}}"#,
+            -32001,
+        ),
+    ] {
+        let assert_normalized = |body: &[u8]| {
+            assert_ne!(body, raw);
+            let body: serde_json::Value = serde_json::from_slice(body).expect("JSON error");
+            assert!(body.get("result").is_none());
+            assert_eq!(body["error"]["code"], code);
+        };
+
+        let mut answer = Answer::new(Op::GetTask, JSONRPC_V10, JSONRPC_V10, Some("7"));
+        answer.screen_output();
+        assert!(!answer.head(200, Some("application/json"), &[]));
+        answer.body(raw, &mut Vec::new());
+        let End::Whole { body, .. } = answer.end() else {
+            panic!("normalized whole error");
+        };
+        assert_normalized(&body);
+
+        let mut stream = Answer::new(Op::Subscribe, JSONRPC_V10, JSONRPC_V10, Some("7"));
+        stream.screen_output();
+        assert!(stream.head(200, Some("text/event-stream"), &[]));
+        let input = [b"data: ".as_slice(), raw, b"\n\n"].concat();
+        let mut events = Vec::new();
+        stream.body(&input, &mut events);
+        assert_eq!(events.len(), 1);
+        assert_normalized(&sse_data(&events[0]).expect("one SSE error"));
+    }
+}
+
+#[test]
 fn translated_task_verbs_use_the_rewritten_resource_name_or_the_explicit_id() {
     for (method, op, suffix) in [
         ("GetTask", Op::GetTask, ""),
@@ -403,7 +534,7 @@ fn whole(op: Op, from: Leg, to: Leg, status: u16, body: &[u8]) -> (u16, serde_js
     answer.body(body, &mut events);
     assert!(events.is_empty());
     match answer.end() {
-        End::Whole { status, body, .. } => (
+        End::Whole { status, body, .. } | End::RpcError { status, body } => (
             status,
             serde_json::from_slice(&body).expect("the relayed answer is JSON"),
         ),

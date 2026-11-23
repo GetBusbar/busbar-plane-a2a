@@ -1188,6 +1188,12 @@ fn encode_call<W: Writer>(
 
         return Ok(());
     }
+    // Plain HTTP fallback from gRPC is a composed 1.0 JSON-RPC call, including when gRPC omitted its version.
+    let wire_version = if s.binding == Binding::Grpc {
+        Some(Leg::new(Binding::JsonRpc, true).version())
+    } else {
+        s.version.as_deref()
+    };
     if let Some(mirror) = &s.mirror {
         // Busbar's own callback registration, never the caller's request: the set verb's path (the agent's task
         // id in it) on HTTP+JSON, the agent's endpoint on JSON-RPC. No usage is reported for it.
@@ -1213,7 +1219,7 @@ fn encode_call<W: Writer>(
         }
         out.put_pair(generic::PAIR, "accept", b"application/json")?;
         out.put_pair(generic::PAIR, "content-type", b"application/json")?;
-        if let Some(version) = &s.version {
+        if let Some(version) = wire_version {
             out.put_pair(generic::PAIR, "a2a-version", version)?;
         }
         out.put(tag::UP_BODY, mirror)?;
@@ -1250,7 +1256,7 @@ fn encode_call<W: Writer>(
     if !body.is_empty() {
         out.put_pair(generic::PAIR, "content-type", b"application/json")?;
     }
-    if let Some(version) = &s.version {
+    if let Some(version) = wire_version {
         out.put_pair(generic::PAIR, "a2a-version", version)?;
     }
     if let Some(extensions) = &s.extensions {
@@ -1468,12 +1474,12 @@ fn from_upstream(
 /// answer on the caller's own leg is ([`relayed`]): a head the attempt rule fails is the attempt's, as ever; a
 /// stream's events are relayed as each arrives; a whole answer once it has ended. What is billed is what the agent
 /// answered.
-fn translated(
+fn translated<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
     if s.failed || s.grpc_ended || s.cut {
         return Ok(());
@@ -1540,6 +1546,12 @@ fn translated(
                     relayed(h, s, plane::P_BODY, event, out)?;
                 }
             }
+            leg::End::RpcError { status, body } => {
+                // A JSON-RPC refusal can finish the HTTP exchange before any event stream opens.
+                head_ok(s, status, "application/json", out)?;
+                commit(&mut s.held_head, &mut s.responded, out)?;
+                out.put(tag::BODY, &body)?;
+            }
             leg::End::Whole {
                 status,
                 content_type,
@@ -1585,12 +1597,12 @@ fn head_ok<W: Writer>(
 }
 
 /// The agent's answer as it is relayed to the caller, piece by piece, in the caller's own leg.
-fn relayed(
+fn relayed<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
     if s.failed || s.grpc_ended || s.cut {
         return Ok(());
@@ -1764,7 +1776,7 @@ fn grpc_unary(s: &mut Call) -> Result<(Vec<u8>, task::Seen), RpcFail> {
     }
 }
 
-fn report_usage(s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+fn report_usage<W: Writer>(s: &Call, out: &mut W) -> Result<(), Fail> {
     wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
     wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)
 }
@@ -1966,7 +1978,7 @@ fn commit<W: Writer>(
 
 /// Finish a broken response with a refusal before commitment, or an error on the existing
 /// stream after commitment. Discard unfinished data and close an active submission's task.
-fn end_broken(h: &Host, s: &mut Call, fail: &RpcFail, out: &mut Out<'_>) -> Result<(), Fail> {
+fn end_broken<W: Writer>(h: &Host, s: &mut Call, fail: &RpcFail, out: &mut W) -> Result<(), Fail> {
     s.cut = true;
     s.withheld = Vec::new();
     s.withheld_searched = 0;
@@ -3733,6 +3745,27 @@ mod translated_tasks {
     use super::*;
 
     #[test]
+    fn an_unversioned_grpc_caller_sets_the_composed_http_calls_version() {
+        let mut call = Call {
+            binding: Binding::Grpc,
+            v1: true,
+            op: Op::GetTask,
+            body: br#"{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"t"}}"#.to_vec(),
+            ..Call::default()
+        };
+        let mut out = Reply::new();
+        encode_call(&mut call, "/agent", &mut out, true).expect("encode");
+        let versions: Vec<_> = Records::new(out.as_bytes())
+            .flatten()
+            .filter(|record| record.tag == generic::PAIR)
+            .filter_map(|record| record.pair().ok())
+            .filter(|(key, _)| key.eq_ignore_ascii_case("a2a-version"))
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(versions, [b"1.0".as_slice()]);
+    }
+
+    #[test]
     fn outbound_sends_keep_only_the_resolved_task_reference() {
         for (binding, v1, op, method, tail) in [
             (Binding::JsonRpc, false, Op::Send, "message/send", ""),
@@ -4119,6 +4152,88 @@ mod grpc_conformance {
             .iter()
             .any(|(name, value)| *name == "grpc-status-details-bin" && !value.is_empty()));
         assert!(call.grpc_ended);
+    }
+
+    #[test]
+    fn a_screened_stream_operation_can_receive_a_whole_json_rpc_error() {
+        let raw = br#"{
+  "jsonrpc": "2.0",
+  "id": 7,
+
+  "error": {
+    "code": -32001,
+    "message": "missing",
+    "data": {"vendor": "preserved"}
+  }
+}"#;
+        for v1 in [false, true] {
+            for status in [200, 404] {
+                let leg = Leg::new(Binding::JsonRpc, v1);
+                let mut answer = leg::Answer::new(Op::Stream, leg, leg, Some("7"));
+                answer.screen_output();
+                let mut call = Call {
+                    binding: Binding::JsonRpc,
+                    v1,
+                    op: Op::Stream,
+                    ids: Some(task::Ids::fresh("ours".to_owned())),
+                    answer: Some(answer),
+                    ..Call::default()
+                };
+                let mut head = Reply::new();
+                head.put_pod(generic::H_STATUS, &U32Rec { value: status })
+                    .expect("head status");
+                head.put_pair(generic::PAIR, "content-type", b"application/json")
+                    .expect("head MIME type");
+                let mut out = Reply::new();
+                translated(&HOST, &mut call, plane::P_HEAD, head.as_bytes(), &mut out)
+                    .expect("head");
+                let (first, rest) = raw.split_at(raw.len() / 2);
+                translated(&HOST, &mut call, plane::P_BODY, first, &mut out).expect("body");
+                assert!(!call.responded);
+                translated(&HOST, &mut call, plane::P_BODY, rest, &mut out).expect("body");
+                assert!(!call.responded);
+                translated(&HOST, &mut call, plane::P_END, &[], &mut out).expect("end");
+
+                let records: Vec<_> = Records::new(out.as_bytes())
+                    .map(|record| record.expect("response record"))
+                    .filter(|record| {
+                        matches!(
+                            record.tag,
+                            tag::RESPOND | generic::PAIR | tag::BODY | tag::END
+                        )
+                    })
+                    .collect();
+                let [response, header, body, end] = records.as_slice() else {
+                    panic!("one head, one body and one end");
+                };
+                assert_eq!(response.tag, tag::RESPOND);
+                assert_eq!(
+                    response.pod::<plane::Respond>().expect("status").status,
+                    status
+                );
+                assert_eq!(header.tag, generic::PAIR);
+                assert_eq!(
+                    header.pair().expect("header"),
+                    ("content-type", b"application/json".as_slice())
+                );
+                assert_eq!(body.tag, tag::BODY);
+                assert_eq!(body.body, raw);
+                assert_eq!(end.tag, tag::END);
+                let output = call
+                    .answer
+                    .as_mut()
+                    .and_then(leg::Answer::take_output)
+                    .expect("error projection");
+                assert!(output.unread);
+                let facts: serde_json::Value =
+                    serde_json::from_slice(&output.bytes).expect("error facts");
+                assert_eq!(
+                    facts,
+                    serde_json::json!({"kind": "error", "code": -32001, "message": "missing"})
+                );
+                assert!(call.ids.expect("task ids").far.is_none());
+            }
+        }
     }
 
     #[test]
