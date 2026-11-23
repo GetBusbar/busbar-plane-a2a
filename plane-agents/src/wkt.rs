@@ -114,11 +114,7 @@ impl<'de> Deserialize<'de> for Struct {
                 let mut fields = BTreeMap::<String, Value>::new();
                 while let Some(key) = map.next_key::<String>()? {
                     let value = map.next_value::<Value>()?;
-                    if let Some(previous) = fields.get_mut(&key) {
-                        *previous = value;
-                    } else {
-                        fields.insert(key, value);
-                    }
+                    fields.insert(key, value);
                 }
                 Ok(Struct { fields })
             }

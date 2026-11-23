@@ -2540,7 +2540,15 @@ impl A2a {
         // A set that named neither an id nor a credential is the default config.
         let named = push::SetCfg::default();
         let set = s.push_set.as_ref().unwrap_or(&named);
-        let reg = push::Reg::new(&ours, mac, set, &callback, s.v1, s.held_state);
+        let reg = push::Reg::new(
+            &ours,
+            mac,
+            set,
+            &callback,
+            s.v1,
+            s.held_state,
+            s.held_context.as_deref(),
+        );
         if let Err(fail) = self.hold_push(&reservation, reg) {
             return s.refuse(out, &fail);
         }
