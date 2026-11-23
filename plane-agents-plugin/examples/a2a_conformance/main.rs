@@ -1326,7 +1326,11 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         }
     }
     let (code, report) = must.ok_or("the MUST run did not happen")?;
-    let r03 = run_tck03(i, &dir.join("tck03"), &base);
+    // Unlike the 1.0 kit, the 0.3 kit posts its raw JSON-RPC cases directly to
+    // --sut-url. Give it the plane's endpoint, not the origin's unrelated `/`
+    // route: only /a2a admits the audience-bound key held by the credential front.
+    // The kit discovers the card at the origin's well-known path itself.
+    let r03 = run_tck03(i, &dir.join("tck03"), &format!("{base}/a2a"));
     busbar.alive()?;
     let note03 = match &r03 {
         Ok((code03, summary)) => {
