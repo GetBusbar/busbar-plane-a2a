@@ -36,11 +36,11 @@ Busbar's own push callback has one further condition: Busbar registers its callb
 
 ### Canonical format-2 registration
 
-For the native alias `a2a`, put the format number, instance hooks, optional push trust, and agent registrations in the settings bag. Configure `public_url` on the host. Core resolves outbound connection fields before loading the plane.
+The plane declares the host configuration section `agents`. Put the format number, instance hooks, optional push trust, and the inner `agents` registration map in this section. The plugin’s standalone authored schema uses the alias `a2a` for the same bag. Configure `public_url` on the host. Core resolves outbound connection fields before loading the plane.
 
 ```yaml
 public_url: https://gateway.example.com
-a2a:
+agents:
   format: 2
   hooks: [pii-guard]
   agents:
@@ -79,7 +79,7 @@ providers:
     url: https://planner.vendor.example/a2a
     auth: planner-outbound
 
-a2a:
+agents:
   format: 2
   agents:
     planner:
@@ -301,20 +301,11 @@ The agent's answer leaves under Busbar's identity: the far end's own task id is 
 
 The map from Busbar's task id to the far end's is **kept in the task's own record, in the caller's scope** (the agent that holds the task, the last state seen, the agent's id for it), so it survives a restart and the plane holds no map in memory. Every lookup goes through the caller's own scoped read, so an id only translates for a task that caller holds.
 
-### Durability and restore
+### Durability and chain verification
 
-Tasks are host records, never a store of the plane's own: one `task` record per task, keyed `<caller>/<task>` where `<caller>` is the kernel's opaque per-principal reference, a hash-chained `task_event` record per change, and a `push_config` record per task. A key under another caller's prefix is one this caller can never name, which is how a foreign task reads exactly as a missing one. Every write of a task first claims the next sequence of its chain, so concurrent writers cannot interleave.
+The host keeps a caller-scoped task record and its event chain. A named request reads the task from the caller’s scope. Push registrations live in the plane instance’s memory.
 
-A fresh task is submitted and its dispatch recorded before the hop; a task that cannot be recorded refuses the request `503`, `-32603`, "the task could not be recorded".
-
-When the plane's instance opens it restores (`tasks::restore`):
-
-- unreadable rows are counted, never silently skipped (`BUSBAR-busbar-plane-agents-7024`); a store that cannot be listed at all is `BUSBAR-busbar-plane-agents-7025`;
-- **terminal tasks are counted and their chains not read back**;
-- each in-flight task's chain is read back through the host, which verifies it;
-- **a chain the host reports broken is still held.** A break is named (`BUSBAR-busbar-plane-agents-2030`), never a deletion: refusing to restore it would let anyone able to corrupt one event erase a task.
-
-Serving does not wait on the restore: each task is read from its own record when a request names it.
+The administrative health read lists the caller’s tasks and asks the host to verify their event chains. Its response includes `chain_breaks` for verified damage, `unread` for chains that could not be checked, and `truncated` if the task list exceeded its bound. A reported break leaves the task record intact.
 
 ### Retention
 
@@ -414,7 +405,7 @@ Requests on the plane are counted by the host's shared plane request families, l
 
 | Code | Slug |
 |---|---|
-| `BUSBAR-busbar-plane-agents-2030` | `a2a-task-chain-verify-failed` |
+| `BUSBAR-busbar-plane-agents-2030` (retired) | `a2a-task-chain-verify-failed` |
 | `BUSBAR-busbar-plane-agents-7003` | `a2a-pool-not-interchangeable` |
 | `BUSBAR-busbar-plane-agents-7013` | `a2a-outbound-cred-unleased` |
 | `BUSBAR-busbar-plane-agents-7018` | `a2a-relayed-stream-refused` |
@@ -432,7 +423,7 @@ Requests on the plane are counted by the host's shared plane request families, l
 | `BUSBAR-busbar-plane-agents-7045` | `a2a-hook-rewrite-not-applied` |
 | `BUSBAR-busbar-plane-agents-7046` | `a2a-hook-rewrite-unreadable` |
 | `BUSBAR-busbar-plane-agents-7050` | `a2a-push-check-unavailable` |
-| `BUSBAR-busbar-plane-agents-7104` | `plane-sse-frame-not-utf8` |
+| `BUSBAR-busbar-plane-agents-7104` (retired) | `plane-sse-frame-not-utf8` |
 
 Codes the plane no longer raises stay reserved in its catalogue and are never reissued to another meaning.
 
