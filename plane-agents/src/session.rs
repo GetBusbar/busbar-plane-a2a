@@ -1144,6 +1144,12 @@ fn encode_call<W: Writer>(
 
         return Ok(());
     }
+    // Plain HTTP fallback from gRPC is a composed 1.0 JSON-RPC call, including when gRPC omitted its version.
+    let wire_version = if s.binding == Binding::Grpc {
+        Some(Leg::new(Binding::JsonRpc, true).version())
+    } else {
+        s.version.as_deref()
+    };
     if let Some(mirror) = &s.mirror {
         // Busbar's own callback registration, never the caller's request: the set verb's path (the agent's task
         // id in it) on HTTP+JSON, the agent's endpoint on JSON-RPC. No usage is reported for it.
@@ -1169,7 +1175,7 @@ fn encode_call<W: Writer>(
         }
         out.put_pair(generic::PAIR, "accept", b"application/json")?;
         out.put_pair(generic::PAIR, "content-type", b"application/json")?;
-        if let Some(version) = &s.version {
+        if let Some(version) = wire_version {
             out.put_pair(generic::PAIR, "a2a-version", version)?;
         }
         out.put(tag::UP_BODY, mirror)?;
@@ -1206,7 +1212,7 @@ fn encode_call<W: Writer>(
     if !body.is_empty() {
         out.put_pair(generic::PAIR, "content-type", b"application/json")?;
     }
-    if let Some(version) = &s.version {
+    if let Some(version) = wire_version {
         out.put_pair(generic::PAIR, "a2a-version", version)?;
     }
     if let Some(extensions) = &s.extensions {
@@ -3551,6 +3557,27 @@ fn grpc_events<W: Writer>(h: &Host, s: &mut Call, out: &mut W) -> Result<(), Fai
 #[cfg(test)]
 mod translated_tasks {
     use super::*;
+
+    #[test]
+    fn an_unversioned_grpc_caller_sets_the_composed_http_calls_version() {
+        let mut call = Call {
+            binding: Binding::Grpc,
+            v1: true,
+            op: Op::GetTask,
+            body: br#"{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"t"}}"#.to_vec(),
+            ..Call::default()
+        };
+        let mut out = Reply::new();
+        encode_call(&mut call, "/agent", &mut out, true).expect("encode");
+        let versions: Vec<_> = Records::new(out.as_bytes())
+            .flatten()
+            .filter(|record| record.tag == generic::PAIR)
+            .filter_map(|record| record.pair().ok())
+            .filter(|(key, _)| key.eq_ignore_ascii_case("a2a-version"))
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(versions, [b"1.0".as_slice()]);
+    }
 
     #[test]
     fn outbound_sends_keep_only_the_resolved_task_reference() {

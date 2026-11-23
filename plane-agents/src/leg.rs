@@ -281,7 +281,8 @@ fn configuration(value: &Value, v1: bool) -> J<'_> {
 }
 
 /// A call's params at the target version, only the members the target's request carries.
-fn params(op: Op, value: &Value, v1: bool) -> J<'_> {
+fn params(op: Op, value: &Value, target: Leg) -> J<'_> {
+    let v1 = target.v1;
     let keep: &[&str] = match op {
         Op::Send | Op::Stream => &["tenant", "metadata"],
         Op::GetTask => &["tenant", "id", "historyLength"],
@@ -296,7 +297,7 @@ fn params(op: Op, value: &Value, v1: bool) -> J<'_> {
             "configuration" if op.creates_task() => {
                 out.push(("configuration", configuration(member, v1)));
             }
-            "tenant" if !v1 => {}
+            "tenant" if !v1 || target.binding == Binding::Rest => {}
             _ if keep.contains(&name) => out.push((name, J::Raw(member))),
             _ => {}
         }
@@ -448,7 +449,7 @@ pub(crate) fn request(
             params.insert("id", id);
         }
     }
-    let mapped = params(op, held, to.v1);
+    let mapped = params(op, held, to);
     match to.binding {
         Binding::JsonRpc => {
             let method = method_name(op, to.v1).ok_or_else(never)?;
@@ -487,18 +488,18 @@ fn envelope(
     method: Option<&str>,
     value: &J<'_>,
 ) -> Result<Vec<u8>, RpcFail> {
-    let value = bytes_of(value)?;
-    let mut out = Vec::with_capacity(value.len() + id.len() + 64);
+    let mut out = Vec::with_capacity(id.len() + 64);
     out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
     out.extend_from_slice(id.as_bytes());
     out.extend_from_slice(b",\"");
     out.extend_from_slice(member.as_bytes());
     out.extend_from_slice(b"\":");
     if let Some(method) = method {
-        out.extend_from_slice(&bytes_of(&J::Str(method))?);
+        sonic_rs::to_writer(&mut out, method)
+            .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
         out.extend_from_slice(br#","params":"#);
     }
-    out.extend_from_slice(&value);
+    sonic_rs::to_writer(&mut out, value).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
     out.push(b'}');
     Ok(out)
 }
@@ -509,6 +510,19 @@ fn rest_outbound(op: Op, v1: bool, held: &Value, mapped: &J<'_>) -> Result<Outbo
     let mut path = String::new();
     if !v1 {
         path.push_str(proto::REST_V03_PREFIX);
+    } else if let Some(tenant) = held.get("tenant") {
+        let tenant = tenant
+            .as_str()
+            .ok_or_else(|| RpcFail::invalid_params("tenant must be a string"))?;
+        if matches!(tenant, "." | "..") {
+            return Err(RpcFail::invalid_params(
+                "tenant cannot be a dot path segment",
+            ));
+        }
+        if !tenant.is_empty() {
+            path.push('/');
+            push_segment(&mut path, tenant);
+        }
     }
     let task = |key: &str| {
         held.get(key)
@@ -932,14 +946,14 @@ impl Answer {
             return End::Events(events);
         }
         let result = if self.over {
-            self.render(Err(grpc::invalid_answer(
-                "the agent answered more than busbar reads",
-            )))
+            let error = grpc::invalid_answer("the agent answered more than busbar reads");
+            self.project(Err(&error));
+            Err(error)
         } else {
             self.whole(&held)
         };
         let (status, body) = match result {
-            Ok(body) => (200, body),
+            Ok(response) => response,
             Err(fail) if self.to.binding == Binding::Grpc => return End::GrpcFailure(fail),
             Err(fail) => (fail.http, self.error_body(&fail)),
         };
@@ -963,24 +977,33 @@ impl Answer {
     }
 
     /// A whole answer, in the relay form.
-    fn whole(&mut self, held: &[u8]) -> Result<Vec<u8>, RpcFail> {
+    fn whole(&mut self, held: &[u8]) -> Result<(u16, Vec<u8>), RpcFail> {
         if self.from.binding == Binding::Grpc {
             if let Some(fail) = self.grpc_fail() {
-                return self.render(Err(fail));
+                self.project(Err(&fail));
+                return Err(fail);
             }
             let message = match grpc::unframe(held, HELD_MAX) {
                 Ok(Some((start, end))) if end == held.len() => &held[start..end],
                 Ok(_) => {
-                    return self.render(Err(grpc::invalid_answer(
-                        "the agent's gRPC answer is not one message",
-                    )));
+                    let fail = grpc::invalid_answer("the agent's gRPC answer is not one message");
+                    self.project(Err(&fail));
+                    return Err(fail);
                 }
-                Err(fail) => return self.render(Err(fail)),
+                Err(fail) => {
+                    self.project(Err(&fail));
+                    return Err(fail);
+                }
             };
             let read = grpc::answer_message(self.op, message);
-            return self.render(read.as_ref().map_err(Clone::clone));
+            return self
+                .render(read.as_ref().map_err(Clone::clone))
+                .map(|body| (200, body));
         }
         match json::parse(held) {
+            Ok(root) if self.project_rpc_error(&root, self.status) => {
+                return Ok((self.status, held.to_vec()))
+            }
             Ok(root) => {
                 let payload = self.payload(&root, self.status);
                 self.render(payload)
@@ -993,11 +1016,34 @@ impl Answer {
                 "the agent's answer is not one JSON document",
             ))),
         }
+        .map(|body| (200, body))
+    }
+
+    /// Project an unchanged error on a screened JSON-RPC leg. Its envelope and vendor details belong to the caller.
+    fn project_rpc_error(&mut self, root: &Value, status: u16) -> bool {
+        if self.output.is_none() || self.from != self.to || self.from.binding != Binding::JsonRpc {
+            return false;
+        }
+        let Some(error) = root.get("error").filter(|v| v.is_object()) else {
+            return false;
+        };
+        self.project(Err(&rpc_error(error, status)));
+        true
     }
 
     /// One event's data from a JSON agent, as the relay form's event.
     fn read_event(&mut self, data: &[u8]) -> Vec<u8> {
         match json::parse(data) {
+            Ok(root) if self.project_rpc_error(&root, 200) => {
+                let mut event = Vec::with_capacity(data.len() + 8);
+                for line in data.split(|byte| *byte == b'\n') {
+                    event.extend_from_slice(b"data: ");
+                    event.extend_from_slice(line);
+                    event.push(b'\n');
+                }
+                event.push(b'\n');
+                event
+            }
             Ok(root) => self.event(self.payload(&root, 200)),
             Err(_) => self.event(Err(grpc::invalid_answer(
                 "the agent's event is not one JSON document",

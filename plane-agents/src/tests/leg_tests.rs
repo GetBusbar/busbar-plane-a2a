@@ -219,6 +219,53 @@ fn a_task_verb_names_its_task_by_path_on_http_json_and_by_params_elsewhere() {
 }
 
 #[test]
+fn translated_tenant_is_one_path_segment_on_the_v1_http_binding() {
+    for (op, tail) in [
+        (Op::GetTask, "/tasks/remote"),
+        (Op::CancelTask, "/tasks/remote:cancel"),
+        (Op::Subscribe, "/tasks/remote:subscribe"),
+        (Op::Send, "/message:send"),
+        (Op::Stream, "/message:stream"),
+    ] {
+        let request_body = br#"{"params":{"tenant":"team/a b","id":"remote","message":{"messageId":"m","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+        let sent = request(op, JSONRPC_V10, REST_V10, request_body, "", Some("7"), None)
+            .expect("tenant route");
+        assert_eq!(sent.path, format!("/team%2Fa%20b{tail}"));
+        if !sent.body.is_empty() {
+            let body: serde_json::Value = serde_json::from_slice(&sent.body).expect("body");
+            assert!(body.get("tenant").is_none());
+        }
+    }
+    let bad = br#"{"params":{"tenant":"..","id":"remote"}}"#;
+    assert!(request(Op::GetTask, JSONRPC_V10, REST_V10, bad, "", Some("7"), None).is_err());
+}
+
+#[test]
+fn output_screening_preserves_a_same_leg_rpc_error_on_unary_and_streams() {
+    let raw = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"vendor text","data":[{"origin":"peer","metadata":{"correlation":"keep"}}]}}"#;
+    for leg in [JSONRPC_V03, JSONRPC_V10] {
+        let mut unary = Answer::new(Op::GetTask, leg, leg, Some("7"));
+        unary.screen_output();
+        assert!(!unary.head(404, Some("application/json"), &[]));
+        unary.body(raw, &mut Vec::new());
+        let End::Whole { status, body, .. } = unary.end() else {
+            panic!("whole error")
+        };
+        assert_eq!(status, 404);
+        assert_eq!(body, raw);
+        assert!(!unary.take_output().expect("facts").bytes.is_empty());
+        let mut stream = Answer::new(Op::Subscribe, leg, leg, Some("7"));
+        stream.screen_output();
+        assert!(stream.head(200, Some("text/event-stream"), &[]));
+        let event = [b"data: ".as_slice(), raw, b"\n\n"].concat();
+        let mut events = Vec::new();
+        stream.body(&event, &mut events);
+        assert_eq!(events, [event]);
+        assert!(!stream.take_output().expect("facts").bytes.is_empty());
+    }
+}
+
+#[test]
 fn translated_task_verbs_use_the_rewritten_resource_name_or_the_explicit_id() {
     for (method, op, suffix) in [
         ("GetTask", Op::GetTask, ""),
