@@ -374,6 +374,8 @@ pub(crate) struct Published {
 pub struct A2a {
     pub(crate) agents: BTreeMap<String, Agent>,
     push_lookups: push::Lookups,
+    /// Authenticated per-task push windows, shared across this instance's agent books.
+    push_budgets: Mutex<push::Budgets>,
     /// Serializes registration installation across the instance's agent books.
     push_installs: Mutex<()>,
     /// What busbar publishes at core's `public_url`: its own agent card and, for an `https` one, its push callback;
@@ -409,6 +411,7 @@ impl Open for A2a {
         Ok(A2a {
             agents: registrations(&s.agents)?,
             push_lookups: push::Lookups::default(),
+            push_budgets: Mutex::default(),
             push_installs: Mutex::default(),
             card: s.public_url.as_deref().and_then(|url| {
                 Some(Published {

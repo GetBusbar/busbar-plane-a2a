@@ -2318,7 +2318,15 @@ impl A2a {
             ..Call::default()
         };
         let books = self.agents.values().map(|agent| &agent.pushes);
-        match push::inbound(books, &self.push_lookups, authorization, body, h.now_s()) {
+        match push::inbound(
+            books,
+            &self.push_lookups,
+            &self.push_budgets,
+            authorization,
+            body,
+            h.mono_ns(),
+            h.now_s(),
+        ) {
             push::Inbound::Refused {
                 status,
                 text,
@@ -3207,6 +3215,7 @@ mod grant_kind_tests {
             converted: None,
             push_ca: None,
             push_lookups: Default::default(),
+            push_budgets: Default::default(),
             push_installs: Default::default(),
         }
     }
