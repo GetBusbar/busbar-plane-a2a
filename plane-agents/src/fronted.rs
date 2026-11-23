@@ -97,6 +97,12 @@ pub(crate) fn rewrite(card: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
         for member in REPLACED {
             members.remove(&member);
         }
+        if let Some(skills) = members.get_mut(&"skills").and_then(|v| v.as_array_mut()) {
+            for skill in skills.iter_mut().filter_map(|skill| skill.as_object_mut()) {
+                // Skills inherit the gateway's card-level requirement.
+                skill.retain(|key, _| !matches!(key, "security" | "securityRequirements"));
+            }
+        }
     }
     sweep(&mut card, &hosts, at);
     if let Some(members) = card.as_object_mut() {
