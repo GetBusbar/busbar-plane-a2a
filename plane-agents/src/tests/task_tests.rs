@@ -303,6 +303,18 @@ fn a_record_names_the_agents_id_or_none_to_send() {
 }
 
 #[test]
+fn a_record_rejects_unknown_states_and_reads_empty_ones() {
+    assert!(held(b"planner\npaused\nfar").is_none());
+    assert!(held(b"planner\npaused\x1f42\x1fctx\nfar").is_none());
+    assert_eq!(held(b"planner").expect("legacy record").state, None);
+    let stamped = held(b"planner\n\x1f42\x1fctx\nfar").expect("record with no state");
+    assert_eq!(stamped.state, None);
+    assert_eq!(stamped.at, Some(42));
+    assert_eq!(stamped.context.as_deref(), Some("ctx"));
+    assert_eq!(stamped.far.as_deref(), Some("far"));
+}
+
+#[test]
 fn a_stream_event_and_a_continued_task_leave_under_busbars_id() {
     let ours = mint(&[1; MINT_BYTES]);
     let mut ids = Ids::held(ours.clone(), "far-1".to_owned());
