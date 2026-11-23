@@ -829,9 +829,6 @@ impl Plane for A2a {
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        s.failed = false;
-        s.held_head = None;
-        s.answer = None;
         if s.agent.as_deref() != Some(target.upstream.get()) {
             // Not the agent this request names: core's walk moves on without dialling.
             let declined = Verdict {
@@ -840,6 +837,18 @@ impl Plane for A2a {
                 retry_after_s: 0,
             };
             return wire::attempt(out, declined, "not the agent this request names");
+        }
+        if !s.responded {
+            // Start this attempt with an empty response while keeping the call's identity and usage.
+            s.failed = false;
+            s.held_head = None;
+            s.answer = None;
+            s.withheld.clear();
+            s.withheld_searched = 0;
+            s.grpc_pending.clear();
+            s.grpc_searched = 0;
+            s.captured.clear();
+            s.seen_tail.clear();
         }
         exchange_zero(s, target.base_path.get(), out)
     }

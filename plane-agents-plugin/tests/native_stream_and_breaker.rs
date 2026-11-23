@@ -30,7 +30,7 @@ mod unstamped;
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
 use busbar_plugin_abi::records::{Reply, Writer};
-use busbar_plugin_test::PlaneOut;
+use busbar_plugin_test::{PlaneOut, TargetIn};
 use gate::{ask, head, Ask, Book, FarEnd, CALL_EXCHANGE, GATE};
 use serde_json::{json, Value};
 use support::{harness, request, CANONICAL};
@@ -432,6 +432,98 @@ fn a_hop_failing_before_the_first_event_answers_502() {
         );
         host.assert_needs_declared("ps8-early");
     }
+}
+
+#[test]
+fn a_retry_after_an_incomplete_event_relays_and_records_the_new_stream() {
+    let host = harness();
+    let port = host.open_plane("ps8-retry", CANONICAL).expect("open");
+    let mut out = Caller::default();
+    let mut session = submitted!(port, false, true, out);
+    let _far = dialled!(port, session);
+    let streaming = head(200, "text/event-stream");
+    agent!(port, session, out, plane::P_HEAD, streaming.as_bytes());
+    let abandoned = format!("data: {{\"task\":{{\"id\":\"{}", "abandoned".repeat(32));
+    agent!(port, session, out, plane::P_BODY, abandoned.as_bytes());
+    agent!(port, session, out, plane::P_ERROR, &[]);
+    assert!(out.statuses.is_empty());
+    assert!(out.body.is_empty());
+    assert!(out.records().is_empty());
+    assert_eq!(out.attempts.len(), 1);
+    assert_eq!(out.attempts[0].0, plane::ATT_RETRY);
+
+    let mut retry = FarEnd::default();
+    port.upstream(
+        &mut session,
+        &TargetIn {
+            attempt: 1,
+            flags: 0,
+            dialect: "a2a",
+            model: "",
+            base_path: "/peer",
+            upstream: "vendor",
+            provider: "",
+            params: &[],
+            admission: &[],
+        },
+        &mut |item| retry.take(item),
+    )
+    .expect("the agent is retried on exchange 0");
+    assert_eq!(retry.exchanges.len(), 1);
+    assert_eq!(retry.exchanges[0].body.as_deref(), Some(MESSAGE));
+    let complete = event(false, &opened("TASK_STATE_COMPLETED"));
+    assert!(
+        abandoned.len() > complete.len(),
+        "the old search cursor is past the new event"
+    );
+    for (flags, bytes) in [
+        (plane::P_HEAD, streaming.as_bytes()),
+        (plane::P_BODY, complete.as_slice()),
+    ] {
+        port.piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            0,
+            flags,
+            bytes,
+            &mut |item| out.take(item),
+        )
+        .expect("the retried stream");
+    }
+    assert_eq!(out.statuses, [200]);
+    let id = out.minted();
+    assert_eq!(
+        out.events(),
+        [
+            json!({"task": {"id": id, "contextId": "c1", "status": {"state": "TASK_STATE_COMPLETED"}}})
+        ]
+    );
+    assert_eq!(
+        out.records(),
+        [(id, 300, format!("vendor\ncompleted\n{FAR}"))]
+    );
+    port.piece(
+        &mut session,
+        plane::FROM_UPSTREAM,
+        0,
+        plane::P_END,
+        &[],
+        &mut |item| out.take(item),
+    )
+    .expect("the retried stream ends");
+    port.end(session, &mut |item| out.take(item)).expect("end");
+    assert_eq!(out.ends, 1);
+    assert_eq!(
+        out.usage,
+        [
+            ("a2a.request_bytes".to_owned(), (2 * MESSAGE.len()) as u64),
+            (
+                "a2a.response_bytes".to_owned(),
+                (abandoned.len() + complete.len()) as u64
+            ),
+        ]
+    );
+    host.assert_needs_declared("ps8-retry");
 }
 
 #[test]
