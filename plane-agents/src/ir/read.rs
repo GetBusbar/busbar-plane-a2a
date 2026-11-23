@@ -12,6 +12,7 @@ fn members(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
 }
 
 pub(crate) fn read_message(value: &Value) -> Message<'_> {
+    let has_canonical_refs = value.get("referenceTaskIds").is_some();
     Message(
         members(value)
             .filter_map(|(name, value)| {
@@ -22,6 +23,7 @@ pub(crate) fn read_message(value: &Value) -> Message<'_> {
                     "metadata" => MessageField::Metadata(value),
                     "extensions" => MessageField::Extensions(value),
                     "referenceTaskIds" => MessageField::References(value),
+                    "reference_task_ids" if !has_canonical_refs => MessageField::References(value),
                     "role" => MessageField::Role(match value.as_str() {
                         Some(role) if role.eq_ignore_ascii_case("user") || role == "ROLE_USER" => {
                             Role::User
