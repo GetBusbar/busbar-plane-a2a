@@ -68,6 +68,8 @@ pub(crate) struct Connect {
     agent: String,
     status: u16,
     card: Vec<u8>,
+    /// The discovery fields displayed in the eventual report.
+    report_card: sonic_rs::Value,
     /// The card ran past [`CARD_MAX`].
     over: bool,
     /// The card's fingerprint, taken only once it may be sighted.
@@ -205,6 +207,7 @@ impl Connect {
     pub(crate) fn encode<W: Writer>(&mut self, base: &str, out: &mut W) -> Result<(), Fail> {
         self.status = 0;
         self.card.clear();
+        self.report_card = sonic_rs::Value::default();
         self.over = false;
         let mut path = String::with_capacity(base.len() + CARD_PATH.len());
         path.push_str(base.trim_end_matches('/'));
@@ -252,11 +255,18 @@ impl Connect {
                 self.failure("the agent's card is larger than a card may be"),
             )));
         }
-        match crate::json::parse(&self.card) {
-            Ok(card) if card.is_object() => {}
+        let parsed = match crate::json::parse(&self.card) {
+            Ok(card) if card.is_object() => card,
             Ok(_) => return Ok(Some((502, self.failure(card_verify::NOT_OBJECT)))),
             Err(_) => return Ok(Some((502, self.failure(card_verify::NOT_JSON)))),
-        }
+        };
+        let field = |name: &str| parsed.get(name).and_then(|value| value.as_str());
+        self.report_card = sonic_rs::json!({
+            "name": field("name"),
+            "version": field("version"),
+            "protocolVersion": field("protocolVersion"),
+            "url": field("url"),
+        });
         match self.pin {
             // No root: nothing to approve, so nothing is sighted (core holds no sighting to
             // approve). The fingerprint is reported for the operator's information.
@@ -271,7 +281,7 @@ impl Connect {
             }
             // A signature against core's root, first and alone.
             Some(Mechanism::JwsIssuerKey) | None => {
-                match card_verify::ask(out, &self.agent, &self.card, CHECK_VERIFY)? {
+                match card_verify::ask(out, &self.agent, &self.card, &parsed, CHECK_VERIFY)? {
                     Asked::Put => {
                         self.stage = Stage::Verifying;
                         Ok(None)
@@ -381,14 +391,6 @@ impl Connect {
     /// The agent connect report: `fingerprint` once the card may be
     /// fingerprinted, `approvable` only for a sighted card, `failure` for a failed sighting.
     fn report(&self, state: &str, failure: Option<&str>) -> Vec<u8> {
-        let card = crate::json::parse(&self.card).unwrap_or_default();
-        let field = |name: &str| -> sonic_rs::Value {
-            use sonic_rs::JsonValueTrait;
-            card.get(name)
-                .and_then(|value| value.as_str())
-                .map(sonic_rs::Value::from)
-                .unwrap_or_default()
-        };
         let body = sonic_rs::json!({
             "agent": self.agent,
             "fingerprint": self.digest.as_ref().map(hex),
@@ -396,12 +398,7 @@ impl Connect {
             "pin_mechanism": self.pin.map(pin_word),
             "approvable": self.stage == Stage::Sighted,
             "failure": failure,
-            "card": {
-                "name": field("name"),
-                "version": field("version"),
-                "protocolVersion": field("protocolVersion"),
-                "url": field("url"),
-            },
+            "card": self.report_card,
         });
         sonic_rs::to_vec(&body).unwrap_or_default()
     }

@@ -95,11 +95,8 @@ fn legs(word: u64) -> impl Iterator<Item = Leg> {
 /// `supportedInterfaces[]` (`protocolBinding`, `protocolVersion`), else A2A 0.3.0's `preferredTransport` (JSON-RPC
 /// when it names none, as 0.3.0 section 5.6 says) and `additionalInterfaces[].transport` at the card's
 /// `protocolVersion`. An interface busbar has no client for is counted as declared, never kept.
-pub(crate) fn declared(card: &[u8]) -> u64 {
+pub(crate) fn declared(root: &Value) -> u64 {
     let mut word = READ;
-    let Ok(root) = json::parse(card) else {
-        return word;
-    };
     let mut add = |binding: Option<&str>, v1: Option<bool>| {
         word |= ANY;
         let (Some(binding), Some(v1)) = (binding.and_then(binding_of), v1) else {

@@ -71,8 +71,7 @@ pub(crate) const BACKEND_SURVIVES: &str =
 
 /// The rewritten card, as served and as signed: its canonical JSON with `at`, the agent's busbar address, in every
 /// endpoint member. `Err` names why the card is not served at all.
-pub(crate) fn rewrite(card: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
-    let mut card = crate::json::parse(card).map_err(|_| card_verify::NOT_JSON)?;
+pub(crate) fn rewrite(mut card: Value, at: &str) -> Result<Vec<u8>, &'static str> {
     if card.get_type() != JsonType::Object {
         return Err(card_verify::NOT_OBJECT);
     }
@@ -117,8 +116,7 @@ pub(crate) fn rewrite(card: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
         install_security(members, modern.is_some());
     }
     redact(&mut card, &hosts, at, AbsoluteUrl::parse(at).as_ref())?;
-    let text = sonic_rs::to_vec(&card).map_err(|_| card_verify::NOT_JSON)?;
-    card_verify::payload(&text)
+    card_verify::payload(&card)
 }
 
 /// Install the gateway scheme in the same dialect that determined interface eligibility.

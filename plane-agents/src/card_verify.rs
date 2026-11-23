@@ -40,36 +40,32 @@ pub(crate) enum Asked {
 }
 
 /// The bytes the card's signatures sign: its RFC 8785 canonical JSON without its top-level `signatures`
-/// member (members sorted by their UTF-16 code units, no insignificant whitespace, strings escaped only where
-/// JSON requires, numbers in their ECMAScript form).
-pub(crate) fn payload(card: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let card = crate::json::parse(card).map_err(|_| NOT_JSON)?;
-    if card.get_type() != JsonType::Object {
+/// member. A 1.0 card first applies §8.4.1 field presence to its declared fields. Legacy cards use JCS
+/// over the members as received.
+pub(crate) fn payload(card: &Value) -> Result<Vec<u8>, &'static str> {
+    if !card.is_object() {
         return Err(NOT_OBJECT);
     }
+    let schema = if card.get("supportedInterfaces").is_array() {
+        Field::ModernCard
+    } else {
+        Field::LegacyCard
+    };
     let mut out = String::new();
-    canonical(&mut out, &card, Some(SIGNATURES))?;
+    canonical(&mut out, card, schema)?;
     Ok(out.into_bytes())
 }
 
-/// The card's `signatures` array, as the agent wrote it.
-pub(crate) fn signatures(card: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let parsed = crate::json::parse(card).map_err(|_| NOT_JSON)?;
-    let Some(member) = parsed.as_object().and_then(|card| card.get(&SIGNATURES)) else {
-        return Err(if parsed.get_type() == JsonType::Object {
-            UNSIGNED
-        } else {
-            NOT_OBJECT
-        });
-    };
+/// Core receives the original candidate array, including every unprotected header.
+fn signatures<'a>(parsed: &Value, card: &'a [u8]) -> Result<sonic_rs::LazyValue<'a>, &'static str> {
+    let member = parsed.get(SIGNATURES).ok_or(UNSIGNED)?;
     let Some(array) = member.as_array() else {
         return Err(NOT_ARRAY);
     };
     if array.is_empty() {
         return Err(UNSIGNED);
     }
-    let raw = sonic_rs::get_from_slice(card, [SIGNATURES]).map_err(|_| NOT_JSON)?;
-    Ok(raw.as_raw_str().as_bytes().to_vec())
+    sonic_rs::get_from_slice(card, [SIGNATURES]).map_err(|_| NOT_JSON)
 }
 
 /// State TRUST(TRUST_VERIFY) for `agent`'s `card` under `check`: TR_PARTY the agent, TR_PAYLOAD
@@ -79,20 +75,21 @@ pub(crate) fn ask<W: Writer>(
     out: &mut W,
     agent: &str,
     card: &[u8],
+    parsed: &Value,
     check: u32,
 ) -> Result<Asked, Fail> {
-    let signed = match payload(card) {
+    let signed = match payload(parsed) {
         Ok(signed) => signed,
         Err(why) => return Ok(Asked::Refused(why)),
     };
-    let signatures = match signatures(card) {
+    let signatures = match signatures(parsed, card) {
         Ok(signatures) => signatures,
         Err(why) => return Ok(Asked::Refused(why)),
     };
     let mut tail = Reply::new();
     tail.put_text(tag::TR_PARTY, agent)?;
     tail.put(tag::TR_PAYLOAD, &signed)?;
-    tail.put(tag::TR_SIGNATURES, &signatures)?;
+    tail.put(tag::TR_SIGNATURES, signatures.as_raw_str().as_bytes())?;
     out.put_pod_tail(
         tag::TRUST,
         &TrustRec {
@@ -104,9 +101,118 @@ pub(crate) fn ask<W: Writer>(
     Ok(Asked::Put)
 }
 
-/// Write `value` in its canonical form, leaving out the member named `skip` of this object (not of any
-/// nested one).
-fn canonical(out: &mut String, value: &Value, skip: Option<&str>) -> Result<(), &'static str> {
+/// The 1.0 AgentCard fields whose children or implicit defaults matter for §8.4.1.
+/// Required values and explicitly present optional scalars are written verbatim. Unknown
+/// members and google.protobuf.Struct contents have no AgentCard field rules.
+#[derive(Clone, Copy)]
+enum Field {
+    Json,
+    Optional,
+    LegacyCard,
+    ModernCard,
+    Interface,
+    Capabilities,
+    Extension,
+    Skill,
+    Requirement,
+    StringList,
+    SecurityScheme,
+    DescribedScheme,
+    HttpScheme,
+    OAuthScheme,
+    Flows,
+    AuthorizationCode,
+    TokenFlow,
+    ImplicitFlow,
+    PasswordFlow,
+    String,
+    Bool,
+    RequiredArray(&'static Self),
+    Repeated(&'static Self),
+    Map(&'static Self),
+}
+
+impl Field {
+    fn member(self, name: &str) -> Self {
+        use Field::*;
+        match (self, name) {
+            (ModernCard, "supportedInterfaces") => RequiredArray(&Interface),
+            (ModernCard, "skills") => RequiredArray(&Skill),
+            (ModernCard, "capabilities") => Capabilities,
+            (ModernCard, "documentationUrl" | "iconUrl" | "provider")
+            | (Capabilities, "streaming" | "pushNotifications" | "extendedAgentCard")
+            | (Extension, "params") => Optional,
+            (ModernCard, "securitySchemes") => Map(&SecurityScheme),
+            (ModernCard | Skill, "securityRequirements") => Repeated(&Requirement),
+            (Interface, "tenant") | (Extension, "uri" | "description") => String,
+            (Capabilities, "extensions") => Repeated(&Extension),
+            (Extension, "required") => Bool,
+            (Skill, "examples" | "inputModes" | "outputModes") | (StringList, "list") => {
+                Repeated(&Json)
+            }
+            (Requirement, "schemes") => Map(&StringList),
+            (Map(entry), _) => *entry,
+            (
+                SecurityScheme,
+                "apiKeySecurityScheme" | "openIdConnectSecurityScheme" | "mtlsSecurityScheme",
+            ) => DescribedScheme,
+            (SecurityScheme, "httpAuthSecurityScheme") => HttpScheme,
+            (SecurityScheme, "oauth2SecurityScheme") => OAuthScheme,
+            (DescribedScheme | HttpScheme | OAuthScheme, "description")
+            | (HttpScheme, "bearerFormat")
+            | (OAuthScheme, "oauth2MetadataUrl") => String,
+            (OAuthScheme, "flows") => Flows,
+            (Flows, "authorizationCode") => AuthorizationCode,
+            (Flows, "clientCredentials" | "deviceCode") => TokenFlow,
+            (Flows, "implicit") => ImplicitFlow,
+            (Flows, "password") => PasswordFlow,
+            (AuthorizationCode | TokenFlow | ImplicitFlow | PasswordFlow, "refreshUrl")
+            | (ImplicitFlow, "authorizationUrl")
+            | (PasswordFlow, "tokenUrl") => String,
+            (AuthorizationCode, "pkceRequired") => Bool,
+            (ImplicitFlow | PasswordFlow, "scopes") => Map(&Json),
+            _ => Json,
+        }
+    }
+
+    fn item(self) -> Self {
+        match self {
+            Self::Repeated(item) | Self::RequiredArray(item) => *item,
+            _ => Self::Json,
+        }
+    }
+
+    fn implicit_default(self, value: &Value) -> bool {
+        // ProtoJSON null leaves a declared field unset. Map keys and Struct members are data.
+        if value.is_null() {
+            return matches!(
+                self,
+                Self::Optional
+                    | Self::String
+                    | Self::Bool
+                    | Self::Repeated(_)
+                    | Self::Map(_)
+                    | Self::DescribedScheme
+                    | Self::HttpScheme
+                    | Self::OAuthScheme
+                    | Self::AuthorizationCode
+                    | Self::TokenFlow
+                    | Self::ImplicitFlow
+                    | Self::PasswordFlow
+            );
+        }
+        match self {
+            Self::Repeated(_) => value.as_array().is_some_and(|array| array.is_empty()),
+            Self::Map(_) => value.as_object().is_some_and(|map| map.is_empty()),
+            Self::String => value.as_str() == Some(""),
+            Self::Bool => value.as_bool() == Some(false),
+            _ => false,
+        }
+    }
+}
+
+/// Write JCS in one pass over the parsed tree, applying the card's field rules at each member.
+fn canonical(out: &mut String, value: &Value, field: Field) -> Result<(), &'static str> {
     match value.get_type() {
         JsonType::Null => out.push_str("null"),
         JsonType::Boolean => out.push_str(if value.as_bool() == Some(true) {
@@ -127,7 +233,7 @@ fn canonical(out: &mut String, value: &Value, skip: Option<&str>) -> Result<(), 
                 if i > 0 {
                     out.push(',');
                 }
-                canonical(out, item, None)?;
+                canonical(out, item, field.item())?;
             }
             out.push(']');
         }
@@ -146,7 +252,11 @@ fn canonical(out: &mut String, value: &Value, skip: Option<&str>) -> Result<(), 
             out.push('{');
             let mut first = true;
             for (name, member) in members {
-                if Some(name) == skip {
+                if matches!(field, Field::LegacyCard | Field::ModernCard) && name == SIGNATURES {
+                    continue;
+                }
+                let child = field.member(name);
+                if child.implicit_default(member) {
                     continue;
                 }
                 if !first {
@@ -155,7 +265,7 @@ fn canonical(out: &mut String, value: &Value, skip: Option<&str>) -> Result<(), 
                 first = false;
                 string(out, name);
                 out.push(':');
-                canonical(out, member, None)?;
+                canonical(out, member, child)?;
             }
             out.push('}');
         }
@@ -247,10 +357,19 @@ mod tests {
     use super::*;
     use busbar_plugin_abi::records::Records;
 
+    fn payload(card: &[u8]) -> Result<Vec<u8>, &'static str> {
+        super::payload(&crate::json::parse(card).map_err(|_| NOT_JSON)?)
+    }
+
+    fn ask<W: Writer>(out: &mut W, agent: &str, card: &[u8], check: u32) -> Result<Asked, Fail> {
+        let parsed = crate::json::parse(card).unwrap();
+        super::ask(out, agent, card, &parsed, check)
+    }
+
     fn canonical_of(text: &str) -> String {
         let value: Value = sonic_rs::from_str(text).unwrap();
         let mut out = String::new();
-        canonical(&mut out, &value, None).unwrap();
+        canonical(&mut out, &value, Field::Json).unwrap();
         out
     }
 
@@ -270,6 +389,62 @@ mod tests {
             String::from_utf8(payload(nested).unwrap()).unwrap(),
             r#"{"a":2,"b":{"signatures":1}}"#
         );
+    }
+
+    #[test]
+    fn modern_card_presence_follows_the_section_8_4_1_example() {
+        let card = br#"{"supportedInterfaces":[],"name":"Example Agent","description":"",
+            "capabilities":{"streaming":false,"pushNotifications":false,"extensions":[],"extendedAgentCard":null},
+            "skills":[],"documentationUrl":"","iconUrl":null,"securitySchemes":{},"securityRequirements":[]}"#;
+        assert_eq!(payload(card).unwrap().as_slice(), br#"{"capabilities":{"pushNotifications":false,"streaming":false},"description":"","documentationUrl":"","name":"Example Agent","skills":[],"supportedInterfaces":[]}"#);
+    }
+
+    #[test]
+    fn defaults_follow_the_declared_field_even_inside_map_entries() {
+        let card = br#"{
+            "supportedInterfaces":[{"url":"","protocolBinding":"","protocolVersion":"","tenant":""}],
+            "capabilities":{"extensions":[{"uri":"","description":"","required":false,
+                "params":{"extensions":[],"description":"","required":false,"nullable":null}}]},
+            "skills":[{"name":"","description":"","tags":[],"examples":[],"inputModes":[],"outputModes":[],
+                "securityRequirements":[{"schemes":{"scopes":{"list":[]},"other":{"list":["read"]}}}]}],
+            "securitySchemes":{
+                "oauth":{"oauth2SecurityScheme":{"oauth2MetadataUrl":"","description":"",
+                    "flows":{"authorizationCode":{"authorizationUrl":"","tokenUrl":"","refreshUrl":"",
+                            "pkceRequired":false,"scopes":{}}}}},
+                "legacyFlow":{"oauth2SecurityScheme":{"flows":{"implicit":{"authorizationUrl":"",
+                        "refreshUrl":"","scopes":{}}}}},
+                "http":{"httpAuthSecurityScheme":{"bearerFormat":"","scheme":"","description":""}}
+            },
+            "x-extra":{"capabilities":{"extensions":[]},"tenant":""}
+        }"#;
+        let canonical = payload(card).unwrap();
+        let got: Value = sonic_rs::from_slice(&canonical).unwrap();
+        let expected = sonic_rs::json!({
+            "supportedInterfaces":[{"url":"","protocolBinding":"","protocolVersion":""}],
+            "capabilities":{"extensions":[{"params":{"extensions":[],"description":"","required":false,"nullable":null}}]},
+            "skills":[{"name":"","description":"","tags":[],
+                "securityRequirements":[{"schemes":{"scopes":{},"other":{"list":["read"]}}}]}],
+            "securitySchemes":{
+                "oauth":{"oauth2SecurityScheme":{"flows":{"authorizationCode":{"authorizationUrl":"","tokenUrl":"","scopes":{}}}}},
+                "legacyFlow":{"oauth2SecurityScheme":{"flows":{"implicit":{}}}},
+                "http":{"httpAuthSecurityScheme":{"scheme":""}}
+            },
+            "x-extra":{"capabilities":{"extensions":[]},"tenant":""}
+        });
+        assert_eq!(got, expected);
+        assert_eq!(
+            payload(
+                br#"{"supportedInterfaces":[],"capabilities":{"extensions":[],"extensions":[]}}"#
+            ),
+            Err(DUPLICATE)
+        );
+    }
+
+    #[test]
+    fn legacy_cards_keep_their_explicit_defaults_in_the_signed_bytes() {
+        let card = br#"{"skills":[],"url":"https://agent.example","protocolVersion":"0.3.0",
+            "capabilities":{"extensions":[],"streaming":false},"signatures":[]}"#;
+        assert_eq!(payload(card).unwrap().as_slice(), br#"{"capabilities":{"extensions":[],"streaming":false},"protocolVersion":"0.3.0","skills":[],"url":"https://agent.example"}"#);
     }
 
     #[test]
@@ -343,28 +518,25 @@ mod tests {
 
     #[test]
     fn a_card_with_no_signatures_cannot_be_asked_about() {
-        assert_eq!(signatures(br#"{"name":"a"}"#), Err(UNSIGNED));
-        assert_eq!(
-            signatures(br#"{"name":"a","signatures":[]}"#),
-            Err(UNSIGNED)
-        );
-        assert_eq!(
-            signatures(br#"{"signatures":{"protected":"e30"}}"#),
-            Err(NOT_ARRAY)
-        );
-        assert_eq!(signatures(b"[]"), Err(NOT_OBJECT));
+        for (card, why) in [
+            (br#"{"name":"a"}"#.as_slice(), UNSIGNED),
+            (br#"{"name":"a","signatures":[]}"#, UNSIGNED),
+            (br#"{"signatures":{"protected":"e30"}}"#, NOT_ARRAY),
+            (b"[]", NOT_OBJECT),
+        ] {
+            let mut out = Reply::new();
+            assert_eq!(
+                ask(&mut out, "billing", card, 7).unwrap(),
+                Asked::Refused(why)
+            );
+            assert!(out.as_bytes().is_empty());
+        }
         assert_eq!(payload(b"[]"), Err(NOT_OBJECT));
-        let mut out = Reply::new();
-        assert_eq!(
-            ask(&mut out, "billing", br#"{"name":"a"}"#, 7).unwrap(),
-            Asked::Refused(UNSIGNED)
-        );
-        assert!(out.as_bytes().is_empty(), "nothing is stated");
     }
 
     #[test]
     fn ask_states_one_trust_verify_with_the_payload_and_the_signatures_as_written() {
-        let card = br#"{"name":"a","signatures":[ {"protected":"e30","signature":"c2ln"} ]}"#;
+        let card = br#"{"name":"a","supportedInterfaces":[],"capabilities":{"extensions":[],"streaming":false},"signatures":[ {"protected":"e30","signature":"c2ln"}, {"header":{"kid":"next"},"protected":"e30","signature":"bmV4dA"} ]}"#;
         let mut out = Reply::new();
         assert_eq!(ask(&mut out, "billing", card, 7).unwrap(), Asked::Put);
         let recs: Vec<_> = Records::new(out.as_bytes()).flatten().collect();
@@ -380,10 +552,10 @@ mod tests {
             seen,
             vec![
                 (tag::TR_PARTY, b"billing".to_vec()),
-                (tag::TR_PAYLOAD, br#"{"name":"a"}"#.to_vec()),
+                (tag::TR_PAYLOAD, br#"{"capabilities":{"streaming":false},"name":"a","supportedInterfaces":[]}"#.to_vec()),
                 (
                     tag::TR_SIGNATURES,
-                    br#"[ {"protected":"e30","signature":"c2ln"} ]"#.to_vec()
+                    br#"[ {"protected":"e30","signature":"c2ln"}, {"header":{"kid":"next"},"protected":"e30","signature":"bmV4dA"} ]"#.to_vec()
                 ),
             ]
         );
