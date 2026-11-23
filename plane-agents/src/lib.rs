@@ -429,6 +429,17 @@ impl Open for A2a {
 
     /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (an agent's url is core's
     /// `upstreams:` entry and core's connector dials it).
+    fn check_settled(_h: &Host, config: &[u8], w: &mut Out<'_>) -> Result<(), Full> {
+        let converted = migrate::settle(config).map_err(|_| Full)?;
+        if let Some(bag) = converted.config {
+            settled::config(w, &bag)?;
+            for (name, approval) in converted.approvals {
+                settled::core_cfg(w, core_cfg::TRUST_APPROVAL, &name, &approval)?;
+            }
+        }
+        Ok(())
+    }
+
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         registrations(&migrate::settle(config)?.agents).map(|_| ())
     }
@@ -436,6 +447,15 @@ impl Open for A2a {
     /// `D_SESSION_CEILING_S` is [`task::STREAM_CEILING_S`]: core ends a streamed answer that runs past it, and
     /// the plane ends the stream and its task (`session::cut`).
     fn describe(d: &mut Describe<'_>) {
+        d.formats(busbar_plugin_abi::records::FormatsRec {
+            settings: 2,
+            settings_oldest: 0,
+            data: 0,
+            data_oldest: 0,
+            flags: busbar_plugin_abi::records::FMT_CHECK_SETTLES,
+            _r: 0,
+        });
+
         d.item(
             tag::D_SESSION_CEILING_S,
             &task::STREAM_CEILING_S.to_le_bytes(),

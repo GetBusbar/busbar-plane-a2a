@@ -221,6 +221,8 @@ fn check_name(name: &str) -> Result<(), Fail> {
 /// # Errors
 /// R_CONFIG naming the field; R_VERSION (NEWER...) for a `format` above [`FORMAT`], R_VERSION for a marker this
 /// plugin does not know.
+// The SDK ladder requires consecutive from -> from+1 rungs. Format 1 never shipped and
+// is refused here; preserving this gap also preserves current-bag normalization.
 pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     let trimmed = bag.trim_ascii();
     let top: BTreeMap<String, Value> = if trimmed.is_empty() || trimmed == b"null" {
@@ -408,6 +410,21 @@ fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Fail> {
 
 type Converted = (AgentCfg, Vec<u8>, Option<Vec<u8>>);
 
+// Serialize the frozen approval shape directly: a dynamic JSON object can reorder
+// the root's fields, changing the settled bytes pinned by the migration golden.
+#[derive(serde::Serialize)]
+struct SignedApproval<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<&'a str>,
+    root: ApprovalRoot<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct ApprovalRoot<'a> {
+    mechanism: &'a str,
+    key: &'a str,
+}
+
 /// One 1.5.x registration: the plane's part, core's UpstreamDef and, for a signed root, core's approval.
 fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
     if !old.egress_scopes.is_empty() {
@@ -487,17 +504,13 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
         def.insert("auth".to_owned(), auth(credential));
     }
     let approval = match (mechanism, key) {
-        (Mechanism::JwsIssuerKey, Some(key)) => {
-            let mut a = BTreeMap::new();
-            a.insert(
-                "root".to_owned(),
-                json!({"mechanism": "jws_issuer_key", "key": key}),
-            );
-            if let Some(fp) = &old.pin.fingerprint {
-                a.insert("fingerprint".to_owned(), json!(fp));
-            }
-            Some(to_bytes(&a)?)
-        }
+        (Mechanism::JwsIssuerKey, Some(key)) => Some(to_bytes(&SignedApproval {
+            fingerprint: old.pin.fingerprint.as_deref(),
+            root: ApprovalRoot {
+                mechanism: mechanism.token(),
+                key,
+            },
+        })?),
         _ => old
             .pin
             .fingerprint
@@ -525,3 +538,7 @@ fn auth(credential: &OldCredential) -> Value {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/ladder_goldens.rs"]
+mod ladder_goldens;
