@@ -136,10 +136,15 @@ impl Core {
 
 /// Run a health read to its end against `core`; the report JSON.
 fn run(core: &mut Core) -> serde_json::Value {
+    run_with(core, |_| {})
+}
+
+fn run_with(core: &mut Core, mut after_answer: impl FnMut(&mut Core)) -> serde_json::Value {
     let mut out = Reply::new();
     let mut health = Health::start(&mut out).expect("starts");
     for _ in 0..10_000 {
         let ans = core.answer(&out);
+        after_answer(core);
         out = Reply::new();
         if let Some(body) = health.step(ans.as_bytes(), &mut out).expect("steps") {
             assert!(out.as_bytes().is_empty(), "the last step asks nothing");
@@ -159,6 +164,46 @@ fn an_intact_chain_is_paged_through_and_reported_healthy() {
     assert_eq!(report["tasks"], 1);
     assert_eq!(report["intact"], 1);
     assert_eq!(report["chain_breaks"], serde_json::json!([]));
+}
+
+#[test]
+fn a_growing_chain_stops_at_its_first_length_and_the_next_task_has_its_own_bound() {
+    let page = u64::from(PAGE);
+    let mut core = Core::default()
+        .with("a", 2 * page, 0)
+        .with("b", 3 * page, 0);
+    let report = run_with(&mut core, |core| {
+        if core.afters == [0] {
+            core.chains.get_mut("a").expect("chain").len = 3 * page;
+        }
+    });
+    assert_eq!(core.afters, vec![0, page, 0, page, 2 * page]);
+    assert_eq!(report["healthy"], true);
+    assert_eq!(report["intact"], 2);
+}
+
+#[test]
+fn a_later_page_can_report_a_break_or_a_missing_state() {
+    let page = u64::from(PAGE);
+    let mut core = Core::default()
+        .with("a", 2 * page, 0)
+        .with("b", 2 * page, 0);
+    let report = run_with(&mut core, |core| {
+        if core.afters == [0] {
+            let chain = core.chains.get_mut("a").expect("chain");
+            chain.len += 1;
+            chain.broken_at = chain.len;
+        }
+        if core.afters == [0, page, 0] {
+            core.silent.push("b".to_owned());
+        }
+    });
+    assert_eq!(core.afters, vec![0, page, 0, page]);
+    assert_eq!(report["healthy"], false);
+    assert_eq!(report["intact"], 0);
+    assert_eq!(report["chain_breaks"][0]["broken_at"], 2 * page + 1);
+    assert_eq!(report["chain_breaks"][0]["missing_tail"], true);
+    assert_eq!(report["unread"], serde_json::json!(["b"]));
 }
 
 /// One byte of entry 500 flipped: core's hits stop at 499 and CHAIN_STATE says `broken_at == 500`; health reports

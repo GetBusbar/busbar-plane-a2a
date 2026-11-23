@@ -56,6 +56,8 @@ pub(crate) struct Health {
     truncated: bool,
     cursor: usize,
     after: u64,
+    /// The first chain length observed for the current task.
+    through: Option<u64>,
     intact: usize,
     breaks: Vec<Break>,
     unread: Vec<String>,
@@ -165,6 +167,7 @@ impl Health {
             self.next_task();
             return;
         };
+        let through = *self.through.get_or_insert(state.len);
         if state.broken_at != 0 {
             self.breaks.push(Break {
                 task,
@@ -172,7 +175,7 @@ impl Health {
                 broken_at: state.broken_at,
             });
             self.next_task();
-        } else if hits >= PAGE && last > self.after && last < state.len {
+        } else if hits >= PAGE && last > self.after && last < through {
             self.after = last;
         } else {
             self.intact += 1;
@@ -183,6 +186,7 @@ impl Health {
     fn next_task(&mut self) {
         self.cursor += 1;
         self.after = 0;
+        self.through = None;
     }
 
     /// The answer: counts, then every chain core could not vouch for.
