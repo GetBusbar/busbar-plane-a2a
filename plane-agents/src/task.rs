@@ -572,18 +572,6 @@ pub(crate) struct Seen {
     pub state: Option<&'static str>,
 }
 
-impl Seen {
-    /// Keep the latest context and state stated by a forwarded event. A terminal state cannot move again.
-    pub(crate) fn observe(&mut self, later: Self) {
-        if !self.state.is_some_and(is_terminal) {
-            self.state = later.state.or(self.state);
-        }
-        if later.context.is_some() {
-            self.context = later.context;
-        }
-    }
-}
-
 /// What an agent's answer says about the task it answers about, in every shape the protocol answers with: a
 /// JSON-RPC result or an HTTP+JSON body (a task, v1.0's `{task}` or `{statusUpdate}`, v0.3's `kind:
 /// status-update`), or the events of an SSE stream, where the last event to state a value is the one that stands.
