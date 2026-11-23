@@ -60,10 +60,13 @@
     },
     "authored_agent": {
       "type": "object",
-      "required": ["pin", "url"],
+      "required": ["pin"],
       "allOf": [{ "$ref": "#/$defs/agent_fields" }],
+      "if": { "not": { "required": ["provider"] } },
+      "then": { "required": ["url"] },
       "properties": {
-        "url": { "type": "string", "description": "Core-owned network endpoint; canonical host admission validates URL syntax and transport policy." },
+        "provider": { "type": "string", "minLength": 1, "description": "Name of a providers: library entry that owns the connection (url, tls, auth). A reference states no url." },
+        "url": { "type": "string", "description": "Core-owned network endpoint; canonical host admission validates URL syntax and transport policy. Required only when no provider is named." },
         "tls": {
           "type": ["object", "null"],
           "properties": {
