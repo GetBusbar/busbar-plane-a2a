@@ -102,13 +102,11 @@ agents:
 
   planner:
     url: https://planner.vendor.example/a2a
-    pin: { mechanism: jws_issuer_key, key: "MCowBQYDK2Vw…" }
+    pin: jws_issuer_key                     # the bare mechanism word
     reverify_ttl: 5s
     recovery_backoff: 15m
-    upstream_credential:
-      secret: { env: PLANNER_API_KEY }
-      placement: { header: X-API-Key }
-      lease_ttl_ms: 30000
+    auth:
+      api_key: { header: X-API-Key, secret: { env: PLANNER_API_KEY } }
     hooks: [planner-audit]
 ```
 
@@ -128,7 +126,7 @@ providers:
 agents:
   planner:
     provider: planner-a2a                  # the connection comes from the entry
-    pin: { mechanism: jws_issuer_key, key: "MCowBQYDK2Vw…" }   # stays on the registration
+    pin: jws_issuer_key                    # stays on the registration
     reverify_ttl: 5s                       # stays on the registration
     hooks: [planner-audit]                 # stays on the registration
 ```
@@ -171,8 +169,8 @@ It is **opt-in, and declaring no A2A pool is exactly today's behaviour**.
 
 ```yaml
 agents:
-  planner-eu: { url: https://eu.agents.example, pin: { mechanism: unpinned } }
-  planner-us: { url: https://us.agents.example, pin: { mechanism: unpinned } }
+  planner-eu: { url: https://eu.agents.example, pin: unpinned }
+  planner-us: { url: https://us.agents.example, pin: unpinned }
   pools:
     planner:
       members: [planner-eu, planner-us]
