@@ -559,3 +559,29 @@ fn same_leg_unknown_fields_and_malformed_json_are_explicitly_unread() {
         assert!(answer.take_output().unwrap().unread);
     }
 }
+
+#[test]
+fn unread_siblings_leave_recognized_text_in_the_same_window() {
+    let payload = br#"{"result":{"task":{"status":{"state":"working"},"history":false,"artifacts":[{"parts":[{"text":"artifact text","raw":"AAAA"}]}]},"message":{"parts":[{"text":"message text"}]}}}"#;
+    let mut answer = Answer::new(Op::Send, JSONRPC_V10, JSONRPC_V10, Some("1"));
+    answer.screen_output();
+    answer.head(200, Some("application/json"), &[]);
+    answer.body(payload, &mut Vec::new());
+    answer.end();
+    let output = answer.take_output().unwrap();
+    assert!(output.unread);
+    let lines = serde_json::Deserializer::from_slice(&output.bytes)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(lines.iter().any(|line| line["kind"] == "task"
+        && line["artifacts"][0]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|part| part["text"] == "artifact text")));
+    assert!(lines
+        .iter()
+        .any(|line| line["kind"] == "message"
+            && line["message"]["parts"][0]["text"] == "message text"));
+}
