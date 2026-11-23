@@ -167,6 +167,14 @@ impl RpcFail {
             format!("task not found: {task}"),
         )
     }
+    pub(crate) fn task_not_cancelable() -> Self {
+        Self::new(
+            -32002,
+            "TASK_NOT_CANCELABLE",
+            409,
+            "the task has already ended",
+        )
+    }
     /// ContentTypeNotSupported: the request's `content-type` names a media type that is not JSON.
     pub(crate) fn content_type_not_supported(media: &str) -> Self {
         Self::new(
