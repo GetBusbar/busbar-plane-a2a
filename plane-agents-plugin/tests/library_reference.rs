@@ -93,6 +93,27 @@ fn a_registration_naming_a_library_entry_opens_on_plane_keys_alone() {
     );
 }
 
+/// Core lends the resolved protocol word into each registration's lifecycle settings because this plane states
+/// D_REGISTRATION_DEFAULT_PROTOCOL: the bag core hands the plane carries `protocol` beside the plane's own keys, and
+/// it opens settled, unchanged.
+#[test]
+fn a_registration_carrying_the_lent_protocol_opens_unchanged() {
+    for word in ["a2a", "ag-ui"] {
+        let bag = format!(
+            r#"{{"format": 2, "public_url": null, "agents": {{"planner": {{"pin": "cert_spki", "protocol": "{word}"}}}}}}"#
+        );
+        suites::migrate(
+            &busbar_plane_agents::PLUGIN,
+            bag.as_bytes(),
+            FakeNeeds::new(),
+            MigrateExpect::Settled {
+                config: None,
+                core_cfg: &[],
+            },
+        );
+    }
+}
+
 /// Every D_ROUTE the image states, as `(route, flags, auth)` (`RouteRec`: route, methods, flags, auth words).
 fn declared_routes(all: &[(u16, Vec<u8>)]) -> Vec<(u32, u32, u32)> {
     let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("a word"));

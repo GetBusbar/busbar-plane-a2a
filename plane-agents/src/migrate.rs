@@ -38,6 +38,11 @@ pub(crate) struct AgentCfg {
     /// Hooks attached to this agent.
     #[serde(default)]
     pub hooks: Vec<String>,
+    /// The resolved provider protocol word (`a2a` or `ag-ui`). This plane states
+    /// D_REGISTRATION_DEFAULT_PROTOCOL, so core lends the word into every registration's lifecycle settings
+    /// (the entry's `protocol`, else the inline default); kept so the bag round-trips.
+    #[serde(default)]
+    pub protocol: Option<String>,
 }
 
 /// The authenticity root a registration names.
