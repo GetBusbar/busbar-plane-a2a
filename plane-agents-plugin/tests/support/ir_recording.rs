@@ -137,6 +137,13 @@ fn proto(kind: &str, v: &Value) -> Vec<u8> {
     for (key, value) in v.as_object().expect("protobuf fixture object") {
         let (number, nested) = match (kind, key.as_str()) {
             ("send request", "message") => (2, "message"),
+            ("send request", "configuration") => (3, "configuration"),
+            ("configuration", "returnImmediately") => {
+                if value.as_bool().expect("returnImmediately boolean") {
+                    out.extend([4 << 3, 1]);
+                }
+                continue;
+            }
             ("task request", "id") => (2, ""),
             ("message", "messageId") => (1, ""),
             ("message", "contextId") => (2, ""),
@@ -243,6 +250,11 @@ fn caller_messages_use_the_pinned_request_fields_and_keep_raw_wire_bytes() {
     assert_eq!(proto("message", &json!({"role":"ROLE_USER"})), [0x20, 1]);
     assert_eq!(proto("message", &json!({"messageId":"m"})), b"\x0a\x01m");
     assert_eq!(proto("message", &json!({"contextId":"c"})), b"\x12\x01c");
+    let configured = json!({"messages": [{"configuration": {"returnImmediately": true}}]});
+    assert_eq!(
+        caller_body(&configured, "SendMessage"),
+        b"\0\0\0\0\x04\x1a\x02\x20\x01"
+    );
     let named = json!({"messages": [{"id":"{task}"}]});
     let raw = json!({"messages": ["EgN0LTE="]});
     for op in ["GetTask", "CancelTask", "SubscribeToTask"] {
