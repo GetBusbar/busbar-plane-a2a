@@ -33,7 +33,7 @@ use std::cell::OnceCell;
 use std::sync::atomic::Ordering;
 
 use busbar_plugin_abi::fail::{fact, refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
+use busbar_plugin_abi::host::{CryptoErr, Host, HostExt};
 use busbar_plugin_abi::plane::{
     self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, SightRec,
     StoreRec, Target, TrustAns, TrustRec, UpNew,
@@ -199,6 +199,10 @@ pub struct Call {
     push_set: Option<push::SetCfg>,
     /// The config id a push-config get or delete names.
     push_named: Option<String>,
+    /// Watches for terminal state while the caller-scoped lookup is outstanding.
+    push_lookup: Option<push::Lookup>,
+    /// The remote task reserved by a push-config set until its mirror finishes.
+    push_reservation: Option<push::Reservation>,
     /// Busbar's own callback registration for the agent (the mirror of a set): while it is held, the call to the
     /// agent is this and nothing the caller sent, and the caller's answer is its config whatever the agent says.
     mirror: Option<Vec<u8>>,
@@ -290,6 +294,8 @@ impl Call {
     /// plane's own status), on JSON-RPC as on HTTP+JSON, never a `200`: a client tells a refusal from a served call
     /// by its status. gRPC ends the call with its own status in the trailers.
     fn refuse<W: Writer>(&mut self, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+        drop(self.push_lookup.take());
+        drop(self.push_reservation.take());
         self.stage = Stage::Answered;
         self.responded = true;
         if self.binding == Binding::Grpc {
@@ -756,15 +762,7 @@ impl Plane for A2a {
         if let Some(task) = &call.task {
             // An existing task: only the caller's own record says which agent holds it. Its id is the
             // anonymous caller's caller reference (HANDLE): a foreign or guessed id finds no record.
-            handle(out, task)?;
-            out.put_pod_tail(
-                tag::LOOKUP,
-                &LookupRec {
-                    flags: plane::LK_CALLER,
-                    limit: 1,
-                },
-                task::record_key(task).as_bytes(),
-            )?;
+            call.push_lookup = self.lookup_task(call.op, task, out)?;
             call.stage = Stage::Looking;
         } else {
             let Some(agent) = &call.agent else {
@@ -857,7 +855,12 @@ impl Plane for A2a {
             }
             plane::FROM_UPSTREAM => {
                 let cut = s.cut;
+                let was_terminal = s.held_state.is_some_and(task::is_terminal);
                 from_upstream(h, s, flags, bytes, out)?;
+                let became_terminal = !was_terminal && s.held_state.is_some_and(task::is_terminal);
+                if !cut && (s.cut || flags & plane::P_END != 0 || became_terminal) {
+                    self.push_observe(s);
+                }
                 if let Some(output) = s.answer.as_mut().and_then(leg::Answer::take_output) {
                     if !output.bytes.is_empty() {
                         out.put(tag::OUTPUT, &output.bytes)?;
@@ -866,15 +869,12 @@ impl Plane for A2a {
                         }
                     }
                 }
-                if !cut && (s.cut || flags & plane::P_END != 0) {
-                    self.push_observe(s);
-                }
                 Ok(())
             }
             plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
                 reject(h, s, bytes, out)
             }
-            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
+            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256, || h.random()),
             _ => Ok(()),
         }
     }
@@ -1400,12 +1400,7 @@ fn from_upstream(
         return connect_piece(h, s, flags, bytes, out);
     }
     if s.mirror.is_some() {
-        // Busbar's own registration with the agent: best effort, billed nothing, and whatever the agent answers
-        // (or if the exchange fails) the caller is answered its config. Nothing the agent says is relayed.
-        if !s.responded && flags & (plane::P_HEAD | plane::P_ERROR) != 0 {
-            return set_answer(s, out);
-        }
-        return Ok(());
+        return mirror_piece(s, flags, out);
     }
     if s.answer.is_some() {
         return translated(h, s, flags, bytes, out);
@@ -1924,8 +1919,28 @@ fn store<W: Writer>(
 }
 
 impl A2a {
+    fn lookup_task<W: Writer>(
+        &self,
+        op: Op,
+        task: &str,
+        out: &mut W,
+    ) -> Result<Option<push::Lookup>, Fail> {
+        let lookup = (op == Op::PushSet).then(|| self.push_lookups.begin(task));
+        handle(out, task)?;
+        out.put_pod_tail(
+            tag::LOOKUP,
+            &LookupRec {
+                flags: plane::LK_CALLER,
+                limit: 1,
+            },
+            task::record_key(task).as_bytes(),
+        )?;
+        Ok(lookup)
+    }
+
     /// Core's answers: lookup hits, entitlement answers, the trust book's word, or its refusal after the walk gave
-    /// up. `sha256` hashes a card a verified signature lets be sighted.
+    /// up. `sha256` hashes a card a verified signature lets be sighted. `push_nonce` supplies entropy for an
+    /// admitted push registration that needs a token.
     fn core_answer<W: Writer>(
         &self,
         s: &mut Call,
@@ -1933,11 +1948,12 @@ impl A2a {
         bytes: &[u8],
         out: &mut W,
         sha256: Sha256<'_>,
+        push_nonce: impl FnOnce() -> Result<[u8; push::NONCE_LEN], CryptoErr>,
     ) -> Result<(), Fail> {
         if flags & plane::P_EXHAUSTED != 0 {
             if s.mirror.is_some() {
                 // Busbar's own registration with the agent is best effort: the caller's set stands.
-                return set_answer(s, out);
+                return finish_set(s, out);
             }
             let (status, text) = refusal_of(bytes);
             let fail = RpcFail::refused(status, &text);
@@ -1984,6 +2000,9 @@ impl A2a {
                     && self.agents.contains_key(&agent)
                     && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
                 {
+                    if let Some(ours) = &s.task {
+                        self.push_lookups.retire(ours);
+                    }
                     s.agent = Some(agent);
                     answer_unreached(s, state, out)
                 }
@@ -1998,6 +2017,16 @@ impl A2a {
                         .zip(held.far)
                         .map(|(ours, far)| task::Ids::held(ours, far));
                     s.agent = Some(held.agent);
+                    if let Some(state) = s.held_state.filter(|state| task::is_terminal(state)) {
+                        if let Some((agent, ours, far)) = self.push_task(s) {
+                            agent.pushes.observe(&self.push_lookups, &far, &ours, state);
+                        } else if let Some(ours) = &s.task {
+                            self.push_lookups.retire(ours);
+                        }
+                        if s.op == Op::PushSet {
+                            return s.refuse(out, &push::task_ended());
+                        }
+                    }
                     if s.op.is_push_config() {
                         return self.push_held(s, out);
                     }
@@ -2084,7 +2113,7 @@ impl A2a {
             Stage::Judging if flags & plane::P_JUDGED != 0 => {
                 let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
                 if s.op == Op::PushSet {
-                    return self.push_judged(s, verdict, out);
+                    return self.push_judged(s, verdict, out, push_nonce);
                 }
                 // A config set inline on a message is refused whatever the verdict: it is never taken.
                 let fail = s
@@ -2256,7 +2285,7 @@ impl A2a {
             ..Call::default()
         };
         let books = self.agents.values().map(|agent| &agent.pushes);
-        match push::inbound(books, authorization, body, h.now_s()) {
+        match push::inbound(books, &self.push_lookups, authorization, body, h.now_s()) {
             push::Inbound::Refused {
                 status,
                 text,
@@ -2295,22 +2324,31 @@ impl A2a {
     /// a live one has its callback judged by core next ([`admit`]). Get, list and delete are answered from busbar's
     /// registration for the task, never relayed, and never repeat the caller's credential.
     fn push_held<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        let task = self.push_task(s);
         if s.op == Op::PushSet {
-            if s.held_state.is_some_and(task::is_terminal) {
-                let fail = RpcFail::invalid_params(
-                    "the task has ended: no push notification can follow it",
-                );
-                return s.refuse(out, &fail);
-            }
-            return admit(s, out);
+            let lookup = s.push_lookup.take().ok_or_else(Fail::unsupported)?;
+            let reservation = match task {
+                Some((agent, _, far)) => match agent.pushes.reserve(&far, &lookup) {
+                    Ok(reservation) => Some(reservation),
+                    Err(fail) => return s.refuse(out, &fail),
+                },
+                None => None,
+            };
+            admit(s, out)?;
+            s.push_reservation = reservation;
+            return Ok(());
         }
-        let Some((agent, ours, far)) = self.push_task(s) else {
+        let Some((agent, ours, far)) = task else {
             let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
             return s.refuse(out, &fail);
         };
-        let view = agent.pushes.view(&far, &ours);
         let named = s.push_named.clone();
-        let found = view.filter(|view| named.as_deref().is_none_or(|id| id == view.id));
+        let found = || {
+            agent
+                .pushes
+                .view(&far, &ours)
+                .filter(|view| named.as_deref().is_none_or(|id| id == view.id))
+        };
         let missing = || {
             RpcFail::invalid_params(&format!(
                 "task {ours} has no push notification config{}",
@@ -2322,7 +2360,7 @@ impl A2a {
         };
         let v1 = s.v1;
         match s.op {
-            Op::PushGet => match &found {
+            Op::PushGet => match found() {
                 Some(view) => push_reply(
                     s,
                     out,
@@ -2331,6 +2369,7 @@ impl A2a {
                 None => s.refuse(out, &missing()),
             },
             Op::PushList => {
+                let found = found();
                 let shown: Vec<push::Shown<'_>> = found
                     .iter()
                     .map(|view| push::Shown::of(v1, &ours, &view.id, &view.url))
@@ -2343,8 +2382,10 @@ impl A2a {
                 push_reply(s, out, &answer)
             }
             _ => {
-                if found.is_none() || !agent.pushes.forget(&far, &ours) {
-                    return s.refuse(out, &missing());
+                match agent.pushes.delete(&far, &ours, named.as_deref()) {
+                    Ok(true) => {}
+                    Ok(false) => return s.refuse(out, &missing()),
+                    Err(fail) => return s.refuse(out, &fail),
                 }
                 let answer = if v1 {
                     push::Answer::DeletedV1 {}
@@ -2357,10 +2398,15 @@ impl A2a {
     }
 
     /// Core judged a set's callback. Its scheme is judged first (only `https`, whatever the verdict), then the
-    /// verdict. An allowed one is registered for the task: with a token, signed by the host, when busbar has an
-    /// `https` `public_url` for the agent to call back; else held without one (nothing can be delivered, and the
-    /// card says so).
-    fn push_judged<W: Writer>(&self, s: &mut Call, verdict: u32, out: &mut W) -> Result<(), Fail> {
+    /// verdict. If Busbar has an `https` callback, draw a fresh nonce before signing the token or replacing any
+    /// held config. Without a callback, the registration is held without a token.
+    fn push_judged<W: Writer>(
+        &self,
+        s: &mut Call,
+        verdict: u32,
+        out: &mut W,
+        push_nonce: impl FnOnce() -> Result<[u8; push::NONCE_LEN], CryptoErr>,
+    ) -> Result<(), Fail> {
         if let Some(fail) = s.callback.as_ref().and_then(|cb| cb.refused(verdict)) {
             return s.refuse(out, &fail);
         }
@@ -2381,7 +2427,13 @@ impl A2a {
         if self.callback().is_none() {
             return self.push_minted(s, None, out);
         }
-        push::ask_token(out, &ours)?;
+        let Ok(nonce) = push_nonce() else {
+            let fail = RpcFail::refused(503, "the push notification token could not be minted");
+            return s.refuse(out, &fail);
+        };
+        let reservation = s.push_reservation.take();
+        push::ask_token(out, &ours, &nonce)?;
+        s.push_reservation = reservation;
         s.stage = Stage::Minting;
         Ok(())
     }
@@ -2412,47 +2464,51 @@ impl A2a {
         Some((agent, ids.ours.clone(), far))
     }
 
-    /// The host signed the task's token (`mac` its first 32 bytes; None: refused, or no `https` public_url). The
-    /// caller's config is registered; with a token, busbar's own callback is then registered with the agent (the
-    /// mirror) once the trust book serves the agent's card, else the caller is answered now.
+    /// The host answered with the task's token (`mac` its first 32 bytes). A live task's config is registered
+    /// after a successful signature, or without a token when there is no gateway callback. With a token, the
+    /// mirror follows once the trust book serves the agent's card.
     fn push_minted<W: Writer>(
         &self,
         s: &mut Call,
         mac: Option<[u8; 32]>,
         out: &mut W,
     ) -> Result<(), Fail> {
-        let (Some((agent, ours, far)), Some(callback)) = (self.push_task(s), s.callback.clone())
-        else {
+        let (Some((_, ours, far)), Some(callback), Some(reservation)) = (
+            self.push_task(s),
+            s.callback.clone(),
+            s.push_reservation.take(),
+        ) else {
             let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
             return s.refuse(out, &fail);
         };
+        let at = self.callback();
+        if at.is_some() && mac.is_none() {
+            let fail = RpcFail::refused(503, "the push notification token could not be minted");
+            return s.refuse(out, &fail);
+        }
         // A set that named neither an id nor a credential is the default config.
         let named = push::SetCfg::default();
         let set = s.push_set.as_ref().unwrap_or(&named);
-        agent.pushes.hold(
-            &far,
-            push::Reg::new(&ours, mac, set, &callback, s.v1, s.held_state),
-        );
-        let (Some(mac), Some(at)) = (mac, self.callback()) else {
+        let reg = push::Reg::new(&ours, mac, set, &callback, s.v1, s.held_state);
+        if !reservation.hold(reg) {
+            return s.refuse(out, &push::task_ended());
+        }
+        let (Some(mac), Some(at)) = (mac, at) else {
             return set_answer(s, out);
         };
         let token = push::token(&far, &mac);
-        s.mirror = Some(push::mirror(
-            s.binding != Binding::Rest,
-            s.v1,
-            &far,
-            at,
-            &token,
-        )?);
+        let mirror = push::mirror(s.binding != Binding::Rest, s.v1, &far, at, &token)?;
+        serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
+        s.mirror = Some(mirror);
         // Spelled again on the agent's own leg once its card is read, when that is another ([`encode_call`]).
         s.mirror_of = Some((far, at.to_owned(), token));
-        serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
+        s.push_reservation = Some(reservation);
         s.stage = Stage::Trusting;
         Ok(())
     }
 
-    /// A relayed answer about a task ended: its push registration follows the state it saw, and a terminal one
-    /// forgets it (the token dies with the task).
+    /// A relayed answer recorded a terminal state or ended. The registration follows the task's state, and
+    /// a terminal state retires the registration and any pending set.
     fn push_observe(&self, s: &Call) {
         let (true, Some(ids)) = (tracks(s.op), s.ids.as_ref()) else {
             return;
@@ -2463,20 +2519,41 @@ impl A2a {
         ) else {
             return;
         };
-        if agent.pushes.is_empty() {
-            return;
-        }
-        let state = if s.cut {
+        let state = if s.cut || s.held_state.is_some_and(task::is_terminal) {
             s.held_state
         } else if s.op.streams() {
             s.delivered_state
-        } else {
+        } else if self.push_lookups.watching(&ids.ours) || !agent.pushes.is_idle() {
             s.answer_seen().state
+        } else {
+            None
         };
         if let Some(state) = state {
-            agent.pushes.observe(far, &ids.ours, state);
+            agent
+                .pushes
+                .observe(&self.push_lookups, far, &ids.ours, state);
         }
     }
+}
+
+/// A mirror is best effort and is never relayed. Respond at its head and reserve the task through its end.
+fn mirror_piece<W: Writer>(s: &mut Call, flags: u32, out: &mut W) -> Result<(), Fail> {
+    if flags & (plane::P_END | plane::P_ERROR) != 0 {
+        return finish_set(s, out);
+    }
+    if !s.responded && flags & plane::P_HEAD != 0 {
+        return set_answer(s, out);
+    }
+    Ok(())
+}
+
+/// The mirror ended or was skipped, so another set or a delete may proceed.
+fn finish_set<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    drop(s.push_reservation.take());
+    if s.responded {
+        return Ok(());
+    }
+    set_answer(s, out)
 }
 
 /// A set is answered: the caller's config (its id and url, never its credential), in its version and binding.
@@ -2605,10 +2682,7 @@ fn not_serving<W: Writer>(
 ) -> Result<(), Fail> {
     if s.mirror.is_some() {
         // Busbar's own registration is not sent to an agent that is not serving; the caller's set stands.
-        if let Some(look) = s.look.as_mut() {
-            look.step = Step::Done;
-        }
-        return set_answer(s, out);
+        return finish_set(s, out);
     }
     let agent = s.agent.clone().unwrap_or_default();
     let mut text = format!("fronted agent `{agent}` is not serving ({state})");
@@ -2639,7 +2713,7 @@ fn unreachable<W: Writer>(s: &mut Call, out: &mut W, fail: &RpcFail) -> Result<(
     }
     if s.mirror.is_some() {
         // Busbar's own registration is best effort: the caller's set stands.
-        return set_answer(s, out);
+        return finish_set(s, out);
     }
     let agent = s.agent.clone().unwrap_or_default();
     s.refuse(out, fail)?;
@@ -3047,7 +3121,7 @@ mod grant_kind_tests {
     use busbar_plugin_abi::records::{Records, Reply, Writer};
     use sonic_rs::{JsonValueTrait, Value};
 
-    use super::{grant, unhashed, Call, Stage, CHECK_GATE};
+    use super::{grant, unexpected_push_nonce, unhashed, Call, Stage, CHECK_GATE};
     use crate::json::Unread;
     use crate::proto::{Binding, Op, RpcFail, CODE_REFUSED};
     use crate::route::KIND_AGENT;
@@ -3086,6 +3160,7 @@ mod grant_kind_tests {
             resource_metadata: None,
             converted: None,
             push_ca: None,
+            push_lookups: Default::default(),
         }
     }
 
@@ -3161,8 +3236,15 @@ mod grant_kind_tests {
         for binding in [Binding::JsonRpc, Binding::Rest] {
             let mut s = entitling(binding);
             let mut out = Reply::new();
-            a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(0), &mut out, &unhashed)
-                .expect("answered");
+            a2a.core_answer(
+                &mut s,
+                plane::P_ENTITLE,
+                &entitled(0),
+                &mut out,
+                &unhashed,
+                unexpected_push_nonce,
+            )
+            .expect("answered");
             assert_eq!(status(&out), Some(403), "{binding:?}");
             assert_eq!(s.stage, Stage::Answered, "{binding:?}");
             assert_eq!(count(&out, tag::TRUST), 0, "{binding:?}");
@@ -3207,8 +3289,15 @@ mod grant_kind_tests {
         let a2a = a2a();
         let mut s = entitling(Binding::JsonRpc);
         let mut out = Reply::new();
-        a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(1), &mut out, &unhashed)
-            .expect("answered");
+        a2a.core_answer(
+            &mut s,
+            plane::P_ENTITLE,
+            &entitled(1),
+            &mut out,
+            &unhashed,
+            unexpected_push_nonce,
+        )
+        .expect("answered");
         assert_eq!(status(&out), None, "a granted call is not answered here");
         assert_eq!(count(&out, tag::TRUST), 1);
         assert_eq!(count(&out, tag::FORWARD), 0);
@@ -3232,6 +3321,7 @@ mod grant_kind_tests {
             trust.as_bytes(),
             &mut out,
             &unhashed,
+            unexpected_push_nonce,
         )
         .expect("answered");
         assert_eq!(status(&out), None);
@@ -3296,6 +3386,12 @@ mod grant_kind_tests {
 #[cfg(test)]
 fn unhashed(_: &[u8]) -> Result<[u8; 32], Fail> {
     Err(Fail::unsupported())
+}
+
+/// Test entropy source for stages that never mint a push token.
+#[cfg(test)]
+fn unexpected_push_nonce() -> Result<[u8; push::NONCE_LEN], CryptoErr> {
+    panic!("this step should not mint a push token")
 }
 
 fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {

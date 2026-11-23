@@ -6,8 +6,11 @@
 //! read by the plane, judged by core (JUDGE OPEN_WEB, RESOLVE | REFUSE_PRIVATE) and refused in the verdict's own
 //! words; no request carrying one is FORWARDed, so the caller's URL and credential never reach the agent.
 
+use busbar_plugin_abi::host::CryptoErr;
 use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::plane::{self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit, TrustAns};
+use busbar_plugin_abi::plane::{
+    self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit, SignRec, TrustAns,
+};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 
 use super::{answered_here, Call, Stage};
@@ -29,16 +32,28 @@ fn callback(op: Op, binding: Binding, body: &[u8]) -> Option<Result<String, RpcF
 
 const CANONICAL: &[u8] =
     br#"{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}"#;
+const PUBLISHED: &[u8] = br#"{"format": 2, "public_url": "https://gw.example.com", "agents": {"vendor": {"pin": "cert_spki"}}}"#;
 const CALLBACK: &str = "https://hooks.example.com/a2a/cb";
 
 fn a2a() -> A2a {
-    let s = crate::migrate::settle(CANONICAL).expect("the canonical bag settles");
+    configured(CANONICAL)
+}
+
+fn configured(bag: &[u8]) -> A2a {
+    let s = crate::migrate::settle(bag).expect("the canonical bag settles");
     A2a {
         agents: crate::registrations(&s.agents).expect("the registrations are read"),
-        card: None,
+        card: s.public_url.as_deref().and_then(|url| {
+            Some(crate::Published {
+                card: crate::card::own(url)?,
+                callback: push::callback_at(url),
+                agents_at: crate::card::agents_at(url)?,
+            })
+        }),
         resource_metadata: None,
         converted: None,
         push_ca: None,
+        push_lookups: Default::default(),
     }
 }
 
@@ -187,6 +202,7 @@ fn push_config_reads_answer_from_busbar_and_never_relay() {
             hit("t1", "vendor\nworking\nfar-1").as_bytes(),
             &mut out,
             &super::unhashed,
+            super::unexpected_push_nonce,
         )
         .expect("answered");
         let t = tags(&out);
@@ -374,6 +390,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
         granted().as_bytes(),
         &mut out,
         &super::unhashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert!(!tags(&out).contains(&tag::FORWARD));
@@ -398,6 +415,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
         judged(plane::DEST_INTERNAL).as_bytes(),
         &mut refused,
         &super::unhashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     let t = tags(&refused);
@@ -422,6 +440,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
         judged(plane::DEST_ALLOWED).as_bytes(),
         &mut allowed,
         &super::unhashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     let t = tags(&allowed);
@@ -439,7 +458,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
 #[test]
 fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
     let a2a = a2a();
-    let mut s = with_callback(Op::PushSet, Stage::Looking);
+    let mut s = looking_push_set(&a2a, CALLBACK);
     let mut out = Reply::new();
     a2a.core_answer(
         &mut s,
@@ -447,12 +466,253 @@ fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
         hit("t1", "vendor").as_bytes(),
         &mut out,
         &super::unhashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     let t = tags(&out);
     assert!(!t.contains(&tag::FORWARD), "{t:?}");
     assert!(t.contains(&tag::JUDGE), "{t:?}");
     assert_eq!(s.stage, Stage::Judging);
+}
+
+fn looking_push_set(a2a: &A2a, url: &str) -> Call {
+    Call {
+        push_lookup: a2a
+            .lookup_task(Op::PushSet, "t1", &mut Reply::new())
+            .expect("scoped lookup"),
+        callback: Some(Callback::read(url).expect("a well-formed callback")),
+        ..with_callback(Op::PushSet, Stage::Looking)
+    }
+}
+
+fn admit_push_set(a2a: &A2a, url: &str) -> Call {
+    let mut s = looking_push_set(a2a, url);
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut s,
+        plane::P_LOOKUP,
+        hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+        &mut out,
+        &super::unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("admitted");
+    assert_eq!(s.stage, Stage::Judging);
+    assert!(tags(&out).contains(&tag::JUDGE));
+    s
+}
+
+fn response_status(out: &Reply) -> u32 {
+    Records::new(out.as_bytes())
+        .flatten()
+        .find(|record| record.tag == tag::RESPOND)
+        .expect("response")
+        .pod::<plane::Respond>()
+        .expect("response status")
+        .status
+}
+
+#[test]
+fn repeated_push_sets_sign_distinct_registration_inputs() {
+    let a2a = configured(PUBLISHED);
+    let payloads = [0x24, 0x42].map(|byte| {
+        let mut s = admit_push_set(&a2a, CALLBACK);
+        let mut out = Reply::new();
+        let nonce = [byte; 32];
+        a2a.core_answer(
+            &mut s,
+            plane::P_JUDGED,
+            judged(plane::DEST_ALLOWED).as_bytes(),
+            &mut out,
+            &super::unhashed,
+            || Ok(nonce),
+        )
+        .expect("minting");
+        assert_eq!(s.stage, Stage::Minting);
+        let (sign, payload) = Records::new(out.as_bytes())
+            .flatten()
+            .find(|record| record.tag == tag::SIGN)
+            .expect("SIGN")
+            .pod_tail::<SignRec>()
+            .expect("a detached signing request");
+        assert_eq!(sign.flags, plane::SIGN_JWS_DETACHED);
+        let mut expected = b"busbar-a2a-push-token/v1\0t1".to_vec();
+        expected.extend_from_slice(&nonce);
+        assert_eq!(payload, expected.as_slice());
+        a2a.push_minted(&mut s, Some([byte; 32]), &mut Reply::new())
+            .expect("registration held after signing");
+        payload.to_vec()
+    });
+    assert_ne!(payloads[0], payloads[1]);
+}
+
+#[test]
+fn failed_push_token_mint_preserves_the_held_registration() {
+    let a2a = configured(PUBLISHED);
+    let mut original = admit_push_set(&a2a, CALLBACK);
+    a2a.push_minted(&mut original, Some([7; 32]), &mut Reply::new())
+        .expect("existing registration");
+    super::finish_set(&mut original, &mut Reply::new()).expect("the original set finished");
+    let book = &a2a.agents["vendor"].pushes;
+    let before = book.view("far-1", "t1").expect("config held");
+
+    for nonce in [Err(CryptoErr::Rng), Ok([8; 32])] {
+        let mut replacement = admit_push_set(&a2a, "https://hooks.example.com/replacement");
+        let mut out = Reply::new();
+        let signing_requested = nonce.is_ok();
+        a2a.core_answer(
+            &mut replacement,
+            plane::P_JUDGED,
+            judged(plane::DEST_ALLOWED).as_bytes(),
+            &mut out,
+            &super::unhashed,
+            || nonce,
+        )
+        .expect("verdict processed");
+        if signing_requested {
+            assert!(tags(&out).contains(&tag::SIGN));
+            out = Reply::new();
+            a2a.core_answer(
+                &mut replacement,
+                plane::P_SIGNED,
+                &[],
+                &mut out,
+                &super::unhashed,
+                super::unexpected_push_nonce,
+            )
+            .expect("missing signature refused");
+        }
+
+        assert_eq!(response_status(&out), 503);
+        assert_eq!(replacement.stage, Stage::Answered);
+        assert_eq!(book.view("far-1", "t1").as_ref(), Some(&before));
+        assert_eq!(book.len(), 1);
+        assert!(replacement.mirror.is_none());
+        assert!(replacement.push_reservation.is_none());
+        let emitted = tags(&out);
+        for tag in [tag::SIGN, tag::STORE, tag::TRUST, tag::FORWARD, tag::UP_NEW] {
+            assert!(!emitted.contains(&tag), "{emitted:?}");
+        }
+    }
+}
+
+#[test]
+fn a_push_set_reserves_its_task_through_the_mirror_end() {
+    let a2a = configured(PUBLISHED);
+    let mut active = admit_push_set(&a2a, CALLBACK);
+    a2a.push_minted(&mut active, Some([7; 32]), &mut Reply::new())
+        .expect("registration held");
+    let mut out = Reply::new();
+    super::mirror_piece(&mut active, plane::P_HEAD, &mut out).expect("caller answered");
+    assert_eq!(response_status(&out), 200);
+
+    for op in [Op::PushSet, Op::PushDelete] {
+        let mut waiting = if op == Op::PushSet {
+            looking_push_set(&a2a, CALLBACK)
+        } else {
+            with_callback(op, Stage::Looking)
+        };
+        let mut out = Reply::new();
+        a2a.core_answer(
+            &mut waiting,
+            plane::P_LOOKUP,
+            hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+            &mut out,
+            &super::unhashed,
+            super::unexpected_push_nonce,
+        )
+        .expect("answered");
+        assert_eq!(response_status(&out), 503, "{op:?}");
+        assert!(!tags(&out).contains(&tag::JUDGE), "{op:?}");
+    }
+    let book = &a2a.agents["vendor"].pushes;
+    assert_eq!(book.view("far-1", "t1").expect("config held").url, CALLBACK);
+    assert!(
+        book.reserve("far-2", &a2a.push_lookups.begin("t2")).is_ok(),
+        "another task is free"
+    );
+
+    super::mirror_piece(&mut active, plane::P_END, &mut Reply::new()).expect("mirror ended");
+    assert!(active.push_reservation.is_none());
+    let retry = admit_push_set(&a2a, CALLBACK);
+    drop(retry);
+    assert!(book
+        .delete("far-1", "t1", Some("t1"))
+        .expect("slot released"));
+}
+
+#[test]
+fn terminal_state_during_scoped_lookup_retires_only_outstanding_sets_for_the_task() {
+    let a2a = configured(PUBLISHED);
+    let mut pending = looking_push_set(&a2a, CALLBACK);
+    let mut missing = looking_push_set(&a2a, CALLBACK);
+    let other = a2a.push_lookups.begin("t2");
+    drop(looking_push_set(&a2a, CALLBACK));
+    a2a.push_observe(&Call {
+        op: Op::GetTask,
+        agent: Some("vendor".to_owned()),
+        ids: Some(crate::task::Ids::held("t1".to_owned(), "far-1".to_owned())),
+        held_state: Some("completed"),
+        ..Call::default()
+    });
+
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut missing,
+        plane::P_LOOKUP,
+        &[],
+        &mut out,
+        &super::unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("scope miss");
+    assert_eq!(response_status(&out), 404);
+
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut pending,
+        plane::P_LOOKUP,
+        hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+        &mut out,
+        &super::unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("scoped record returned");
+    assert_eq!(response_status(&out), 400);
+    assert!(!tags(&out).contains(&tag::JUDGE));
+    assert!(!a2a.push_lookups.watching("t1"));
+    let book = &a2a.agents["vendor"].pushes;
+    assert!(book.is_idle());
+    assert!(book.reserve("far-2", &other).is_ok());
+}
+
+#[test]
+fn a_terminal_observation_retires_a_pending_first_registration() {
+    let a2a = configured(PUBLISHED);
+    let mut pending = admit_push_set(&a2a, CALLBACK);
+    let book = &a2a.agents["vendor"].pushes;
+    a2a.push_judged(&mut pending, plane::DEST_ALLOWED, &mut Reply::new(), || {
+        Ok([7; 32])
+    })
+    .expect("waiting for the signer");
+    assert_eq!(pending.stage, Stage::Minting);
+    assert!(book.view("far-1", "t1").is_none());
+
+    a2a.push_observe(&Call {
+        op: Op::GetTask,
+        agent: Some("vendor".to_owned()),
+        ids: Some(crate::task::Ids::held("t1".to_owned(), "far-1".to_owned())),
+        captured: br#"{"id":"far-1","status":{"state":"completed"}}"#.to_vec(),
+        ..Call::default()
+    });
+
+    let mut out = Reply::new();
+    a2a.push_minted(&mut pending, Some([7; 32]), &mut out)
+        .expect("ended task refused");
+    assert_eq!(response_status(&out), 400);
+    assert!(book.is_idle());
+    assert!(pending.mirror.is_none());
+    assert!(!tags(&out).contains(&tag::TRUST));
 }
 
 /// The control: the same granted message without a callback is FORWARDed once the trust book serves the agent's
@@ -471,6 +731,7 @@ fn a_granted_message_without_a_callback_is_forwarded() {
         granted().as_bytes(),
         &mut out,
         &super::unhashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     let t = tags(&out);
@@ -497,6 +758,7 @@ fn a_granted_message_without_a_callback_is_forwarded() {
         served.as_bytes(),
         &mut out,
         &super::unhashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     let t = tags(&out);
@@ -509,20 +771,7 @@ fn a_granted_message_without_a_callback_is_forwarded() {
 #[test]
 fn every_push_config_verb_is_not_supported_when_the_card_says_false() {
     let bag = br#"{"format": 2, "public_url": "http://gw.example.com", "agents": {"vendor": {"pin": "cert_spki"}}}"#;
-    let plain = crate::migrate::settle(bag).expect("the bag settles");
-    let http = A2a {
-        agents: crate::registrations(&plain.agents).expect("the registrations are read"),
-        card: plain.public_url.as_deref().and_then(|url| {
-            Some(crate::Published {
-                card: crate::card::own(url)?,
-                callback: push::callback_at(url),
-                agents_at: crate::card::agents_at(url)?,
-            })
-        }),
-        resource_metadata: None,
-        converted: None,
-        push_ca: None,
-    };
+    let http = configured(bag);
     for op in [Op::PushSet, Op::PushGet, Op::PushList, Op::PushDelete] {
         let fail = http
             .push_unsupported(op)

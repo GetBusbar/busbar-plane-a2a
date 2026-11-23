@@ -27,6 +27,7 @@ fn a2a() -> A2a {
         resource_metadata: None,
         converted: None,
         push_ca: None,
+        push_lookups: Default::default(),
     }
 }
 
@@ -274,6 +275,7 @@ fn the_plane_answers_the_verb_with_the_report_and_an_audit_row() {
             ans.as_bytes(),
             &mut out,
             &super::unhashed,
+            super::unexpected_push_nonce,
         )
         .expect("answered");
         let tags: Vec<u16> = Records::new(out.as_bytes())

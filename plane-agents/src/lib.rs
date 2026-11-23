@@ -371,6 +371,7 @@ pub(crate) struct Published {
 #[derive(Debug)]
 pub struct A2a {
     pub(crate) agents: BTreeMap<String, Agent>,
+    push_lookups: push::Lookups,
     /// What busbar publishes at core's `public_url`: its own agent card and, for an `https` one, its push callback;
     /// `None` when core bound no usable `public_url` (the card route then stays 404).
     pub(crate) card: Option<Published>,
@@ -403,6 +404,7 @@ impl Open for A2a {
         });
         Ok(A2a {
             agents: registrations(&s.agents)?,
+            push_lookups: push::Lookups::default(),
             card: s.public_url.as_deref().and_then(|url| {
                 Some(Published {
                     card: card::own(url)?,

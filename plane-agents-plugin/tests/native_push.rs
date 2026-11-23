@@ -47,8 +47,8 @@ const HOOK_HOST: &[u8] = b"hooks.example.com";
 const SECRET: &[u8] = b"caller-secret-7f3a";
 /// The agent's address and its own task ids: what must never reach the caller's webhook.
 const BACKEND: &str = "/backend";
-/// The domain the token signs ahead of the task id (docs/a2a.md "The callback token").
-const DOMAIN: &[u8] = b"busbar-a2a-push-token\0";
+/// The domain the token signs ahead of the task id and registration nonce (docs/a2a.md "The callback token").
+const DOMAIN: &[u8] = b"busbar-a2a-push-token/v1\0";
 /// The agent card the look reads (pinned by the connection: any JSON card).
 const CARD: &[u8] = br#"{"name":"Vendor","version":"1.0"}"#;
 
@@ -409,12 +409,13 @@ macro_rules! register {
         judged(plane::DEST_ALLOWED).as_bytes(),
         log
     );
-    let mut payload = DOMAIN.to_vec();
-    payload.extend_from_slice(task.as_bytes());
+    let payloads: Vec<_> = log.of("sign").collect();
+    assert_eq!(payloads.len(), 1, "the host signs once per registration");
+    let prefix = [DOMAIN, task.as_bytes()].concat();
     assert_eq!(
-        log.of("sign").collect::<Vec<_>>(),
-        [payload.as_slice()],
-        "the token is the host's signature over the domain and Busbar's task id"
+        payloads[0].strip_prefix(prefix.as_slice()).map(<[u8]>::len),
+        Some(32),
+        "the host signs the domain, Busbar's task id and a 32-byte nonce"
     );
     piece!(
         port,

@@ -13,10 +13,11 @@
 //! A callback the set verb registers is held in this instance's [`Book`] for the task's agent, with the caller's
 //! credential, until the task ends or the config is deleted. Busbar registers its OWN callback with the agent,
 //! `<public_url>/a2a/push`, under a per-task token ([`ask_token`], [`token`]): the first 32 bytes of the host
-//! signing service's signature over [`TOKEN_DOMAIN`] and busbar's task id, as 64 lower-case hex digits after the
-//! agent's task id. The plane holds no key. When the agent pushes an event to that endpoint ([`inbound`]), the
-//! token is checked in constant time against the one this instance minted, the push is bounded (a fixed 60-second
-//! window of 60, 64 KiB), the reported state goes through the transition rule, and a move is delivered onward
+//! signing service's signature over [`TOKEN_DOMAIN`], busbar's task id and a fresh 32-byte host nonce. The
+//! token is 64 lower-case hex digits after the agent's task id. A replacement registration rotates it. When the
+//! agent pushes an event to that endpoint ([`inbound`]), the token is checked in constant time against the held
+//! registration. The push is bounded (a fixed 60-second window of 60, 64 KiB), the reported state goes through
+//! the transition rule, and a move is delivered onward
 //! ([`Onward`]): judged again by core, then one PUSH intent to the caller's webhook, composed from busbar's own ids
 //! and never from the pushed body. Core's push queue dials it through its guard (judging every connection again),
 //! retries and drops it; the plane opens no socket and states each event once.
@@ -26,7 +27,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::need::egress;
@@ -55,8 +56,10 @@ const INLINE_KEYS: &[&str] = &["pushNotificationConfig", "taskPushNotificationCo
 
 /// Busbar's own callback endpoint under `public_url`'s origin (the plane's [`crate::route::PUSH_IN`] route).
 pub(crate) const CALLBACK_PATH: &str = "/a2a/push";
-/// The domain a token's signature covers ahead of busbar's task id (docs/a2a.md "The callback token").
-const TOKEN_DOMAIN: &[u8] = b"busbar-a2a-push-token\0";
+/// The versioned domain a token's signature covers ahead of busbar's task id and the registration nonce.
+const TOKEN_DOMAIN: &[u8] = b"busbar-a2a-push-token/v1\0";
+/// The host's random bytes per token mint.
+pub(crate) const NONCE_LEN: usize = 32;
 /// The SIGN check number of a token (one per request).
 const CHECK_SIGN: u32 = 1;
 /// The bytes of the host's signature a token carries (docs/a2a.md: the first 32, as 64 lower-case hex digits).
@@ -515,12 +518,17 @@ pub(crate) fn named_config(binding: Binding, read: Option<&Value>, tail: &str) -
     }
 }
 
-/// SIGN the token of busbar's task `ours`: a detached signature by the host's key over [`TOKEN_DOMAIN`] and the
-/// task id (core picks the key; the plane never holds one).
-pub(crate) fn ask_token<W: Writer>(out: &mut W, ours: &str) -> Result<(), Fail> {
-    let mut payload = Vec::with_capacity(TOKEN_DOMAIN.len() + ours.len());
+/// SIGN the registration token for busbar's task `ours`: a detached signature over [`TOKEN_DOMAIN`], the task
+/// id and a fresh, fixed-length host nonce (core picks the key and keeps custody of it).
+pub(crate) fn ask_token<W: Writer>(
+    out: &mut W,
+    ours: &str,
+    nonce: &[u8; NONCE_LEN],
+) -> Result<(), Fail> {
+    let mut payload = Vec::with_capacity(TOKEN_DOMAIN.len() + ours.len() + nonce.len());
     payload.extend_from_slice(TOKEN_DOMAIN);
     payload.extend_from_slice(ours.as_bytes());
+    payload.extend_from_slice(nonce);
     out.put_pod_tail(
         tag::SIGN,
         &SignRec {
@@ -753,18 +761,127 @@ impl Reg {
     }
 }
 
+/// Sets awaiting a caller-scoped lookup share a generation for Busbar's globally minted task id.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lookups {
+    tasks: Arc<Mutex<BTreeMap<String, Generation>>>,
+}
+
+#[derive(Debug, Default)]
+struct Generation {
+    version: Arc<()>,
+    readers: usize,
+}
+
+impl Lookups {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Generation>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin(&self, ours: &str) -> Lookup {
+        let mut tasks = self.lock();
+        let generation = tasks.entry(ours.to_owned()).or_default();
+        generation.readers += 1;
+        Lookup {
+            lookups: self.clone(),
+            ours: ours.to_owned(),
+            version: generation.version.clone(),
+        }
+    }
+
+    pub(crate) fn retire(&self, ours: &str) {
+        if let Some(generation) = self.lock().get_mut(ours) {
+            generation.version = Arc::new(());
+        }
+    }
+
+    pub(crate) fn watching(&self, ours: &str) -> bool {
+        self.lock().contains_key(ours)
+    }
+}
+
+/// This watcher does not reserve a task or reveal its existence before the scoped lookup succeeds.
+#[derive(Debug)]
+pub(crate) struct Lookup {
+    lookups: Lookups,
+    ours: String,
+    version: Arc<()>,
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        let mut tasks = self.lookups.lock();
+        if let Some(generation) = tasks.get_mut(&self.ours) {
+            generation.readers -= 1;
+            if generation.readers == 0 {
+                tasks.remove(&self.ours);
+            }
+        }
+    }
+}
+
 /// One agent's registrations in this instance, keyed by the agent's own task id. Plane memory: a restart or a
 /// reload forgets every one (and refuses every earlier token); another replica holds its own.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Book {
-    held: Mutex<BTreeMap<String, Reg>>,
+    state: Arc<Mutex<BookState>>,
+}
+
+#[derive(Default)]
+struct BookState {
+    held: BTreeMap<String, Reg>,
+    pending: BTreeMap<String, Pending>,
+}
+
+struct Pending {
+    ours: String,
+    retired: bool,
+}
+
+impl BookState {
+    fn retire(&mut self, lookups: &Lookups, far: &str, ours: &str) {
+        lookups.retire(ours);
+        if self.held.get(far).is_some_and(|reg| reg.ours == ours) {
+            self.held.remove(far);
+        }
+        if let Some(set) = self.pending.get_mut(far).filter(|set| set.ours == ours) {
+            set.retired = true;
+        }
+    }
 }
 
 impl fmt::Debug for Book {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Book")
-            .field("held", &self.lock().len())
-            .finish()
+        f.debug_struct("Book").field("held", &self.len()).finish()
+    }
+}
+
+/// A set owns the slot from task lookup through its mirror. Dropping the call releases the slot on cancellation.
+#[derive(Debug)]
+pub(crate) struct Reservation {
+    book: Book,
+    far: String,
+}
+
+impl Reservation {
+    /// Replace the config and its token if the task has stayed live while the host prepared them.
+    pub(crate) fn hold(&self, reg: Reg) -> bool {
+        let mut state = self.book.lock();
+        if state
+            .pending
+            .get(&self.far)
+            .is_some_and(|set| !set.retired && set.ours == reg.ours)
+        {
+            state.held.insert(self.far.clone(), reg);
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.book.lock().pending.remove(&self.far);
     }
 }
 
@@ -776,28 +893,53 @@ pub(crate) struct View {
 }
 
 impl Book {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Reg>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, BookState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How many registrations it holds.
     pub(crate) fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().held.len()
     }
 
-    /// Whether it holds none.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+    /// Whether there are any registrations or sets in progress to observe.
+    pub(crate) fn is_idle(&self) -> bool {
+        let state = self.lock();
+        state.held.is_empty() && state.pending.is_empty()
     }
 
-    /// Hold `reg` for the agent's task `far`, replacing any earlier one (and its token).
-    pub(crate) fn hold(&self, far: &str, reg: Reg) {
-        self.lock().insert(far.to_owned(), reg);
+    /// Reserve the agent's task for one set. Its current config remains live while the new one is prepared.
+    pub(crate) fn reserve(&self, far: &str, lookup: &Lookup) -> Result<Reservation, RpcFail> {
+        let mut state = self.lock();
+        // Both retirement and promotion hold the agent book before examining the lookup generation.
+        if !lookup
+            .lookups
+            .lock()
+            .get(&lookup.ours)
+            .is_some_and(|generation| Arc::ptr_eq(&generation.version, &lookup.version))
+        {
+            return Err(task_ended());
+        }
+        if state.pending.contains_key(far) {
+            return Err(set_in_progress());
+        }
+        state.pending.insert(
+            far.to_owned(),
+            Pending {
+                ours: lookup.ours.clone(),
+                retired: false,
+            },
+        );
+        Ok(Reservation {
+            book: self.clone(),
+            far: far.to_owned(),
+        })
     }
 
     /// The registration of busbar's task `ours` (the agent's `far`), as a read verb answers it.
     pub(crate) fn view(&self, far: &str, ours: &str) -> Option<View> {
         self.lock()
+            .held
             .get(far)
             .filter(|reg| reg.ours == ours)
             .map(|reg| View {
@@ -806,30 +948,52 @@ impl Book {
             })
     }
 
-    /// Forget the registration of busbar's task `ours` (the agent's `far`), and so its token. Whether one was held.
-    pub(crate) fn forget(&self, far: &str, ours: &str) -> bool {
-        let mut held = self.lock();
-        if held.get(far).is_some_and(|reg| reg.ours == ours) {
-            held.remove(far);
-            return true;
+    /// Delete the task's matching registration and token if a set is not underway.
+    pub(crate) fn delete(
+        &self,
+        far: &str,
+        ours: &str,
+        named: Option<&str>,
+    ) -> Result<bool, RpcFail> {
+        let mut state = self.lock();
+        if state.pending.contains_key(far) {
+            return Err(set_in_progress());
         }
-        false
+        let matches = state
+            .held
+            .get(far)
+            .is_some_and(|reg| reg.ours == ours && named.is_none_or(|id| reg.id == id));
+        if matches {
+            state.held.remove(far);
+        }
+        Ok(matches)
     }
 
     /// A relayed answer saw busbar's task `ours` (the agent's `far`) in `state`: the registration follows it, and
     /// a terminal state forgets it (the token dies with the task).
-    pub(crate) fn observe(&self, far: &str, ours: &str, state: &'static str) {
-        let mut held = self.lock();
-        let Some(reg) = held.get_mut(far).filter(|reg| reg.ours == ours) else {
-            return;
-        };
-        if task::moves(reg.state, state) {
+    pub(crate) fn observe(&self, lookups: &Lookups, far: &str, ours: &str, state: &'static str) {
+        let mut book = self.lock();
+        if task::is_terminal(state) {
+            book.retire(lookups, far, ours);
+        } else if let Some(reg) = book
+            .held
+            .get_mut(far)
+            .filter(|reg| reg.ours == ours && task::moves(reg.state, state))
+        {
             reg.state = Some(state);
         }
-        if task::is_terminal(state) {
-            held.remove(far);
-        }
     }
+}
+
+pub(crate) fn task_ended() -> RpcFail {
+    RpcFail::invalid_params("the task has ended: no push notification can follow it")
+}
+
+fn set_in_progress() -> RpcFail {
+    RpcFail::refused(
+        503,
+        "a push notification config is being set for this task; try again when it finishes",
+    )
 }
 
 /// What the callback endpoint answers the agent.
@@ -856,13 +1020,14 @@ impl Inbound {
 }
 
 /// One push the agent made to busbar's callback endpoint (docs/a2a.md "Busbar's callback endpoint"), judged in
-/// order, each refusal costing nothing further: a token this instance did not mint (none, malformed, another
-/// task's, a forged signature, or a task that has ended) is 401; a spent budget 429; a body over 64 KiB 413; a body
-/// that is not JSON 400. Otherwise 202, and a reported state the transition rule admits becomes the [`Onward`]
-/// delivery (a terminal one forgets the registration once composed). `authorization` is the header's value;
+/// order. A missing or malformed token, or one that fails to match a held registration, is 401. A spent budget
+/// is 429, a body over 64 KiB is 413, and invalid JSON is 400. Otherwise 202, and a reported state that the
+/// transition rule admits becomes the [`Onward`] delivery (a terminal one forgets the registration once
+/// composed). `authorization` is the header's value;
 /// `now_s` is the operation's one clock reading.
 pub(crate) fn inbound<'b>(
     books: impl Iterator<Item = &'b Book>,
+    lookups: &Lookups,
     authorization: Option<&[u8]>,
     body: &[u8],
     now_s: u64,
@@ -871,8 +1036,9 @@ pub(crate) fn inbound<'b>(
         return Inbound::refused(401, UNADDRESSED);
     };
     for book in books {
-        let mut held = book.lock();
-        let Some(reg) = held
+        let mut registrations = book.lock();
+        let Some(reg) = registrations
+            .held
             .get_mut(far)
             .filter(|reg| reg.mac.as_ref().is_some_and(|m| same(m, &mac)))
         else {
@@ -918,7 +1084,7 @@ pub(crate) fn inbound<'b>(
             at_s: now_s,
         };
         if task::is_terminal(state) {
-            held.remove(far);
+            registrations.retire(lookups, far, &onward.ours);
         }
         return Inbound::Taken(Some(onward));
     }
