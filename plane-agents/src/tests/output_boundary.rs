@@ -54,6 +54,9 @@ fn request_and_lookup_refusals_state_one_output_only_when_screened() {
         panic!("open the linked plane")
     };
     let instance = Arc::new(instance);
+    // Each entry answers into its own lease: an entry appends to the lease it is lent, so a lease
+    // reused across entries would still hold an earlier entry's OUTPUT records.
+    let lease = || OutLease::new(vec![0; 65536], 65536).expect("answer lease");
     for flags in [0, plane::RQ_OUTPUT] {
         let req = plane::PlaneReq {
             route: crate::route::ROOT_RPC,
@@ -83,27 +86,30 @@ fn request_and_lookup_refusals_state_one_output_only_when_screened() {
                 -32001,
             ),
         ] {
+            let mut answer = lease();
             let (status, session) = pack::request(0, &req, Bytes::new(body), |call| {
-                instance.open_session(slot::request, call, &mut out)
+                instance.open_session(slot::request, call, &mut answer)
             });
             assert_eq!(status, Status::OK);
             let mut session = session.unwrap();
             if lookup {
                 assert!(
-                    documents(&out).is_empty(),
+                    documents(&answer).is_empty(),
                     "lookup intent has no client output"
                 );
+                drop(answer);
+                answer = lease();
                 let status = pack::piece(
                     0,
                     plane::FROM_CORE,
                     0,
                     plane::P_LOOKUP,
                     Bytes::EMPTY,
-                    |call| session.call(slot::piece, call, &mut out),
+                    |call| session.call(slot::piece, call, &mut answer),
                 );
                 assert_eq!(status, Status::OK);
             }
-            let facts = documents(&out);
+            let facts = documents(&answer);
             if flags == 0 {
                 assert!(facts.is_empty());
             } else {
@@ -111,8 +117,10 @@ fn request_and_lookup_refusals_state_one_output_only_when_screened() {
                 assert_eq!(facts[0]["kind"], "error");
                 assert_eq!(facts[0]["code"], code);
             }
+            drop(answer);
+            let mut ended = lease();
             assert_eq!(
-                pack::end(0, |call| session.end(slot::end, call, &mut out)),
+                pack::end(0, |call| session.end(slot::end, call, &mut ended)),
                 Status::OK
             );
         }
