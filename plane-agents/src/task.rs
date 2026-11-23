@@ -141,11 +141,12 @@ impl Ids {
 /// One task's record, `(key length, key then value)`: keyed by busbar's id `ours`, its value
 /// `<agent>\n<state>\n<agent's task id>` (the state empty while none was seen; the agent's id last, so it may hold
 /// any character).
+#[cfg(test)]
 pub(crate) fn record(ours: &str, agent: &str, state: Option<&str>, far: &str) -> (usize, Vec<u8>) {
     record_stamped(ours, agent, state, far, None)
 }
 
-/// [`record`] with the task's status timestamp (UNIX seconds) and context id, which a list filters and sorts by.
+/// Encode the task record with its optional status timestamp (UNIX seconds) and context id for listing.
 /// They ride in the state field after a unit separator (`<state>\x1f<seconds>\x1f<context>`, the context with `%`,
 /// line feed and unit separator percent-escaped), so a record from an earlier build still reads.
 pub(crate) fn record_stamped(
@@ -197,7 +198,7 @@ pub(crate) struct Held {
 /// The separator of the state field's parts ([`record_stamped`]).
 const UNIT: char = '\u{1f}';
 
-/// A task record's value ([`record`]). None if the value is unreadable, names no agent, or names an unknown state.
+/// A task record's value ([`record_stamped`]). None if the value is unreadable, names no agent, or names an unknown state.
 pub(crate) fn held(value: &[u8]) -> Option<Held> {
     let text = std::str::from_utf8(value).ok()?;
     let mut fields = text.splitn(3, '\n');
