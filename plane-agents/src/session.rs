@@ -327,6 +327,10 @@ struct Look {
     probe: bool,
     status: u16,
     card: Vec<u8>,
+    /// Interfaces from this fetch, published only after trust succeeds.
+    legs: u64,
+    /// Only discovery keeps the parsed card for rewriting after the trust verdict.
+    for_rewrite: Option<Value>,
     /// The card ran past [`connect::CARD_MAX`].
     over: bool,
     step: Step,
@@ -339,6 +343,8 @@ impl Look {
             probe: false,
             status: 0,
             card: Vec::new(),
+            legs: 0,
+            for_rewrite: None,
             over: false,
             step: Step::Fetching,
         }
@@ -359,6 +365,8 @@ impl Look {
     fn restart(&mut self) {
         self.status = 0;
         self.card.clear();
+        self.legs = 0;
+        self.for_rewrite = None;
         self.over = false;
     }
 
@@ -371,22 +379,20 @@ impl Look {
         self.card.extend_from_slice(&bytes[..bytes.len().min(room)]);
     }
 
-    /// Why the card held is no card to verify; `None` when it is one.
-    fn unread(&self) -> Option<Cow<'static, str>> {
+    /// Read the complete successful response within the card and JSON depth bounds.
+    fn read(&self) -> Result<Value, Cow<'static, str>> {
         if !(200..300).contains(&self.status) {
-            return Some(Cow::Owned(format!(
+            return Err(Cow::Owned(format!(
                 "the agent answered its card with {}",
                 self.status
             )));
         }
         if self.over {
-            return Some(Cow::Borrowed(
+            return Err(Cow::Borrowed(
                 "the agent's card is larger than a card may be",
             ));
         }
-        crate::json::parse(&self.card)
-            .is_err()
-            .then_some(Cow::Borrowed(card_verify::NOT_JSON))
+        crate::json::parse(&self.card).map_err(|_| Cow::Borrowed(card_verify::NOT_JSON))
     }
 }
 
@@ -3079,26 +3085,28 @@ impl A2a {
         if flags & plane::P_END == 0 {
             return Ok(());
         }
-        let next = match look.unread() {
-            Some(why) => Err(why),
-            None => match look.pin {
-                Mechanism::Unpinned => Err(Cow::Borrowed(UNPINNED)),
-                Mechanism::CertSpki | Mechanism::Mtls => Ok(Some(sha256(&look.card)?)),
-                Mechanism::JwsIssuerKey => {
-                    match card_verify::ask(out, agent, &look.card, CHECK_VERIFY)? {
-                        Asked::Put => {
-                            look.step = Step::Verifying;
-                            Ok(None)
-                        }
-                        Asked::Refused(why) => Err(Cow::Borrowed(why)),
-                    }
-                }
-            },
+        let parsed = match look.read() {
+            Ok(card) => card,
+            Err(why) => return failed_look(s, out, &why),
         };
-        match next {
-            Ok(None) => Ok(()),
-            Ok(Some(digest)) => self.sighted(s, out, &digest),
-            Err(why) => failed_look(s, out, &why),
+        let digest = match look.pin {
+            Mechanism::Unpinned => return failed_look(s, out, UNPINNED),
+            Mechanism::CertSpki | Mechanism::Mtls => Some(sha256(&look.card)?),
+            Mechanism::JwsIssuerKey => {
+                match card_verify::ask(out, agent, &look.card, &parsed, CHECK_VERIFY)? {
+                    Asked::Put => look.step = Step::Verifying,
+                    Asked::Refused(why) => return failed_look(s, out, why),
+                }
+                None
+            }
+        };
+        look.legs = leg::declared(&parsed);
+        if s.op == Op::Card && !look.probe {
+            look.for_rewrite = Some(parsed);
+        }
+        match digest {
+            Some(digest) => self.sighted(s, out, &digest),
+            None => Ok(()),
         }
     }
 
@@ -3110,12 +3118,14 @@ impl A2a {
         let Some(look) = s.look.as_mut() else {
             return Ok(());
         };
+        // The digest was taken over the fetched bytes. Only discovery needs the parsed card now.
+        look.card = Vec::new();
         if look.probe {
             look.step = Step::Done;
             if let Some(registered) = self.agents.get(agent) {
                 // The probe's sighting is this instance's verification: the calls that reuse it go out over the
                 // interfaces this card declares.
-                registered.passed(s.now_ns, leg::declared(&look.card));
+                registered.passed(s.now_ns, look.legs);
             }
             return Ok(());
         }
@@ -3156,7 +3166,7 @@ impl A2a {
                 }
                 // The card the book just served names the leg the call goes out on (docs/a2a.md "Reaching an
                 // agent over the binding its card declares"); it is kept for the calls that reuse this look.
-                let word = s.look.as_ref().map_or(0, |look| leg::declared(&look.card));
+                let word = s.look.as_ref().map_or(0, |look| look.legs);
                 if let Some(agent) = s.agent.as_deref().and_then(|name| self.agents.get(name)) {
                     agent.passed(s.now_ns, word);
                 }
@@ -3167,7 +3177,6 @@ impl A2a {
                     return unreachable(s, out, &fail);
                 }
                 if let Some(look) = s.look.as_mut() {
-                    look.card = Vec::new();
                     look.step = Step::Passed;
                 }
                 // Exchange 0 carried the card: the call goes out on its own exchange, over the agent's leg.
@@ -3202,9 +3211,9 @@ impl A2a {
         let card = match s.look.as_mut() {
             Some(look) => {
                 look.step = Step::Done;
-                std::mem::take(&mut look.card)
+                look.for_rewrite.take()
             }
-            None => Vec::new(),
+            None => None,
         };
         let Some(published) = &self.card else {
             let fail = RpcFail::refused(
@@ -3214,7 +3223,10 @@ impl A2a {
             return s.refuse(out, &fail);
         };
         let at = format!("{}{agent}", published.agents_at);
-        match fronted::rewrite(&card, &at) {
+        match card
+            .ok_or(card_verify::NOT_JSON)
+            .and_then(|card| fronted::rewrite(card, &at))
+        {
             Ok(served) => {
                 fronted::ask_signature(out, &served, CHECK_CARD_SIGN)?;
                 s.served = served;

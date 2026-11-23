@@ -35,14 +35,27 @@ const PLANNER: &[u8] = br#"{
   }
 }"#;
 
+fn rewrite(card: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
+    fronted::rewrite(
+        crate::json::parse(card).map_err(|_| crate::card_verify::NOT_JSON)?,
+        at,
+    )
+}
+
+fn payload(card: &[u8]) -> Result<Vec<u8>, &'static str> {
+    crate::card_verify::payload(
+        &crate::json::parse(card).map_err(|_| crate::card_verify::NOT_JSON)?,
+    )
+}
+
 fn served(card: &[u8], at: &str) -> Value {
-    let bytes = fronted::rewrite(card, at).expect("the card is served");
+    let bytes = rewrite(card, at).expect("the card is served");
     sonic_rs::from_slice(&bytes).expect("the served card is JSON")
 }
 
 #[test]
 fn the_websites_example_is_served_as_the_website_shows_it() {
-    let bytes = fronted::rewrite(PLANNER, AT).expect("served");
+    let bytes = rewrite(PLANNER, AT).expect("served");
     let text = String::from_utf8(bytes.clone()).expect("utf-8");
     for gone in [
         "internal-planner",
@@ -98,8 +111,8 @@ fn the_websites_example_is_served_as_the_website_shows_it() {
 
 #[test]
 fn what_is_served_is_its_own_canonical_form_which_is_what_is_signed() {
-    let bytes = fronted::rewrite(PLANNER, AT).expect("served");
-    assert_eq!(crate::card_verify::payload(&bytes), Ok(bytes.clone()));
+    let bytes = rewrite(PLANNER, AT).expect("served");
+    assert_eq!(payload(&bytes), Ok(bytes.clone()));
 }
 
 #[test]
@@ -110,44 +123,50 @@ fn skills_in_the_signed_card_inherit_the_gateway_security_requirement() {
         {"url": "https://planner.example/rpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
       ],
       "securitySchemes": {"vendor": {"httpAuthSecurityScheme": {"scheme": "Bearer"}}},
+      "capabilities":{"extensions":[],"pushNotifications":false},
       "skills": [
         {"id": "modern", "name": "Modern", "description": "Build a plan", "tags": ["planning"],
-         "securityRequirements": [{"schemes": {"vendor": {"list":[]}}}]},
+         "securityRequirements": [{"schemes": {"vendor": {"list":[]}}}], "examples": []},
         {"id": "legacy", "name": "Legacy", "security": [{"vendor": []}],
          "x-metadata": {"security": "General topic"}}
       ]
     }"#;
-    let bytes = fronted::rewrite(backend, AT).expect("served");
+    let bytes = rewrite(backend, AT).expect("served");
     let mut out = Reply::new();
     fronted::ask_signature(&mut out, &bytes, 42).expect("SIGN intent");
     let intent = Records::new(out.as_bytes())
         .flatten()
         .find(|record| record.tag == tag::SIGN)
         .expect("SIGN record");
-    let (_, payload) = intent.pod_tail::<SignRec>().expect("SIGN payload");
+    let (_, signing_input) = intent.pod_tail::<SignRec>().expect("SIGN payload");
     let signed = fronted::signed(&bytes, "PROT", "SIG").expect("signed card");
-    assert_eq!(crate::card_verify::payload(&signed).as_deref(), Ok(payload));
+    assert_eq!(payload(&signed).as_deref(), Ok(signing_input));
 
-    let card: Value = sonic_rs::from_slice(payload).expect("card");
+    let card: Value = sonic_rs::from_slice(signing_input).expect("card");
     let expected_skills = sonic_rs::json!([
         {"id": "modern", "name": "Modern", "description": "Build a plan", "tags": ["planning"]},
         {"id": "legacy", "name": "Legacy", "x-metadata": {"security": "General topic"}}
     ]);
     assert_eq!(card.get("skills"), Some(&expected_skills));
-    assert!(card
-        .get("securityRequirements")
-        .and_then(|v| v.get(0))
-        .and_then(|v| v.get("schemes"))
-        .and_then(|v| v.get(fronted::SCHEME))
-        .is_some());
+    assert_eq!(
+        card.get("capabilities"),
+        Some(&sonic_rs::json!({"pushNotifications": false}))
+    );
+    assert_eq!(
+        card.get("securityRequirements")
+            .and_then(|v| v.get(0))
+            .and_then(|v| v.get("schemes"))
+            .and_then(|v| v.get(fronted::SCHEME)),
+        Some(&sonic_rs::json!({}))
+    );
 }
 
 #[test]
 fn a_card_offering_no_json_rpc_interface_is_refused() {
     let grpc_only = br#"{"name":"g","supportedInterfaces":[{"url":"https://b.example/g","protocolBinding":"GRPC"}]}"#;
-    assert_eq!(fronted::rewrite(grpc_only, AT), Err(fronted::NO_BINDING));
+    assert_eq!(rewrite(grpc_only, AT), Err(fronted::NO_BINDING));
     let v03_grpc = br#"{"name":"g","url":"https://b.example/g","preferredTransport":"GRPC"}"#;
-    assert_eq!(fronted::rewrite(v03_grpc, AT), Err(fronted::NO_BINDING));
+    assert_eq!(rewrite(v03_grpc, AT), Err(fronted::NO_BINDING));
 }
 
 #[test]
@@ -206,7 +225,7 @@ fn the_modern_list_decides_whether_a_dual_version_card_is_served() {
       "preferredTransport": "JSONRPC",
       "additionalInterfaces": [{"url": "https://planner.example/legacy-rpc", "transport": "JSONRPC"}]
     }"#;
-    assert_eq!(fronted::rewrite(card, AT), Err(fronted::NO_BINDING));
+    assert_eq!(rewrite(card, AT), Err(fronted::NO_BINDING));
 }
 
 #[test]
@@ -231,7 +250,7 @@ fn a_backend_address_that_survives_the_rewrite_refuses_the_card() {
         }"#.as_slice(),
     ] {
         assert_eq!(
-            fronted::rewrite(card, AT),
+            rewrite(card, AT),
             Err(fronted::BACKEND_SURVIVES),
             "{}",
             String::from_utf8_lossy(card)
@@ -260,7 +279,7 @@ fn a_single_label_host_is_matched_at_text_boundaries() {
 
     for description in ["See (RPC).", "See rpc:7443/guide."] {
         assert_eq!(
-            fronted::rewrite(&card(description), AT),
+            rewrite(&card(description), AT),
             Err(fronted::BACKEND_SURVIVES),
             "{description}"
         );
@@ -285,7 +304,7 @@ fn bare_ipv6_literals_in_metadata_are_matched_by_address() {
         });
         let bytes = sonic_rs::to_vec(&backend).expect("backend card");
         assert_eq!(
-            fronted::rewrite(&bytes, AT),
+            rewrite(&bytes, AT),
             Err(fronted::BACKEND_SURVIVES),
             "{description}"
         );
@@ -349,10 +368,7 @@ fn a_grpc_endpoint_with_no_identifiable_authority_refuses_the_card() {
         {"url": "/a2a/grpc", "protocolBinding": "GRPC"}
       ]
     }"#;
-    assert_eq!(
-        fronted::rewrite(card, AT),
-        Err(fronted::INVALID_GRPC_ENDPOINT)
-    );
+    assert_eq!(rewrite(card, AT), Err(fronted::INVALID_GRPC_ENDPOINT));
 }
 
 #[test]
@@ -442,7 +458,7 @@ fn the_exact_public_url_is_exempt_in_metadata_prose() {
         format!("See <{at}> or shared.example:8443."),
     ] {
         assert_eq!(
-            fronted::rewrite(&card(&description), at),
+            rewrite(&card(&description), at),
             Err(fronted::BACKEND_SURVIVES),
             "{description}"
         );
@@ -452,18 +468,15 @@ fn the_exact_public_url_is_exempt_in_metadata_prose() {
 #[test]
 fn a_card_naming_no_endpoint_of_its_own_is_refused() {
     assert_eq!(
-        fronted::rewrite(br#"{"name":"n","supportedInterfaces":[]}"#, AT),
+        rewrite(br#"{"name":"n","supportedInterfaces":[]}"#, AT),
         Err(fronted::NO_ENDPOINT)
     );
-    assert_eq!(
-        fronted::rewrite(br#"[1]"#, AT),
-        Err(crate::card_verify::NOT_OBJECT)
-    );
+    assert_eq!(rewrite(br#"[1]"#, AT), Err(crate::card_verify::NOT_OBJECT));
 }
 
 #[test]
 fn busbars_signature_is_the_only_one_the_served_card_carries() {
-    let bytes = fronted::rewrite(PLANNER, AT).expect("served");
+    let bytes = rewrite(PLANNER, AT).expect("served");
     let signed = fronted::signed(&bytes, "PROT", "SIG").expect("spliced");
     let card: Value = sonic_rs::from_slice(&signed).expect("json");
     let signatures = card
@@ -480,7 +493,7 @@ fn busbars_signature_is_the_only_one_the_served_card_carries() {
         Some("SIG")
     );
     // What the signature covers is exactly the card served without it.
-    assert_eq!(crate::card_verify::payload(&signed), Ok(bytes));
+    assert_eq!(payload(&signed), Ok(bytes));
     assert_eq!(
         fronted::signed(b"{}", "P", "S").as_deref(),
         Some(br#"{"signatures":[{"protected":"P","signature":"S"}]}"#.as_slice())
@@ -584,7 +597,7 @@ fn the_public_url_in_prose_preserves_port_and_path_case() {
         );
         for description in refused {
             assert_eq!(
-                fronted::rewrite(&card(description), public),
+                rewrite(&card(description), public),
                 Err(fronted::BACKEND_SURVIVES)
             );
         }
@@ -647,10 +660,7 @@ fn encoded_documentation_links_are_checked_without_changing_public_metadata() {
         .expect("card")
     };
     let private = "https://docs.example/open?guide=https%3A%2F%2Fservice.example%2Fmanual";
-    assert_eq!(
-        fronted::rewrite(&card(private), AT),
-        Err(fronted::BACKEND_SURVIVES)
-    );
+    assert_eq!(rewrite(&card(private), AT), Err(fronted::BACKEND_SURVIVES));
 
     let public = "https://docs.example/open?guide=https%3A%2F%2Fpublic.example%2Fmanual";
     assert_eq!(
