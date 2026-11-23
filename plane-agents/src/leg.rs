@@ -1274,3 +1274,35 @@ fn sse_data(event: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 #[path = "tests/leg_tests.rs"]
 mod leg_tests;
+
+#[cfg(test)]
+mod ir_mapping_tests {
+    use super::{bytes_of, message, part};
+    use crate::json;
+
+    #[test]
+    fn message_parts_round_trip_across_versions_without_original_bytes() {
+        let original = br#"{"messageId":"m","role":"user","parts":[{"kind":"text","text":"hello"},{"kind":"file","file":{"bytes":"aGk=","mimeType":"text/plain","name":"hi.txt"}},{"kind":"file","file":{"uri":"https://example.com/a"}},{"kind":"data","data":{"n":7},"metadata":{"x":true}}]}"#;
+        let read = json::parse(original).expect("message");
+        let encoded = bytes_of(&message(&read, true)).expect("v1 writer");
+        assert_eq!(encoded, br#"{"messageId":"m","role":"ROLE_USER","parts":[{"text":"hello"},{"raw":"aGk=","filename":"hi.txt","mediaType":"text/plain"},{"url":"https://example.com/a"},{"data":{"n":7},"metadata":{"x":true}}]}"#);
+        drop(read);
+        let read = json::parse(&encoded).expect("v1 message");
+        let returned = bytes_of(&message(&read, false)).expect("v03 writer");
+        assert_eq!(returned, br#"{"kind":"message","messageId":"m","role":"user","parts":[{"kind":"text","text":"hello"},{"kind":"file","file":{"bytes":"aGk=","mimeType":"text/plain","name":"hi.txt"}},{"kind":"file","file":{"uri":"https://example.com/a"}},{"kind":"data","data":{"n":7},"metadata":{"x":true}}]}"#);
+    }
+
+    #[test]
+    fn same_version_parts_keep_file_extensions_and_member_order() {
+        let original = br#"{"metadata":{"a":1},"file":{"name":"a","vendor":"kept","uri":"https://example.com/a"},"kind":"file"}"#;
+        let read = json::parse(original).expect("part");
+        assert_eq!(bytes_of(&part(&read, false)).expect("writer"), original);
+    }
+
+    #[test]
+    fn missing_content_and_unknown_roles_keep_existing_mapping() {
+        let read = json::parse(br#"{"role":"future-role","parts":[{}, {"kind":"text"}]}"#).expect("message");
+        assert_eq!(bytes_of(&message(&read, true)).expect("writer"), br#"{"role":"future-role","parts":[{},{"text":""}]}"#);
+        assert_eq!(bytes_of(&message(&read, false)).expect("writer"), br#"{"kind":"message","role":"future-role","parts":[{"kind":"text","text":""},{"kind":"text"}]}"#);
+    }
+}

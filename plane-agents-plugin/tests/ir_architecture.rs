@@ -195,3 +195,31 @@ fn dialects_can_name_themselves_but_cannot_import_a_sibling() {
     )
     .is_empty());
 }
+
+#[test]
+fn message_and_part_mapping_crosses_the_plane_owned_ir() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plane-agents/src");
+    let source = std::fs::read_to_string(src.join("leg.rs")).expect("leg source");
+    let file = syn::parse_file(&source).expect("Rust source");
+    for name in ["message", "part"] {
+        let function = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Fn(function) if function.sig.ident == name => Some(function),
+                _ => None,
+            })
+            .expect("mapper exists");
+        let mut names = Names(BTreeSet::new());
+        names.visit_block(&function.block);
+        assert!(
+            names.0.contains("ir"),
+            "{name} must read and write the plane IR"
+        );
+        assert_eq!(
+            (names.0.contains("members"), names.0.contains("get")),
+            (false, false),
+            "{name} must not inspect or map wire fields directly"
+        );
+    }
+}
