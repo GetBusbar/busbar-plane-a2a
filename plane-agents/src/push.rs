@@ -791,16 +791,6 @@ pub(crate) struct View {
     pub(crate) url: String,
 }
 
-/// Whether a task last seen in `from` may be recorded in `to` (the transition rule every observation of a task
-/// goes through): a terminal state is left by nothing, a state is never re-entered, and nothing goes back to
-/// `submitted`.
-fn moves(from: Option<&str>, to: &str) -> bool {
-    match from {
-        None => true,
-        Some(from) => from != to && !task::is_terminal(from) && to != "submitted",
-    }
-}
-
 impl Book {
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Reg>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
@@ -849,7 +839,7 @@ impl Book {
         let Some(reg) = held.get_mut(far).filter(|reg| reg.ours == ours) else {
             return;
         };
-        if moves(reg.state, state) {
+        if task::moves(reg.state, state) {
             reg.state = Some(state);
         }
         if task::is_terminal(state) {
@@ -931,7 +921,7 @@ pub(crate) fn inbound<'b>(
         else {
             return Inbound::Taken(None);
         };
-        if !moves(reg.state, state) {
+        if !task::moves(reg.state, state) {
             return Inbound::Taken(None);
         }
         reg.state = Some(state);

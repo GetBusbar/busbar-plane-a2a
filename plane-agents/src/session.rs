@@ -25,7 +25,7 @@
 //!    `rewrite`, which replaces the params the agent is sent.
 //! 3. `upstream` encodes exchange 0 for core's chosen attempt; `piece(FROM_UPSTREAM)` classifies the agent's
 //!    answer (`ATTEMPT`), relays it, records the task it names (`STORE`: ttl 0 while active, the terminal TTL
-//!    once ended) with one `STORE(LK_CHAIN)` event per state seen, and reports the bytes (`USAGE`).
+//!    once ended) with one `STORE(LK_CHAIN)` event per accepted state transition, and reports the bytes (`USAGE`).
 //! 4. `render` states a core refusal in A2A's error shape; `end` has nothing left to say.
 
 use std::borrow::Cow;
@@ -1697,8 +1697,8 @@ const fn tracks(op: Op) -> bool {
 }
 
 /// WBS P r12 (d): what the relayed answer said about its task. A fresh task's record names its agent; the record
-/// keeps the last state seen, with ttl 0 while the task is active and the terminal TTL once it has ended; each
-/// state seen that the record did not hold is one entry of the task's event chain. A stream's task is recorded
+/// keeps the last accepted state, with ttl 0 while the task is active and the terminal TTL once it has ended.
+/// Each accepted transition is one entry of the task's event chain. A stream's task is recorded
 /// at the first event that names it (the caller holds its id from then on, so a restart finds it) and again at
 /// each later state; `ended` is the state the plane ends the task in whatever the agent said (`failed`, a hop
 /// that broke after the caller's answer began).
@@ -1735,8 +1735,8 @@ fn record_task(
     // The task id is the anonymous caller's caller reference (HANDLE): its records are made under it,
     // and reached only by presenting it. Nothing for a verified caller.
     handle(out, id)?;
-    let moved = seen_state.filter(|state| Some(*state) != s.held_state);
-    let state = seen_state.or(s.held_state);
+    let moved = seen_state.filter(|state| task::moves(s.held_state, state));
+    let state = moved.or(s.held_state);
     // The task's context as the caller reads it: the agent's (busbar's id where it is the agent's task id), else
     // the one the record held.
     let context = seen
@@ -1746,7 +1746,7 @@ fn record_task(
         .map(str::to_owned)
         .or_else(|| s.held_context.clone());
     if fresh || moved.is_some() {
-        // Which agent holds the task, the last state seen and the agent's own id for it, with ttl 0 while it is
+        // Which agent holds the task, the last accepted state and the agent's own id, with ttl 0 while it is
         // active and the terminal TTL once it has ended.
         let (key_len, record) = task::record_stamped(
             id,
