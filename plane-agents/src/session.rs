@@ -400,6 +400,30 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         .find_map(|(k, v)| (k == name).then(|| v.to_owned()))
 }
 
+/// The dialect of an unversioned HTTP+JSON route. The header takes precedence over the query.
+fn rest_version(header: Option<&[u8]>, query: &str) -> Result<bool, RpcFail> {
+    let named = header
+        .or_else(|| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(key, _)| key.eq_ignore_ascii_case("a2a-version"))
+                .map(|(_, value)| value.as_bytes())
+        })
+        .unwrap_or_default()
+        .trim_ascii();
+    if named.is_empty() {
+        return Ok(false);
+    }
+    match proto::version_major(named) {
+        Some(b"0") => Ok(false),
+        Some(b"1") => Ok(true),
+        _ => Err(RpcFail::version_not_supported(
+            "the A2A version named is not served on the HTTP+JSON binding",
+        )),
+    }
+}
+
 /// The refusal of a gRPC call that names an A2A version other than 1.x in `a2a-version` (docs/a2a.md "The three
 /// bindings"): the line serves `lf.a2a.v1`, A2A 1.0, only. A call that names none is a 1.0 call.
 fn grpc_version(version: Option<&[u8]>) -> Option<RpcFail> {
@@ -669,20 +693,14 @@ impl Plane for A2a {
                 .and_then(|root| root.get("method"))
                 .and_then(|m| m.as_str())
                 .is_some_and(|m| !m.contains('/')),
-            Binding::Rest => {
-                !proto::rest_v03(loc.rest)
-                    && call
-                        .version
-                        .as_deref()
-                        .or_else(|| {
-                            query
-                                .split('&')
-                                .filter_map(|pair| pair.split_once('='))
-                                .find(|(k, _)| k.eq_ignore_ascii_case("a2a-version"))
-                                .map(|(_, v)| v.as_bytes())
-                        })
-                        .is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
-            }
+            Binding::Rest if proto::rest_v03(loc.rest) => false,
+            Binding::Rest => match rest_version(call.version.as_deref(), query) {
+                Ok(v1) => v1,
+                Err(fail) => {
+                    call.refuse(out, &fail)?;
+                    return Ok(call);
+                }
+            },
         };
         if call.binding == Binding::Rest && !loc.rest.is_empty() {
             loc.rest.clone_into(&mut call.tail);
