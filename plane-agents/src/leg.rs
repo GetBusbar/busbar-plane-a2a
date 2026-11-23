@@ -683,13 +683,20 @@ fn rest_error(root: &Value, status: u16) -> RpcFail {
         .and_then(|e| e.get("message"))
         .and_then(|m| m.as_str())
         .unwrap_or("the agent refused the request");
-    let reason = error
+    let code = error
         .and_then(|e| e.get("details"))
         .and_then(|details| details.as_array())
         .into_iter()
         .flat_map(|details| details.iter())
-        .find_map(|detail| detail.get("reason").and_then(|r| r.as_str()));
-    match reason.and_then(code_of_reason) {
+        .find_map(|detail| {
+            if detail.get("@type").as_str() != Some(proto::ERROR_INFO_TYPE)
+                || detail.get("domain").as_str() != Some(proto::ERROR_INFO_DOMAIN)
+            {
+                return None;
+            }
+            detail.get("reason").as_str().and_then(code_of_reason)
+        });
+    match code {
         Some(code) => fail_of(code, message),
         None if (400..600).contains(&status) => RpcFail::refused(status, message),
         None => RpcFail::refused(502, message),

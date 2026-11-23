@@ -349,6 +349,33 @@ fn an_answer_is_read_back_into_every_relay_form() {
 }
 
 #[test]
+fn rest_error_selects_a_recognized_a2a_error_info() {
+    let mut refusal = serde_json::json!({"error": {"message": "missing", "details": [
+        {"@type":"type.googleapis.com/google.rpc.ResourceInfo", "domain":"a2a-protocol.org", "reason":"UNSUPPORTED_OPERATION"},
+        {"@type":"type.googleapis.com/google.rpc.ErrorInfo", "domain":"example.org", "reason":"TASK_NOT_CANCELABLE"},
+        {"@type":"type.googleapis.com/google.rpc.ErrorInfo", "domain":"a2a-protocol.org", "reason":"UNKNOWN"}
+    ]}});
+    let translate = |refusal: &serde_json::Value| {
+        whole(
+            Op::GetTask,
+            REST_V10,
+            JSONRPC_V10,
+            403,
+            &serde_json::to_vec(refusal).unwrap(),
+        )
+    };
+    let (status, answered) = translate(&refusal);
+    assert_eq!(status, 403);
+    assert_eq!(answered["error"]["code"], proto::CODE_REFUSED);
+    refusal["error"]["details"].as_array_mut().unwrap().push(serde_json::json!({
+        "@type":"type.googleapis.com/google.rpc.ErrorInfo", "domain":"a2a-protocol.org", "reason":"TASK_NOT_FOUND"
+    }));
+    let (status, answered) = translate(&refusal);
+    assert_eq!(status, 404);
+    assert_eq!(answered["error"]["code"], -32001);
+}
+
+#[test]
 fn an_agent_s_error_is_the_caller_s_a2a_error() {
     let rest = br#"{"error":{"code":409,"status":"FAILED_PRECONDITION","message":"done already","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TASK_NOT_CANCELABLE","domain":"a2a-protocol.org"}]}}"#;
     let (status, answered) = whole(Op::CancelTask, REST_V10, JSONRPC_V03, 409, rest);
