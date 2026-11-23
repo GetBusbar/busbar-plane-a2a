@@ -45,7 +45,13 @@ agents:
       pin: unpinned
 ```
 
-A caller needs a grant for the agent. The agents plane maps A2A message parts through its own intermediate representation when translating supported bindings. The registration does not expose a CopilotKit AG-UI endpoint: `ag-ui` is not a served agents protocol in this build.
+A caller needs a grant for the agent. The agents plane maps A2A message parts through its own intermediate representation when translating supported bindings.
+
+### Caller dialects: A2A and AG-UI
+
+The agents plane serves two caller dialects: `a2a` and `ag-ui`. AG-UI is a served dialect beside A2A, not an unserved protocol. A browser run in the AG-UI dialect is decoded into the same typed agents representation as an A2A message, so grants and gates apply identically.
+
+An inline registration that states no protocol is an A2A agent: `a2a` is the default dialect. A named registration takes the `protocol` of its provider, so a `providers:` entry declaring `protocol: ag-ui` registers an AG-UI agent and one declaring `protocol: a2a` registers an A2A agent.
 
 ## Configuration
 
@@ -545,4 +551,5 @@ Set `browser_origins` on the agent registration to list exact origins, for examp
 without an Origin header. An unlisted origin, including localhost, or multiple Origin headers
 gets HTTP 403. Core still authenticates the caller. The plane checks the caller's
 `agent:<agent_id>` grant and answers HTTP 400 naming `a2a` for a browser run addressed to
-an A2A backend. These two routes currently have no compatible outbound backend.
+an A2A backend. An agent registered with `protocol: ag-ui` is the AG-UI dialect's own backend;
+see "Caller dialects: A2A and AG-UI".
