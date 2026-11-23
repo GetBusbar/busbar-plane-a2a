@@ -475,3 +475,49 @@ fn an_unscreened_answer_never_allocates_output_facts() {
     assert!(matches!(answer.end(), End::Whole { status: 200, .. }));
     assert!(answer.take_output().is_none());
 }
+
+#[test]
+fn output_gate_stream_end_has_its_own_document() {
+    let mut answer = Answer::new(Op::Stream, REST_V03, REST_V10, None);
+    answer.screen_output();
+    assert!(answer.head(200, Some("text/event-stream"), &[]));
+    let mut events = Vec::new();
+    answer.body(
+        br#"data: {"kind":"message","parts":[{"kind":"text","text":"secret"}]}
+
+"#,
+        &mut events,
+    );
+    assert_eq!(events.len(), 1);
+    let first = answer.take_output().unwrap();
+    let facts: serde_json::Value = serde_json::from_slice(&first.bytes).unwrap();
+    assert_eq!(facts["message"]["parts"][0]["text"], "secret");
+    assert!(matches!(answer.end(), End::Events(events) if events.is_empty()));
+    let end = answer.take_output().unwrap();
+    let facts: serde_json::Value = serde_json::from_slice(&end.bytes).unwrap();
+    assert_eq!(facts["kind"], "end");
+    assert!(!end.unread);
+}
+
+#[test]
+fn output_gate_malformed_task_collections_are_unread() {
+    for payload in [
+        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"history":{"parts":[{"text":"secret"}]}}}"#,
+        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"artifacts":{"parts":[{"text":"secret"}]}}}"#,
+        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"history":null}}"#,
+        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"artifacts":false}}"#,
+        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"history":[],"artifacts":[]},"message":{"parts":[{"text":"secret"}]}}"#,
+    ] {
+        let input = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{payload}}}"#);
+        let mut answer = Answer::new(Op::Send, JSONRPC_V10, JSONRPC_V10, Some("1"));
+        answer.screen_output();
+        assert!(!answer.head(200, Some("application/json"), &[]));
+        answer.body(input.as_bytes(), &mut Vec::new());
+        assert!(matches!(answer.end(), End::Whole { .. }));
+        let output = answer.take_output().unwrap();
+        assert!(
+            output.unread,
+            "unrepresented collection or answer arm: {payload}"
+        );
+    }
+}
