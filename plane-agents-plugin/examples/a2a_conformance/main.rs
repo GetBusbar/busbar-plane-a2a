@@ -612,6 +612,7 @@ fn write_counts(counts: &serde_json::Map<String, Value>) {
 
 /// The 0.3 kit's budget (it runs every category once per binding, then the equivalence category).
 const TCK03_BUDGET: Duration = Duration::from_secs(30 * 60);
+const TCK03_TREE: &str = "a2a-tck03";
 
 /// The 0.3 kit (tag 0.3.0.beta6) once, by its own entry command, over JSON-RPC and HTTP+JSON:
 /// `run_tck.py --sut-url <base> --category all --transports jsonrpc,rest`. Its exit status and the
@@ -621,11 +622,17 @@ const TCK03_BUDGET: Duration = Duration::from_secs(30 * 60);
 fn run_tck03(i: &Instrument, dir: &Path, sut_url: &str) -> Res<(i32, Value)> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("no 0.3 TCK work directory at {}: {e}", dir.display()))?;
-    let tree = dir.join("a2a-tck03");
-    let _ = std::fs::remove_dir_all(&tree);
+    let tree = dir.join(TCK03_TREE);
+    let clear = |path: &Path| match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not clear {}: {e}", path.display())),
+    };
+    clear(&tree)?;
     copy_tree(&i.tck03, &tree)
         .map_err(|e| format!("the pinned a2a-tck 0.3 could not be staged: {e}"))?;
-    let _ = std::fs::remove_dir_all(tree.join("reports"));
+    let report_dir = tree.join("reports");
+    clear(&report_dir)?;
     let mut cmd = Command::new(&i.python03);
     cmd.arg("run_tck.py")
         .arg("--sut-url")
@@ -654,7 +661,7 @@ fn run_tck03(i: &Instrument, dir: &Path, sut_url: &str) -> Res<(i32, Value)> {
     let _ = std::fs::create_dir_all(&kept);
     let mut summaries = serde_json::Map::new();
     let mut failed = Vec::new();
-    let entries = std::fs::read_dir(tree.join("reports"))
+    let entries = std::fs::read_dir(&report_dir)
         .map_err(|e| format!("a2a-tck 0.3 (exit {code}) wrote no reports directory: {e}"))?;
     for entry in entries.flatten() {
         let path = entry.path();
