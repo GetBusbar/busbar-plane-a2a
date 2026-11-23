@@ -989,7 +989,7 @@ impl Plane for A2a {
 /// Exchange 0 for the agent at `base`: a `connect`'s card fetch, a look's card fetch (afresh on each attempt), or
 /// the call itself.
 fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
-    if let Some(connect) = &s.connect {
+    if let Some(connect) = &mut s.connect {
         return connect.encode(base, out);
     }
     if let Some(look) = s.look.as_mut().filter(|look| look.fetching()) {

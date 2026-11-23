@@ -200,8 +200,11 @@ impl Connect {
         &self.agent
     }
 
-    /// Exchange 0: the card fetch. `base` is the agent's configured base path.
-    pub(crate) fn encode<W: Writer>(&self, base: &str, out: &mut W) -> Result<(), Fail> {
+    /// Exchange 0: fetch the card afresh. `base` is the agent's configured base path.
+    pub(crate) fn encode<W: Writer>(&mut self, base: &str, out: &mut W) -> Result<(), Fail> {
+        self.status = 0;
+        self.card.clear();
+        self.over = false;
         let mut path = String::with_capacity(base.len() + CARD_PATH.len());
         path.push_str(base.trim_end_matches('/'));
         path.push_str(CARD_PATH);
@@ -468,6 +471,38 @@ mod tests {
             out.as_bytes().is_empty(),
             "nothing is told to the trust book"
         );
+    }
+
+    #[test]
+    fn a_new_fetch_uses_only_the_new_card_after_an_incomplete_attempt() {
+        let oversized = vec![b' '; CARD_MAX + 1];
+        let card = br#"{"name":"Billing","version":"1.0"}"#;
+        let digest = reference(card).expect("card digest");
+        for abandoned in [&b"{\"name\":\"Abandoned"[..], oversized.as_slice()] {
+            let mut connect = Connect::start(&mut Reply::new(), "billing")
+                .expect("starts")
+                .pinned(Mechanism::CertSpki);
+            connect.encode("/a2a", &mut Reply::new()).expect("fetch");
+            connect.head(200);
+            connect.body(abandoned);
+
+            connect.encode("/a2a", &mut Reply::new()).expect("retry");
+            assert_eq!(connect.status, 0, "the new head has yet to arrive");
+            connect.head(200);
+            connect.body(card);
+            let mut out = Reply::new();
+            assert_eq!(connect.finish(&mut out, reference).expect("finished"), None);
+            assert_eq!(tags(out.as_bytes()), [tag::SIGHT, tag::TRUST]);
+            assert_eq!(trust_intent(out.as_bytes()).0, plane::TRUST_STATE);
+            let report = connect
+                .trust(&state_answer(plane::DISTRUST_NONE, Some(digest)))
+                .expect("the report");
+            let report = json(&report);
+            assert_eq!(text(&report, "agent"), Some("billing"));
+            assert_eq!(text(&report, "pin_mechanism"), Some("cert_spki"));
+            assert_eq!(text(&report, "fingerprint"), Some(hex(&digest).as_str()));
+            assert_eq!(text(&report, "state"), Some("approved"));
+        }
     }
 
     #[test]
