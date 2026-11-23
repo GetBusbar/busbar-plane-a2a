@@ -36,11 +36,14 @@ answered by busbar. An inline config on a message is not taken (PushNotification
 ## Settings
 
 ```yaml
-agents:
-  vendor:
-    url: https://agent.example.com/a2a      # converted into agents.vendor.url (core-owned)
-    pin: { mechanism: cert_spki, key: "sha256:..." }
-    upstream_credential: { secret: { env: VENDOR_KEY }, placement: bearer, lease_ttl_ms: 5000 }
+a2a:
+  format: 2
+  agents:
+    vendor:
+      url: https://agent.example.com/a2a      # core-owned
+      pin: cert_spki                    # the bare mechanism word
+      tls: { pin_spki: ["sha256:..."] }       # the pinned key is the connection's, not the agent's
+      auth: { bearer: { secret: { env: VENDOR_KEY } } }
 ```
 
 Canonical format 2 keeps registrations under `agents`. This image declares `/agents/*` to core.
@@ -64,8 +67,9 @@ a2a:
 The raw schema entry point is `#/$defs/user_configuration`; its `a2a` property is the native
 settings bag, with registrations at `/agents/*` relative to that bag. `resource` is optional,
 nullable core policy metadata, limited by canonical host validation to 128 UTF-8 bytes without
-control characters. It does not reach the lifecycle parser. The older example above requires
-unstamped migration; its pin object is not the canonical format-2 pin string.
+control characters. It does not reach the lifecycle parser. The first example is canonical: `pin` is the
+bare mechanism word and an SPKI pin is the connection's `tls.pin_spki`. Older input, where `pin` is an
+object, is converted on open.
 
 `open` converts older input and always returns normalized CONFIG. Converted dial facts stay inside the
 registration; no UPSTREAM fragment is emitted. TRUST_APPROVAL fragments for signing roots are unchanged.
