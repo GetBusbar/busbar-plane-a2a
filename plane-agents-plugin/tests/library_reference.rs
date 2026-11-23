@@ -147,6 +147,35 @@ fn every_route_states_its_caller_class_and_a_holder_route_no_mask() {
     }
 }
 
+/// No route states a challenge or a credential header (both retired): core answers a credential route's 401 for
+/// the resource the mount names (D_MOUNT, RFC 9728), and the credential a route reads is carried where the
+/// route's bound auth instances say (their D_CARRIER). The admitted image keeps no challenge on any route.
+#[test]
+fn no_route_states_a_challenge_or_a_credential_header() {
+    let all = described();
+    for retired in [tag::D_ROUTE_CHALLENGE, tag::D_ROUTE_CRED_HEADER] {
+        assert!(
+            all.iter().all(|(t, _)| *t != retired),
+            "the describe states retired tag {retired:#06x}"
+        );
+    }
+    let host = support_harness();
+    let port = host
+        .open_plane("no-route-challenge", CANONICAL_BAG)
+        .expect("open");
+    for (route, ..) in declared_routes(&all) {
+        assert_eq!(port.route_challenge(route), None, "route {route}");
+    }
+}
+
+fn support_harness() -> Harness {
+    Harness::admit(&busbar_plane_agents::PLUGIN, FakeNeeds::new())
+        .expect("the native host admits the image")
+}
+
+const CANONICAL_BAG: &[u8] =
+    br#"{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}"#;
+
 /// The plane states its mount once, `/a2a`: core binds every route of the instance to the resource
 /// `<public_url>/a2a` (D6).
 #[test]

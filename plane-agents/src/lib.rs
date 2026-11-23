@@ -202,17 +202,15 @@ pub(crate) mod route {
 
     /// A call to an agent: core's walk judges the agent's name against the key under `agent`, a
     /// unit is opened, and the tasks it creates are the caller's own, so the route is not served
-    /// to a subject its callers share. Its 401 names the metadata of the resource the caller's
-    /// credential must be bound to (RFC 9728 §5.1), and core binds the route to that resource.
-    const CALL: Admission = Admission::walk(KIND_AGENT)
-        .distinct()
-        .challenged(crate::card::CHALLENGE);
+    /// to a subject its callers share. Its 401 is core's: it names the metadata of the resource the
+    /// plane's mount is (`D_MOUNT`, RFC 9728 §5.1), the resource core binds the route to.
+    const CALL: Admission = Admission::walk(KIND_AGENT).distinct();
 
     /// A read of one fronted agent's card (docs/a2a.md "The three bindings": `chain`): judged under
     /// `agent` exactly as a call to that agent is, but it moves no money and creates nothing a
     /// caller owns, so its callers share it. On the wire this is the record a listing states
-    /// (scope walk, money none). Its 401 names the same resource metadata as a call's.
-    const CARD_READ: Admission = Admission::listing(KIND_AGENT).challenged(crate::card::CHALLENGE);
+    /// (scope walk, money none). Its 401 is core's, naming the same resource metadata as a call's.
+    const CARD_READ: Admission = Admission::listing(KIND_AGENT);
 
     /// Every route's record, by id: the data routes and the admin verbs. Busbar's own card is public
     /// and an admin verb is the operator's: scope none, money none.
@@ -490,9 +488,6 @@ impl Open for A2a {
         // Every route states its record, so none can be mounted unadmitted.
         for (id, admission) in route::ADMISSIONS {
             d.item(route_record::D_ROUTE_ADMISSION, &admission.item(*id));
-            if let Some(challenge) = admission.challenge_item(*id) {
-                d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
-            }
         }
         // The caller class of every route: core binds auth to a route from its own config; the plane states
         // only who the route admits.
