@@ -370,6 +370,70 @@ fn a_grpc_agent_s_status_is_the_caller_s_a2a_error() {
 }
 
 #[test]
+fn grpc_answers_need_valid_completion_status_after_complete_messages() {
+    use busbar_plugin_abi::records::{Reply, Writer};
+
+    let task = [0x0a, 1, b't'];
+    let stream_task = [0x0a, 3, 0x0a, 1, b't'];
+    for status in [
+        None,
+        Some(b"".as_slice()),
+        Some(b"invalid"),
+        Some(b"+0"),
+        Some(b"00"),
+        Some(b"05"),
+        Some(b"17"),
+        Some(b"0"),
+    ] {
+        let mut trailers = Reply::new();
+        if let Some(status) = status {
+            trailers
+                .put_pair(generic::PAIR, "grpc-status", status)
+                .expect("status");
+        }
+        let ok = status == Some(b"0");
+
+        let mut unary = Answer::new(Op::GetTask, GRPC_V10, JSONRPC_V10, Some("7"));
+        assert!(!unary.head(200, Some("application/grpc"), &[]));
+        let mut events = Vec::new();
+        unary.body(&grpc::frame(&task), &mut events);
+        assert!(events.is_empty());
+        if status.is_some() {
+            unary.trailers(trailers.as_bytes());
+        }
+        let End::Whole { status, body, .. } = unary.end() else {
+            panic!("a whole answer");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        if ok {
+            assert_eq!(status, 200);
+            assert_eq!(body["result"]["id"], "t");
+        } else {
+            assert_eq!(status, 502);
+            assert_eq!(body["error"]["code"], -32006);
+        }
+
+        let mut stream = Answer::new(Op::Subscribe, GRPC_V10, JSONRPC_V10, Some("7"));
+        assert!(stream.head(200, Some("application/grpc"), &[]));
+        stream.body(&grpc::frame(&stream_task), &mut events);
+        assert_eq!(events.len(), 1);
+        assert!(text(&events[0]).contains("\"result\""));
+        stream.trailers(trailers.as_bytes());
+        let End::Events(last) = stream.end() else {
+            panic!("a stream");
+        };
+        if ok {
+            assert!(last.is_empty());
+        } else {
+            assert_eq!(last.len(), 1);
+            let json = last[0].strip_prefix(b"data: ").expect("an SSE event");
+            let error: serde_json::Value = serde_json::from_slice(json).expect("JSON");
+            assert_eq!(error["error"]["code"], -32006);
+        }
+    }
+}
+
+#[test]
 fn a_stream_is_read_back_event_by_event() {
     let mut answer = Answer::new(Op::Stream, REST_V03, JSONRPC_V10, Some("7"));
     assert!(answer.head(200, Some("text/event-stream; charset=utf-8"), &[]));
