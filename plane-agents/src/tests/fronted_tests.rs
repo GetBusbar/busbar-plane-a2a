@@ -5,8 +5,8 @@
 //! advertises", "What Busbar signs"; website docs/a2a.mdx "What Busbar serves at /a2a/agents/planner").
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{tag, SignedRec};
-use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_abi::plane::{tag, SignRec, SignedRec};
+use busbar_plugin_abi::records::{Records, Reply, Writer};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::fronted::{self, Signature};
@@ -100,6 +100,46 @@ fn the_websites_example_is_served_as_the_website_shows_it() {
 fn what_is_served_is_its_own_canonical_form_which_is_what_is_signed() {
     let bytes = fronted::rewrite(PLANNER, AT).expect("served");
     assert_eq!(crate::card_verify::payload(&bytes), Ok(bytes.clone()));
+}
+
+#[test]
+fn skills_in_the_signed_card_inherit_the_gateway_security_requirement() {
+    let backend = br#"{
+      "url": "https://planner.example/rpc",
+      "supportedInterfaces": [
+        {"url": "https://planner.example/rpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+      ],
+      "securitySchemes": {"vendor": {"httpAuthSecurityScheme": {"scheme": "Bearer"}}},
+      "skills": [
+        {"id": "modern", "name": "Modern", "description": "Build a plan", "tags": ["planning"],
+         "securityRequirements": [{"schemes": {"vendor": {"list":[]}}}]},
+        {"id": "legacy", "name": "Legacy", "security": [{"vendor": []}],
+         "x-metadata": {"security": "General topic"}}
+      ]
+    }"#;
+    let bytes = fronted::rewrite(backend, AT).expect("served");
+    let mut out = Reply::new();
+    fronted::ask_signature(&mut out, &bytes, 42).expect("SIGN intent");
+    let intent = Records::new(out.as_bytes())
+        .flatten()
+        .find(|record| record.tag == tag::SIGN)
+        .expect("SIGN record");
+    let (_, payload) = intent.pod_tail::<SignRec>().expect("SIGN payload");
+    let signed = fronted::signed(&bytes, "PROT", "SIG").expect("signed card");
+    assert_eq!(crate::card_verify::payload(&signed).as_deref(), Ok(payload));
+
+    let card: Value = sonic_rs::from_slice(payload).expect("card");
+    let expected_skills = sonic_rs::json!([
+        {"id": "modern", "name": "Modern", "description": "Build a plan", "tags": ["planning"]},
+        {"id": "legacy", "name": "Legacy", "x-metadata": {"security": "General topic"}}
+    ]);
+    assert_eq!(card.get("skills"), Some(&expected_skills));
+    assert!(card
+        .get("securityRequirements")
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.get("schemes"))
+        .and_then(|v| v.get(fronted::SCHEME))
+        .is_some());
 }
 
 #[test]
