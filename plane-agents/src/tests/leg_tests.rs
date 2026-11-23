@@ -81,6 +81,7 @@ fn the_caller_s_own_leg_then_the_relay_form_then_the_card_s_first() {
         reach(word, JSONRPC_V10, JSONRPC_V10),
         Reach::Over(JSONRPC_V10)
     );
+    assert_eq!(reach(word, REST_V03, JSONRPC_V10), Reach::Over(JSONRPC_V10));
     assert_eq!(reach(word, REST_V03, REST_V03), Reach::Over(GRPC_V10));
     // A card that declares no interface: the call goes out as it came. One whose interfaces busbar speaks none of:
     // nothing is dialled.

@@ -51,7 +51,8 @@ impl Core {
             if head.flags & plane::LK_PREFIX != 0 {
                 assert_eq!(head.flags, plane::LK_PREFIX | plane::LK_CALLER);
                 assert_eq!(key, b"task/");
-                for task in self.chains.keys() {
+                assert_eq!(head.limit, 257, "256 tasks plus the truncation sentinel");
+                for task in self.chains.keys().take(head.limit as usize) {
                     let key = format!("task/{task}");
                     let mut tail = key.clone().into_bytes();
                     tail.extend_from_slice(b"vendor\nworking");
@@ -332,4 +333,18 @@ fn health_never_consults_the_trust_book_or_dials_an_agent() {
     );
     assert_eq!(out.json(200)["healthy"], true);
     host.assert_needs_declared("native-health-no-dial");
+}
+
+#[test]
+fn only_a_returned_sentinel_marks_the_task_listing_truncated() {
+    for (count, truncated) in [(256, false), (257, true)] {
+        let mut core = Core::default();
+        for i in 0..count {
+            core = core.with(&format!("task-{i:03}"), 0, 0);
+        }
+        let report = run(&mut core);
+        assert_eq!(report["tasks"], 256);
+        assert_eq!(report["truncated"], truncated);
+        assert_eq!(core.afters.len(), 256);
+    }
 }

@@ -46,7 +46,7 @@ fn empty_and_truncated_json_keep_the_parse_error_and_null_id() {
         let answer = error(body, 400);
         assert_eq!(answer["jsonrpc"], "2.0");
         assert_eq!(answer["error"]["code"], -32700);
-        assert!(answer["id"].is_null());
+        assert_eq!(answer.get("id"), Some(&serde_json::Value::Null));
     }
 }
 
@@ -89,11 +89,14 @@ fn unknown_methods_echo_every_existing_id_shape() {
         assert_eq!(answer["jsonrpc"], "2.0");
         assert_eq!(answer["error"]["code"], -32601);
         assert_eq!(
-            answer["id"],
-            serde_json::from_str::<serde_json::Value>(id).unwrap()
+            answer.get("id"),
+            Some(&serde_json::from_str::<serde_json::Value>(id).unwrap())
         );
     }
-    assert!(error(br#"{"jsonrpc":"2.0","method":"tasks/launch"}"#, 404)["id"].is_null());
+    assert_eq!(
+        error(br#"{"jsonrpc":"2.0","method":"tasks/launch"}"#, 404).get("id"),
+        Some(&serde_json::Value::Null)
+    );
 }
 
 #[test]

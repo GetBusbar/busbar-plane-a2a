@@ -553,7 +553,11 @@ fn an_a2a_0_3_caller_reaches_a_1_0_json_rpc_agent_in_1_0() {
     let ours = seen.minted();
     let answered = seen.json();
     assert_eq!(answered["id"], 1);
-    let task = &answered["result"];
+    assert!(
+        answered.get("error").is_none(),
+        "success has no error member"
+    );
+    let task = answered.get("result").expect("success carries a result");
     assert_eq!(task["kind"], "task", "the caller reads A2A 0.3");
     assert_eq!(task["id"], ours.as_str());
     assert_eq!(task["status"]["state"], "completed");
@@ -901,13 +905,38 @@ fn a_stream_from_an_a2a_0_3_http_json_agent_reaches_a_1_0_json_rpc_caller() {
     let last = "data: {\"kind\":\"status-update\",\"taskId\":\"far-task-1\",\"contextId\":\"ctx-1\",\"status\":{\"state\":\"completed\"},\"final\":true}\n\n";
     let stream = format!("{first}{last}");
     let (a, b) = stream.as_bytes().split_at(first.len() + 9);
-    answer!(
-        port,
-        session,
-        seen,
-        &head(200, &[("content-type", "text/event-stream")]),
-        &[(plane::P_BODY, a), (plane::P_BODY, b)],
+    let reply_head = head(200, &[("content-type", "text/event-stream")]);
+    let mut piece = |seen: &mut Seen, flags, bytes: &[u8]| {
+        port.piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            CALL,
+            flags,
+            bytes,
+            &mut |item| seen.take(item),
+        )
+        .expect("the stream piece");
+    };
+    piece(&mut seen, plane::P_HEAD, reply_head.as_bytes());
+    piece(&mut seen, plane::P_BODY, a);
+    assert!(
+        seen.body.ends_with(b"\n\n"),
+        "the first event can be dispatched"
     );
+    let first_events = seen.events();
+    assert_eq!(first_events.len(), 1);
+    assert_eq!(
+        first_events[0]["result"]["task"]["status"]["state"],
+        "TASK_STATE_WORKING"
+    );
+    assert_eq!(seen.ends, 0);
+    piece(&mut seen, plane::P_BODY, b);
+    assert!(
+        seen.body.ends_with(b"\n\n"),
+        "the second event can be dispatched"
+    );
+    assert_eq!(seen.events().len(), 2);
+    piece(&mut seen, plane::P_END, &[]);
     port.end(session, &mut |item| seen.take(item)).expect("end");
     assert_eq!(seen.statuses, [200]);
     assert_eq!(
