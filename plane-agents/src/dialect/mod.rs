@@ -9,6 +9,9 @@ use crate::leg::Leg;
 use crate::proto::Binding;
 use sonic_rs::{JsonValueTrait, Value};
 
+mod ag_ui;
+pub(crate) use ag_ui::BrowserLine;
+
 mod grpc_v03;
 mod grpc_v10;
 mod http_json;

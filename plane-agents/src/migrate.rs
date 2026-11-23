@@ -30,6 +30,8 @@ const PUBLIC_URL: &str = "public_url";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AgentCfg {
+    #[serde(default)]
+    pub browser_origins: Vec<String>,
     /// The pin mechanism word: `jws_issuer_key`, `cert_spki`, `mtls` or `unpinned`.
     pub pin: Mechanism,
     /// `<n><s|m|h|d>`: the longest a card verification is reused.
@@ -518,6 +520,7 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
             .map(|fp| to_bytes(&json!({"fingerprint": fp})).unwrap_or_default()),
     };
     let agent = AgentCfg {
+        browser_origins: Vec::new(),
         pin: mechanism,
         reverify_ttl: old.reverify_ttl,
         recovery_backoff: old.recovery_backoff,

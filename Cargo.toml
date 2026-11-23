@@ -56,6 +56,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 # Core's pin: core line 0e55e95a92 (the plugin SDK and the safe test facade), the rev in `.busbar-ref`.
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "e13661c3969bde0a938a4a1708bbdc261eec9b63" }
 busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "e13661c3969bde0a938a4a1708bbdc261eec9b63" }
 busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "e13661c3969bde0a938a4a1708bbdc261eec9b63" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba

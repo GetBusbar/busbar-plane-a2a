@@ -46,6 +46,7 @@ use sonic_rs::{JsonValueTrait, Value};
 use crate::attempt::{classify, Verdict};
 use crate::card_verify::{self, Asked};
 use crate::connect::{self, Connect};
+use crate::dialect::BrowserLine;
 use crate::fronted::{self, Signature};
 use crate::grpc;
 use crate::health::{self, Health};
@@ -125,6 +126,7 @@ enum Stage {
 /// One A2A request in flight (the session type of IF 6.5).
 #[derive(Debug, Default)]
 pub struct Call {
+    browser_line: Option<BrowserLine>,
     binding: Binding,
     screen_output: bool,
     op: Op,
@@ -290,12 +292,74 @@ impl Call {
     fn refuse<W: Writer>(&mut self, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
         self.stage = Stage::Answered;
         self.responded = true;
+        if self.browser_line.is_some() {
+            return wire::respond(
+                out,
+                fail.http,
+                "application/json",
+                &BrowserLine::error(fail),
+            );
+        }
         if self.binding == Binding::Grpc {
             return grpc::refuse(out, fail);
         }
         let id = fail.id.clone().or_else(|| self.rpc_id_value());
         let body = proto::error_body(self.binding, id.as_ref(), fail);
         wire::respond(out, fail.http, "application/json", &body)
+    }
+}
+
+fn entitle_agent(call: &mut Call, out: &mut impl Writer) -> Result<(), Fail> {
+    let agent = call.agent.as_deref().ok_or_else(Fail::unsupported)?;
+    out.put_pod_tail(
+        tag::ENTITLE,
+        &EntitleRec { check: 1, _r: 0 },
+        grant(agent).as_bytes(),
+    )?;
+    call.stage = Stage::Entitling;
+    Ok(())
+}
+
+impl A2a {
+    fn browser_request(
+        &self,
+        req: &PlaneReq<'_>,
+        line: BrowserLine,
+        out: &mut impl Writer,
+    ) -> Result<Call, Fail> {
+        let mut call = Call {
+            browser_line: Some(line),
+            ..Call::default()
+        };
+        let registered = line
+            .agent(req.path.get())
+            .and_then(|name| self.agents.get_key_value(name));
+        let Some((name, agent)) = registered else {
+            call.refuse(out, &RpcFail::refused(404, "no such agent"))?;
+            return Ok(call);
+        };
+        let mut origins = req
+            .headers
+            .get()
+            .iter()
+            .filter(|pair| pair.name.get().eq_ignore_ascii_case("origin"))
+            .map(|pair| pair.value.get());
+        if let Some(origin) = origins.next() {
+            if origins.next().is_some()
+                || !std::str::from_utf8(origin).is_ok_and(|value| {
+                    busbar_contract::jsonrpc::origin_admitted(value, &agent.browser_origins)
+                })
+            {
+                call.refuse(
+                    out,
+                    &RpcFail::refused(403, "origin is not allowed for this agent"),
+                )?;
+                return Ok(call);
+            }
+        }
+        call.agent = Some(name.clone());
+        entitle_agent(&mut call, out)?;
+        Ok(call)
     }
 }
 
@@ -470,6 +534,9 @@ impl Plane for A2a {
     ) -> Result<Call, Fail> {
         if req.route == route::PUSH_IN {
             return self.push_in(h, req, body.get(), out);
+        }
+        if let Some(line) = BrowserLine::at(req.route) {
+            return self.browser_request(req, line, out);
         }
         let path = req.path.get();
         let loc = proto::locate(path);
@@ -791,12 +858,7 @@ impl Plane for A2a {
                     }
                 }
             }
-            out.put_pod_tail(
-                tag::ENTITLE,
-                &EntitleRec { check: 1, _r: 0 },
-                grant(agent).as_bytes(),
-            )?;
-            call.stage = Stage::Entitling;
+            entitle_agent(&mut call, out)?;
         }
         project(req.flags, &call, text, read, out)?;
         // What the agent is sent. A request that sets a push callback is never forwarded: its body is not kept.
@@ -982,6 +1044,9 @@ impl Plane for A2a {
         }
         let (status, text) = refusal_of(arg.get());
         let fail = RpcFail::refused(status, &text);
+        if BrowserLine::at(req.route).is_some() {
+            return wire::respond(out, status, "application/json", &BrowserLine::error(&fail));
+        }
         if grpc::method(req.path.get()).is_some() {
             return grpc::refuse(out, &fail);
         }
@@ -2025,6 +2090,9 @@ impl A2a {
                     return list_granted(s, granted == Some(true), out);
                 }
                 if granted == Some(true) {
+                    if let Some(line) = s.browser_line {
+                        return s.refuse(out, &line.incompatible(crate::UPSTREAM_DIALECT));
+                    }
                     return admit(s, out);
                 }
                 let agent = s.agent.as_deref().unwrap_or_default();

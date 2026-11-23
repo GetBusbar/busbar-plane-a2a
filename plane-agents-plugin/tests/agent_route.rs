@@ -245,3 +245,107 @@ fn a_get_on_the_per_agent_endpoint_is_the_agents_card() {
         );
     }
 }
+
+// AG-UI RunAgentInput (https://docs.ag-ui.com/concepts/agents) and the Vercel
+// DefaultChatTransport submit envelope (https://ai-sdk.dev/docs/ai-sdk-ui/transport).
+const WEB_CALLS: [(&str, &[u8]); 2] = [
+    (
+        "ag-ui",
+        include_bytes!("../../plane-agents/src/dialect/ag_ui/fixtures/run.json"),
+    ),
+    (
+        "ui-message-stream",
+        include_bytes!("../../plane-agents/src/dialect/ag_ui/fixtures/use-chat.json"),
+    ),
+];
+
+#[test]
+fn browser_agent_lines_check_the_named_origin_and_grant_before_protocol_selection() {
+    use busbar_plugin_abi::plane::EntitleAns;
+    use busbar_plugin_abi::records::{Reply, Writer};
+    use busbar_plugin_abi::types::{Bytes, Pair, Str};
+
+    let table = declared();
+    let rest =
+        route_of(&table, POST, "/a2a/agents/vendor/message:send").expect("existing REST route");
+    let host = harness();
+    let config = br#"{"format":2,"agents":{"vendor":{"pin":"cert_spki","browser_origins":["https://app.example"]},"other":{"pin":"cert_spki"}}}"#;
+    let port = host.open_plane("ui-agent-routes", config).expect("open");
+    for (line, body) in WEB_CALLS {
+        for (agent, origins, grant, expected) in [
+            ("vendor", vec![], true, 400),
+            ("vendor", vec!["https://app.example"], true, 400),
+            ("vendor", vec!["https://app.example"], false, 403),
+            ("other", vec!["https://app.example"], true, 403),
+            ("vendor", vec!["http://localhost"], true, 403),
+            (
+                "vendor",
+                vec!["https://app.example.attacker.example"],
+                true,
+                403,
+            ),
+            (
+                "vendor",
+                vec!["https://app.example", "https://app.example"],
+                true,
+                403,
+            ),
+        ] {
+            let path = format!("/a2a/{line}/{agent}");
+            let route = route_of(&table, POST, &path).expect("browser route");
+            assert_ne!(route, rest);
+            assert_ne!(Some(route), route_of(&table, POST, "/a2a/message:send"));
+            let headers: Vec<_> = origins
+                .iter()
+                .map(|origin| Pair {
+                    name: Str::new("oRiGiN"),
+                    value: Bytes::new(origin.as_bytes()),
+                })
+                .collect();
+            let mut req = request(route, "POST", &path);
+            req.headers = &headers;
+            let mut observed = Observed::default();
+            let mut session = port
+                .request(&req, body, &mut |item| observed.take(item))
+                .expect("request");
+            if observed.statuses.is_empty() {
+                assert_eq!(observed.grants, [(1, format!("agent:{agent}"))]);
+                observed.grants.clear();
+                let mut answer = Reply::new();
+                answer
+                    .put_pod(
+                        tag::ENTITLE_ANS,
+                        &EntitleAns {
+                            check: 1,
+                            granted: u32::from(grant),
+                        },
+                    )
+                    .expect("grant answer");
+                port.piece(
+                    &mut session,
+                    plane::FROM_CORE,
+                    0,
+                    plane::P_ENTITLE,
+                    answer.as_bytes(),
+                    &mut |item| observed.take(item),
+                )
+                .expect("entitlement");
+            } else {
+                assert!(
+                    expected == 403 && grant,
+                    "the grant precedes protocol selection"
+                );
+            }
+            let refusal = observed.json(expected);
+            if expected == 400 {
+                assert!(
+                    refusal["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("a2a"),
+                    "{refusal}"
+                );
+            }
+        }
+    }
+}

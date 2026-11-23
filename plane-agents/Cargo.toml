@@ -22,7 +22,7 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-# The ONE busbar crate a plugin names at runtime (IF section 15 rule 1), pinned by git rev to `.busbar-ref`.
+busbar-contract = { workspace = true } # shared exact-origin admission
 busbar-plugin-abi = { workspace = true }
 # The bag and every wire value (AGREED 223: the plugin parses with its own JSON stack).
 sonic-rs = { workspace = true }

@@ -124,6 +124,7 @@ pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 /// claims and the authentication; the plane only names what it takes.
 pub(crate) mod route {
     /// `RouteRec.methods`: the kept encoding of core's route table (the abi names no method bits).
+    use crate::dialect::BrowserLine;
     use crate::route_record::Admission;
 
     pub(crate) const GET: u32 = 1;
@@ -203,6 +204,8 @@ pub(crate) mod route {
     /// Every route's record, by id: the data routes and the admin verbs. Busbar's own card is public
     /// and an admin verb is the operator's: scope none, money none.
     pub(crate) const ADMISSIONS: &[(u32, Admission)] = &[
+        (BrowserLine::RUN_ID, CALL),
+        (BrowserLine::CHAT_ID, CALL),
         (GRPC, CALL),
         (CARD_ROOT, Admission::free()),
         (CARD, CARD_READ),
@@ -222,6 +225,18 @@ pub(crate) mod route {
     /// so `POST` there is the agent's JSON-RPC endpoint and `GET` its card, never a row of `/a2a/{*rest}`. A
     /// pattern matches its `/` spelling too.
     pub(crate) const TABLE: &[(u32, u32, u32, &str)] = &[
+        (
+            BrowserLine::RUN_ID,
+            POST,
+            super::plane::AUTH_PRINCIPAL,
+            BrowserLine::RUN_ROUTE,
+        ),
+        (
+            BrowserLine::CHAT_ID,
+            POST,
+            super::plane::AUTH_PRINCIPAL,
+            BrowserLine::CHAT_ROUTE,
+        ),
         (
             GRPC,
             POST,
@@ -288,6 +303,7 @@ const REVERIFY_DEFAULT_NS: u64 = 5_000_000_000;
 /// core's.
 #[derive(Debug)]
 pub(crate) struct Agent {
+    pub(crate) browser_origins: Vec<String>,
     /// The pin mechanism: what the card must prove before it is sighted.
     pub(crate) pin: migrate::Mechanism,
     /// `reverify_ttl` in nanoseconds; 0 = the card is looked at before every call.
@@ -317,6 +333,7 @@ impl Agent {
             })?,
         };
         Ok(Agent {
+            browser_origins: cfg.browser_origins.clone(),
             pin: cfg.pin,
             reverify_ns,
             verified: AtomicU64::new(0),

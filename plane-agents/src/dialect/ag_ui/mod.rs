@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Browser ingress for agent runs. The request path selects the caller's wire.
+
+use crate::ir::RpcFail;
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BrowserLine {
+    Run,
+    Chat,
+}
+
+impl BrowserLine {
+    pub(crate) const RUN_ID: u32 = 14;
+    pub(crate) const CHAT_ID: u32 = 15;
+    pub(crate) const RUN_ROUTE: &'static str = "/a2a/ag-ui/{agent_id}";
+    pub(crate) const CHAT_ROUTE: &'static str = "/a2a/ui-message-stream/{agent_id}";
+
+    pub(crate) fn at(route: u32) -> Option<Self> {
+        match route {
+            Self::RUN_ID => Some(Self::Run),
+            Self::CHAT_ID => Some(Self::Chat),
+            _ => None,
+        }
+    }
+
+    fn pattern(self) -> &'static str {
+        match self {
+            Self::Run => Self::RUN_ROUTE,
+            Self::Chat => Self::CHAT_ROUTE,
+        }
+    }
+
+    pub(crate) fn agent(self, path: &str) -> Option<&str> {
+        let prefix = self.pattern().strip_suffix("{agent_id}")?;
+        let agent = path.strip_prefix(prefix)?.trim_end_matches('/');
+        (!agent.is_empty() && !agent.contains('/')).then_some(agent)
+    }
+
+    pub(crate) fn incompatible(self, protocol: &str) -> RpcFail {
+        let caller = match self {
+            Self::Run => "ag-ui",
+            Self::Chat => "ui-message-stream",
+        };
+        RpcFail::invalid_request(&format!(
+            "the {caller} line cannot call an agent using protocol {protocol}"
+        ))
+    }
+
+    // A non-successful HTTP request has no SSE stream. This document precedes the
+    // AG-UI or UI Message Stream decoder on the client.
+    pub(crate) fn error(fail: &RpcFail) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct Error<'a> {
+            message: &'a str,
+        }
+        sonic_rs::to_vec(&Error {
+            message: &fail.message,
+        })
+        .expect("a string serializes to JSON")
+    }
+}
