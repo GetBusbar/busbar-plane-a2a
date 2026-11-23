@@ -195,6 +195,27 @@ fn proto(kind: &str, v: &Value) -> Vec<u8> {
     out
 }
 
+#[test]
+fn v1_agent_stream_fixtures_open_with_the_current_task() {
+    for case in ["stream", "subscribe"] {
+        let bytes = std::fs::read(fixture_root().join("cases").join(format!("{case}.json")))
+            .expect("case file");
+        let fixture: Value = serde_json::from_slice(&bytes).expect("case JSON");
+        for binding in ["jsonrpc-v10", "http_json-v10", "grpc-v10"] {
+            let first = &fixture["upstream"][binding]["stream"]["answer"]["events"][0]["data"];
+            let payload = if binding == "jsonrpc-v10" {
+                &first["result"]
+            } else {
+                first
+            };
+            assert_eq!(payload["task"]["id"], "far-task-1", "{case}/{binding}");
+            assert_eq!(payload["task"]["contextId"], "ctx-1");
+            assert_eq!(payload["task"]["status"]["state"], "TASK_STATE_WORKING");
+            assert!(payload.get("statusUpdate").is_none());
+        }
+    }
+}
+
 const HELD_TASK: &str = "t-1";
 
 fn caller_body(input: &Value, op: &str) -> Vec<u8> {
