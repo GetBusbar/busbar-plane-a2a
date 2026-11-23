@@ -337,12 +337,16 @@ fn blank(body: &[u8]) -> bool {
     body.iter().all(u8::is_ascii_whitespace)
 }
 
-/// `name`'s value in a `a=b&c=d` query.
-fn query_param<'q>(query: &'q str, name: &str) -> Option<&'q str> {
+/// `name`'s percent-decoded value in an `a=b&c=d` query.
+fn query_param(query: &str, name: &str) -> Option<String> {
     query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
-        .find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(v))
+        .find_map(|(key, value)| {
+            grpc::unpercent(key.as_bytes())
+                .eq_ignore_ascii_case(name)
+                .then(|| grpc::unpercent(value.as_bytes()))
+        })
 }
 
 /// An HTTP+JSON call's params, read from its path, query and body: the task its path names (`/tasks/<id>...`,
