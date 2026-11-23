@@ -891,3 +891,6 @@ fn an_agent_whose_card_declares_no_binding_busbar_speaks_is_never_dialled() {
     );
     host.assert_needs_declared("legs-unknown");
 }
+
+#[path = "support/ir_recording.rs"]
+mod ir_recording;
