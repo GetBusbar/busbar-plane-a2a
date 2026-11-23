@@ -9,6 +9,9 @@ license.workspace = true
 publish.workspace = true
 description = "The A2A plane for busbar on the MIN-3 plugin interface: it maps A2A JSON-RPC and HTTP+JSON requests to facts, wants and intents; core routes, authenticates, stores and delivers."
 
+[package.metadata.busbar]
+build-script = "generates prost messages and ProtoJSON serde from the vendored A2A protocol, preserving its null collection semantics"
+
 [lints]
 workspace = true
 
