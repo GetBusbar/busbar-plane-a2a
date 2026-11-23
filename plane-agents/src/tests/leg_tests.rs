@@ -521,3 +521,41 @@ fn output_gate_malformed_task_collections_are_unread() {
         );
     }
 }
+
+#[test]
+fn same_leg_gate_preserves_event_fields_and_projects_all_data_lines() {
+    let mut answer = Answer::new(Op::Stream, JSONRPC_V10, JSONRPC_V10, Some("7"));
+    answer.screen_output();
+    answer.head(200, Some("text/event-stream"), &[]);
+    let event = b"id: resume-here\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\r\ndata: \"result\":{\"message\":{\"parts\":[{\"text\":\"visible\"}]}}}\r\n\r\n";
+    let mut events = Vec::new();
+    answer.body(&event[..12], &mut events);
+    assert!(events.is_empty());
+    assert!(answer.take_output().unwrap().bytes.is_empty());
+    answer.body(&event[12..], &mut events);
+    assert_eq!(events, [event.to_vec()]);
+    let output = answer.take_output().unwrap();
+    assert!(output.unread, "sideband SSE fields also reach the client");
+    let facts: serde_json::Value = serde_json::from_slice(&output.bytes).unwrap();
+    assert_eq!(facts["message"]["parts"][0]["text"], "visible");
+}
+
+#[test]
+fn same_leg_unknown_fields_and_malformed_json_are_explicitly_unread() {
+    for bytes in [
+        br#"{"result":{"message":{"parts":[{"text":"visible","extension":"opaque"}]}}}"#.as_slice(),
+        br#"{"result":{"task":{"status":{"state":"working"},"metadata":{"opaque":true}}}}"#,
+        br#"{"error":{"code":-32003,"message":"refused","data":{"opaque":true}}}"#,
+        b"invalid upstream JSON",
+    ] {
+        let mut answer = Answer::new(Op::GetTask, JSONRPC_V10, JSONRPC_V10, Some("7"));
+        answer.screen_output();
+        answer.head(200, Some("application/json"), &[]);
+        answer.body(bytes, &mut Vec::new());
+        let End::Whole { body, .. } = answer.end() else {
+            panic!("whole reply")
+        };
+        assert_eq!(body, bytes);
+        assert!(answer.take_output().unwrap().unread);
+    }
+}
