@@ -38,6 +38,7 @@ const ACTS_HOME: &str = "/opt/busbar-conformance/a2a-acts";
 const COMPLIANCE_HOME: &str = "/opt/busbar-conformance/a2a-compliance";
 const BEHAVIORS: &str = include_str!("acts-behaviors.yaml");
 const JUDGE_BUDGET: Duration = Duration::from_secs(40 * 60);
+const ACTS_BINDINGS: &[&str] = &["jsonrpc", "grpc", "rest"];
 
 fn home(var: &str, default: &str) -> PathBuf {
     std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
@@ -169,6 +170,8 @@ impl Acts {
         deviation: Option<(u16, u16)>,
     ) -> Res<Value> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        // The runner uses its own working directory. Give it absolute artifact paths.
+        let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
         let behaviors = dir.join("sut-behaviors.yaml");
         std::fs::write(&behaviors, BEHAVIORS).map_err(|e| e.to_string())?;
         let reports = dir.join("reports");
@@ -196,58 +199,114 @@ impl Acts {
         for b in bindings {
             cmd.args(["--transport", b]);
         }
-        let (code, _) = run_tool(cmd, dir, "acts", JUDGE_BUDGET)?;
-        let mut per = serde_json::Map::new();
-        let mut failed_must: Vec<String> = Vec::new();
-        for entry in std::fs::read_dir(&reports)
-            .map_err(|e| format!("run_acts.py (exit {code}) wrote no report directory: {e}"))?
-            .flatten()
+        let (code, stdout) = run_tool(cmd, &dir, "acts", JUDGE_BUDGET)?;
+        let expected = if bindings == ["all"] {
+            ACTS_BINDINGS
+        } else {
+            bindings
+        };
+        acts_reports(&reports, expected, code, &stdout)
+    }
+}
+
+/// The pinned runner prints the number of passed and executed MUST cases for each binding.
+/// The executed denominator excludes skips.
+fn acts_must_score(stdout: &str, binding: &str) -> Option<(usize, usize)> {
+    let heading = format!("ACTS busbar / {binding} — ");
+    let score = stdout
+        .lines()
+        .skip_while(|line| !line.starts_with(&heading))
+        .skip(1)
+        .take_while(|line| line.starts_with(' '))
+        .find_map(|line| line.trim_start().strip_prefix("MUST "))?;
+    let mut fields = score.split_whitespace();
+    let (passed, executed) = fields.next()?.split_once('/')?;
+    if fields.next()? != "passed" {
+        return None;
+    }
+    Some((passed.parse().ok()?, executed.parse().ok()?))
+}
+
+fn acts_reports(dir: &Path, expected: &[&str], code: i32, stdout: &str) -> Res<Value> {
+    let mut per_binding = serde_json::Map::new();
+    let mut report_paths = serde_json::Map::new();
+    let mut failed_must = Vec::new();
+    for reported in stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("report: "))
+    {
+        let path = Path::new(reported);
+        let error = |why: &str| format!("{}: {why}", path.display());
+        if path.parent() != Some(dir)
+            || path.extension().and_then(std::ffi::OsStr::to_str) != Some("json")
         {
-            let Ok(report) = std::fs::read(entry.path())
-                .map_err(|e| e.to_string())
-                .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()))
-            else {
-                continue;
-            };
-            let Some(binding) = report.get("transport").and_then(Value::as_str) else {
-                continue;
-            };
-            for suite in report
-                .get("suites")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                for t in suite
-                    .get("tests")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    if t.get("level").and_then(Value::as_str) == Some("must")
-                        && matches!(
-                            t.get("result").and_then(Value::as_str),
-                            Some("fail" | "error")
-                        )
-                    {
-                        failed_must.push(format!(
-                            "{binding}: {}",
-                            t.get("id").and_then(Value::as_str).unwrap_or("?")
-                        ));
-                    }
+            return Err(error("unexpected ACTS report path"));
+        }
+        let bytes = std::fs::read(path).map_err(|e| error(&e.to_string()))?;
+        let report: Value = serde_json::from_slice(&bytes).map_err(|e| error(&e.to_string()))?;
+        let binding = report["transport"]
+            .as_str()
+            .ok_or_else(|| error("missing binding"))?;
+        if !expected.contains(&binding) || per_binding.contains_key(binding) {
+            return Err(error(&format!("unexpected or duplicate binding {binding}")));
+        }
+        let summary = report
+            .get("summary")
+            .filter(|summary| !summary.is_null())
+            .ok_or_else(|| error("missing summary"))?;
+        let suites = report["suites"]
+            .as_array()
+            .ok_or_else(|| error("missing suites"))?;
+        let failures_before = failed_must.len();
+        let mut must_rows = 0;
+        for suite in suites {
+            let tests = suite["tests"]
+                .as_array()
+                .ok_or_else(|| error("missing suite tests"))?;
+            for test in tests.iter().filter(|test| test["level"] == "must") {
+                let id = test["id"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| error("MUST row is missing a case ID"))?;
+                let result = test["result"]
+                    .as_str()
+                    .filter(|result| !result.trim().is_empty())
+                    .ok_or_else(|| error(&format!("MUST case {id} is missing a result")))?;
+                must_rows += 1;
+                if matches!(result, "fail" | "error") {
+                    failed_must.push(format!("{binding}: {id}"));
                 }
             }
-            per.insert(
-                binding.to_owned(),
-                report.get("summary").cloned().unwrap_or(Value::Null),
-            );
         }
-        if per.is_empty() {
-            return Err(format!("run_acts.py (exit {code}) wrote no report"));
+        let (passed, executed) = acts_must_score(stdout, binding)
+            .ok_or_else(|| error("missing MUST execution tally in acts.out"))?;
+        let failures = failed_must.len() - failures_before;
+        if executed > must_rows || executed.checked_sub(passed) != Some(failures) {
+            return Err(error("MUST execution tally disagrees with the report rows"));
         }
-        failed_must.sort();
-        Ok(json!({ "exit": code, "per_binding": per, "failed_must": failed_must }))
+        // The printed tally establishes successful execution. The report rows establish
+        // case identities and corroborate failures.
+        if code == 0 && (passed == 0 || failures != 0) {
+            return Err(error("no successful MUST run despite exit 0"));
+        }
+        per_binding.insert(binding.to_owned(), summary.clone());
+        report_paths.insert(binding.to_owned(), json!(path.to_string_lossy()));
     }
+    for binding in expected {
+        if !per_binding.contains_key(*binding) {
+            return Err(format!(
+                "{}: ACTS (exit {code}) wrote no {binding} report",
+                dir.display()
+            ));
+        }
+    }
+    failed_must.sort();
+    Ok(json!({
+        "exit": code,
+        "per_binding": per_binding,
+        "failed_must": failed_must,
+        "reports": report_paths,
+    }))
 }
 
 /// The failed MUST ids of `report` on `binding`.
@@ -363,9 +422,12 @@ fn acts(work: &Path) -> (Legs, Counts) {
         busbar.alive()?;
         let run = a.run(&dir.join("acts"), &base, &["all"], None);
         busbar.alive()?;
-        let run = run?;
-        counts.insert("subject".to_owned(), run.clone());
+        counts.insert(
+            "subject".to_owned(),
+            run.clone().unwrap_or_else(|e| json!({ "error": e })),
+        );
         counts.insert("operator_steps_wrong".to_owned(), json!(findings));
+        let run = run?;
         if exit_of(&run) == 0 && findings.is_empty() {
             Ok("ACTS passed busbar on every binding".to_owned())
         } else {
