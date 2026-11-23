@@ -3,8 +3,8 @@
 
 //! THE PROVIDER LIBRARY AS THIS PLANE SEES IT (ARCH-X03, DESIGN-REFINE PROVIDERS): core's one connection
 //! library names an entry's owner by its `protocol`, the admitted plane declaring that word as an upstream
-//! dialect (D_DIALECT). This plane declares `a2a`, so a `providers:` entry with `protocol: a2a` is its own and an
-//! entry stating no protocol is taken by it (a single-word plane). The three bindings (JSON-RPC, HTTP+JSON, gRPC)
+//! dialect (D_DIALECT). This plane declares `a2a` and `ag-ui`, so a `providers:` entry with either protocol is its own, and an
+//! inline registration stating no protocol is taken as `a2a` (D_REGISTRATION_DEFAULT_DIALECT). The three bindings (JSON-RPC, HTTP+JSON, gRPC)
 //! are negotiated from the agent's card and stay the plane's business: the entry says only that the endpoint is
 //! an A2A agent. A registration at the declared path `/agents/*` is either `provider: <entry>` plus the plane's own
 //! keys, or the inline connection; core resolves the connection (url, auth, tls) and the plane's visible bag never
@@ -31,16 +31,30 @@ fn described() -> Vec<(u16, Vec<u8>)> {
         .collect()
 }
 
-/// The plane declares exactly one upstream dialect word, `a2a`, and no per-binding word: the binding is read from
-/// the agent's card at the call.
+/// The plane declares two upstream dialect words, `a2a` and `ag-ui`, and no per-binding word: the A2A binding is
+/// read from the agent's card at the call.
 #[test]
-fn the_plane_declares_the_one_upstream_dialect_word_a2a() {
+fn the_plane_declares_the_upstream_dialect_words_a2a_and_ag_ui() {
     let words: Vec<String> = described()
         .into_iter()
         .filter(|(t, _)| *t == tag::D_DIALECT)
         .map(|(_, b)| String::from_utf8(b).expect("text"))
         .collect();
-    assert_eq!(words, ["a2a"]);
+    assert_eq!(words, ["a2a", "ag-ui"]);
+}
+
+/// An inline registration stating no protocol defaults to `a2a` (D_REGISTRATION_DEFAULT_DIALECT, once), and the
+/// default is one of the declared words.
+#[test]
+fn the_plane_defaults_inline_registrations_to_a2a() {
+    let all = described();
+    let defaults: Vec<String> = all
+        .iter()
+        .filter(|(t, _)| *t == tag::D_REGISTRATION_DEFAULT_DIALECT)
+        .map(|(_, b)| String::from_utf8(b.clone()).expect("text"))
+        .collect();
+    assert_eq!(defaults, ["a2a"]);
+    assert!(all.iter().any(|(t, b)| *t == tag::D_DIALECT && b == b"a2a"));
 }
 
 /// The plane names no auth concept: no credential presentation row (the entry's auth is core's).
