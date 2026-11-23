@@ -126,6 +126,7 @@ pub(crate) mod route {
 
     pub(crate) const GET: u32 = 1;
     pub(crate) const POST: u32 = 1 << 2;
+    pub(crate) const DELETE: u32 = 1 << 5;
 
     /// The root card, for a deployment with one agent.
     pub(crate) const CARD_ROOT: u32 = 1;
@@ -252,7 +253,7 @@ pub(crate) mod route {
         ),
         (
             AGENT_REST,
-            GET | POST,
+            GET | POST | DELETE,
             super::plane::AUTH_PRINCIPAL,
             "/a2a/agents/{agent_id}/{*rest}",
         ),
@@ -265,7 +266,7 @@ pub(crate) mod route {
         ),
         (
             ROOT_REST,
-            GET | POST,
+            GET | POST | DELETE,
             super::plane::AUTH_PRINCIPAL,
             "/a2a/{*rest}",
         ),
