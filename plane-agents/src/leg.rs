@@ -731,6 +731,58 @@ pub(crate) struct Output {
     pub(crate) unread: bool,
 }
 
+impl Output {
+    fn state(&mut self, answer: crate::output::Answer<'_>) {
+        self.unread |= answer.unread();
+        let start = self.bytes.len();
+        if answer.write(&mut self.bytes).is_err() {
+            self.bytes.truncate(start);
+            self.unread = true;
+        }
+    }
+
+    fn payload(&mut self, value: &Value) {
+        self.unread |= unread_fields(value);
+        self.state(output_answer(value));
+    }
+
+    /// The unchanged JSON leg still reads the semantic payload. An error's extra details,
+    /// an unknown envelope member or an unreadable document also travel on this leg.
+    fn relay_json(&mut self, binding: Binding, bytes: &[u8]) {
+        use crate::output::Answer as Fact;
+        let Ok(root) = json::parse(bytes) else {
+            self.state(Fact::Unread);
+            return;
+        };
+        if let Some(error) = root.get("error").filter(|e| !e.is_null()) {
+            self.unread |=
+                extra(&root, &["jsonrpc", "id", "error"]) || extra(error, &["code", "message"]);
+            match (error.get("code").as_i64(), error.get("message").as_str()) {
+                (Some(code), Some(message)) => self.state(Fact::Error { code, message }),
+                _ => self.state(Fact::Unread),
+            }
+        } else if binding == Binding::JsonRpc {
+            self.unread |= extra(&root, &["jsonrpc", "id", "result"]);
+            match root.get("result") {
+                Some(payload) => self.payload(payload),
+                None => self.state(Fact::Unread),
+            }
+        } else {
+            self.payload(&root);
+        }
+    }
+
+    fn relay_event(&mut self, binding: Binding, event: &[u8]) {
+        self.unread |= event
+            .split(|b| *b == b'\n')
+            .any(|line| !line.trim_ascii().is_empty() && !line.starts_with(b"data:"));
+        match sse_data(event) {
+            Some(data) => self.relay_json(binding, &data),
+            None => self.state(crate::output::Answer::Unread),
+        }
+    }
+}
+
 impl Answer {
     pub(crate) fn new(op: Op, from: Leg, to: Leg, rpc_id: Option<&str>) -> Answer {
         Answer {
@@ -827,7 +879,11 @@ impl Answer {
         } else {
             let mut searched = self.searched;
             while let Some(len) = crate::session::event_len(&self.held[done..], searched) {
-                if let Some(data) = sse_data(&self.held[done..done + len]) {
+                let frame = &self.held[done..done + len];
+                if let Some(output) = self.output.as_mut().filter(|_| self.from == self.to) {
+                    output.relay_event(self.from.binding, frame);
+                    events.push(frame.to_vec());
+                } else if let Some(data) = sse_data(frame) {
                     let event = self.read_event(&data);
                     events.push(event);
                 }
@@ -852,6 +908,13 @@ impl Answer {
                 } else if let Some(fail) = self.grpc_fail() {
                     events.push(self.event(Err(fail)));
                 }
+            } else if let Some(output) = self
+                .output
+                .as_mut()
+                .filter(|_| self.from == self.to && !held.is_empty())
+            {
+                output.relay_event(self.from.binding, &held);
+                events.push(held);
             } else if let Some(data) = sse_data(&held) {
                 events.push(self.read_event(&data));
             }
@@ -868,6 +931,14 @@ impl Answer {
             self.render(Err(grpc::invalid_answer(
                 "the agent answered more than busbar reads",
             )))
+        } else if self.from == self.to
+            && self.from.binding != Binding::Grpc
+            && self.output.is_some()
+        {
+            if let Some(output) = &mut self.output {
+                output.relay_json(self.from.binding, &held);
+            }
+            (self.status, held)
         } else {
             self.whole(&held)
         };
@@ -950,16 +1021,12 @@ impl Answer {
     /// One answer in the relay form: its status and body.
     fn render(&mut self, read: Result<&Value, RpcFail>) -> (u16, Vec<u8>) {
         if let Some(output) = &mut self.output {
-            let facts = match &read {
-                Ok(payload) => output_answer(payload),
-                Err(fail) => crate::output::Answer::Error {
+            match &read {
+                Ok(payload) => output.payload(payload),
+                Err(fail) => output.state(crate::output::Answer::Error {
                     code: fail.code,
                     message: &fail.message,
-                },
-            };
-            output.unread |= facts.unread();
-            if facts.write(&mut output.bytes).is_err() {
-                output.unread = true;
+                }),
             }
         }
         let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
@@ -1135,6 +1202,106 @@ fn output_artifact(value: &Value) -> crate::output::Artifact<'_> {
         name: value.get("name").as_str(),
         description: value.get("description").as_str(),
         parts: output_parts(value),
+    }
+}
+
+/// Protocol control fields have no content projection. Everything outside the fields
+/// understood at this level (including extension metadata) must be declared unread.
+fn extra(value: &Value, known: &[&str]) -> bool {
+    !value.is_object() || members(value).any(|(name, _)| !known.contains(&name))
+}
+
+fn unread_parts(value: &Value) -> bool {
+    value
+        .get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|p| {
+                extra(
+                    p,
+                    &[
+                        "kind",
+                        "text",
+                        "data",
+                        "raw",
+                        "url",
+                        "file",
+                        "filename",
+                        "mediaType",
+                    ],
+                ) || p.get("kind").is_some_and(|k| k.as_str().is_none())
+                    || (p.get("text").is_some() || p.get("data").is_some())
+                        && (p.get("filename").is_some() || p.get("mediaType").is_some())
+            })
+        })
+}
+
+fn unread_message(value: &Value) -> bool {
+    extra(
+        value,
+        &[
+            "kind",
+            "messageId",
+            "contextId",
+            "taskId",
+            "referenceTaskIds",
+            "role",
+            "parts",
+        ],
+    ) || unread_parts(value)
+}
+
+fn unread_artifact(value: &Value) -> bool {
+    extra(value, &["artifactId", "name", "description", "parts"])
+        || ["name", "description"]
+            .iter()
+            .any(|name| value.get(*name).is_some_and(|v| v.as_str().is_none()))
+        || unread_parts(value)
+}
+
+fn unread_fields(root: &Value) -> bool {
+    let (kind, value) = payload_of(root);
+    if !std::ptr::eq(root, value) && members(root).count() != 1 {
+        return true;
+    }
+    let status = || {
+        value.get("status").is_some_and(|s| {
+            extra(s, &["state", "message", "timestamp"])
+                || s.get("message").is_some_and(unread_message)
+        })
+    };
+    match kind {
+        Payload::Message => unread_message(value),
+        Payload::Task => {
+            extra(
+                value,
+                &["kind", "id", "contextId", "status", "history", "artifacts"],
+            ) || status()
+                || value
+                    .get("history")
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| v.iter().any(unread_message))
+                || value
+                    .get("artifacts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| v.iter().any(unread_artifact))
+        }
+        Payload::StatusUpdate => {
+            extra(value, &["kind", "taskId", "contextId", "status", "final"]) || status()
+        }
+        Payload::ArtifactUpdate => {
+            extra(
+                value,
+                &[
+                    "kind",
+                    "taskId",
+                    "contextId",
+                    "artifact",
+                    "append",
+                    "lastChunk",
+                ],
+            ) || value.get("artifact").is_some_and(unread_artifact)
+        }
     }
 }
 
