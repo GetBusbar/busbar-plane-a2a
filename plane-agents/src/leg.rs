@@ -1163,7 +1163,7 @@ fn output_answer(value: &Value) -> crate::output::Answer<'_> {
     let state = status
         .and_then(|s| s.get("state"))
         .and_then(Value::as_str)
-        .and_then(task::state_word);
+        .and_then(crate::task::state_word);
     match kind {
         Payload::Message => Answer::Message {
             message: output_message(value),
