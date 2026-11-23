@@ -541,6 +541,64 @@ fn cancel_roundtrip_records_terminal_state_once_on_both_bindings() {
 }
 
 #[test]
+fn get_task_relays_outdated_states_without_rewriting_the_record() {
+    let host = harness();
+    let port = host
+        .open_plane("native-stale-task-state", CANONICAL)
+        .expect("open");
+    let req = request(ROOT_REST, "GET", "/a2a/tasks/t1");
+    for (held, reported) in [
+        ("completed", "TASK_STATE_WORKING"),
+        ("working", "TASK_STATE_SUBMITTED"),
+    ] {
+        let mut out = Relay::default();
+        let mut session = port
+            .request(&req, b"", &mut |item| out.take(item))
+            .expect("get task");
+        assert_eq!(out.lookups, [(plane::LK_CALLER, 1, b"task/t1".to_vec())]);
+        out.lookups.clear();
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_LOOKUP,
+            task_hit("t1", &format!("vendor\n{held}\nfar-t1")).as_bytes(),
+            &mut |item| out.take(item),
+        )
+        .expect("task owner");
+        gated!(port, session, out, false);
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"id":"far-t1", "status":{"state":reported}}))
+                .expect("task reply");
+        port.piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            CALL_EXCHANGE,
+            plane::P_HEAD,
+            head(200, "application/json").as_bytes(),
+            &mut |item| out.take(item),
+        )
+        .expect("head");
+        port.piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            CALL_EXCHANGE,
+            plane::P_BODY | plane::P_END,
+            &bytes,
+            &mut |item| out.take(item),
+        )
+        .expect("task reply");
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        out.answered(200, "application/json", &bytes, "far-t1", "t1");
+        assert!(
+            out.stores.is_empty(),
+            "outdated observation wrote task records: {held} -> {reported}"
+        );
+    }
+    host.assert_needs_declared("native-stale-task-state");
+}
+
+#[test]
 fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
     // Historical streaming probes: the task opens the stream, artifact bytes survive and the
     // terminal state closes it. This supplements parser tests with the actual native piece path.

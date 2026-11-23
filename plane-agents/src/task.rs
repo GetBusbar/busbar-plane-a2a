@@ -6,8 +6,8 @@
 //! - The record `task/<id>` (caller-scoped) names the agent that holds the task. An active task is stored with
 //!   `ttl_s` 0 (no expiry, bounded by the instance's records quota, IF 16.111); once the plane sees it in a
 //!   terminal state it re-stores it with [`TERMINAL_TTL_S`].
-//! - The chain `task_event/<id>` (caller-scoped, STORE `LK_CHAIN`) gets one entry per state the plane sees the
-//!   task in. Core frames, links, seals and verifies it (host_chains); the plane computes no hash (I12).
+//! - The chain `task_event/<id>` (caller-scoped, STORE `LK_CHAIN`) gets one entry per accepted state transition.
+//!   Core frames, links, seals and verifies it (host_chains); the plane computes no hash (I12).
 //! - A task's id is busbar's own (docs/a2a.md "Task ids"): [`mint`]ed from the host's randomness for a fresh
 //!   task, the agent's own id held in the task's record. Every message that names the task is translated both
 //!   ways ([`to_agent`], [`tail_to_agent`], [`to_caller`], [`event_to_caller`]): the agent's id never reaches a
@@ -500,6 +500,15 @@ fn folds_to(text: &str, word: &str) -> bool {
 /// A state nothing leaves.
 pub(crate) fn is_terminal(word: &str) -> bool {
     matches!(word, "completed" | "failed" | "canceled" | "rejected")
+}
+
+/// Whether a task last recorded in `from` can enter `to`. The first observation may be any state. Only an
+/// active task can move to a different state, and it cannot return to `submitted`.
+pub(crate) fn moves(from: Option<&str>, to: &str) -> bool {
+    match from {
+        None => true,
+        Some(from) => from != to && !is_terminal(from) && to != "submitted",
+    }
 }
 
 /// The STORE flags of a task record in `state`: the caller's own, and `LK_RETAIN` once it has finished.
