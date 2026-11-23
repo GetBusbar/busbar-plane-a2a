@@ -151,7 +151,7 @@ fn declared_formats_and_check_records_match_open_for_all_goldens() {
         kind,
     };
     use busbar_plugin_abi::plugin::OPEN_DRY_RUN;
-    use busbar_plugin_abi::records::{tag, Records, FMT_CHECK_SETTLES};
+    use busbar_plugin_abi::records::{core_cfg, tag, CoreCfgRec, Records, FMT_CHECK_SETTLES};
     use busbar_plugin_abi::types::Status;
 
     static HOST: Host = Host::new(
@@ -233,6 +233,20 @@ fn declared_formats_and_check_records_match_open_for_all_goldens() {
         };
         assert_eq!(status, Status::OK, "open format {}", marker(bag));
         assert!(instance.is_some());
+        let expected = if marker(bag) == 0 { APPROVALS } else { &[] };
+        checked.with_answer(|bytes| {
+            let mut approvals = Vec::new();
+            for record in Records::new(bytes).map(|r| r.expect("valid record")) {
+                if record.tag == tag::CORE_CFG {
+                    let (head, tail) = record.pod_tail::<CoreCfgRec>().expect("core config");
+                    assert_eq!(head.section, core_cfg::TRUST_APPROVAL);
+                    let (name, value) =
+                        tail.split_at(usize::try_from(head.name_len).expect("name length"));
+                    approvals.push((std::str::from_utf8(name).expect("agent name"), value));
+                }
+            }
+            assert_eq!(approvals.as_slice(), expected);
+        });
         assert_eq!(
             checked.with_answer(records),
             opened.with_answer(records),
