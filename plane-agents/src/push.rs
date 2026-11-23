@@ -13,10 +13,11 @@
 //! A callback the set verb registers is held in this instance's [`Book`] for the task's agent, with the caller's
 //! credential, until the task ends or the config is deleted. Busbar registers its OWN callback with the agent,
 //! `<public_url>/a2a/push`, under a per-task token ([`ask_token`], [`token`]): the first 32 bytes of the host
-//! signing service's signature over [`TOKEN_DOMAIN`] and busbar's task id, as 64 lower-case hex digits after the
-//! agent's task id. The plane holds no key. When the agent pushes an event to that endpoint ([`inbound`]), the
-//! token is checked in constant time against the one this instance minted, the push is bounded (a fixed 60-second
-//! window of 60, 64 KiB), the reported state goes through the transition rule, and a move is delivered onward
+//! signing service's signature over [`TOKEN_DOMAIN`], busbar's task id and a fresh 32-byte host nonce. The
+//! token is 64 lower-case hex digits after the agent's task id. A replacement registration rotates it. When the
+//! agent pushes an event to that endpoint ([`inbound`]), the token is checked in constant time against the held
+//! registration. The push is bounded (a fixed 60-second window of 60, 64 KiB), the reported state goes through
+//! the transition rule, and a move is delivered onward
 //! ([`Onward`]): judged again by core, then one PUSH intent to the caller's webhook, composed from busbar's own ids
 //! and never from the pushed body. Core's push queue dials it through its guard (judging every connection again),
 //! retries and drops it; the plane opens no socket and states each event once.
@@ -55,8 +56,10 @@ const INLINE_KEYS: &[&str] = &["pushNotificationConfig", "taskPushNotificationCo
 
 /// Busbar's own callback endpoint under `public_url`'s origin (the plane's [`crate::route::PUSH_IN`] route).
 pub(crate) const CALLBACK_PATH: &str = "/a2a/push";
-/// The domain a token's signature covers ahead of busbar's task id (docs/a2a.md "The callback token").
-const TOKEN_DOMAIN: &[u8] = b"busbar-a2a-push-token\0";
+/// The versioned domain a token's signature covers ahead of busbar's task id and the registration nonce.
+const TOKEN_DOMAIN: &[u8] = b"busbar-a2a-push-token/v1\0";
+/// The host's random bytes per token mint.
+pub(crate) const NONCE_LEN: usize = 32;
 /// The SIGN check number of a token (one per request).
 const CHECK_SIGN: u32 = 1;
 /// The bytes of the host's signature a token carries (docs/a2a.md: the first 32, as 64 lower-case hex digits).
@@ -515,12 +518,17 @@ pub(crate) fn named_config(binding: Binding, read: Option<&Value>, tail: &str) -
     }
 }
 
-/// SIGN the token of busbar's task `ours`: a detached signature by the host's key over [`TOKEN_DOMAIN`] and the
-/// task id (core picks the key; the plane never holds one).
-pub(crate) fn ask_token<W: Writer>(out: &mut W, ours: &str) -> Result<(), Fail> {
-    let mut payload = Vec::with_capacity(TOKEN_DOMAIN.len() + ours.len());
+/// SIGN the registration token for busbar's task `ours`: a detached signature over [`TOKEN_DOMAIN`], the task
+/// id and a fresh, fixed-length host nonce (core picks the key and keeps custody of it).
+pub(crate) fn ask_token<W: Writer>(
+    out: &mut W,
+    ours: &str,
+    nonce: &[u8; NONCE_LEN],
+) -> Result<(), Fail> {
+    let mut payload = Vec::with_capacity(TOKEN_DOMAIN.len() + ours.len() + nonce.len());
     payload.extend_from_slice(TOKEN_DOMAIN);
     payload.extend_from_slice(ours.as_bytes());
+    payload.extend_from_slice(nonce);
     out.put_pod_tail(
         tag::SIGN,
         &SignRec {
@@ -856,10 +864,10 @@ impl Inbound {
 }
 
 /// One push the agent made to busbar's callback endpoint (docs/a2a.md "Busbar's callback endpoint"), judged in
-/// order, each refusal costing nothing further: a token this instance did not mint (none, malformed, another
-/// task's, a forged signature, or a task that has ended) is 401; a spent budget 429; a body over 64 KiB 413; a body
-/// that is not JSON 400. Otherwise 202, and a reported state the transition rule admits becomes the [`Onward`]
-/// delivery (a terminal one forgets the registration once composed). `authorization` is the header's value;
+/// order. A missing or malformed token, or one that fails to match a held registration, is 401. A spent budget
+/// is 429, a body over 64 KiB is 413, and invalid JSON is 400. Otherwise 202, and a reported state that the
+/// transition rule admits becomes the [`Onward`] delivery (a terminal one forgets the registration once
+/// composed). `authorization` is the header's value;
 /// `now_s` is the operation's one clock reading.
 pub(crate) fn inbound<'b>(
     books: impl Iterator<Item = &'b Book>,

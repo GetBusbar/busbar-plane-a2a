@@ -390,13 +390,13 @@ A config's `authentication` must name a `scheme` (an HTTP authentication scheme 
 
 **Busbar's own callback at the agent.** Busbar does not hand the caller's URL or credential to the backend. When a set is taken, Busbar registers its own callback with the agent, `<public_url>/a2a/push`, under config id `busbar-<agent's task id>`, with `authentication: {scheme: Bearer, credentials: <token>}` (v0.3: `schemes: [Bearer]`), on the binding and version the agent's verified card declares (the caller's own when the card declares it), once the trust book serves the agent's card. The registration is best effort, never changes the caller's answer, and bills nothing. It is skipped when `public_url` is not `https`: the config is then held but nothing can be delivered, and Busbar's card says `pushNotifications: false`. A delete forgets the config and its token, so the agent's registration is inert; get and list are answered from Busbar's registration and never reach the agent.
 
-**The callback token.** The token is `<agent's task id>.<64 lower-case hex>`: the first 32 bytes of the host signing service's signature over the domain `busbar-a2a-push-token\0` followed by Busbar's task id, which never leaves Busbar. The plane never holds the key: the host signs once, at the set, and the plane keeps the token's signature bytes for the task's life and compares a presented token against them in constant time, so a wrong token costs no host call. At most **4096** configs are held per instance; past that a set is refused (`503`) until a task ends.
+**The callback token** has the form `<agent's task id>.<64 lower-case hex>`. The hex encodes the first 32 bytes of the host signing service's signature. The signing input is `busbar-a2a-push-token/v1\0`, followed by Busbar's task id and a fresh 32-byte nonce from the host's random service. The agent receives its own task id and the signature fragment. The plane stores the signature bytes of the current registration and compares a presented token against them in constant time. If the random service fails, the set returns `503` and the existing registration remains active. At most **4096** configs are held per instance. At capacity, a set for a task without a held config returns `503` until a slot is available.
 
 **Busbar's callback endpoint** (`POST /a2a/push`) takes no Busbar key. The backend presents the token as `Authorization: Bearer <token>`. In order, each step a refusal that costs nothing further:
 
 | Condition | Answer |
 |---|---|
-| no token, a token this instance did not mint (another task's, a forged signature), or a task that has ended or was deleted | `401` |
+| missing token, malformed token, or token that fails to match a held registration | `401` |
 | the task's push-volume budget is spent: more than **60** pushes in its fixed **60-second** window | `429`, `Retry-After: 60` |
 | body over **64 KiB** | `413` |
 | body not JSON | `400` |
@@ -404,7 +404,7 @@ A config's `authentication` must name a `scheme` (an HTTP authentication scheme 
 
 Every `401` carries the one sentence "this endpoint is addressed by the push token busbar registered with the agent", so existence is never revealed. Refusals are `{"error":{"message":…}}`, not a JSON-RPC error body.
 
-**The token's lifetime is the task's.** It is a capability for one task, not a one-time nonce: a backend reports `working`, then `input-required`, then `completed` with the same token. The report that moves the task to a terminal state is the last one it authorises: the token is forgotten once that report is taken, and it is also forgotten whenever the task ends any other way (a relayed answer, a cancel) or the config is deleted. An active task's token is never retired for idling.
+**The token lasts for the current registration.** A backend can report `working`, then `input-required`, then `completed` with the same token. A replacement config rotates the token. Busbar also forgets the token when the task reaches a terminal state or the config is deleted. An idle task keeps its token while its registration is active.
 
 **What a push moves.** The reported state goes through the transition rule: a terminal state is left by nothing, a state is not re-entered, and nothing goes back to `submitted`. A push that reports no state this build can read, the state the task already holds, a move the rule refuses, or a task other than the token's is `202` and moves nothing, so the backend does not retry-loop. **Nothing from the pushed body reaches the caller's webhook**: the onward delivery is composed from Busbar's own task id and the state.
 

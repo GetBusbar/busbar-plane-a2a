@@ -157,8 +157,15 @@ fn reference(card: &[u8]) -> Result<[u8; 32], Fail> {
 /// The call granted and the trust book asked: returns what the grant's answer wrote.
 fn gate(a2a: &A2a, s: &mut Call) -> Reply {
     let mut out = Reply::new();
-    a2a.core_answer(s, plane::P_ENTITLE, &granted(), &mut out, &not_hashed)
-        .expect("answered");
+    a2a.core_answer(
+        s,
+        plane::P_ENTITLE,
+        &granted(),
+        &mut out,
+        &not_hashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("answered");
     out
 }
 
@@ -171,6 +178,7 @@ fn gate_answer(a2a: &A2a, s: &mut Call, verdict: u32) -> Reply {
         &trust(CHECK_GATE, verdict),
         &mut out,
         &not_hashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     out
@@ -232,6 +240,7 @@ fn looked(a2a: &A2a, now: u64, resighted: u32) -> (Call, Reply) {
         &trust(CHECK_RESIGHTED, resighted),
         &mut out,
         &not_hashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     (s, out)
@@ -447,6 +456,7 @@ fn a_re_verification_that_does_not_verify_refuses_the_call() {
             &trust(CHECK_VERIFY, verdict),
             &mut out,
             &not_hashed,
+            super::unexpected_push_nonce,
         )
         .expect("answered");
         assert_eq!(
@@ -479,6 +489,7 @@ fn a_verified_card_is_sighted_and_judged_before_the_call() {
         &trust(CHECK_VERIFY, plane::SIGNED_VERIFIED),
         &mut sighted,
         &reference,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert_eq!(tags(&sighted), vec![tag::SIGHT, tag::TRUST]);
@@ -490,6 +501,7 @@ fn a_verified_card_is_sighted_and_judged_before_the_call() {
         &trust(CHECK_RESIGHTED, plane::DISTRUST_NONE),
         &mut out,
         &not_hashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert_call_sent(&out);
@@ -551,6 +563,7 @@ fn a_sighting_probe_verifies_and_sights_the_card() {
             &trust(CHECK_VERIFY, plane::SIGNED_VERIFIED),
             &mut out,
             &reference,
+            super::unexpected_push_nonce,
         )
         .expect("answered");
     assert_eq!(
@@ -573,6 +586,7 @@ fn a_sighting_probe_verifies_and_sights_the_card() {
             &trust(CHECK_VERIFY, plane::SIGNED_NOT_BY_ROOT),
             &mut out,
             &not_hashed,
+            super::unexpected_push_nonce,
         )
         .expect("answered");
     assert!(out.as_bytes().is_empty(), "{:?}", tags(&out));
@@ -612,6 +626,7 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
         &trust(2, plane::SIGNED_VERIFIED),
         &mut out,
         &reference,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert_eq!(tags(&out), vec![tag::SIGHT, tag::TRUST]);
@@ -652,6 +667,7 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
         state.as_bytes(),
         &mut report,
         &not_hashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert!(answered(&report).contains(r#""state":"pending""#));
@@ -665,6 +681,7 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
         &trust(2, plane::SIGNED_NOT_BY_ROOT),
         &mut out,
         &not_hashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert_eq!(count(&out, tag::SIGHT), 0);

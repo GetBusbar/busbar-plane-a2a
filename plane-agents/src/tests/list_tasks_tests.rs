@@ -186,13 +186,27 @@ impl Core {
 fn drive(a2a: &A2a, s: &mut Call, core: &Core, caller: Option<&str>) -> Vec<u8> {
     let mut all = Vec::new();
     let mut out = Reply::new();
-    a2a.core_answer(s, plane::P_ENTITLE, &entitled(1), &mut out, &unhashed)
-        .expect("answered");
+    a2a.core_answer(
+        s,
+        plane::P_ENTITLE,
+        &entitled(1),
+        &mut out,
+        &unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("answered");
     all.extend_from_slice(out.as_bytes());
     let asked = out.as_bytes().to_vec();
     let mut out = Reply::new();
-    a2a.core_answer(s, plane::P_TRUST, &trust_none(), &mut out, &unhashed)
-        .expect("answered");
+    a2a.core_answer(
+        s,
+        plane::P_TRUST,
+        &trust_none(),
+        &mut out,
+        &unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("answered");
     all.extend_from_slice(out.as_bytes());
     assert_eq!(
         count(&all, tag::FORWARD),
@@ -217,8 +231,15 @@ fn drive(a2a: &A2a, s: &mut Call, core: &Core, caller: Option<&str>) -> Vec<u8> 
     assert_eq!(lookup.2, b"task/");
     let ans = core.answer(&asked, caller);
     let mut out = Reply::new();
-    a2a.core_answer(s, plane::P_LOOKUP, &ans, &mut out, &unhashed)
-        .expect("answered");
+    a2a.core_answer(
+        s,
+        plane::P_LOOKUP,
+        &ans,
+        &mut out,
+        &unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("answered");
     all.extend_from_slice(out.as_bytes());
     assert_eq!(count(&all, tag::FORWARD), 0);
     assert_eq!(count(&all, tag::UP_NEW), 0, "nothing is dialled");
@@ -319,8 +340,15 @@ fn list_tasks_refused_grant_is_403_with_a_rejected_row_and_no_lookup() {
     for binding in [Binding::JsonRpc, Binding::Rest] {
         let mut s = listing(binding, "billing");
         let mut out = Reply::new();
-        a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(0), &mut out, &unhashed)
-            .expect("answered");
+        a2a.core_answer(
+            &mut s,
+            plane::P_ENTITLE,
+            &entitled(0),
+            &mut out,
+            &unhashed,
+            super::unexpected_push_nonce,
+        )
+        .expect("answered");
         let out = out.as_bytes();
         assert_eq!(status(out), Some(403), "{binding:?}");
         assert_eq!(s.stage, Stage::Answered);
@@ -836,15 +864,29 @@ fn list_tasks_judges_its_parameters_after_the_grant() {
     let mut s = listing(Binding::JsonRpc, "billing");
     s.list_refused = Some(refused.clone());
     let mut out = Reply::new();
-    a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(0), &mut out, &unhashed)
-        .expect("answered");
+    a2a.core_answer(
+        &mut s,
+        plane::P_ENTITLE,
+        &entitled(0),
+        &mut out,
+        &unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("answered");
     assert_eq!(status(out.as_bytes()), Some(403));
 
     let mut s = listing(Binding::JsonRpc, "billing");
     s.list_refused = Some(refused);
     let mut out = Reply::new();
-    a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(1), &mut out, &unhashed)
-        .expect("answered");
+    a2a.core_answer(
+        &mut s,
+        plane::P_ENTITLE,
+        &entitled(1),
+        &mut out,
+        &unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("answered");
     let out = out.as_bytes();
     assert_eq!(status(out), Some(400));
     assert_eq!(count(out, tag::LOOKUP), 0);

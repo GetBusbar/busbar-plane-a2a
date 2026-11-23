@@ -33,7 +33,7 @@ use std::cell::OnceCell;
 use std::sync::atomic::Ordering;
 
 use busbar_plugin_abi::fail::{fact, refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
+use busbar_plugin_abi::host::{CryptoErr, Host, HostExt};
 use busbar_plugin_abi::plane::{
     self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, SightRec,
     StoreRec, Target, TrustAns, TrustRec, UpNew,
@@ -874,7 +874,7 @@ impl Plane for A2a {
             plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
                 reject(h, s, bytes, out)
             }
-            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
+            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256, || h.random()),
             _ => Ok(()),
         }
     }
@@ -1904,7 +1904,8 @@ fn store<W: Writer>(
 
 impl A2a {
     /// Core's answers: lookup hits, entitlement answers, the trust book's word, or its refusal after the walk gave
-    /// up. `sha256` hashes a card a verified signature lets be sighted.
+    /// up. `sha256` hashes a card a verified signature lets be sighted. `push_nonce` supplies entropy for an
+    /// admitted push registration that needs a token.
     fn core_answer<W: Writer>(
         &self,
         s: &mut Call,
@@ -1912,6 +1913,7 @@ impl A2a {
         bytes: &[u8],
         out: &mut W,
         sha256: Sha256<'_>,
+        push_nonce: impl FnOnce() -> Result<[u8; push::NONCE_LEN], CryptoErr>,
     ) -> Result<(), Fail> {
         if flags & plane::P_EXHAUSTED != 0 {
             if s.mirror.is_some() {
@@ -2063,7 +2065,7 @@ impl A2a {
             Stage::Judging if flags & plane::P_JUDGED != 0 => {
                 let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
                 if s.op == Op::PushSet {
-                    return self.push_judged(s, verdict, out);
+                    return self.push_judged(s, verdict, out, push_nonce);
                 }
                 // A config set inline on a message is refused whatever the verdict: it is never taken.
                 let fail = s
@@ -2336,10 +2338,15 @@ impl A2a {
     }
 
     /// Core judged a set's callback. Its scheme is judged first (only `https`, whatever the verdict), then the
-    /// verdict. An allowed one is registered for the task: with a token, signed by the host, when busbar has an
-    /// `https` `public_url` for the agent to call back; else held without one (nothing can be delivered, and the
-    /// card says so).
-    fn push_judged<W: Writer>(&self, s: &mut Call, verdict: u32, out: &mut W) -> Result<(), Fail> {
+    /// verdict. If Busbar has an `https` callback, draw a fresh nonce before signing the token or replacing any
+    /// held config. Without a callback, the registration is held without a token.
+    fn push_judged<W: Writer>(
+        &self,
+        s: &mut Call,
+        verdict: u32,
+        out: &mut W,
+        push_nonce: impl FnOnce() -> Result<[u8; push::NONCE_LEN], CryptoErr>,
+    ) -> Result<(), Fail> {
         if let Some(fail) = s.callback.as_ref().and_then(|cb| cb.refused(verdict)) {
             return s.refuse(out, &fail);
         }
@@ -2360,7 +2367,11 @@ impl A2a {
         if self.callback().is_none() {
             return self.push_minted(s, None, out);
         }
-        push::ask_token(out, &ours)?;
+        let Ok(nonce) = push_nonce() else {
+            let fail = RpcFail::refused(503, "the push notification token could not be minted");
+            return s.refuse(out, &fail);
+        };
+        push::ask_token(out, &ours, &nonce)?;
         s.stage = Stage::Minting;
         Ok(())
     }
@@ -3024,7 +3035,7 @@ mod grant_kind_tests {
     use busbar_plugin_abi::records::{Records, Reply, Writer};
     use sonic_rs::{JsonValueTrait, Value};
 
-    use super::{grant, unhashed, Call, Stage, CHECK_GATE};
+    use super::{grant, unexpected_push_nonce, unhashed, Call, Stage, CHECK_GATE};
     use crate::json::Unread;
     use crate::proto::{Binding, Op, RpcFail, CODE_REFUSED};
     use crate::route::KIND_AGENT;
@@ -3138,8 +3149,15 @@ mod grant_kind_tests {
         for binding in [Binding::JsonRpc, Binding::Rest] {
             let mut s = entitling(binding);
             let mut out = Reply::new();
-            a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(0), &mut out, &unhashed)
-                .expect("answered");
+            a2a.core_answer(
+                &mut s,
+                plane::P_ENTITLE,
+                &entitled(0),
+                &mut out,
+                &unhashed,
+                unexpected_push_nonce,
+            )
+            .expect("answered");
             assert_eq!(status(&out), Some(403), "{binding:?}");
             assert_eq!(s.stage, Stage::Answered, "{binding:?}");
             assert_eq!(count(&out, tag::TRUST), 0, "{binding:?}");
@@ -3184,8 +3202,15 @@ mod grant_kind_tests {
         let a2a = a2a();
         let mut s = entitling(Binding::JsonRpc);
         let mut out = Reply::new();
-        a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(1), &mut out, &unhashed)
-            .expect("answered");
+        a2a.core_answer(
+            &mut s,
+            plane::P_ENTITLE,
+            &entitled(1),
+            &mut out,
+            &unhashed,
+            unexpected_push_nonce,
+        )
+        .expect("answered");
         assert_eq!(status(&out), None, "a granted call is not answered here");
         assert_eq!(count(&out, tag::TRUST), 1);
         assert_eq!(count(&out, tag::FORWARD), 0);
@@ -3209,6 +3234,7 @@ mod grant_kind_tests {
             trust.as_bytes(),
             &mut out,
             &unhashed,
+            unexpected_push_nonce,
         )
         .expect("answered");
         assert_eq!(status(&out), None);
@@ -3273,6 +3299,12 @@ mod grant_kind_tests {
 #[cfg(test)]
 fn unhashed(_: &[u8]) -> Result<[u8; 32], Fail> {
     Err(Fail::unsupported())
+}
+
+/// Test entropy source for stages that never mint a push token.
+#[cfg(test)]
+fn unexpected_push_nonce() -> Result<[u8; push::NONCE_LEN], CryptoErr> {
+    panic!("this step should not mint a push token")
 }
 
 fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
