@@ -162,5 +162,8 @@ fn authored_agent_names_a_library_provider_instead_of_a_url() {
         !validator.is_valid(&neither),
         "an entry with no provider still needs a url"
     );
-    assert!(validator.is_valid(&authored()), "inline url entry unchanged");
+    assert!(
+        validator.is_valid(&authored()),
+        "inline url entry unchanged"
+    );
 }
