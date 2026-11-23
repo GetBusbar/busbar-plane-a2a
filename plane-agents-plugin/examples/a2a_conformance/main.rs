@@ -43,6 +43,7 @@
 mod http;
 mod judges;
 mod sign;
+mod tck03;
 
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -90,6 +91,7 @@ struct Instrument {
     /// The 0.3 kit (tag 0.3.0.beta6): its own tree and venv.
     tck03: PathBuf,
     python03: PathBuf,
+    sut_python03: PathBuf,
 }
 
 impl Instrument {
@@ -126,6 +128,7 @@ impl Instrument {
             sut_python: home.join("sut-venv/bin/python"),
             tck03: home.join("tck03"),
             python03: home.join("venv03/bin/python"),
+            sut_python03: home.join("sut-venv03/bin/python"),
         };
         for needed in [
             i.tck.join("run_tck.py"),
@@ -373,6 +376,11 @@ fn fronted_card(sut: u16, front: u16, issuer: Option<&sign::Issuer>) -> Res<Vec<
     rebase(
         &mut card,
         &format!("http://127.0.0.1:{sut}"),
+        &format!("http://127.0.0.1:{front}"),
+    );
+    rebase(
+        &mut card,
+        &format!("http://localhost:{sut}"),
         &format!("http://127.0.0.1:{front}"),
     );
     if let Some(issuer) = issuer {
@@ -641,6 +649,7 @@ fn run_tck03(i: &Instrument, dir: &Path, sut_url: &str) -> Res<(i32, Value)> {
         "a2a: TCK 0.3 against {sut_url} exited {code}:\n{}",
         tail(&log)
     );
+    std::fs::write(dir.join("exit.json"), code.to_string()).map_err(|e| e.to_string())?;
     let kept = dir.join("reports");
     let _ = std::fs::create_dir_all(&kept);
     let mut summaries = serde_json::Map::new();
@@ -1388,8 +1397,12 @@ fn main() -> ExitCode {
     } else {
         match Instrument::find() {
             Ok(i) => {
-                legs.push(("negative-control", negative_control(&i, &work)));
-                legs.push(("subject", subject(&i, &work)));
+                if suite == "a2a-0.3" {
+                    legs = tck03::run(&i, &work);
+                } else {
+                    legs.push(("negative-control", negative_control(&i, &work)));
+                    legs.push(("subject", subject(&i, &work)));
+                }
             }
             Err(why) => {
                 legs.push(("instrument", Err(why)));
@@ -1432,13 +1445,18 @@ fn main() -> ExitCode {
     } else {
         failed.join("; ")
     };
+    let controls_held = ["control", "negative-control"].iter().all(|name| {
+        legs.iter()
+            .any(|(leg, result)| leg == name && result.is_ok())
+    });
+    let profile03 = suite == "a2a-0.3";
     let verdict = json!({
         "suite": suite,
         "status": if pass { "pass" } else { "fail" },
-        "armed": true,
-        "standard": third_party.as_ref().map_or("Agent2Agent (A2A) protocol, specification v1.0", |t| t.0.as_str()),
-        "plan": if third_party.is_some() { format!("a third-party A2A judge, run as its authors ship it (its pinned revision is the spec_version), against {plan_subject}; control: the judge against a known-good agent directly; negative control: the same judge must grade a JSON-RPC 1.0 peer red; its credential goes in through the credential front, and the raw no-credential row is kept in counts.json") } else { format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red") },
-        "spec_version": third_party.as_ref().map_or_else(|| format!("a2a-tck@{TCK_REF} (A2A 1.0, tag 1.0.0.alpha3); a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)"), |t| t.1.clone()),
+        "armed": !profile03 || controls_held,
+        "standard": third_party.as_ref().map_or(if suite == "a2a-0.3" { "Agent2Agent (A2A) protocol, specification v0.3" } else { "Agent2Agent (A2A) protocol, specification v1.0" }, |t| t.0.as_str()),
+        "plan": if profile03 { format!("the full pinned 0.3 kit over jsonrpc,rest against its own unmodified reference directly, a JSON-RPC 1.0 corrupting front of that reference, and {plan_subject} through the credential front; only a passing reference case failing on the injected response proves the negative") } else if third_party.is_some() { format!("a third-party A2A judge, run as its authors ship it (its pinned revision is the spec_version), against {plan_subject}; control: the judge against a known-good agent directly; negative control: the same judge must grade a JSON-RPC 1.0 peer red; its credential goes in through the credential front, and the raw no-credential row is kept in counts.json") } else { format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red") },
+        "spec_version": if profile03 { format!("a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)") } else { third_party.as_ref().map_or_else(|| format!("a2a-tck@{TCK_REF} (A2A 1.0, tag 1.0.0.alpha3); a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)"), |t| t.1.clone()) },
         "reason": reason,
     });
     let text = serde_json::to_string_pretty(&verdict).unwrap_or_default();
