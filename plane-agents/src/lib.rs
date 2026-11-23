@@ -141,6 +141,9 @@ pub(crate) const MOUNT: &str = "/a2a";
 pub(crate) const CLASS_REQUEST_BYTES: &str = "a2a.request_bytes";
 /// The billable class of the response bytes an agent answered with.
 pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
+/// The usage classes this plane ledgers (D_USAGE_CLASS), each in `UNIT_BYTES`: its unit set. Each is a unit
+/// in the one list, priced, limited and budgeted under its own name; the plane declares no sum.
+pub(crate) const USAGE_CLASSES: [&str; 2] = [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES];
 
 /// The routes this plane serves: id, method bits, caller class, path pattern. Core owns the listener, the path
 /// claims and the authentication; the plane only names what it takes.
@@ -514,7 +517,7 @@ impl Open for A2a {
         d.item_text(plane::tag::D_MOUNT, MOUNT);
         d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
-        for class in [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES] {
+        for class in USAGE_CLASSES {
             d.item(
                 tag::D_USAGE_CLASS,
                 &wire::usage_class_body(plane::UNIT_BYTES, class),

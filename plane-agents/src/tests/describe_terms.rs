@@ -49,3 +49,21 @@ fn the_caller_record_is_route_then_class() {
 fn the_stream_ceiling_is_600_seconds() {
     assert_eq!(crate::task::STREAM_CEILING_S, 600);
 }
+
+/// THE PLANE'S UNIT SET (GENERIC UNITS): every usage class it declares is a unit, priced, limited and
+/// budgeted under its own name with no further item. The set is exactly the two byte classes the exchange
+/// reports, each named once, each declared in `UNIT_BYTES`.
+#[test]
+fn the_unit_set_is_the_two_byte_classes() {
+    use crate::wire::usage_class_body;
+    assert_eq!(
+        crate::USAGE_CLASSES,
+        ["a2a.request_bytes", "a2a.response_bytes"]
+    );
+    assert_ne!(crate::USAGE_CLASSES[0], crate::USAGE_CLASSES[1]);
+    for class in crate::USAGE_CLASSES {
+        let body = usage_class_body(plane::UNIT_BYTES, class);
+        assert_eq!(body[..4], plane::UNIT_BYTES.to_le_bytes(), "{class}");
+        assert_eq!(&body[body.len() - class.len()..], class.as_bytes());
+    }
+}
