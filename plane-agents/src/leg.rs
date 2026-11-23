@@ -19,7 +19,7 @@
 //!
 //! Every map is pure and writes its members in a fixed order ([`J`]), so one call is always spelled the same bytes.
 
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value};
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::records::{tag as generic, Records};
@@ -405,7 +405,8 @@ fn push_segment(out: &mut String, segment: &str) {
 
 /// The call `op` the caller made, held in its `relay` form (`body`, and for HTTP+JSON its `tail`: the path after
 /// the agent, the agent's own task id in it), as the agent's leg `to` takes it. `rpc_id` is the caller's JSON-RPC
-/// id as JSON text (a call that had none is sent id `1`).
+/// id as JSON text (a call that had none is sent id `1`). `resolved_task` is the agent's opaque id from the
+/// caller's task record, if the caller named the task by resource name.
 ///
 /// # Errors
 /// The caller's call cannot be stated on the leg (a member the leg's message cannot hold): `INVALID_PARAMS`.
@@ -416,20 +417,33 @@ pub(crate) fn request(
     body: &[u8],
     tail: &str,
     rpc_id: Option<&str>,
+    resolved_task: Option<&str>,
 ) -> Result<Outbound, RpcFail> {
-    let empty = Value::new_object();
-    let root;
-    let built;
-    let held: &Value = match relay.binding {
+    let mut empty = Value::new_object();
+    let mut root;
+    let mut built;
+    let held = match relay.binding {
         Binding::JsonRpc | Binding::Grpc => {
             root = json::parse(body).map_err(|e| RpcFail::unread(&e))?;
-            root.get("params").unwrap_or(&empty)
+            root.get_mut("params").unwrap_or(&mut empty)
         }
         Binding::Rest => {
             built = rest_params(op, body, tail)?;
-            &built
+            &mut built
         }
     };
+    // All target bindings take a bare id. Resource names may have child segments, so prefer the opaque
+    // id from the task record to parsing the rewritten name.
+    if matches!(op, Op::GetTask | Op::CancelTask | Op::Subscribe)
+        && held.get("id").as_str().is_none()
+    {
+        let id = resolved_task
+            .or_else(|| proto::task_reference(held))
+            .map(Value::from);
+        if let (Some(params), Some(id)) = (held.as_object_mut(), id) {
+            params.insert("id", id);
+        }
+    }
     let mapped = params(op, held, to.v1);
     match to.binding {
         Binding::JsonRpc => {

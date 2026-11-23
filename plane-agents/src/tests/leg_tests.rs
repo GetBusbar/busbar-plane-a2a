@@ -78,8 +78,9 @@ fn a_send_is_spelled_on_every_leg_as_the_case_far_ends_take_it() {
         (REST_V10, SEND_V10_REST, "/message:send"),
     ] {
         let rpc_id = (relay.binding == Binding::JsonRpc).then_some("1");
-        let on =
-            |to: Leg| request(Op::Send, relay, to, body.as_bytes(), tail, rpc_id).expect("spelled");
+        let on = |to: Leg| {
+            request(Op::Send, relay, to, body.as_bytes(), tail, rpc_id, None).expect("spelled")
+        };
         let sent = on(JSONRPC_V03);
         assert_eq!((sent.method, sent.path.as_str()), ("POST", ""));
         assert_eq!(text(&sent.body), SEND_V03_RPC);
@@ -122,6 +123,7 @@ fn a_task_verb_names_its_task_by_path_on_http_json_and_by_params_elsewhere() {
             br#"{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"far-task-1"}}"#,
             "",
             Some("1"),
+            None,
         )
         .expect("spelled")
     };
@@ -151,6 +153,7 @@ fn a_task_verb_names_its_task_by_path_on_http_json_and_by_params_elsewhere() {
             b"",
             "/tasks/far-task-1:cancel",
             None,
+            None,
         )
         .expect("spelled")
     };
@@ -179,12 +182,60 @@ fn a_task_verb_names_its_task_by_path_on_http_json_and_by_params_elsewhere() {
         br#"{"jsonrpc":"2.0","id":3,"method":"tasks/resubscribe","params":{"id":"far task"}}"#,
         "",
         Some("3"),
+        None,
     )
     .expect("spelled");
     assert_eq!(
         (subscribe.method, subscribe.path.as_str()),
         ("POST", "/tasks/far%20task:subscribe")
     );
+}
+
+#[test]
+fn translated_task_verbs_use_the_rewritten_resource_name_or_the_explicit_id() {
+    for (method, op, suffix) in [
+        ("GetTask", Op::GetTask, ""),
+        ("CancelTask", Op::CancelTask, ":cancel"),
+        ("SubscribeToTask", Op::Subscribe, ":subscribe"),
+    ] {
+        for (explicit, held_task, far_task) in [
+            (None, "local-task", "far-task"),
+            (Some(serde_json::json!(7)), "local-task", "far-task"),
+            (
+                Some(serde_json::json!("direct-task")),
+                "direct-task",
+                "far-direct",
+            ),
+        ] {
+            let mut call = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": method,
+                "params": {"name": "tasks/local-task/child"}
+            });
+            if let Some(id) = explicit {
+                call["params"]["id"] = id;
+            }
+            let body = serde_json::to_vec(&call).expect("JSON");
+            let parsed = proto::parse_rpc(&json::parse(&body).expect("request")).expect("task");
+            assert_eq!(parsed.task.as_deref(), Some(held_task));
+            let spliced = crate::task::to_agent(true, &body, held_task, far_task)
+                .expect("rewritten to agent task");
+            let send =
+                |to| request(op, JSONRPC_V10, to, &spliced, "", Some("1"), None).expect("spelled");
+
+            let rest = send(REST_V10);
+            assert_eq!(rest.path, format!("/tasks/{far_task}{suffix}"));
+
+            let rpc = send(JSONRPC_V03);
+            let decoded: serde_json::Value = serde_json::from_slice(&rpc.body).expect("JSON-RPC");
+            assert_eq!(decoded["params"]["id"], far_task);
+            assert!(decoded["params"].get("name").is_none());
+
+            let grpc = send(GRPC_V10);
+            let composed = crate::grpc::compose(&grpc.path, &grpc.body).expect("gRPC request");
+            let decoded: serde_json::Value = serde_json::from_slice(&composed).expect("JSON");
+            assert_eq!(decoded["params"]["id"], far_task);
+        }
+    }
 }
 
 #[test]
@@ -196,7 +247,7 @@ fn a_rest_get_task_preserves_decoded_history_length_on_other_bindings() {
         ("/tasks/far-task-1?historyLength=%GG", None),
         ("/tasks/far-task-1", None),
     ] {
-        let send = |to| request(Op::GetTask, REST_V10, to, b"", tail, None).expect("spelled");
+        let send = |to| request(Op::GetTask, REST_V10, to, b"", tail, None, None).expect("spelled");
         let rpc: serde_json::Value = serde_json::from_slice(&send(JSONRPC_V10).body).expect("JSON");
         assert_eq!(rpc["params"]["historyLength"].as_u64(), expected, "{tail}");
 
@@ -210,7 +261,8 @@ fn a_rest_get_task_preserves_decoded_history_length_on_other_bindings() {
 #[test]
 fn a_send_s_configuration_maps_blocking_to_return_immediately() {
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m","role":"agent","parts":[{"kind":"file","file":{"uri":"https://f/x","mimeType":"text/plain","name":"x"}},{"kind":"data","data":{"a":1}}]},"configuration":{"blocking":true,"historyLength":2}}}"#;
-    let sent = request(Op::Send, JSONRPC_V03, REST_V10, body, "", Some("1")).expect("spelled");
+    let sent =
+        request(Op::Send, JSONRPC_V03, REST_V10, body, "", Some("1"), None).expect("spelled");
     assert_eq!(
         text(&sent.body),
         r#"{"message":{"messageId":"m","role":"ROLE_AGENT","parts":[{"url":"https://f/x","filename":"x","mediaType":"text/plain"},{"data":{"a":1}}]},"configuration":{"returnImmediately":false,"historyLength":2}}"#
@@ -221,6 +273,7 @@ fn a_send_s_configuration_maps_blocking_to_return_immediately() {
         JSONRPC_V03,
         &sent.body,
         "/message:send",
+        None,
         None,
     )
     .expect("spelled back");
