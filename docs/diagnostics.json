@@ -203,7 +203,7 @@
     "plugin": "busbar-plane-agents",
     "slug": "plane-sse-frame-not-utf8",
     "title": "Legacy dropped SSE frame warning",
-    "summary": "The current plane does not emit this warning. Same-binding task-ID rewriting preserves a complete non-UTF-8 SSE frame as received. A translated binding reports an unreadable event through its response path.",
+    "summary": "The current plane does not emit this warning. Same-binding task-ID rewriting preserves a complete non-UTF-8 SSE frame as received.",
     "action": "Inspect the upstream event encoding if a client cannot read a relayed event.",
     "since": "1.6.0",
     "retired": true
