@@ -57,8 +57,35 @@ impl Seen {
                 action,
                 resource,
             } => json!(["audit", verdict, action, resource]),
-            PlaneOut::Store { key, value, .. } => {
-                json!(["store", STANDARD.encode(key), STANDARD.encode(value)])
+            PlaneOut::Entitle { check, grant } => json!(["entitle", check, grant]),
+            PlaneOut::Lookup { flags, limit, key } => {
+                json!(["lookup", flags, limit, STANDARD.encode(key)])
+            }
+            PlaneOut::Trust {
+                check,
+                op,
+                party,
+                item,
+            } => json!(["trust", check, op, party, item]),
+            PlaneOut::Forward { stream } => json!(["forward", stream]),
+            PlaneOut::Sight {
+                party,
+                catalog,
+                items,
+            } => json!(["sight", party, catalog, STANDARD.encode(items.rest())]),
+            PlaneOut::Store {
+                flags,
+                ttl_s,
+                key,
+                value,
+            } => {
+                json!([
+                    "store",
+                    flags,
+                    ttl_s,
+                    STANDARD.encode(key),
+                    STANDARD.encode(value)
+                ])
             }
             _ => Value::Null,
         };
@@ -66,6 +93,32 @@ impl Seen {
             self.tape.push(event);
         }
         self.inner.take(item);
+    }
+}
+
+fn recorded_pairs(pairs: &[Pair<'_>]) -> Vec<Value> {
+    pairs
+        .iter()
+        .map(|pair| json!([pair.name.get(), STANDARD.encode(pair.value.get())]))
+        .collect()
+}
+
+impl SessionInput<'_> {
+    fn recorded(&self) -> Value {
+        match self {
+            Self::Piece {
+                from,
+                exchange,
+                flags,
+                bytes,
+            } => json!(["piece", from, exchange, flags, STANDARD.encode(bytes)]),
+            Self::Upstream(target) => json!(["upstream", {
+                "attempt": target.attempt, "flags": target.flags, "dialect": target.dialect,
+                "model": target.model, "base_path": target.base_path, "upstream": target.upstream,
+                "provider": target.provider, "params": recorded_pairs(target.params),
+                "admission": STANDARD.encode(target.admission)
+            }]),
+        }
     }
 }
 
@@ -244,14 +297,17 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
     let port = host
         .open_plane(&name, CANONICAL)
         .expect("open recorder plane");
-    let mut inputs = vec![json!([
-        "request",
-        route,
-        method,
-        path,
-        header_values,
-        STANDARD.encode(&body)
-    ])];
+    let mut inputs = vec![
+        json!(["open", name, STANDARD.encode(CANONICAL)]),
+        json!(["request", {
+            "route": req.route, "flags": req.flags, "auth": req.auth,
+            "method": req.method, "path": req.path, "query": req.query,
+            "headers": recorded_pairs(req.headers), "identity": STANDARD.encode(req.identity),
+            "request_id": req.request_id, "carrier": req.carrier, "work": req.work,
+            "ticket_record": STANDARD.encode(req.ticket_record), "body": STANDARD.encode(&body)
+        }]),
+    ];
+    let mut observe = |input: &SessionInput<'_>| inputs.push(input.recorded());
     let (mut session, mut seen) = if caller == "grpc-v03" {
         let mut seen = Seen::default();
         let session = port
@@ -272,8 +328,35 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
         } else {
             None
         };
-        let (session, seen) = called!(port, req, &body, held, card);
-        assert_eq!(seen.call().number, CALL);
+        let (session, seen) = called!(port, req, &body, held, card, observe);
+        // The deployment fixtures mount HTTP agents at /agent and gRPC at the root.
+        // The native test host selects /peer as the base for every target.
+        let route = fixture["upstream"][upstream][mode]["route"]
+            .as_str()
+            .expect("upstream route");
+        let (method, path) = route.split_once(' ').expect("fixture method and path");
+        let (carrier, suffix) = if upstream == "grpc-v10" {
+            (plane::CARRIER_GRPC, path)
+        } else {
+            (
+                plane::CARRIER_DEFAULT,
+                path.strip_prefix("/agent").expect("fixture agent mount"),
+            )
+        };
+        let expected_path = format!("/peer{suffix}");
+        let call = seen.call();
+        assert_eq!(call.method.as_deref(), Some(method), "{name}");
+        assert_eq!(call.path.as_deref(), Some(expected_path.as_str()), "{name}");
+        assert_eq!(call.carrier, carrier, "{name}");
+        if held.is_some() {
+            // REST carries the far ID in the checked path. RPC carries it in the body.
+            if upstream == "grpc-v10" {
+                assert_eq!(call.body, framed(&field(2, b"far-task-1")), "{name}");
+            } else if upstream.starts_with("jsonrpc") {
+                let request: Value = serde_json::from_slice(&call.body).expect("upstream RPC");
+                assert_eq!(request["params"]["id"], "far-task-1", "{name}");
+            }
+        }
         (session, seen)
     };
     if caller != "grpc-v03" {
@@ -285,21 +368,17 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
             .as_str()
             .expect("answer content type");
         let head = head(status, &[("content-type", content_type)]);
-        inputs.push(json!([
-            "piece",
-            CALL,
-            plane::P_HEAD,
-            STANDARD.encode(head.as_bytes())
-        ]));
-        port.piece(
-            &mut session,
-            plane::FROM_UPSTREAM,
-            CALL,
-            plane::P_HEAD,
-            head.as_bytes(),
-            &mut |item| seen.take(item),
-        )
-        .expect("answer head");
+        let mut answer_piece = |flags, bytes: &[u8]| {
+            deliver!(
+                port,
+                session,
+                seen,
+                SessionInput::answer(CALL, flags, bytes),
+                observe
+            )
+            .expect("answer piece");
+        };
+        answer_piece(plane::P_HEAD, head.as_bytes());
         let grpc = upstream == "grpc-v10";
         let mut chunks = Vec::new();
         if let Some(events) = answer["events"].as_array() {
@@ -333,53 +412,15 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
             // Deliberately split the frame prefix / SSE token too; preserve both pieces in the tape.
             let split = chunk.len().min(3);
             for piece in [&chunk[..split], &chunk[split..]] {
-                inputs.push(json!([
-                    "piece",
-                    CALL,
-                    plane::P_BODY,
-                    STANDARD.encode(piece)
-                ]));
-                port.piece(
-                    &mut session,
-                    plane::FROM_UPSTREAM,
-                    CALL,
-                    plane::P_BODY,
-                    piece,
-                    &mut |item| seen.take(item),
-                )
-                .expect("answer piece");
+                answer_piece(plane::P_BODY, piece);
             }
         }
         if grpc {
-            let trailers = grpc_trailers("0");
-            inputs.push(json!([
-                "piece",
-                CALL,
-                plane::P_TRAILERS,
-                STANDARD.encode(trailers.as_bytes())
-            ]));
-            port.piece(
-                &mut session,
-                plane::FROM_UPSTREAM,
-                CALL,
-                plane::P_TRAILERS,
-                trailers.as_bytes(),
-                &mut |item| seen.take(item),
-            )
-            .expect("trailers");
+            answer_piece(plane::P_TRAILERS, grpc_trailers("0").as_bytes());
         }
-        inputs.push(json!(["piece", CALL, plane::P_END, ""]));
-        inputs.push(json!(["piece", CALL, plane::P_END, ""]));
-        port.piece(
-            &mut session,
-            plane::FROM_UPSTREAM,
-            CALL,
-            plane::P_END,
-            &[],
-            &mut |item| seen.take(item),
-        )
-        .expect("answer end");
+        answer_piece(plane::P_END, &[]);
     }
+    inputs.push(json!(["end"]));
     port.end(session, &mut |item| seen.take(item))
         .expect("session end");
     assert_eq!(seen.ends, 1, "{name}: complete caller answer");
@@ -417,7 +458,7 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
     host.assert_needs_declared(&name);
     json!({"caller": caller, "upstream": upstream, "op": op, "mode": mode, "case": case,
         "inputs": inputs, "effects": seen.tape,
-        "task_records": seen.stores.iter().map(|(_,k,v)| json!([STANDARD.encode(k), STANDARD.encode(v)])).collect::<Vec<_>>()})
+        "task_records": seen.tape.iter().filter(|event| event[0] == "store").collect::<Vec<_>>()})
 }
 
 #[test]
@@ -449,7 +490,7 @@ fn every_cell_records_both_wires_as_a_ci_artifact() {
             .to_owned()
     });
     let capture = json!({
-        "format": 1,
+        "format": 2,
         "recording_revision": revision,
         "pipeline": std::env::var("CI_PIPELINE_URL").ok(),
         "job": std::env::var("CI_JOB_URL").ok(),
