@@ -1468,12 +1468,12 @@ fn from_upstream(
 /// answer on the caller's own leg is ([`relayed`]): a head the attempt rule fails is the attempt's, as ever; a
 /// stream's events are relayed as each arrives; a whole answer once it has ended. What is billed is what the agent
 /// answered.
-fn translated(
+fn translated<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
     if s.failed || s.grpc_ended || s.cut {
         return Ok(());
@@ -1540,6 +1540,12 @@ fn translated(
                     relayed(h, s, plane::P_BODY, event, out)?;
                 }
             }
+            leg::End::RpcError { status, body } => {
+                // A JSON-RPC refusal can finish the HTTP exchange before any event stream opens.
+                head_ok(s, status, "application/json", out)?;
+                commit(&mut s.held_head, &mut s.responded, out)?;
+                out.put(tag::BODY, &body)?;
+            }
             leg::End::Whole {
                 status,
                 content_type,
@@ -1585,12 +1591,12 @@ fn head_ok<W: Writer>(
 }
 
 /// The agent's answer as it is relayed to the caller, piece by piece, in the caller's own leg.
-fn relayed(
+fn relayed<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
     if s.failed || s.grpc_ended || s.cut {
         return Ok(());
@@ -1764,7 +1770,7 @@ fn grpc_unary(s: &mut Call) -> Result<(Vec<u8>, task::Seen), RpcFail> {
     }
 }
 
-fn report_usage(s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+fn report_usage<W: Writer>(s: &Call, out: &mut W) -> Result<(), Fail> {
     wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
     wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)
 }
@@ -1966,7 +1972,7 @@ fn commit<W: Writer>(
 
 /// Finish a broken response with a refusal before commitment, or an error on the existing
 /// stream after commitment. Discard unfinished data and close an active submission's task.
-fn end_broken(h: &Host, s: &mut Call, fail: &RpcFail, out: &mut Out<'_>) -> Result<(), Fail> {
+fn end_broken<W: Writer>(h: &Host, s: &mut Call, fail: &RpcFail, out: &mut W) -> Result<(), Fail> {
     s.cut = true;
     s.withheld = Vec::new();
     s.withheld_searched = 0;
@@ -4134,6 +4140,83 @@ mod grpc_conformance {
             .iter()
             .any(|(name, value)| *name == "grpc-status-details-bin" && !value.is_empty()));
         assert!(call.grpc_ended);
+    }
+
+    #[test]
+    fn a_screened_stream_operation_can_receive_a_whole_json_rpc_error() {
+        let raw = br#"{
+  "jsonrpc": "2.0",
+  "id": 7,
+
+  "error": {
+    "code": -32001,
+    "message": "missing",
+    "data": {"vendor": "preserved"}
+  }
+}"#;
+        for v1 in [false, true] {
+            for status in [200, 404] {
+                let leg = Leg::new(Binding::JsonRpc, v1);
+                let mut answer = leg::Answer::new(Op::Stream, leg, leg, Some("7"));
+                answer.screen_output();
+                let mut call = Call {
+                    binding: Binding::JsonRpc,
+                    v1,
+                    op: Op::Stream,
+                    ids: Some(task::Ids::fresh("ours".to_owned())),
+                    answer: Some(answer),
+                    ..Call::default()
+                };
+                let mut head = Reply::new();
+                head.put_pod(generic::H_STATUS, &U32Rec { value: status })
+                    .expect("head status");
+                head.put_pair(generic::PAIR, "content-type", b"application/json")
+                    .expect("head MIME type");
+                let mut out = Reply::new();
+                translated(&HOST, &mut call, plane::P_HEAD, head.as_bytes(), &mut out)
+                    .expect("head");
+                let (first, rest) = raw.split_at(raw.len() / 2);
+                translated(&HOST, &mut call, plane::P_BODY, first, &mut out).expect("body");
+                assert!(!call.responded);
+                translated(&HOST, &mut call, plane::P_BODY, rest, &mut out).expect("body");
+                assert!(!call.responded);
+                translated(&HOST, &mut call, plane::P_END, &[], &mut out).expect("end");
+
+                let records: Vec<_> = Records::new(out.as_bytes())
+                    .map(|record| record.expect("response record"))
+                    .filter(|record| {
+                        matches!(
+                            record.tag,
+                            tag::RESPOND | generic::PAIR | tag::BODY | tag::END
+                        )
+                    })
+                    .collect();
+                let [response, header, body, end] = records.as_slice() else {
+                    panic!("one head, one body and one end");
+                };
+                assert_eq!(response.tag, tag::RESPOND);
+                assert_eq!(
+                    response.pod::<plane::Respond>().expect("status").status,
+                    status
+                );
+                assert_eq!(header.tag, generic::PAIR);
+                assert_eq!(
+                    header.pair().expect("header"),
+                    ("content-type", b"application/json".as_slice())
+                );
+                assert_eq!(body.tag, tag::BODY);
+                assert_eq!(body.body, raw);
+                assert_eq!(end.tag, tag::END);
+                let facts = call
+                    .answer
+                    .as_mut()
+                    .and_then(leg::Answer::take_output)
+                    .expect("error projection");
+                assert!(!facts.bytes.is_empty());
+                assert!(!facts.unread);
+                assert!(call.ids.expect("task ids").far.is_none());
+            }
+        }
     }
 
     #[test]

@@ -471,7 +471,7 @@ pub(crate) fn request(
                 body: envelope(rpc_id.unwrap_or("1"), "method", Some(method), &mapped)?,
             })
         }
-        Binding::Rest => rest_outbound(op, to.v1, held, &mapped),
+        Binding::Rest => rest_outbound(op, relay.v1, to.v1, held, &mapped),
         Binding::Grpc => {
             let (name, body) = grpc::request_frame(op, &bytes_of(&mapped)?)?;
             Ok(Outbound {
@@ -517,11 +517,17 @@ fn envelope(
 
 /// The HTTP+JSON route of `op` (A2A 1.0 section 11.3; A2A 0.3.0 section 3.2, under `/v1`): its method, path and
 /// body. The task is named by the path; a body is sent only where the route takes one.
-fn rest_outbound(op: Op, v1: bool, held: &Value, mapped: &J<'_>) -> Result<Outbound, RpcFail> {
+fn rest_outbound(
+    op: Op,
+    source_v1: bool,
+    v1: bool,
+    held: &Value,
+    mapped: &J<'_>,
+) -> Result<Outbound, RpcFail> {
     let mut path = String::new();
     if !v1 {
         path.push_str(proto::REST_V03_PREFIX);
-    } else if let Some(tenant) = held.get("tenant") {
+    } else if let Some(tenant) = held.get("tenant").filter(|_| source_v1) {
         let tenant = tenant
             .as_str()
             .ok_or_else(|| RpcFail::invalid_params("tenant must be a string"))?;
@@ -803,6 +809,10 @@ fn grpc_status(bytes: &[u8]) -> GrpcStatus {
 pub(crate) enum End {
     GrpcFailure(RpcFail),
     Events(Vec<Vec<u8>>),
+    RpcError {
+        status: u16,
+        body: Vec<u8>,
+    },
     Whole {
         status: u16,
         content_type: &'static str,
@@ -993,17 +1003,16 @@ impl Answer {
             self.project(Err(&error));
             Err(error)
         } else {
-            self.whole(&held)
+            self.whole(held)
         };
-        let (status, body) = match result {
+        match result {
             Ok(response) => response,
-            Err(fail) if self.to.binding == Binding::Grpc => return End::GrpcFailure(fail),
-            Err(fail) => (fail.http, self.error_body(&fail)),
-        };
-        End::Whole {
-            status,
-            content_type: "application/json",
-            body,
+            Err(fail) if self.to.binding == Binding::Grpc => End::GrpcFailure(fail),
+            Err(fail) => End::Whole {
+                status: fail.http,
+                content_type: "application/json",
+                body: self.error_body(&fail),
+            },
         }
     }
 
@@ -1020,13 +1029,13 @@ impl Answer {
     }
 
     /// A whole answer, in the relay form.
-    fn whole(&mut self, held: &[u8]) -> Result<(u16, Vec<u8>), RpcFail> {
-        if self.from.binding == Binding::Grpc {
+    fn whole(&mut self, held: Vec<u8>) -> Result<End, RpcFail> {
+        let body = if self.from.binding == Binding::Grpc {
             if let Some(fail) = self.grpc_fail() {
                 self.project(Err(&fail));
                 return Err(fail);
             }
-            let message = match grpc::unframe(held, HELD_MAX) {
+            let message = match grpc::unframe(&held, HELD_MAX) {
                 Ok(Some((start, end))) if end == held.len() => &held[start..end],
                 Ok(_) => {
                     let fail = grpc::invalid_answer("the agent's gRPC answer is not one message");
@@ -1039,27 +1048,33 @@ impl Answer {
                 }
             };
             let read = grpc::answer_message(self.op, message);
-            return self
-                .render(read.as_ref().map_err(Clone::clone))
-                .map(|body| (200, body));
-        }
-        match json::parse(held) {
-            Ok(root) if self.project_rpc_error(&root, self.status) => {
-                return Ok((self.status, held.to_vec()))
+            self.render(read.as_ref().map_err(Clone::clone))
+        } else {
+            match json::parse(&held) {
+                Ok(root) if self.project_rpc_error(&root, self.status) => {
+                    return Ok(End::RpcError {
+                        status: self.status,
+                        body: held,
+                    });
+                }
+                Ok(root) => {
+                    let payload = self.payload(&root, self.status);
+                    self.render(payload)
+                }
+                Err(_) if (400..600).contains(&self.status) => self.render(Err(RpcFail::refused(
+                    self.status,
+                    "the agent refused the request",
+                ))),
+                Err(_) => self.render(Err(grpc::invalid_answer(
+                    "the agent's answer is not one JSON document",
+                ))),
             }
-            Ok(root) => {
-                let payload = self.payload(&root, self.status);
-                self.render(payload)
-            }
-            Err(_) if (400..600).contains(&self.status) => self.render(Err(RpcFail::refused(
-                self.status,
-                "the agent refused the request",
-            ))),
-            Err(_) => self.render(Err(grpc::invalid_answer(
-                "the agent's answer is not one JSON document",
-            ))),
-        }
-        .map(|body| (200, body))
+        }?;
+        Ok(End::Whole {
+            status: 200,
+            content_type: "application/json",
+            body,
+        })
     }
 
     /// Project an unchanged error on a screened JSON-RPC leg. Its envelope and vendor details belong to the caller.
@@ -1070,6 +1085,27 @@ impl Answer {
         let Some(error) = root.get("error").filter(|v| v.is_object()) else {
             return false;
         };
+        let valid_id = root
+            .get("id")
+            .is_some_and(|id| id.is_null() || id.is_number() || id.as_str().is_some());
+        if root.get("result").is_some()
+            || root.get("jsonrpc").as_str() != Some("2.0")
+            || !valid_id
+            || error.get("code").as_i64().is_none()
+            || error.get("message").as_str().is_none()
+        {
+            return false;
+        }
+        // The parsed object retains repeated keys. Raw forwarding requires unique protocol members.
+        let envelope_fields =
+            members(root).filter(|(name, _)| matches!(*name, "jsonrpc" | "id" | "error"));
+        let error_fields =
+            members(error).filter(|(name, _)| matches!(*name, "code" | "message" | "data"));
+        if envelope_fields.count() != 3
+            || error_fields.count() != 2 + usize::from(error.get("data").is_some())
+        {
+            return false;
+        }
         self.project(Err(&rpc_error(error, status)));
         true
     }
