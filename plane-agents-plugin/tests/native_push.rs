@@ -1163,7 +1163,8 @@ fn native_push_the_card_states_push_notifications_only_with_an_https_public_url(
 #[test]
 fn native_push_uses_the_configured_ca_and_the_registered_task_context() {
     let mut bag: serde_json::Value = serde_json::from_slice(PUBLISHED).expect("published config");
-    bag["push"] = serde_json::json!({"ca": {"$trust": 73}});
+    // The native binder assigns handle 1 to the authored material at /push/ca.
+    bag["push"] = serde_json::json!({"ca": "fixture trust material"});
     let bag = serde_json::to_vec(&bag).expect("encode config");
     let host = harness();
     let port = host.open_plane("push-trust-context", &bag).expect("open");
@@ -1179,7 +1180,7 @@ fn native_push_uses_the_configured_ca_and_the_registered_task_context() {
             .lines()
             .filter(|line| line.starts_with("pinned "))
             .collect::<Vec<_>>(),
-        ["pinned 73"]
+        ["pinned 1"]
     );
     let body = delivery
         .lines()
