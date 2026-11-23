@@ -101,13 +101,79 @@ fn a_request_without_a_string_method_is_invalid_and_echoes_its_id() {
     }
 }
 
-/// `adv.wrong_jsonrpc_envelope` (b): a request lacking the `jsonrpc` member is not refused by the plane (the
-/// agent judges its own envelope), and is never a server error.
+/// `adv.wrong_jsonrpc_envelope` (b): a request lacking the `jsonrpc` member is understood as an invalid
+/// request locally, retaining its valid correlation id without forwarding it to an agent.
 #[test]
 fn a_request_without_the_jsonrpc_member_is_still_understood() {
-    let p = parse_rpc(br#"{"id":1,"method":"GetTask","params":{"id":"t1"}}"#).expect("parsed");
-    assert_eq!(p.op, Op::GetTask);
-    assert_eq!(p.task.as_deref(), Some("t1"));
+    let f = parse_rpc(br#"{"id":1,"method":"GetTask","params":{"id":"t1"}}"#)
+        .expect_err("missing JSON-RPC version");
+    assert_eq!(f.code, -32600);
+    assert_eq!(id_text(&f).as_deref(), Some("1"));
+}
+
+#[test]
+fn conformance_rpc_version_must_be_the_exact_string_2_0() {
+    for version in [
+        r#""aaa""#,
+        r#""1.0""#,
+        r#""2.0 ""#,
+        "2.0",
+        "null",
+        "true",
+        "{}",
+        "[]",
+    ] {
+        let body = format!(
+            r#"{{"jsonrpc":{version},"id":"request-1","method":"tasks/get","params":{{"id":"t1"}}}}"#
+        );
+        let f = parse_rpc(body.as_bytes()).expect_err("invalid JSON-RPC version");
+        assert_eq!(f.code, -32600, "{version}");
+        assert_eq!(id_text(&f).as_deref(), Some("\"request-1\""));
+    }
+    let parsed = parse_rpc(&rpc("tasks/get", r#"{"id":"t1"}"#)).expect("JSON-RPC 2.0");
+    assert_eq!(parsed.op, Op::GetTask);
+    assert_eq!(parsed.task.as_deref(), Some("t1"));
+}
+
+#[test]
+fn conformance_rpc_invalid_id_is_rejected_with_null_correlation() {
+    for id in ["true", "false", "[]", "[1]", "{}", r#"{"bad":"type"}"#] {
+        for method in ["tasks/get", "tasks/unknown"] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"id":"t1"}}}}"#
+            );
+            let f = parse_rpc(body.as_bytes()).expect_err("invalid request id");
+            assert_eq!(f.code, -32600, "{id}, {method}");
+            assert_eq!(id_text(&f), None);
+            let response = json(&error_body(Binding::JsonRpc, f.id.as_ref(), &f));
+            assert_eq!(response["jsonrpc"], "2.0");
+            assert_eq!(response["id"], serde_json::Value::Null);
+            assert_eq!(response["error"]["code"], -32600);
+        }
+    }
+}
+
+#[test]
+fn conformance_rpc_valid_ids_are_preserved_on_success() {
+    for id in [r#""s-1""#, "0", "-5", "1.5", "null", r#""""#] {
+        let body =
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tasks/get","params":{{"id":"t1"}}}}"#);
+        let parsed = parse_rpc(body.as_bytes()).expect("valid request id");
+        assert_eq!(
+            parsed
+                .rpc_id
+                .as_ref()
+                .map(|v| sonic_rs::to_string(v).unwrap())
+                .as_deref(),
+            Some(id)
+        );
+    }
+    let parsed = parse_rpc(br#"{"jsonrpc":"2.0","method":"tasks/get","params":{"id":"t1"}}"#)
+        .expect("notification");
+    assert_eq!(
+        parsed.rpc_id.map(|v| sonic_rs::to_string(&v).unwrap()),
+        None
+    );
 }
 
 /// `adv.wrong_jsonrpc_envelope` (a) and the error envelope: whatever JSON value the id was, the error body

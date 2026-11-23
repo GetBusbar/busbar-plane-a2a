@@ -239,13 +239,24 @@ pub(crate) fn message_task(root: &Value) -> Option<String> {
 /// Understand one JSON-RPC request, `root` being its body as read ([`json::parse`]).
 ///
 /// # Errors
-/// -32600 for a body that is not a request, -32601 for an unknown method, -32602 for a task verb with no task,
-/// each echoing the request's `id`.
+/// -32600 for a body that is not a JSON-RPC 2.0 request, -32601 for an unknown method, -32602 for a task verb
+/// with no task. Errors echo a valid request `id`; an invalid id is answered with null.
 pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
     if !root.is_object() {
         return Err(RpcFail::invalid_request("a JSON-RPC request is one object"));
     }
-    let id = root.get("id").cloned();
+    let id = root.get("id");
+    if id.is_some_and(|id| id.as_str().is_none() && !id.is_number() && !id.is_null()) {
+        return Err(RpcFail::invalid_request(
+            "the request id must be a string, number, or null",
+        ));
+    }
+    if root.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Err(
+            RpcFail::invalid_request("the jsonrpc version must be 2.0").with_id(id.cloned())
+        );
+    }
+    let id = id.cloned();
     let Some(method) = root.get("method").and_then(|m| m.as_str()) else {
         return Err(RpcFail::invalid_request("the request names no method").with_id(id));
     };
