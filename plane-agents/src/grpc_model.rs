@@ -303,8 +303,14 @@ impl Normal for pb::AgentCard {
             .get_or_insert_with(pb::AgentCapabilities::default)
             .normal()?;
 
-        self.security_schemes
-            .retain(|_, scheme| scheme.scheme.is_some());
+        // A scheme with no member is dropped: the map is moved out (leaving an empty map, no
+        // allocation) and its schemes that state one are moved back in, in key order.
+        let schemes = std::mem::take(&mut self.security_schemes);
+        self.security_schemes.extend(
+            schemes
+                .into_iter()
+                .filter(|(_, scheme)| scheme.scheme.is_some()),
+        );
         for s in self.security_schemes.values_mut() {
             s.normal()?;
         }
