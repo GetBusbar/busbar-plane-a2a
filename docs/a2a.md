@@ -62,11 +62,11 @@ Naming an agent `hooks` or `upstream_credentials` is refused by the shared secti
 | `client_identity.key` | `SecretRef` | yes (within the block) | — | PEM private key (PKCS#8, PKCS#1 or SEC1). **There is deliberately no way to write PEM bytes here** — an inlined private key is a private key in every config dump, every `--validate` output and every admin GET. |
 | `reverify_ttl` | `<n><s\|m\|h\|d>` | no | `5s` | The longest a verification may be reused on the delegation path before the card is re-fetched and re-verified. `0` = strict-live; a larger value is an explicit security downgrade. A kernel-owned trust key. See [Tool and agent trust](/docs/tool-and-agent-trust/). |
 | `recovery_backoff` | `<n><s\|m\|h\|d>` | no | `15m` | How long after a DRIFT a clean answer is disbelieved. The only half of the cadence that is ever held. A kernel-owned trust key. |
-| `protocol_version` | string | no | absent | **Accepted and read by nothing.** The key is kept so an older config still parses; the plane pins nothing on it, and fetches the card at both well-known paths, canonical first, whatever version it names. |
+| `protocol_version` | string | no | absent | **Refused.** Neither the authored agent nor a 1.5 registration names this key, so a config that carries it fails to load with `unknown field` naming it. Remove it: the plane pins nothing on a version and fetches the card at both well-known paths, canonical first, whatever version the agent names. |
 | `allow_private` | bool | no | `false` | Lets this agent's own private, loopback or link-local host be reached. It is judged for this registration alone and widens nothing else; a cloud-metadata address stays refused whatever is written. |
 | `upstream_credentials` | `own` | no; **`passthrough` refused** | | |
 | `upstream_credential` | object | no | absent | Busbar's own credential for this agent. See below. Absent ⇒ the agent is dialled with no credential. |
-| `egress_scopes` | list of strings | no | `[]` | Judged for shape only (an empty name is refused) and **read by nothing**: no request is ever judged against this list. What gates a hop is the caller key's own `agent:<id>` grant for the agent it reaches. |
+| `egress_scopes` | list of strings | no | `[]` | **Refused.** The authored agent does not name it (`unknown field`), and a 1.5 registration with a non-empty list is refused (`agents.<name>.egress_scopes is not enforced by this build`) rather than silently ignored; an empty list still migrates. What gates a hop is the caller key's own `agent:<id>` grant for the agent it reaches. |
 | `hooks` | list of bare names | no | `[]` | Adds to `agents.hooks:`. |
 
 **`upstream_credential`**, `deny_unknown_fields`, three fields and no more:
@@ -137,7 +137,7 @@ The inline form writes the same connection keys in the registration, as the exam
 | **`upstream_credentials: passthrough`** | per entry, and at the section level | `validate_agent`; the kernel for the section key |
 | `upstream_credential.lease_ttl_ms: 0` | | `validate_agent` |
 | `upstream_credential.placement.header:` empty | | `validate_agent` |
-| `egress_scopes:` contains an empty name | an empty scope grants nothing and reads as though it grants something | `validate_agent` |
+| `egress_scopes:` present in an authored agent, or non-empty in a 1.5 registration | a scope that is written but never judged reads as though it grants something | the plane's settings parser (`migrate.rs`) |
 | a dotted `hooks:` reference | the kernel sees every section; the plane's validator sees only its own | the kernel |
 
 **The `passthrough` refusal is the one to understand.** `passthrough` means "forward the CALLER's credential upstream". On the delegation plane that would hand a third-party vendor a working Busbar credential belonging to somebody else — the caller's key authenticated them *to Busbar* and authorised them against *Busbar's* scopes, and it means nothing anywhere else. **Busbar delegates as itself.** The word stays reserved on every plane so the vocabulary is learned once; the value is refused loudly.
@@ -487,7 +487,7 @@ Codes the plane no longer raises stay reserved in its catalogue and are never re
 
 **The per-task provenance chain** is one hash chain per task, kept and verified by the host. Each event carries `ts`, `kind`, `context_id`, `principal`, `agent_id` and `state`, each length-prefixed so no byte can cross a field boundary unseen; the host frames the previous hash, the chain's scope and the sequence ahead of them. `request_id` is not chained. Event kinds include `task.submitted`, `task.delegated`, `task.artifact`, the state moves, and the three push kinds above. The claim is **tamper-evidence, not tamper-prevention**: the restore reports breaks while still holding the rows.
 
-**Egress is gated by the caller's grant.** A hop reaches an agent only when the caller's key holds the `agent:<id>` grant for that agent; Busbar does not spend its own credential on behalf of a caller that is not itself authorised for the backend agent. `egress_scopes:` is not read.
+**Egress is gated by the caller's grant.** A hop reaches an agent only when the caller's key holds the `agent:<id>` grant for that agent; Busbar does not spend its own credential on behalf of a caller that is not itself authorised for the backend agent. `egress_scopes:` is refused, not read.
 
 ---
 
