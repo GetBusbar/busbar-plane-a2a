@@ -678,8 +678,15 @@ fn rest_error(root: &Value, status: u16) -> RpcFail {
     }
 }
 
+#[derive(Debug)]
+enum GrpcStatus {
+    Missing,
+    Malformed,
+    Present(u32, String),
+}
+
 /// The gRPC status and message in a head or trailers piece (`grpc-status`, `grpc-message` percent-decoded).
-pub(crate) fn grpc_status(bytes: &[u8]) -> Option<(u32, String)> {
+fn grpc_status(bytes: &[u8]) -> GrpcStatus {
     let mut code = None;
     let mut message = String::new();
     for rec in Records::new(bytes).flatten() {
@@ -688,15 +695,25 @@ pub(crate) fn grpc_status(bytes: &[u8]) -> Option<(u32, String)> {
         }
         if let Ok((name, value)) = rec.pair() {
             if name.eq_ignore_ascii_case("grpc-status") {
-                code = std::str::from_utf8(value)
+                if code.is_some() || !value.iter().all(u8::is_ascii_digit) {
+                    return GrpcStatus::Malformed;
+                }
+                let Some(parsed) = std::str::from_utf8(value)
                     .ok()
-                    .and_then(|v| v.trim().parse().ok());
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&v| v <= 16)
+                else {
+                    return GrpcStatus::Malformed;
+                };
+                code = Some(parsed);
             } else if name.eq_ignore_ascii_case("grpc-message") {
                 message = grpc::unpercent(value);
             }
         }
     }
-    code.map(|code| (code, message))
+    code.map_or(GrpcStatus::Missing, |code| {
+        GrpcStatus::Present(code, message)
+    })
 }
 
 /// How a translated answer ends: a stream's last events, or a whole answer (its status, content type and body), each
@@ -724,7 +741,7 @@ pub(crate) struct Answer {
     stream: bool,
     held: Vec<u8>,
     searched: usize,
-    grpc: Option<(u32, String)>,
+    grpc: GrpcStatus,
     over: bool,
     output: Option<Output>,
 }
@@ -746,7 +763,7 @@ impl Answer {
             stream: false,
             held: Vec::new(),
             searched: 0,
-            grpc: None,
+            grpc: GrpcStatus::Missing,
             over: false,
             output: None,
         }
@@ -764,13 +781,13 @@ impl Answer {
     /// verb answered 2xx with server-sent events, or by gRPC with no status in its head).
     pub(crate) fn head(&mut self, status: u16, content_type: Option<&str>, head: &[u8]) -> bool {
         self.status = status;
-        self.grpc = (self.from.binding == Binding::Grpc)
-            .then(|| grpc_status(head))
-            .flatten();
+        if self.from.binding == Binding::Grpc {
+            self.grpc = grpc_status(head);
+        }
         self.stream = self.op.streams()
             && (200..300).contains(&status)
             && match self.from.binding {
-                Binding::Grpc => self.grpc.is_none(),
+                Binding::Grpc => matches!(self.grpc, GrpcStatus::Missing),
                 Binding::JsonRpc | Binding::Rest => content_type.is_some_and(|ct| {
                     ct.as_bytes()
                         .windows(12)
@@ -783,8 +800,9 @@ impl Answer {
     /// The agent's trailers: a gRPC agent's status.
     pub(crate) fn trailers(&mut self, bytes: &[u8]) {
         if self.from.binding == Binding::Grpc {
-            if let Some(status) = grpc_status(bytes) {
-                self.grpc = Some(status);
+            let status = grpc_status(bytes);
+            if !matches!(status, GrpcStatus::Missing) {
+                self.grpc = status;
             }
         }
     }
@@ -883,8 +901,15 @@ impl Answer {
     }
 
     fn grpc_fail(&self) -> Option<RpcFail> {
-        let (code, message) = self.grpc.as_ref()?;
-        grpc::status_fail(*code, message)
+        match &self.grpc {
+            GrpcStatus::Missing => Some(grpc::invalid_answer(
+                "the agent's gRPC answer omitted grpc-status",
+            )),
+            GrpcStatus::Malformed => Some(grpc::invalid_answer(
+                "the agent's gRPC answer carried malformed grpc-status",
+            )),
+            GrpcStatus::Present(code, message) => grpc::status_fail(*code, message),
+        }
     }
 
     /// A whole answer, in the relay form.
