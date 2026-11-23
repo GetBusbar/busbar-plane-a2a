@@ -840,6 +840,7 @@ impl Budgets {
 /// last seen in.
 pub(crate) struct Reg {
     ours: String,
+    context: Option<String>,
     mac: Option<[u8; MAC_LEN]>,
     id: String,
     url: Callback,
@@ -857,9 +858,11 @@ impl Reg {
         url: &Callback,
         v1: bool,
         state: Option<&'static str>,
+        context: Option<&str>,
     ) -> Reg {
         Reg {
             ours: ours.to_owned(),
+            context: context.map(str::to_owned),
             mac,
             id: set.id.clone().unwrap_or_else(|| ours.to_owned()),
             url: url.clone(),
@@ -1210,6 +1213,7 @@ pub(crate) fn inbound<'b>(
             url: reg.url.clone(),
             credential: reg.credential.clone(),
             ours: reg.ours.clone(),
+            context: reg.context.clone(),
             state,
             v1: reg.v1,
             at_s: now_s,
@@ -1225,6 +1229,7 @@ pub(crate) fn inbound<'b>(
 /// One delivery to the caller's webhook: its callback (judged again before anything is queued), the caller's
 /// credential, and the notification busbar composes from its own ids and the reported state.
 pub(crate) struct Onward {
+    context: Option<String>,
     url: Callback,
     credential: Option<Credential>,
     ours: String,
@@ -1310,6 +1315,8 @@ impl Onward {
         #[derive(Serialize)]
         struct TaskV03<'a> {
             id: &'a str,
+            #[serde(rename = "contextId")]
+            context: &'a str,
             kind: &'static str,
             status: Status<'a>,
         }
@@ -1327,6 +1334,8 @@ impl Onward {
         } else {
             sonic_rs::to_vec(&TaskV03 {
                 id: &self.ours,
+                // Records predating context storage use the caller's task as its own context.
+                context: self.context.as_deref().unwrap_or(&self.ours),
                 kind: "task",
                 status: Status {
                     state: self.state,
@@ -1454,7 +1463,15 @@ mod budget_tests {
         let register = |mac| {
             let lookup = lookups.begin("ours");
             let reservation = book.reserve("far", &lookup).expect("reserved");
-            let reg = Reg::new("ours", Some(mac), &SetCfg::default(), &url, false, None);
+            let reg = Reg::new(
+                "ours",
+                Some(mac),
+                &SetCfg::default(),
+                &url,
+                false,
+                None,
+                None,
+            );
             reservation.hold(reg, false).expect("installed");
             format!("Bearer {}", token("far", &mac))
         };
