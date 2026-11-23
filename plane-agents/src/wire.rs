@@ -5,7 +5,7 @@
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{self, tag, AttemptRec, AuditRec, Forward, Respond, UsageRec};
-use busbar_plugin_abi::records::{tag as generic, Out, Writer};
+use busbar_plugin_abi::records::{tag as generic, Writer};
 
 /// A D_ROUTE body: `RouteRec { route, methods, flags, auth }` (four little-endian u32) then the pattern text.
 pub(crate) fn route_body(
@@ -132,7 +132,7 @@ pub(crate) fn attempt<W: Writer>(
 }
 
 /// The running total of one billable class (cumulative: a later USAGE replaces an earlier one).
-pub(crate) fn usage(out: &mut Out<'_>, class: &str, amount: u64) -> Result<(), Fail> {
+pub(crate) fn usage<W: Writer>(out: &mut W, class: &str, amount: u64) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::USAGE,
         &UsageRec {

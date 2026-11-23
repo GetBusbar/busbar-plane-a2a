@@ -133,6 +133,9 @@ impl RpcFail {
             format!("task not found: {task}"),
         )
     }
+    pub(crate) fn unsupported_operation(status: u16, message: impl Into<String>) -> Self {
+        Self::new(-32004, "UNSUPPORTED_OPERATION", status, message)
+    }
     /// ContentTypeNotSupported: the request's `content-type` names a media type that is not JSON.
     pub(crate) fn content_type_not_supported(media: &str) -> Self {
         Self::new(

@@ -592,8 +592,11 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
         "the caller's credential is echoed or stated nowhere"
     );
 
-    let event =
-        br#"{"id":"far-1","contextId":"far-1","kind":"task","status":{"state":"input-required"}}"#;
+    let event = br#"{
+        "id":"far-1","contextId":"far-1","kind":"task",
+        "status":{"state":"input-required","message":{"parts":[{"kind":"text","text":"private status"}]}},
+        "artifacts":[{"name":"private report","parts":[{"kind":"data","data":{"answer":"private result"}}]}]
+    }"#;
     let push = push_event!(port, &token, event, plane::DEST_ALLOWED);
     assert_eq!(
         push.log.texts("judge"),
@@ -629,7 +632,13 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
     assert_eq!(note["id"], "t1", "Busbar's task id: {note}");
     assert_eq!(note["status"]["state"], "input-required", "{note}");
     assert!(note["status"]["timestamp"].is_string(), "{note}");
-    for leak in ["far-1", BACKEND] {
+    for leak in [
+        "far-1",
+        BACKEND,
+        "private status",
+        "private report",
+        "private result",
+    ] {
         assert!(
             !body.contains(leak),
             "the agent's `{leak}` reached the webhook: {body}"

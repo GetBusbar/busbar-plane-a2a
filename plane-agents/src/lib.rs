@@ -81,6 +81,9 @@ mod migrate_tests;
 #[path = "tests/no_approve_route.rs"]
 mod no_approve_route;
 #[cfg(test)]
+#[path = "tests/output_boundary.rs"]
+mod output_boundary;
+#[cfg(test)]
 #[path = "tests/projection_tests.rs"]
 mod projection_tests;
 #[cfg(test)]

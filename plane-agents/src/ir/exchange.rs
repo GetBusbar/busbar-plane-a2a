@@ -191,13 +191,15 @@ pub(crate) enum Payload {
     ArtifactUpdate,
 }
 
+pub(crate) const PAYLOAD_ARMS: [(&str, Payload); 4] = [
+    ("task", Payload::Task),
+    ("message", Payload::Message),
+    ("statusUpdate", Payload::StatusUpdate),
+    ("artifactUpdate", Payload::ArtifactUpdate),
+];
+
 pub(crate) fn payload_of(value: &Value) -> (Payload, &Value) {
-    for (name, payload) in [
-        ("task", Payload::Task),
-        ("message", Payload::Message),
-        ("statusUpdate", Payload::StatusUpdate),
-        ("artifactUpdate", Payload::ArtifactUpdate),
-    ] {
+    for (name, payload) in PAYLOAD_ARMS {
         if let Some(inner) = value.get(name).filter(|inner| inner.is_object()) {
             return (payload, inner);
         }
