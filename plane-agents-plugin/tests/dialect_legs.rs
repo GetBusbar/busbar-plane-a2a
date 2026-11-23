@@ -919,6 +919,10 @@ fn a_stream_from_an_a2a_0_3_http_json_agent_reaches_a_1_0_json_rpc_caller() {
     };
     piece(&mut seen, plane::P_HEAD, reply_head.as_bytes());
     piece(&mut seen, plane::P_BODY, a);
+    assert!(
+        seen.body.ends_with(b"\n\n"),
+        "the first event can be dispatched"
+    );
     let first_events = seen.events();
     assert_eq!(first_events.len(), 1);
     assert_eq!(
@@ -927,6 +931,10 @@ fn a_stream_from_an_a2a_0_3_http_json_agent_reaches_a_1_0_json_rpc_caller() {
     );
     assert_eq!(seen.ends, 0);
     piece(&mut seen, plane::P_BODY, b);
+    assert!(
+        seen.body.ends_with(b"\n\n"),
+        "the second event can be dispatched"
+    );
     assert_eq!(seen.events().len(), 2);
     piece(&mut seen, plane::P_END, &[]);
     port.end(session, &mut |item| seen.take(item)).expect("end");
