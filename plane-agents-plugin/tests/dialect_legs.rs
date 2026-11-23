@@ -178,7 +178,7 @@ struct Seen {
     lines: Lines,
     exchanges: Vec<Exchange>,
     grants: usize,
-    lookups: usize,
+    lookups: Vec<(u32, u32, Vec<u8>)>,
     asks: Vec<u32>,
     sights: usize,
     forwards: Vec<bool>,
@@ -205,7 +205,9 @@ impl Seen {
     fn take(&mut self, item: PlaneOut<'_>) {
         match item {
             PlaneOut::Entitle { .. } => self.grants += 1,
-            PlaneOut::Lookup { .. } => self.lookups += 1,
+            PlaneOut::Lookup { flags, limit, key } => {
+                self.lookups.push((flags, limit, key.to_vec()))
+            }
             PlaneOut::Trust { check, .. } => self.asks.push(check),
             PlaneOut::Sight { .. } => self.sights += 1,
             PlaneOut::Forward { stream } => self.forwards.push(stream),
@@ -328,11 +330,57 @@ impl Seen {
     }
 }
 
+/// Inputs between opening and ending a native session. The wire recorder observes the same
+/// borrowed bytes and selected target that the host delivers.
+enum SessionInput<'a> {
+    Piece {
+        from: u32,
+        exchange: u32,
+        flags: u32,
+        bytes: &'a [u8],
+    },
+    Upstream(TargetIn<'a>),
+}
+
+impl<'a> SessionInput<'a> {
+    fn core(flags: u32, reply: &'a Reply) -> Self {
+        Self::Piece {
+            from: plane::FROM_CORE,
+            exchange: 0,
+            flags,
+            bytes: reply.as_bytes(),
+        }
+    }
+
+    fn answer(exchange: u32, flags: u32, bytes: &'a [u8]) -> Self {
+        Self::Piece {
+            from: plane::FROM_UPSTREAM,
+            exchange,
+            flags,
+            bytes,
+        }
+    }
+}
+
+macro_rules! deliver {
+    ($port:expr, $session:expr, $seen:expr, $input:expr $(, $observe:expr)?) => {{
+        let input = $input;
+        $(($observe)(&input);)?
+        match input {
+            SessionInput::Piece { from, exchange, flags, bytes } => $port.piece(
+                &mut $session, from, exchange, flags, bytes, &mut |item| $seen.take(item),
+            ),
+            SessionInput::Upstream(target) =>
+                $port.upstream(&mut $session, &target, &mut |item| $seen.take(item)),
+        }
+    }};
+}
+
 /// One plane, one call: `$req` with `$body`, granted (or, naming a task, found in the caller's records as `$held`),
 /// served at the gate, its card `$card` fetched on exchange 0, sighted, served again, and the call sent on exchange
 /// 1. Evaluates to the session (the answer is fed next) and everything said so far.
 macro_rules! called {
-    ($port:expr, $req:expr, $body:expr, $held:expr, $card:expr $(,)?) => {{
+    ($port:expr, $req:expr, $body:expr, $held:expr, $card:expr $(, $observe:expr)? $(,)?) => {{
         let port = &$port;
         let held: Option<(&str, &str)> = $held;
         let card: &[u8] = $card;
@@ -340,93 +388,52 @@ macro_rules! called {
         let mut session = port
             .request(&$req, $body, &mut |item| seen.take(item))
             .expect("the request");
+        let mut feed = |seen: &mut Seen, input: SessionInput<'_>| {
+            deliver!(port, session, seen, input $(, $observe)?).expect("session input");
+        };
         match held {
             None => {
                 assert_eq!(seen.grants, 1, "the caller's grant is asked");
-                port.piece(
-                    &mut session,
-                    plane::FROM_CORE,
-                    0,
-                    plane::P_ENTITLE,
-                    granted().as_bytes(),
-                    &mut |item| seen.take(item),
-                )
-                .expect("granted");
+                feed(&mut seen, SessionInput::core(plane::P_ENTITLE, &granted()));
             }
             Some((ours, value)) => {
-                assert_eq!(seen.lookups, 1, "the caller's record of the task is asked");
-                port.piece(
-                    &mut session,
-                    plane::FROM_CORE,
-                    0,
-                    plane::P_LOOKUP,
-                    task_hit(ours, value).as_bytes(),
-                    &mut |item| seen.take(item),
-                )
-                .expect("found");
+                let key = format!("task/{ours}").into_bytes();
+                assert_eq!(seen.lookups, [(plane::LK_CALLER, 1, key)], "the caller's exact task");
+                feed(&mut seen, SessionInput::core(plane::P_LOOKUP, &task_hit(ours, value)));
             }
         }
         assert_eq!(seen.asks, [GATE], "the trust book is asked before anything");
-        port.piece(
-            &mut session,
-            plane::FROM_CORE,
-            0,
-            plane::P_TRUST,
-            trust(GATE, plane::DISTRUST_NONE).as_bytes(),
-            &mut |item| seen.take(item),
-        )
-        .expect("served at the gate");
+        let verdict = trust(GATE, plane::DISTRUST_NONE);
+        feed(&mut seen, SessionInput::core(plane::P_TRUST, &verdict));
         assert_eq!(seen.forwards.len(), 1, "forwarded once served");
-        port.upstream(
-            &mut session,
-            &TargetIn {
-                attempt: 0,
-                flags: 0,
-                dialect: "a2a",
-                model: "",
-                base_path: "/peer",
-                upstream: "vendor",
-                provider: "",
-                params: &[],
-                admission: &[],
-            },
-            &mut |item| seen.take(item),
-        )
-        .expect("exchange 0");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "a2a",
+            model: "",
+            base_path: "/peer",
+            upstream: "vendor",
+            provider: "",
+            params: &[],
+            admission: &[],
+        };
+        feed(&mut seen, SessionInput::Upstream(target));
+        let look = &seen.exchanges[0];
+        assert_eq!(look.number, 0);
+        assert_eq!(look.carrier, plane::CARRIER_DEFAULT);
+        assert_eq!(look.method.as_deref(), Some("GET"));
         assert_eq!(
-            seen.exchanges[0].path.as_deref(),
+            look.path.as_deref(),
             Some("/peer/.well-known/agent-card.json"),
             "exchange 0 is the card look"
         );
-        port.piece(
-            &mut session,
-            plane::FROM_UPSTREAM,
-            0,
-            plane::P_HEAD,
-            head(200, &[("content-type", "application/json")]).as_bytes(),
-            &mut |item| seen.take(item),
-        )
-        .expect("the card's head");
-        port.piece(
-            &mut session,
-            plane::FROM_UPSTREAM,
-            0,
-            plane::P_BODY | plane::P_END,
-            card,
-            &mut |item| seen.take(item),
-        )
-        .expect("the card");
+        let card_head = head(200, &[("content-type", "application/json")]);
+        feed(&mut seen, SessionInput::answer(0, plane::P_HEAD, card_head.as_bytes()));
+        feed(&mut seen, SessionInput::answer(0, plane::P_BODY | plane::P_END, card));
         assert_eq!(seen.sights, 1, "the card is sighted");
         assert_eq!(seen.asks, [GATE, RESIGHT]);
-        port.piece(
-            &mut session,
-            plane::FROM_CORE,
-            0,
-            plane::P_TRUST,
-            trust(RESIGHT, plane::DISTRUST_NONE).as_bytes(),
-            &mut |item| seen.take(item),
-        )
-        .expect("the sighted card is served");
+        let verdict = trust(RESIGHT, plane::DISTRUST_NONE);
+        feed(&mut seen, SessionInput::core(plane::P_TRUST, &verdict));
         (session, seen)
     }};
 }

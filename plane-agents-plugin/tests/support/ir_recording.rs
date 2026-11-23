@@ -57,8 +57,35 @@ impl Seen {
                 action,
                 resource,
             } => json!(["audit", verdict, action, resource]),
-            PlaneOut::Store { key, value, .. } => {
-                json!(["store", STANDARD.encode(key), STANDARD.encode(value)])
+            PlaneOut::Entitle { check, grant } => json!(["entitle", check, grant]),
+            PlaneOut::Lookup { flags, limit, key } => {
+                json!(["lookup", flags, limit, STANDARD.encode(key)])
+            }
+            PlaneOut::Trust {
+                check,
+                op,
+                party,
+                item,
+            } => json!(["trust", check, op, party, item]),
+            PlaneOut::Forward { stream } => json!(["forward", stream]),
+            PlaneOut::Sight {
+                party,
+                catalog,
+                items,
+            } => json!(["sight", party, catalog, STANDARD.encode(items.rest())]),
+            PlaneOut::Store {
+                flags,
+                ttl_s,
+                key,
+                value,
+            } => {
+                json!([
+                    "store",
+                    flags,
+                    ttl_s,
+                    STANDARD.encode(key),
+                    STANDARD.encode(value)
+                ])
             }
             _ => Value::Null,
         };
@@ -66,6 +93,32 @@ impl Seen {
             self.tape.push(event);
         }
         self.inner.take(item);
+    }
+}
+
+fn recorded_pairs(pairs: &[Pair<'_>]) -> Vec<Value> {
+    pairs
+        .iter()
+        .map(|pair| json!([pair.name.get(), STANDARD.encode(pair.value.get())]))
+        .collect()
+}
+
+impl SessionInput<'_> {
+    fn recorded(&self) -> Value {
+        match self {
+            Self::Piece {
+                from,
+                exchange,
+                flags,
+                bytes,
+            } => json!(["piece", from, exchange, flags, STANDARD.encode(bytes)]),
+            Self::Upstream(target) => json!(["upstream", {
+                "attempt": target.attempt, "flags": target.flags, "dialect": target.dialect,
+                "model": target.model, "base_path": target.base_path, "upstream": target.upstream,
+                "provider": target.provider, "params": recorded_pairs(target.params),
+                "admission": STANDARD.encode(target.admission)
+            }]),
+        }
     }
 }
 
@@ -83,6 +136,20 @@ fn proto(kind: &str, v: &Value) -> Vec<u8> {
     let mut out = Vec::new();
     for (key, value) in v.as_object().expect("protobuf fixture object") {
         let (number, nested) = match (kind, key.as_str()) {
+            ("send request", "message") => (2, "message"),
+            ("task request", "id") => (2, ""),
+            ("message", "messageId") => (1, ""),
+            ("message", "contextId") => (2, ""),
+            ("message", "parts") => (5, "part"),
+            ("message", "role") => {
+                let role = match value.as_str().expect("message role") {
+                    "ROLE_USER" => 1,
+                    "ROLE_AGENT" => 2,
+                    other => panic!("unhandled fixture role {other}"),
+                };
+                out.extend([4 << 3, role]);
+                continue;
+            }
             ("task", "id") | ("artifact", "artifactId") | ("update", "taskId") => (1, ""),
             ("task" | "update", "contextId") => (2, ""),
             ("task" | "update", "status") => (3, "status"),
@@ -128,6 +195,62 @@ fn proto(kind: &str, v: &Value) -> Vec<u8> {
     out
 }
 
+const HELD_TASK: &str = "t-1";
+
+fn caller_body(input: &Value, op: &str) -> Vec<u8> {
+    if let Some(messages) = input["messages"].as_array() {
+        // Both gRPC caller rows target lf.a2a.v1. The 0.3 header exercises the version refusal.
+        let kind = match op {
+            "SendMessage" | "SendStreamingMessage" => "send request",
+            "GetTask" | "CancelTask" | "SubscribeToTask" => "task request",
+            other => panic!("unhandled gRPC fixture operation {other}"),
+        };
+        let mut body = Vec::new();
+        for message in messages {
+            let bytes = if let Some(raw) = message.as_str() {
+                STANDARD.decode(raw).expect("base64 protobuf message")
+            } else {
+                let mut message = message.clone();
+                if kind == "task request" && message["id"] == "{task}" {
+                    message["id"] = json!(HELD_TASK);
+                }
+                proto(kind, &message)
+            };
+            body.extend(framed(&bytes));
+        }
+        body
+    } else if input["body"].is_null() {
+        Vec::new()
+    } else {
+        let mut body = input["body"].clone();
+        if matches!(op, "GetTask" | "CancelTask" | "SubscribeToTask")
+            && body.pointer("/params/id").and_then(Value::as_str) == Some("{task}")
+        {
+            body["params"]["id"] = json!(HELD_TASK);
+        }
+        serde_json::to_vec(&body).expect("request JSON")
+    }
+}
+
+#[test]
+fn caller_messages_use_the_pinned_request_fields_and_keep_raw_wire_bytes() {
+    let send = json!({"messages": [{"message": {"parts": [{"text": "{task}"}]}}]});
+    // SendMessageRequest.message = 2, Message.parts = 5, Part.text = 1.
+    assert_eq!(
+        caller_body(&send, "SendMessage"),
+        b"\0\0\0\0\x0c\x12\x0a\x2a\x08\x0a\x06{task}"
+    );
+    assert_eq!(proto("message", &json!({"role":"ROLE_USER"})), [0x20, 1]);
+    assert_eq!(proto("message", &json!({"messageId":"m"})), b"\x0a\x01m");
+    assert_eq!(proto("message", &json!({"contextId":"c"})), b"\x12\x01c");
+    let named = json!({"messages": [{"id":"{task}"}]});
+    let raw = json!({"messages": ["EgN0LTE="]});
+    for op in ["GetTask", "CancelTask", "SubscribeToTask"] {
+        assert_eq!(caller_body(&named, op), b"\0\0\0\0\x05\x12\x03t-1");
+        assert_eq!(caller_body(&raw, op), caller_body(&named, op));
+    }
+}
+
 fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -> Value {
     let path = fixture_root().join("cases").join(format!("{case}.json"));
     let fixture: Value =
@@ -138,33 +261,9 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
         .as_str()
         .expect("caller path")
         .replace("{upstream}", "vendor")
-        .replace("{task}", "t-1");
+        .replace("{task}", HELD_TASK);
     let method = input["method"].as_str().unwrap_or("POST");
-    let body = if let Some(messages) = input["messages"].as_array() {
-        messages
-            .iter()
-            .flat_map(|m| {
-                framed(
-                    &STANDARD
-                        .decode(m.as_str().expect("base64 message"))
-                        .expect("protobuf"),
-                )
-            })
-            .collect()
-    } else if input["body"].is_null() {
-        Vec::new()
-    } else {
-        serde_json::to_vec(&input["body"]).expect("request JSON")
-    };
-    // Placeholders are input substitutions only. Captured output is never parsed or rewritten.
-    let body = if caller.starts_with("grpc") {
-        body
-    } else {
-        String::from_utf8(body)
-            .expect("JSON input")
-            .replace("{task}", "t-1")
-            .into_bytes()
-    };
+    let body = caller_body(input, op);
     let mut header_values = vec![(
         "content-type".to_owned(),
         if caller.starts_with("grpc") {
@@ -198,14 +297,17 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
     let port = host
         .open_plane(&name, CANONICAL)
         .expect("open recorder plane");
-    let mut inputs = vec![json!([
-        "request",
-        route,
-        method,
-        path,
-        header_values,
-        STANDARD.encode(&body)
-    ])];
+    let mut inputs = vec![
+        json!(["open", name, STANDARD.encode(CANONICAL)]),
+        json!(["request", {
+            "route": req.route, "flags": req.flags, "auth": req.auth,
+            "method": req.method, "path": req.path, "query": req.query,
+            "headers": recorded_pairs(req.headers), "identity": STANDARD.encode(req.identity),
+            "request_id": req.request_id, "carrier": req.carrier, "work": req.work,
+            "ticket_record": STANDARD.encode(req.ticket_record), "body": STANDARD.encode(&body)
+        }]),
+    ];
+    let mut observe = |input: &SessionInput<'_>| inputs.push(input.recorded());
     let (mut session, mut seen) = if caller == "grpc-v03" {
         let mut seen = Seen::default();
         let session = port
@@ -222,12 +324,39 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
             other => panic!("unknown upstream {other}"),
         };
         let held = if matches!(op, "GetTask" | "CancelTask" | "SubscribeToTask") {
-            Some(("t-1", "vendor\nworking\nfar-task-1"))
+            Some((HELD_TASK, "vendor\nworking\nfar-task-1"))
         } else {
             None
         };
-        let (session, seen) = called!(port, req, &body, held, card);
-        assert_eq!(seen.call().number, CALL);
+        let (session, seen) = called!(port, req, &body, held, card, observe);
+        // The deployment fixtures mount HTTP agents at /agent and gRPC at the root.
+        // The native test host selects /peer as the base for every target.
+        let route = fixture["upstream"][upstream][mode]["route"]
+            .as_str()
+            .expect("upstream route");
+        let (method, path) = route.split_once(' ').expect("fixture method and path");
+        let (carrier, suffix) = if upstream == "grpc-v10" {
+            (plane::CARRIER_GRPC, path)
+        } else {
+            (
+                plane::CARRIER_DEFAULT,
+                path.strip_prefix("/agent").expect("fixture agent mount"),
+            )
+        };
+        let expected_path = format!("/peer{suffix}");
+        let call = seen.call();
+        assert_eq!(call.method.as_deref(), Some(method), "{name}");
+        assert_eq!(call.path.as_deref(), Some(expected_path.as_str()), "{name}");
+        assert_eq!(call.carrier, carrier, "{name}");
+        if held.is_some() {
+            // REST carries the far ID in the checked path. RPC carries it in the body.
+            if upstream == "grpc-v10" {
+                assert_eq!(call.body, framed(&field(2, b"far-task-1")), "{name}");
+            } else if upstream.starts_with("jsonrpc") {
+                let request: Value = serde_json::from_slice(&call.body).expect("upstream RPC");
+                assert_eq!(request["params"]["id"], "far-task-1", "{name}");
+            }
+        }
         (session, seen)
     };
     if caller != "grpc-v03" {
@@ -239,21 +368,17 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
             .as_str()
             .expect("answer content type");
         let head = head(status, &[("content-type", content_type)]);
-        inputs.push(json!([
-            "piece",
-            CALL,
-            plane::P_HEAD,
-            STANDARD.encode(head.as_bytes())
-        ]));
-        port.piece(
-            &mut session,
-            plane::FROM_UPSTREAM,
-            CALL,
-            plane::P_HEAD,
-            head.as_bytes(),
-            &mut |item| seen.take(item),
-        )
-        .expect("answer head");
+        let mut answer_piece = |flags, bytes: &[u8]| {
+            deliver!(
+                port,
+                session,
+                seen,
+                SessionInput::answer(CALL, flags, bytes),
+                observe
+            )
+            .expect("answer piece");
+        };
+        answer_piece(plane::P_HEAD, head.as_bytes());
         let grpc = upstream == "grpc-v10";
         let mut chunks = Vec::new();
         if let Some(events) = answer["events"].as_array() {
@@ -287,65 +412,51 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
             // Deliberately split the frame prefix / SSE token too; preserve both pieces in the tape.
             let split = chunk.len().min(3);
             for piece in [&chunk[..split], &chunk[split..]] {
-                inputs.push(json!([
-                    "piece",
-                    CALL,
-                    plane::P_BODY,
-                    STANDARD.encode(piece)
-                ]));
-                port.piece(
-                    &mut session,
-                    plane::FROM_UPSTREAM,
-                    CALL,
-                    plane::P_BODY,
-                    piece,
-                    &mut |item| seen.take(item),
-                )
-                .expect("answer piece");
+                answer_piece(plane::P_BODY, piece);
             }
         }
         if grpc {
-            let trailers = grpc_trailers("0");
-            inputs.push(json!([
-                "piece",
-                CALL,
-                plane::P_TRAILERS,
-                STANDARD.encode(trailers.as_bytes())
-            ]));
-            port.piece(
-                &mut session,
-                plane::FROM_UPSTREAM,
-                CALL,
-                plane::P_TRAILERS,
-                trailers.as_bytes(),
-                &mut |item| seen.take(item),
-            )
-            .expect("trailers");
+            answer_piece(plane::P_TRAILERS, grpc_trailers("0").as_bytes());
         }
-        inputs.push(json!(["piece", CALL, plane::P_END, ""]));
-        inputs.push(json!(["piece", CALL, plane::P_END, ""]));
-        port.piece(
-            &mut session,
-            plane::FROM_UPSTREAM,
-            CALL,
-            plane::P_END,
-            &[],
-            &mut |item| seen.take(item),
-        )
-        .expect("answer end");
+        answer_piece(plane::P_END, &[]);
     }
+    inputs.push(json!(["end"]));
     port.end(session, &mut |item| seen.take(item))
         .expect("session end");
     assert_eq!(seen.ends, 1, "{name}: complete caller answer");
     assert_eq!(seen.statuses, [200], "{name}: transport status");
+    if caller.starts_with("grpc") {
+        let expected: &[u8] = if caller == "grpc-v03" { b"12" } else { b"0" };
+        let codes: Vec<_> = seen
+            .trailers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("grpc-status"))
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect();
+        assert_eq!(codes, [expected], "{name}: one final gRPC status");
+        let markers = seen
+            .tape
+            .iter()
+            .filter_map(|event| match event[0].as_str()? {
+                "header" if event[1].as_str()?.eq_ignore_ascii_case("grpc-status") => {
+                    Some("grpc-status")
+                }
+                kind @ ("trailers" | "end") => Some(kind),
+                _ => None,
+            });
+        assert!(
+            markers.eq(["trailers", "grpc-status", "end"]),
+            "{name}: final status before END"
+        );
+    }
     if caller == "grpc-v03" {
-        assert!(seen.exchanges.is_empty(), "refusal never dials");
-        assert_eq!(
-            seen.trailers
-                .iter()
-                .find(|(k, _)| k == "grpc-status")
-                .map(|(_, v)| v.as_slice()),
-            Some(b"12".as_slice())
+        assert!(
+            seen.exchanges.is_empty() && seen.forwards.is_empty(),
+            "{name}: refusal never dials"
+        );
+        assert!(
+            seen.msgs.is_empty() && seen.body.is_empty(),
+            "{name}: trailers-only refusal"
         );
         assert_eq!(
             seen.audits,
@@ -355,23 +466,18 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
                 "vendor".to_owned()
             )]
         );
+    } else if caller == "grpc-v10" {
+        assert!(
+            !seen.msgs.is_empty() && seen.body.is_empty(),
+            "{name}: gRPC messages"
+        );
     } else {
-        assert!(
-            seen.trailers
-                .iter()
-                .filter(|(k, _)| k == "grpc-status")
-                .all(|(_, v)| v == b"0"),
-            "{name}: successful gRPC"
-        );
-        assert!(
-            !seen.body.is_empty() || !seen.msgs.is_empty(),
-            "{name}: caller bytes"
-        );
+        assert!(!seen.body.is_empty(), "{name}: caller response body");
     }
     host.assert_needs_declared(&name);
     json!({"caller": caller, "upstream": upstream, "op": op, "mode": mode, "case": case,
         "inputs": inputs, "effects": seen.tape,
-        "task_records": seen.stores.iter().map(|(_,k,v)| json!([STANDARD.encode(k), STANDARD.encode(v)])).collect::<Vec<_>>()})
+        "task_records": seen.tape.iter().filter(|event| event[0] == "store").collect::<Vec<_>>()})
 }
 
 #[test]
@@ -403,7 +509,7 @@ fn every_cell_records_both_wires_as_a_ci_artifact() {
             .to_owned()
     });
     let capture = json!({
-        "format": 1,
+        "format": 2,
         "recording_revision": revision,
         "pipeline": std::env::var("CI_PIPELINE_URL").ok(),
         "job": std::env::var("CI_JOB_URL").ok(),
