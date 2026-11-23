@@ -509,44 +509,63 @@ fn a_stream_records_each_delivered_transition_in_order() {
 }
 
 #[test]
-fn a_hop_failing_before_the_first_event_answers_502() {
-    for rpc in [false, true] {
+fn a_hop_failing_before_the_first_event_or_whole_task_answers_502() {
+    for (rpc, stream) in [(false, true), (true, true), (false, false), (true, false)] {
         let host = harness();
         let port = host.open_plane("ps8-early", CANONICAL).expect("open");
         let mut out = Caller::default();
-        let mut session = submitted!(port, rpc, true, out);
-        let _far = dialled!(port, session);
+        let mut session = submitted!(port, rpc, stream, out);
+        let far = dialled!(port, session);
+        let sent = far.call().body.as_ref().expect("request body").len();
+        let (content_type, partial) = if stream {
+            ("text/event-stream", &b"data: {"[..])
+        } else {
+            ("application/json", &b"{"[..])
+        };
         agent!(
             port,
             session,
             out,
             plane::P_HEAD,
-            head(200, "text/event-stream").as_bytes()
+            head(200, content_type).as_bytes()
         );
-        // The hop breaks before any event: core may retry, then answers 502 once its walk is exhausted.
+        agent!(port, session, out, plane::P_BODY, partial);
         let failure = refusal(502, "the upstream failed before its reply ended");
         for _ in 0..2 {
             agent!(port, session, out, plane::P_ERROR, failure.as_bytes());
         }
-        assert!(out.statuses.is_empty());
-        assert_eq!(
-            out.attempts,
-            [(
-                plane::ATT_RETRY,
-                plane::FC_SERVER,
-                0,
-                "the exchange with the agent failed".to_owned()
-            )]
-        );
-        from_core!(port, session, out, plane::P_EXHAUSTED, failure.as_bytes());
+        let message = if stream {
+            assert!(out.statuses.is_empty());
+            assert_eq!(
+                out.attempts,
+                [(
+                    plane::ATT_RETRY,
+                    plane::FC_SERVER,
+                    0,
+                    "the exchange with the agent failed".to_owned()
+                )]
+            );
+            from_core!(port, session, out, plane::P_EXHAUSTED, failure.as_bytes());
+            "the upstream failed before its reply ended"
+        } else {
+            assert!(
+                out.attempts.is_empty(),
+                "the peer already accepted the submission"
+            );
+            "the agent accepted the message but its reply was interrupted"
+        };
         port.end(session, &mut |item| out.take(item)).expect("end");
         assert_eq!(out.statuses, [502], "the caller's answer is the 502 alone");
+        assert_eq!(
+            out.usage,
+            [
+                ("a2a.request_bytes".to_owned(), sent as u64),
+                ("a2a.response_bytes".to_owned(), partial.len() as u64)
+            ]
+        );
         assert_eq!(out.ends, 1);
         let body: Value = serde_json::from_slice(&out.body).expect("one JSON error");
-        assert_eq!(
-            body["error"]["message"],
-            "the upstream failed before its reply ended"
-        );
+        assert_eq!(body["error"]["message"], message);
         assert!(
             !contains(&out.body, b"text/event-stream"),
             "no stream began"

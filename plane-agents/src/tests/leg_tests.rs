@@ -604,6 +604,38 @@ fn a_stream_is_read_back_event_by_event() {
 }
 
 #[test]
+fn batched_wire_events_each_get_the_full_payload_limit() {
+    let sse = b"data: {\"task\":{\"id\":\"t\"}}\r\n\r\n";
+    let message = [0x0a, 3, 0x0a, 1, b't']; // StreamResponse { task { id: "t" } }
+    let framed = grpc::frame(&message);
+    for (leg, content_type, event, max) in [
+        (REST_V10, "text/event-stream", sse.as_slice(), sse.len()),
+        (
+            GRPC_V10,
+            "application/grpc",
+            framed.as_slice(),
+            message.len(),
+        ),
+    ] {
+        let mut answer = Answer::new(Op::Subscribe, leg, JSONRPC_V10, Some("7"));
+        assert!(answer.head(200, Some(content_type), &[]));
+        let mut events = Vec::new();
+        let batch = event.repeat(3);
+        let split = event.len() - 1;
+        answer.body_limited(&batch[..split], &mut events, max);
+        assert!(events.is_empty());
+        answer.body_limited(&batch[split..], &mut events, max);
+        assert_eq!(events.len(), 3);
+        for event in events {
+            let data = sse_data(&event).expect("data");
+            let value: serde_json::Value = serde_json::from_slice(&data).expect("JSON-RPC");
+            assert_eq!(value["result"]["task"]["id"], "t");
+        }
+        assert!(answer.held.is_empty());
+    }
+}
+
+#[test]
 fn a_grpc_stream_is_read_back_message_by_message_and_its_status_last() {
     // StreamResponse { status_update (3): TaskStatusUpdateEvent { task_id "t", context_id "c", status { WORKING } } }.
     let mut update = vec![0x0a, 1, b't', 0x12, 1, b'c', 0x1a, 2, 0x08, 2];

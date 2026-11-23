@@ -618,6 +618,22 @@ pub(crate) fn mirror(to: Leg, far: &str, callback: &str, token: &str) -> Result<
 /// The most of one answer (or one gRPC message) the translation holds: past it the answer is no answer busbar reads.
 pub(crate) const HELD_MAX: usize = 16 * 1024 * 1024;
 
+/// Fill the staging buffer up to one wire unit. The caller drains complete units before
+/// taking more input. A full buffer with input left and no completed unit is over the limit.
+pub(crate) fn stage_prefix<'a>(
+    held: &mut Vec<u8>,
+    bytes: &'a [u8],
+    limit: usize,
+) -> Option<&'a [u8]> {
+    let take = bytes.len().min(limit.saturating_sub(held.len()));
+    if take == 0 {
+        return None;
+    }
+    let (prefix, rest) = bytes.split_at(take);
+    held.extend_from_slice(prefix);
+    Some(rest)
+}
+
 /// The A2A error a JSON-RPC error code names (A2A 1.0 section 5.4), with the agent's message.
 pub(crate) fn fail_of(code: i64, message: &str) -> RpcFail {
     let (reason, http) = match code {
@@ -838,6 +854,10 @@ impl Answer {
         self.stream
     }
 
+    pub(crate) fn accepted(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
     /// The agent's trailers: a gRPC agent's status.
     pub(crate) fn trailers(&mut self, bytes: &[u8]) {
         if self.from.binding == Binding::Grpc {
@@ -850,27 +870,39 @@ impl Answer {
 
     /// One piece of the agent's answer; a stream's events it completes are pushed to `events`, each in the relay form.
     pub(crate) fn body(&mut self, bytes: &[u8], events: &mut Vec<Vec<u8>>) {
-        if self.over {
-            return;
-        }
-        if self.held.len() + bytes.len() > HELD_MAX {
-            self.over = true;
-            self.held = Vec::new();
+        self.body_limited(bytes, events, HELD_MAX);
+    }
+
+    fn body_limited(&mut self, bytes: &[u8], events: &mut Vec<Vec<u8>>, payload_limit: usize) {
+        let limit = if self.from.binding == Binding::Grpc {
+            payload_limit + 5 // The bound is on the protobuf payload.
+        } else {
+            payload_limit
+        };
+        let mut rest = bytes;
+        while !self.over && !rest.is_empty() {
+            let Some(next) = stage_prefix(&mut self.held, rest, limit) else {
+                self.over = true;
+                self.held = Vec::new();
+                if self.stream {
+                    events.push(self.event(Err(grpc::invalid_answer(
+                        "the agent answered an event larger than busbar reads",
+                    ))));
+                }
+                return;
+            };
+            rest = next;
             if self.stream {
-                events.push(self.event(Err(grpc::invalid_answer(
-                    "the agent answered an event larger than busbar reads",
-                ))));
+                self.read_events(events, payload_limit);
             }
-            return;
         }
-        self.held.extend_from_slice(bytes);
-        if !self.stream {
-            return;
-        }
+    }
+
+    fn read_events(&mut self, events: &mut Vec<Vec<u8>>, payload_limit: usize) {
         let mut done = 0;
         if self.from.binding == Binding::Grpc {
             loop {
-                match grpc::unframe(&self.held[done..], HELD_MAX) {
+                match grpc::unframe(&self.held[done..], payload_limit) {
                     Ok(Some((start, end))) => {
                         let message = &self.held[done + start..done + end];
                         let read = grpc::answer_message(self.op, message);
