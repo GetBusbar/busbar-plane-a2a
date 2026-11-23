@@ -22,7 +22,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use busbar_plugin_test::spec::{self, Expect, Mode, Table};
+use busbar_plugin_test::spec::{self, Expect, MessageKind, Mode, Table};
 
 /// The bindings of the A2A specification (A2A 1.0 section 5; 0.3.0 section 3.2), as the table spells them.
 const BINDINGS: [&str; 3] = ["jsonrpc", "http_json", "grpc"];
@@ -179,8 +179,9 @@ fn every_caller_by_every_agent_by_every_operation_is_a_row_and_no_other() {
 fn every_agent_dialect_is_one_registration_and_one_far_end() {
     let deploy = read(&xdialect().join("deploy.yaml"));
     for agent in agents() {
+        let transport = if agent == "grpc-v10" { "grpc" } else { "http" };
         assert!(
-            deploy.contains(&format!("  {agent}: {{transport: http}}")),
+            deploy.contains(&format!("  {agent}: {{transport: {transport}}}")),
             "deploy.yaml has no far end for {agent}"
         );
         assert!(
@@ -276,4 +277,81 @@ fn every_pinned_document_is_the_one_fetched_and_the_plane_builds_from_the_pinned
         v03.contains("package a2a.v1;"),
         "A2A 0.3.0 published its gRPC binding under package a2a.v1"
     );
+}
+
+#[test]
+fn every_grpc_case_bills_exactly_its_pinned_protobuf_frames() {
+    let table = Table::load(&xdialect()).expect("the table loads");
+    for case in table.cases.values() {
+        let raw: serde_json::Value = serde_json::from_str(&read(
+            &xdialect().join("cases").join(format!("{}.json", case.id)),
+        ))
+        .expect("the authored case reads");
+        let caller = &raw["caller"]["grpc-v10"];
+        let mode = if caller["stream"].is_object() {
+            "stream"
+        } else {
+            "whole"
+        };
+        let mut request = caller[mode]["messages"][0].clone();
+        if let Some(before) = caller["before"].as_array() {
+            let prerequisite = before[0]["case"].as_str().expect("a prerequisite case");
+            let upstream: serde_json::Value =
+                serde_json::to_value(&table.cases[prerequisite].upstream["grpc-v10"])
+                    .expect("the prerequisite serializes");
+            request["id"] = upstream["whole"]["answer"]["body"]["task"]["id"].clone();
+        }
+        let request = serde_json::from_value(request).expect("ProtoJSON request");
+        let sent = table
+            .shapes
+            .encode_proto("grpc-v10", &case.op, MessageKind::Request, &request)
+            .expect("the pinned request encodes")
+            .len() as u64
+            + 5;
+        let answer = &raw["upstream"]["grpc-v10"][mode]["answer"];
+        let (kind, messages) = if mode == "whole" {
+            (MessageKind::Answer, vec![answer["body"].clone()])
+        } else {
+            (
+                MessageKind::Event,
+                answer["events"]
+                    .as_array()
+                    .expect("stream events")
+                    .iter()
+                    .map(|event| event["data"].clone())
+                    .collect(),
+            )
+        };
+        let received: u64 = messages
+            .into_iter()
+            .map(|message| {
+                let message = serde_json::from_value(message).expect("ProtoJSON answer");
+                table
+                    .shapes
+                    .encode_proto("grpc-v10", &case.op, kind, &message)
+                    .expect("the pinned answer encodes")
+                    .len() as u64
+                    + 5
+            })
+            .sum();
+        let units = case.units_for("grpc-v10");
+        assert_eq!(
+            units.get("a2a.request_bytes"),
+            Some(&sent),
+            "{} request",
+            case.id
+        );
+        assert_eq!(
+            units.get("a2a.response_bytes"),
+            Some(&received),
+            "{} answer",
+            case.id
+        );
+        assert_eq!(
+            units.get("per_request"),
+            Some(&1),
+            "{} request unit",
+            case.id
+        );
+    }
 }
