@@ -5,6 +5,7 @@
 
 use busbar_plugin_abi::plane;
 
+use crate::proto::{locate, parse_rest, Op};
 use crate::route::{self, ADMISSIONS, KIND_AGENT};
 use crate::route_record::{Callers, Money, Scope};
 
@@ -23,6 +24,39 @@ fn every_declared_route_has_exactly_one_record() {
         );
     }
     assert_eq!(ADMISSIONS.len(), declared.len(), "a record names no route");
+}
+
+#[test]
+fn only_the_http_json_mounts_advertise_delete() {
+    // RouteRec uses the pinned core contract's DELETE method bit.
+    const METHOD_DELETE: u32 = 1 << 5;
+    let routes: Vec<_> = route::TABLE
+        .iter()
+        .filter(|(_, methods, _, _)| methods & METHOD_DELETE != 0)
+        .map(|(id, _, _, pattern)| (*id, *pattern))
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            (route::AGENT_REST, "/a2a/agents/{agent_id}/{*rest}"),
+            (route::ROOT_REST, "/a2a/{*rest}"),
+        ]
+    );
+    assert!(route::ADMIN
+        .iter()
+        .all(|(_, methods, _)| methods & METHOD_DELETE == 0));
+
+    for path in [
+        "/a2a/agents/billing/tasks/t1/pushNotificationConfigs/c1",
+        "/a2a/tasks/t1/pushNotificationConfigs/c1",
+    ] {
+        let rest = locate(path).rest;
+        let delete = parse_rest("DELETE", rest).expect("delete a named push config");
+        assert_eq!(delete.op, Op::PushDelete);
+        assert_eq!(delete.task.as_deref(), Some("t1"));
+        assert!(parse_rest("POST", rest).is_err());
+    }
+    assert!(parse_rest("DELETE", "/tasks/t1").is_err());
 }
 
 #[test]
