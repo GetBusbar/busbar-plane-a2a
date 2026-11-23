@@ -40,6 +40,7 @@ impl Seen {
                 carrier,
                 outbound,
             } => json!(["up_new", exchange, carrier, outbound]),
+            PlaneOut::UpProtocol(word) => json!(["up_protocol", word]),
             PlaneOut::UpMethod(method) => json!(["up_method", method]),
             PlaneOut::UpPath(path) => json!(["up_path", path]),
             PlaneOut::UpBody(bytes) => json!(["up_body", STANDARD.encode(bytes)]),

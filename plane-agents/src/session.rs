@@ -1146,8 +1146,13 @@ fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(),
     encode_call(s, base, out, true)
 }
 
+/// `T_PROTOCOL`: the protocol word a gRPC leg's exchange names (on CARRIER_DEFAULT); core dials it over the client
+/// transport whose `D_PROTOCOL` is this word.
+const GRPC_PROTOCOL: &str = "grpc";
+
 /// One call spelled on the agent's leg ([`leg::Outbound`]) to the agent at `base`. On the `opening` exchange (0) a
-/// gRPC leg names its carrier first; a call a look's UP_NEW opened named it there.
+/// gRPC leg names its protocol first ([`GRPC_PROTOCOL`] on the default carrier); a call a look's UP_NEW opened
+/// named it there.
 fn put_outbound<W: Writer>(
     out: &mut W,
     base: &str,
@@ -1161,10 +1166,11 @@ fn put_outbound<W: Writer>(
         out.put_pod(
             tag::UP_CARRIER,
             &plane::UpCarrier {
-                carrier: plane::CARRIER_GRPC,
+                carrier: plane::CARRIER_DEFAULT,
                 outbound: plane::OUTBOUND_DEFAULT,
             },
         )?;
+        out.put_text(tag::T_PROTOCOL, GRPC_PROTOCOL)?;
     }
     out.put_text(generic::H_METHOD, sent.method)?;
     if sent.path.is_empty() {
@@ -3042,15 +3048,15 @@ impl A2a {
                     tag::UP_NEW,
                     &UpNew {
                         exchange: CALL_EXCHANGE,
-                        carrier: if grpc {
-                            plane::CARRIER_GRPC
-                        } else {
-                            plane::CARRIER_DEFAULT
-                        },
+                        carrier: plane::CARRIER_DEFAULT,
                         outbound: plane::OUTBOUND_DEFAULT,
                         _r: 0,
                     },
                 )?;
+                // A gRPC leg names its protocol right after its opener: core picks the transport declaring it.
+                if grpc {
+                    out.put_text(tag::T_PROTOCOL, GRPC_PROTOCOL)?;
+                }
                 let base = std::mem::take(&mut s.base);
                 let sent = encode_call(s, &base, out, false);
                 s.base = base;
