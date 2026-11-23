@@ -234,10 +234,13 @@ enum Payload {
     ArtifactUpdate,
 }
 
-fn payload_of(op: Op, value: &Value) -> Result<(Payload, &Value), RpcFail> {
+fn payload_of(op: Op, from: Leg, value: &Value) -> Result<(Payload, &Value), RpcFail> {
     let invalid = || {
         grpc::invalid_answer("the agent's answer does not carry the payload its operation requires")
     };
+    if !value.is_object() {
+        return Err(invalid());
+    }
     let mut arms = [
         ("task", Payload::Task),
         ("message", Payload::Message),
@@ -246,27 +249,33 @@ fn payload_of(op: Op, value: &Value) -> Result<(Payload, &Value), RpcFail> {
     ]
     .into_iter()
     .filter_map(|(name, kind)| value.get(name).map(|inner| (kind, inner)));
-    let (kind, inner) = if let Some(arm) = arms.next() {
-        if arms.next().is_some() || !arm.1.is_object() {
+    let tag = value.get("kind");
+    let (kind, inner) = if matches!(op, Op::GetTask | Op::CancelTask) {
+        // Both versions return a bare task. Legacy agents may supply its kind tag.
+        if arms.next().is_some() || tag.is_some_and(|tag| from.v1 || tag.as_str() != Some("task")) {
             return Err(invalid());
         }
-        arm
+        (Payload::Task, value)
+    } else if from.v1 {
+        let (kind, inner) = arms.next().ok_or_else(invalid)?;
+        if tag.is_some() || arms.next().is_some() || !inner.is_object() {
+            return Err(invalid());
+        }
+        (kind, inner)
     } else {
-        let kind = match value.get("kind") {
-            None => Payload::Task, // GetTask and CancelTask also return bare tasks.
-            Some(kind) => match kind.as_str() {
-                Some("task") => Payload::Task,
-                Some("message") => Payload::Message,
-                Some("status-update") => Payload::StatusUpdate,
-                Some("artifact-update") => Payload::ArtifactUpdate,
-                _ => return Err(invalid()),
-            },
+        if arms.next().is_some() {
+            return Err(invalid());
+        }
+        let kind = match tag.as_str() {
+            Some("task") => Payload::Task,
+            Some("message") => Payload::Message,
+            Some("status-update") => Payload::StatusUpdate,
+            Some("artifact-update") => Payload::ArtifactUpdate,
+            _ => return Err(invalid()),
         };
         (kind, value)
     };
-    if (matches!(op, Op::GetTask | Op::CancelTask) && kind != Payload::Task)
-        || (!op.streams() && matches!(kind, Payload::ArtifactUpdate | Payload::StatusUpdate))
-    {
+    if !op.streams() && matches!(kind, Payload::ArtifactUpdate | Payload::StatusUpdate) {
         return Err(invalid());
     }
     if matches!(kind, Payload::Task | Payload::StatusUpdate) {
@@ -859,6 +868,25 @@ pub(crate) struct Output {
     pub(crate) unread: bool,
 }
 
+/// A failure can carry readable error facts or leave the answer's content unread.
+#[derive(Clone)]
+enum ReadFailure {
+    Error(RpcFail),
+    Unread(RpcFail),
+}
+
+impl ReadFailure {
+    fn invalid(message: &str) -> Self {
+        Self::Unread(grpc::invalid_answer(message))
+    }
+
+    fn into_rpc(self) -> RpcFail {
+        match self {
+            Self::Error(fail) | Self::Unread(fail) => fail,
+        }
+    }
+}
+
 impl Answer {
     pub(crate) fn new(op: Op, from: Leg, to: Leg, rpc_id: Option<&str>) -> Answer {
         Answer {
@@ -935,7 +963,7 @@ impl Answer {
                 self.over = true;
                 self.held = Vec::new();
                 if self.stream {
-                    events.push(self.event(Err(grpc::invalid_answer(
+                    events.push(self.event(Err(ReadFailure::invalid(
                         "the agent answered an event larger than busbar reads",
                     ))));
                 }
@@ -955,14 +983,15 @@ impl Answer {
                 match grpc::unframe(&self.held[done..], payload_limit) {
                     Ok(Some((start, end))) => {
                         let message = &self.held[done + start..done + end];
-                        let read = grpc::answer_message(self.op, message);
+                        let read =
+                            grpc::answer_message(self.op, message).map_err(ReadFailure::Unread);
                         let event = self.event(read.as_ref().map_err(Clone::clone));
                         events.push(event);
                         done += end;
                     }
                     Ok(None) => break,
                     Err(fail) => {
-                        events.push(self.event(Err(fail)));
+                        events.push(self.event(Err(ReadFailure::Unread(fail))));
                         self.over = true;
                         self.held = Vec::new();
                         return;
@@ -991,13 +1020,13 @@ impl Answer {
             let mut events = Vec::new();
             if self.from.binding == Binding::Grpc {
                 if !held.is_empty() && !self.over {
-                    events.push(self.event(Err(grpc::invalid_answer(
+                    events.push(self.event(Err(ReadFailure::invalid(
                         "the agent ended its stream inside a gRPC message",
                     ))));
                 } else if let Some(fail) = self.grpc_fail() {
                     if self.to.binding == Binding::Grpc {
                         self.project(Err(&fail));
-                        return End::GrpcFailure(fail);
+                        return End::GrpcFailure(fail.into_rpc());
                     }
                     events.push(self.event(Err(fail)));
                 }
@@ -1014,7 +1043,7 @@ impl Answer {
             return End::Events(events);
         }
         let result = if self.over {
-            self.render(Err(grpc::invalid_answer(
+            self.render(Err(ReadFailure::invalid(
                 "the agent answered more than busbar reads",
             )))
         } else {
@@ -1032,7 +1061,7 @@ impl Answer {
         }
     }
 
-    fn grpc_fail(&self) -> Option<RpcFail> {
+    fn grpc_fail(&self) -> Option<ReadFailure> {
         match &self.grpc {
             GrpcStatus::Missing => Some(grpc::invalid_answer(
                 "the agent's gRPC answer omitted grpc-status",
@@ -1042,6 +1071,7 @@ impl Answer {
             )),
             GrpcStatus::Present(fail) => fail.clone(),
         }
+        .map(ReadFailure::Error)
     }
 
     /// A whole answer, in the relay form.
@@ -1053,13 +1083,13 @@ impl Answer {
             let message = match grpc::unframe(held, HELD_MAX) {
                 Ok(Some((start, end))) if end == held.len() => &held[start..end],
                 Ok(_) => {
-                    return self.render(Err(grpc::invalid_answer(
+                    return self.render(Err(ReadFailure::invalid(
                         "the agent's gRPC answer is not one message",
                     )));
                 }
-                Err(fail) => return self.render(Err(fail)),
+                Err(fail) => return self.render(Err(ReadFailure::Unread(fail))),
             };
-            let read = grpc::answer_message(self.op, message);
+            let read = grpc::answer_message(self.op, message).map_err(ReadFailure::Unread);
             return self.render(read.as_ref().map_err(Clone::clone));
         }
         match json::parse(held) {
@@ -1067,11 +1097,10 @@ impl Answer {
                 let payload = self.payload(&root, self.status);
                 self.render(payload)
             }
-            Err(_) if (400..600).contains(&self.status) => self.render(Err(RpcFail::refused(
-                self.status,
-                "the agent refused the request",
+            Err(_) if (400..600).contains(&self.status) => self.render(Err(ReadFailure::Error(
+                RpcFail::refused(self.status, "the agent refused the request"),
             ))),
-            Err(_) => self.render(Err(grpc::invalid_answer(
+            Err(_) => self.render(Err(ReadFailure::invalid(
                 "the agent's answer is not one JSON document",
             ))),
         }
@@ -1081,18 +1110,18 @@ impl Answer {
     fn read_event(&mut self, data: &[u8]) -> Vec<u8> {
         match json::parse(data) {
             Ok(root) => self.event(self.payload(&root, 200)),
-            Err(_) => self.event(Err(grpc::invalid_answer(
+            Err(_) => self.event(Err(ReadFailure::invalid(
                 "the agent's event is not one JSON document",
             ))),
         }
     }
 
     /// What one JSON document from the agent carries: its payload, or the error it states.
-    fn payload<'v>(&self, root: &'v Value, status: u16) -> Result<&'v Value, RpcFail> {
+    fn payload<'v>(&self, root: &'v Value, status: u16) -> Result<&'v Value, ReadFailure> {
         match self.from.binding {
             Binding::JsonRpc => {
                 if let Some(error) = root.get("error").filter(|e| !e.is_null()) {
-                    return Err(rpc_error(error, status));
+                    return Err(ReadFailure::Error(rpc_error(error, status)));
                 }
                 if !(200..300).contains(&status) {
                     let http = if (400..600).contains(&status) {
@@ -1100,30 +1129,34 @@ impl Answer {
                     } else {
                         502
                     };
-                    return Err(RpcFail::refused(http, "the agent refused the request"));
+                    return Err(ReadFailure::Error(RpcFail::refused(
+                        http,
+                        "the agent refused the request",
+                    )));
                 }
                 root.get("result").ok_or_else(|| {
-                    grpc::invalid_answer("the agent's JSON-RPC answer carries no result")
+                    ReadFailure::invalid("the agent's JSON-RPC answer carries no result")
                 })
             }
             Binding::Rest | Binding::Grpc => {
                 if !(200..300).contains(&status) || root.get("error").is_some_and(Value::is_object)
                 {
-                    return Err(rest_error(root, status));
+                    return Err(ReadFailure::Error(rest_error(root, status)));
                 }
                 Ok(root)
             }
         }
     }
 
-    fn project(&mut self, read: Result<(Payload, &Value), &RpcFail>) {
+    fn project(&mut self, read: Result<(Payload, &Value), &ReadFailure>) {
         if let Some(output) = &mut self.output {
             let facts = match read {
                 Ok((kind, inner)) => output_answer(kind, inner),
-                Err(fail) => crate::output::Answer::Error {
+                Err(ReadFailure::Error(fail)) => crate::output::Answer::Error {
                     code: fail.code,
                     message: &fail.message,
                 },
+                Err(ReadFailure::Unread(_)) => crate::output::Answer::Unread,
             };
             output.unread |= facts.unread();
             if facts.write(&mut output.bytes).is_err() {
@@ -1133,10 +1166,11 @@ impl Answer {
     }
 
     /// One answer in the relay form, preserving its classified failure until the caller binding renders it.
-    fn render(&mut self, read: Result<&Value, RpcFail>) -> Result<Vec<u8>, RpcFail> {
-        let read = read.and_then(|value| payload_of(self.op, value));
+    fn render(&mut self, read: Result<&Value, ReadFailure>) -> Result<Vec<u8>, RpcFail> {
+        let read = read
+            .and_then(|value| payload_of(self.op, self.from, value).map_err(ReadFailure::Unread));
         self.project(read.as_ref().copied());
-        let (kind, inner) = read?;
+        let (kind, inner) = read.map_err(ReadFailure::into_rpc)?;
         let mapped = answer_payload(self.op, kind, inner, self.to.v1);
         match self.to.binding {
             Binding::JsonRpc | Binding::Grpc => envelope(&self.id, "result", None, &mapped),
@@ -1155,7 +1189,7 @@ impl Answer {
     }
 
     /// One event in the relay form: `data: <json>` and a blank line.
-    fn event(&mut self, read: Result<&Value, RpcFail>) -> Vec<u8> {
+    fn event(&mut self, read: Result<&Value, ReadFailure>) -> Vec<u8> {
         let body = self
             .render(read)
             .unwrap_or_else(|fail| self.error_body(&fail));
