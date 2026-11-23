@@ -126,7 +126,17 @@ fn a_protocol_error_carries_its_error_info_detail() {
     let rest = error_body(Binding::Rest, None, &f);
     let r: serde_json::Value = serde_json::from_slice(&rest).expect("json");
     assert_eq!(r["error"]["code"], 404);
+    assert_eq!(r["error"]["status"], "NOT_FOUND");
     assert_eq!(r["error"]["details"][0]["reason"], "TASK_NOT_FOUND");
+}
+
+#[test]
+fn a_generic_rest_conflict_keeps_its_existing_status_word() {
+    let fail = RpcFail::refused(409, "conflict");
+    let rest = error_body(Binding::Rest, None, &fail);
+    let body: serde_json::Value = serde_json::from_slice(&rest).expect("json");
+    assert_eq!(body["error"]["code"], 409);
+    assert_eq!(body["error"]["status"], "INTERNAL");
 }
 
 #[test]
