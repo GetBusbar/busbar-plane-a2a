@@ -521,3 +521,25 @@ fn output_gate_malformed_task_collections_are_unread() {
         );
     }
 }
+
+#[test]
+fn each_served_request_can_be_read_back_from_its_wire_alone() {
+    for target in [JSONRPC_V03, REST_V03, JSONRPC_V10, REST_V10, GRPC_V10] {
+        let sent = {
+            let input = SEND_V03_RPC.as_bytes().to_vec();
+            request(Op::Send, JSONRPC_V03, target, &input, "", Some("1")).expect("write request")
+        };
+        let back = request(Op::Send, target, JSONRPC_V03, &sent.body, &sent.path, Some("1"))
+            .expect("read only target wire");
+        assert_eq!(text(&back.body), SEND_V03_RPC);
+    }
+}
+
+#[test]
+fn unsupported_grpc_version_refuses_before_reading_a_message() {
+    let old = Leg::new(Binding::Grpc, false);
+    for (from, to) in [(old, REST_V10), (REST_V10, old)] {
+        let err = request(Op::Send, from, to, b"", "", None).expect_err("unsupported binding");
+        assert_eq!(err.reason, "VERSION_NOT_SUPPORTED");
+    }
+}
