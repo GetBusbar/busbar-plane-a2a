@@ -62,13 +62,13 @@ pub(crate) struct Health {
 }
 
 impl Health {
-    /// Begin: ask core for the tasks the caller holds.
+    /// Begin: ask core for the tasks the caller holds and one extra hit to detect truncation.
     pub(crate) fn start<W: Writer>(out: &mut W) -> Result<Health, Fail> {
         out.put_pod_tail(
             tag::LOOKUP,
             &LookupRec {
                 flags: plane::LK_PREFIX | plane::LK_CALLER,
-                limit: TASKS_MAX,
+                limit: TASKS_MAX + 1,
             },
             TASK_PREFIX.as_bytes(),
         )?;
@@ -89,6 +89,10 @@ impl Health {
                     if rec.tag != tag::LOOKUP_HIT {
                         continue;
                     }
+                    if hits == TASKS_MAX {
+                        self.truncated = true;
+                        break;
+                    }
                     hits += 1;
                     if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
                         let key = usize::try_from(head.key_len)
@@ -100,7 +104,6 @@ impl Health {
                         }
                     }
                 }
-                self.truncated = hits >= TASKS_MAX;
                 self.tasks.sort();
                 self.tasks.dedup();
                 self.phase = Phase::Reading;

@@ -13,7 +13,7 @@ use busbar_plugin_abi::plane::{
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 
 use super::{Call, Stage};
-use crate::health::{Health, PAGE};
+use crate::health::{Health, PAGE, TASKS_MAX};
 use crate::{route, A2a};
 
 const CANONICAL: &[u8] =
@@ -65,7 +65,7 @@ impl Core {
             if head.flags & plane::LK_PREFIX != 0 {
                 assert_eq!(head.flags, plane::LK_PREFIX | plane::LK_CALLER);
                 assert_eq!(key, b"task/");
-                for task in self.chains.keys() {
+                for task in self.chains.keys().take(head.limit as usize) {
                     let key = format!("task/{task}");
                     let mut tail = key.clone().into_bytes();
                     tail.extend_from_slice(b"vendor\nworking");
@@ -222,6 +222,27 @@ fn no_tasks_is_healthy() {
     let report = run(&mut Core::default());
     assert_eq!(report["healthy"], true);
     assert_eq!(report["tasks"], 0);
+}
+
+#[test]
+fn health_reports_truncation_only_when_an_extra_task_exists() {
+    let mut core = Core::default();
+    for i in 0..TASKS_MAX {
+        core = core.with(&format!("task-{i:03}"), 0, 0);
+    }
+    let report = run(&mut core);
+    assert_eq!(report["truncated"], false);
+    assert_eq!(report["tasks"], TASKS_MAX);
+    assert_eq!(report["intact"], TASKS_MAX);
+    assert_eq!(core.afters.len(), TASKS_MAX as usize);
+
+    core.afters.clear();
+    core = core.with("zz-overflow", 1, 1);
+    let report = run(&mut core);
+    assert_eq!(report["truncated"], true);
+    assert_eq!(report["tasks"], TASKS_MAX);
+    assert_eq!(report["intact"], TASKS_MAX);
+    assert_eq!(core.afters.len(), TASKS_MAX as usize);
 }
 
 /// A task id with quotes cannot break the report's JSON.
