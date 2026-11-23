@@ -70,17 +70,35 @@ fn an_older_bag_converts_to_canonical_settings_and_core_config() {
 
 #[test]
 fn a_bearer_credential_maps_to_the_bearer_auth_form() {
-    let bag = r#"{"a": {"url": "https://a.example/", "pin": {"mechanism": "unpinned"},
-        "upstream_credential": {"secret": {"$secret": 1}, "placement": "bearer", "lease_ttl_ms": 1000}}}"#;
-    let s = settle(bag.as_bytes()).expect("settles");
-    assert!(s.upstreams.is_empty());
-    let config = parse(&s.config.expect("CONFIG"));
-    let up = &config["agents"]["a"];
-    assert_eq!(
-        up["auth"],
-        json!({"bearer": {"$secret": 1}, "cache_max_s": 1})
-    );
-    assert!(s.approvals.is_empty());
+    for placement in [None, Some(json!("bearer")), Some(json!({"bearer": {}}))] {
+        let mut bag = json!({"a": {"url": "https://a.example/", "pin": {"mechanism": "unpinned"},
+            "upstream_credential": {"secret": {"$secret": 1}, "lease_ttl_ms": 1000}}});
+        if let Some(placement) = placement {
+            bag["a"]["upstream_credential"]["placement"] = placement;
+        }
+        let s = settle(&serde_json::to_vec(&bag).expect("JSON")).expect("settles");
+        assert!(s.upstreams.is_empty());
+        let config = parse(&s.config.expect("CONFIG"));
+        let up = &config["agents"]["a"];
+        assert_eq!(
+            up["auth"],
+            json!({"bearer": {"$secret": 1}, "cache_max_s": 1})
+        );
+        assert!(s.approvals.is_empty());
+    }
+}
+
+#[test]
+fn invalid_legacy_placement_reports_the_field_without_credential_values() {
+    let bag = br#"{"a": {"pin": {"mechanism": "unpinned"},
+        "upstream_credential": {"secret": "secret-placeholder", "placement": "bareer", "lease_ttl_ms": 1000}}}"#;
+    let error = settle(bag).expect_err("invalid placement");
+    assert_eq!(error.code(), refused::R_CONFIG);
+    assert!(error
+        .text()
+        .contains("agents.a.upstream_credential.placement"));
+    assert!(!error.text().contains("bareer"));
+    assert!(!error.text().contains("secret-placeholder"));
 }
 
 #[test]

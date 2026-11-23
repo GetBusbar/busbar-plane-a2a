@@ -501,7 +501,7 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
         def.insert("tls".to_owned(), json!(&tls));
     }
     if let Some(credential) = &old.upstream_credential {
-        def.insert("auth".to_owned(), auth(credential));
+        def.insert("auth".to_owned(), auth(name, credential)?);
     }
     let approval = match (mechanism, key) {
         (Mechanism::JwsIssuerKey, Some(key)) => Some(to_bytes(&SignedApproval {
@@ -527,16 +527,22 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
 }
 
 /// IF 12.18 round 21: `upstreams.<a>.auth` in core's vocabulary; `cache_max_s` = ceil(lease_ttl_ms / 1000).
-fn auth(credential: &OldCredential) -> Value {
+fn auth(name: &str, credential: &OldCredential) -> Result<Value, Fail> {
     let cache = credential.lease_ttl_ms.div_ceil(1000);
-    match &credential.placement {
+    let value = match &credential.placement {
         Placement::Header { header } => {
             json!({"api_key": {"header": header, "secret": &credential.secret}, "cache_max_s": cache})
+        }
+        Placement::Word(word) if word != "bearer" => {
+            return Err(config_error(format!(
+                "agents.{name}.upstream_credential.placement: the string form must be `bearer`"
+            )));
         }
         Placement::Bearer { .. } | Placement::Word(_) | Placement::Absent => {
             json!({"bearer": &credential.secret, "cache_max_s": cache})
         }
-    }
+    };
+    Ok(value)
 }
 
 #[cfg(test)]
