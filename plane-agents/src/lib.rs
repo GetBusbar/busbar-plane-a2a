@@ -72,6 +72,9 @@ mod describe_terms;
 #[path = "tests/fronted_tests.rs"]
 mod fronted_tests;
 #[cfg(test)]
+#[path = "../../testing/settings/integer_token.rs"]
+mod integer_token;
+#[cfg(test)]
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
 #[cfg(test)]
