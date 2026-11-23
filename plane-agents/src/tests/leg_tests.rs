@@ -393,3 +393,131 @@ fn busbar_s_callback_registration_is_spelled_on_the_agent_s_leg() {
     );
     assert_eq!(grpc.body[0], 0, "one uncompressed message");
 }
+
+#[test]
+fn output_facts_cover_task_status_history_and_all_artifact_parts() {
+    let input = br#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED","message":{"parts":[{"text":"status secret"}]}},"history":[{"parts":[{"text":"history secret"}]}],"artifacts":[{"name":"report","description":"classified","parts":[{"text":"artifact secret"},{"data":{"account":"secret"}},{"raw":"c2VjcmV0","mediaType":"text/plain","filename":"inline.txt"},{"url":"https://agent/secret","filename":"remote.txt"}]}]}}}"#;
+    let mut answer = Answer::new(Op::Send, JSONRPC_V10, JSONRPC_V10, Some("1"));
+    answer.screen_output();
+    assert!(!answer.head(200, Some("application/json"), &[]));
+    let mut events = Vec::new();
+    answer.body(input, &mut events);
+    assert!(events.is_empty());
+    assert!(answer.take_output().unwrap().bytes.is_empty());
+    assert!(matches!(answer.end(), End::Whole { status: 200, .. }));
+    let output = answer.take_output().expect("screened answer");
+    assert!(
+        output.unread,
+        "file bytes and references are explicitly unread"
+    );
+    assert_eq!(output.bytes.last(), Some(&b'\n'));
+    let facts: serde_json::Value = serde_json::from_slice(&output.bytes).unwrap();
+    assert_eq!(facts["state"], "completed");
+    assert_eq!(facts["message"]["parts"][0]["text"], "status secret");
+    assert_eq!(facts["history"][0]["parts"][0]["text"], "history secret");
+    assert_eq!(facts["artifacts"][0]["parts"][0]["text"], "artifact secret");
+    assert_eq!(
+        facts["artifacts"][0]["parts"][1]["value"]["account"],
+        "secret"
+    );
+    assert_eq!(facts["artifacts"][0]["parts"][2]["kind"], "file_inline");
+    assert_eq!(facts["artifacts"][0]["parts"][3]["kind"], "file_reference");
+    assert!(
+        answer.take_output().unwrap().bytes.is_empty(),
+        "facts are deltas"
+    );
+}
+
+#[test]
+fn output_parts_never_silently_drop_unknown_or_ambiguous_content() {
+    for part in [
+        r#"{"kind":"future","secret":"hidden"}"#,
+        r#"{"text":"safe","raw":"c2VjcmV0"}"#,
+        r#"{"file":{"uri":"https://secret","bytes":"c2VjcmV0"}}"#,
+    ] {
+        let read: Value = sonic_rs::from_str(part).unwrap();
+        assert!(matches!(output_part(&read), crate::output::Part::Unread));
+    }
+}
+
+#[test]
+fn output_stream_documents_concatenate_and_each_projection_is_a_delta() {
+    let mut answer = Answer::new(Op::Stream, REST_V03, REST_V10, None);
+    answer.screen_output();
+    assert!(answer.head(200, Some("text/event-stream"), &[]));
+    let mut all = Vec::new();
+    for text in ["first", "second"] {
+        let event = format!("data: {{\"kind\":\"message\",\"parts\":[{{\"kind\":\"text\",\"text\":\"{text}\"}}]}}\n\n");
+        let mut events = Vec::new();
+        answer.body(event.as_bytes(), &mut events);
+        assert_eq!(events.len(), 1);
+        let output = answer.take_output().unwrap();
+        assert!(!output.unread);
+        let facts: serde_json::Value = serde_json::from_slice(&output.bytes).unwrap();
+        assert_eq!(facts["message"]["parts"][0]["text"], text);
+        all.extend(output.bytes);
+    }
+    let documents: Vec<_> = serde_json::Deserializer::from_slice(&all)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(documents.len(), 2);
+}
+
+#[test]
+fn an_unscreened_answer_never_allocates_output_facts() {
+    let mut answer = Answer::new(Op::GetTask, REST_V03, REST_V10, None);
+    assert!(!answer.head(200, Some("application/json"), &[]));
+    answer.body(
+        br#"{"id":"t","status":{"state":"completed"}}"#,
+        &mut Vec::new(),
+    );
+    assert!(matches!(answer.end(), End::Whole { status: 200, .. }));
+    assert!(answer.take_output().is_none());
+}
+
+#[test]
+fn output_gate_stream_end_has_its_own_document() {
+    let mut answer = Answer::new(Op::Stream, REST_V03, REST_V10, None);
+    answer.screen_output();
+    assert!(answer.head(200, Some("text/event-stream"), &[]));
+    let mut events = Vec::new();
+    answer.body(
+        br#"data: {"kind":"message","parts":[{"kind":"text","text":"secret"}]}
+
+"#,
+        &mut events,
+    );
+    assert_eq!(events.len(), 1);
+    let first = answer.take_output().unwrap();
+    let facts: serde_json::Value = serde_json::from_slice(&first.bytes).unwrap();
+    assert_eq!(facts["message"]["parts"][0]["text"], "secret");
+    assert!(matches!(answer.end(), End::Events(events) if events.is_empty()));
+    let end = answer.take_output().unwrap();
+    let facts: serde_json::Value = serde_json::from_slice(&end.bytes).unwrap();
+    assert_eq!(facts["kind"], "end");
+    assert!(!end.unread);
+}
+
+#[test]
+fn output_gate_malformed_task_collections_are_unread() {
+    for payload in [
+        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"history":{"parts":[{"text":"secret"}]}}}"#,
+        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"artifacts":{"parts":[{"text":"secret"}]}}}"#,
+        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"history":null}}"#,
+        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"artifacts":false}}"#,
+        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"history":[],"artifacts":[]},"message":{"parts":[{"text":"secret"}]}}"#,
+    ] {
+        let input = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{payload}}}"#);
+        let mut answer = Answer::new(Op::Send, JSONRPC_V10, JSONRPC_V10, Some("1"));
+        answer.screen_output();
+        assert!(!answer.head(200, Some("application/json"), &[]));
+        answer.body(input.as_bytes(), &mut Vec::new());
+        assert!(matches!(answer.end(), End::Whole { .. }));
+        let output = answer.take_output().unwrap();
+        assert!(
+            output.unread,
+            "unrepresented collection or answer arm: {payload}"
+        );
+    }
+}

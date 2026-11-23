@@ -43,6 +43,8 @@ mod leg;
 mod list;
 mod wkt;
 
+mod output;
+
 mod migrate;
 mod projection;
 mod proto;
