@@ -1365,6 +1365,29 @@ fn refusal_of(bytes: &[u8]) -> (u16, String) {
     (503, "the request could not be served".to_owned())
 }
 
+/// After core has released an HTTP window, it reports an output refusal as P_ERROR.
+fn stream_failure(s: &Call, bytes: &[u8]) -> RpcFail {
+    if let Some((head, text)) = Records::new(bytes)
+        .flatten()
+        .find(|rec| rec.tag == tag::REFUSAL)
+        .and_then(|rec| rec.pod_tail::<RefusalRec>().ok())
+    {
+        let status = u16::try_from(head.status).unwrap_or(503).clamp(400, 599);
+        let text = String::from_utf8_lossy(text);
+        if s.screen_output
+            && s.op.streams()
+            && matches!(
+                head.code,
+                refused::R_POLICY | busbar_plugin_abi::fail::failed::F_UNAVAILABLE
+            )
+        {
+            return RpcFail::unsupported_operation(status, text);
+        }
+        return RpcFail::refused(status, &text);
+    }
+    RpcFail::refused(503, "the request could not be served")
+}
+
 /// Core's walk gave up on a fresh submission before any request reached the agent: the plane never sent the call
 /// (an open breaker offers no member to send it to), or core states that no attempt sent it
 /// ([`fact::FACT_UNSENT`]). The work was never accepted (docs/a2a.md "What a tripped agent returns"). A refusal of
@@ -1672,8 +1695,14 @@ fn relayed<W: Writer>(
         return head_ok(s, status, content_type, out);
     }
     if s.binding == Binding::Grpc && flags & plane::P_ERROR != 0 && s.responded {
-        let (status, text) = refusal_of(bytes);
-        grpc::trailers(out, &RpcFail::refused(status, &text))?;
+        if s.grpc_ended {
+            return Ok(());
+        }
+        let fail = stream_failure(s, bytes);
+        if s.screen_output {
+            state_error(out, &fail)?;
+        }
+        grpc::trailers(out, &fail)?;
         s.grpc_ended = true;
         return out.put(tag::END, &[]).map_err(Fail::from);
     }
@@ -1925,8 +1954,10 @@ fn cut<W: Writer>(h: &Host, s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(
     s.withheld_searched = 0;
     commit(&mut s.held_head, &mut s.responded, out)?;
     if s.op.streams() {
-        let (status, text) = refusal_of(bytes);
-        let fail = RpcFail::refused(status, &text);
+        let fail = stream_failure(s, bytes);
+        if s.screen_output {
+            state_error(out, &fail)?;
+        }
         let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), &fail);
         let mut event = Vec::with_capacity(body.len() + 8);
         event.extend_from_slice(b"data: ");
@@ -3400,18 +3431,23 @@ fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
     .map_err(Fail::from)
 }
 
-/// The length of the first whole SSE event of `bytes`, its blank line included: up to the first `\n\n` or, with
-/// none, the first `\r\n\r\n`. The first `searched` bytes are known to hold neither.
+/// End of the first blank SSE line, including its LF or CRLF terminator. Resume just
+/// before the last search stopped so delimiters split across pieces are recognized.
 pub(crate) fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
-    let find = |end: &[u8]| {
-        let from = searched.saturating_sub(end.len() - 1);
-        let at = bytes
-            .get(from..)?
-            .windows(end.len())
-            .position(|w| w == end)?;
-        Some(from + at + end.len())
-    };
-    find(b"\n\n").or_else(|| find(b"\r\n\r\n"))
+    let from = searched.saturating_sub(2);
+    let tail = bytes.get(from..)?;
+    for (i, byte) in tail.iter().enumerate() {
+        if *byte == b'\n' {
+            let rest = &tail[i + 1..];
+            if rest.starts_with(b"\n") {
+                return Some(from + i + 2);
+            }
+            if rest.starts_with(b"\r\n") {
+                return Some(from + i + 3);
+            }
+        }
+    }
+    None
 }
 
 /// Relay every whole event the agent's stream holds so far as one gRPC message; what follows them waits for

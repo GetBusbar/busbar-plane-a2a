@@ -26,8 +26,6 @@ pub(crate) const HELD_MAX: u32 = 256;
 /// `pageSize` when the request names none, and its bounds.
 pub(crate) const PAGE_DEFAULT: u32 = 50;
 pub(crate) const PAGE_MAX: u32 = 100;
-/// A2A's `UnsupportedOperationError`.
-const CODE_UNSUPPORTED: i64 = -32004;
 /// The first byte of every page token this build issues (its format's version).
 const TOKEN_VERSION: u8 = 2;
 /// The longest task id listed (the bound of a task id as a caller reference, `HANDLE`).
@@ -335,16 +333,10 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
 
 /// The list over the bound: refused, never answered truncated.
 pub(crate) fn over_bound() -> RpcFail {
-    RpcFail {
-        code: CODE_UNSUPPORTED,
-        reason: "UNSUPPORTED_OPERATION",
-        message: format!(
-            "more than {HELD_MAX} tasks are held for this caller across all agents: Busbar refuses rather than \
-             answer a truncated list; read each task with GetTask"
-        ),
-        http: 400,
-        id: None,
-    }
+    RpcFail::unsupported_operation(400, format!(
+        "more than {HELD_MAX} tasks are held for this caller across all agents: Busbar refuses rather than \
+         answer a truncated list; read each task with GetTask"
+    ))
 }
 
 /// One page of the list: the tasks after the token, in id order.
