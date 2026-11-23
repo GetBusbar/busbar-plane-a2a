@@ -638,17 +638,12 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
     }
 }
 
-/// C16: an `http` callback is refused by scheme whatever the destination judge answers (an operator allowance
-/// included): nothing is signed, registered, sent to the agent or queued.
+/// C16: a set on the caller's own task refuses HTTP before JUDGE, signing, registration or delivery.
 #[test]
-fn native_push_an_http_callback_is_refused_by_scheme_whatever_the_judge_answers() {
+fn native_push_an_http_callback_is_refused_after_lookup_before_judge() {
     let host = harness();
     let port = host.open_plane("push-http", PUBLISHED).expect("open");
-    for verdict in [
-        plane::DEST_ALLOWED,
-        plane::DEST_PLAINTEXT,
-        plane::DEST_SCHEME,
-    ] {
+    for (owned, status) in [(false, 404), (true, 400)] {
         let mut log = Log::default();
         let body = set_body("http://hooks.example.com/cb");
         let mut session = port
@@ -658,46 +653,34 @@ fn native_push_an_http_callback_is_refused_by_scheme_whatever_the_judge_answers(
                 &mut |o| log.take(o),
             )
             .expect("request");
+        assert_eq!(log.count("lookup"), 1);
+        assert!(log.statuses().is_empty());
+        let lookup = if owned {
+            held("t1", "working", "far-1")
+        } else {
+            Reply::new()
+        };
         piece!(
             port,
             session,
             plane::FROM_CORE,
             0,
             plane::P_LOOKUP,
-            held("t1", "working", "far-1").as_bytes(),
-            log
-        );
-        piece!(
-            port,
-            session,
-            plane::FROM_CORE,
-            0,
-            plane::P_JUDGED,
-            judged(verdict).as_bytes(),
+            lookup.as_bytes(),
             log
         );
         port.end(session, &mut |o| log.take(o)).expect("end");
-        let status = log.statuses();
-        assert!(
-            status.len() == 1 && (400..500).contains(&status[0]),
-            "verdict {verdict}: {status:?}"
-        );
-        assert!(
+        assert_eq!(log.statuses(), [status]);
+        assert_eq!(
             contains(&log.body(), b"must be https"),
-            "verdict {verdict}: refused by scheme: {}",
+            owned,
+            "{}",
             String::from_utf8_lossy(&log.body())
         );
-        for kind in ["sign", "forward", "up_method", "push", "store"] {
-            assert_eq!(
-                log.count(kind),
-                0,
-                "verdict {verdict}: the plane stated {kind}"
-            );
+        for kind in ["judge", "sign", "forward", "up_method", "push", "store"] {
+            assert_eq!(log.count(kind), 0, "the plane stated {kind}");
         }
-        assert!(
-            !log.holds(SECRET),
-            "verdict {verdict}: the credential went somewhere"
-        );
+        assert!(!log.holds(SECRET));
     }
 }
 

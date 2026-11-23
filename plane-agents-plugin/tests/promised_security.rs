@@ -23,7 +23,8 @@
 //! Existing: `push_tests::each_verdict_is_refused_in_its_own_words`,
 //! `push_tests::a_granted_message_with_a_callback_is_judged_and_never_forwarded`,
 //! `push_tests::a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded`. Green here:
-//! [`c16_an_http_callback_is_refused_whatever_core_answers`]. The delivery half is FALSE at the head: the plane takes
+//! [`c16_an_inline_http_callback_is_refused_after_entitlement_before_judge`]. The delivery half is FALSE at the head:
+//! the plane takes
 //! no push config at all (`push.rs`: "Busbar-side delivery ... is not in this build", every config -32003, no PUSH
 //! intent), and core's push queue retries up to `PUSH_ATTEMPTS = 8` on a 1 s..60 s backoff (busbar-kernel
 //! `retry/mod.rs:66,72`), not three at 250/500 ms; busbar-plugin-test `c_a2a_push_url.rs` is still ignored. Red:
@@ -60,7 +61,6 @@
 //! half is green here: [`c31_the_plane_never_follows_a_card_redirect_itself`].
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::need::egress;
 use busbar_plugin_abi::plane::{
     self, tag, EntitleAns, JudgeAns, LookupHit, RefusalRec, SignedRec, TrustAns,
 };
@@ -644,22 +644,11 @@ fn c15_a_fronted_agents_card_is_served_rewritten() {
     );
 }
 
-/// C16, the set half: an `http://` callback is refused, never forwarded, never stored and never queued, whatever
-/// core's guard answers, an operator allowance included (no configuration relaxes it). The guard is asked once, for
-/// the URL as the caller wrote it, with private reach refused; the caller's credential reaches nothing.
+/// C16, the set half: an entitled caller's inline HTTP callback gets the local HTTPS refusal before JUDGE.
 #[test]
-fn c16_an_http_callback_is_refused_whatever_core_answers() {
+fn c16_an_inline_http_callback_is_refused_after_entitlement_before_judge() {
     const HTTP_PUSH: &[u8] = br#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"pushNotificationConfig":{"url":"http://hooks.example.com/cb","authentication":{"schemes":["Bearer"],"credentials":"caller-secret"}}}}"#;
-    let question = format!(
-        "1 {} {} http://hooks.example.com/cb",
-        egress::OPEN_WEB,
-        plane::JUDGE_RESOLVE | plane::JUDGE_REFUSE_PRIVATE
-    );
-    for verdict in [
-        plane::DEST_PLAINTEXT,
-        plane::DEST_SCHEME,
-        plane::DEST_ALLOWED,
-    ] {
+    for (entitled, status) in [(false, 403), (true, 400)] {
         let host = harness();
         let port = host
             .open_plane("promised-c16-http", CANONICAL)
@@ -673,45 +662,27 @@ fn c16_an_http_callback_is_refused_whatever_core_answers() {
             )
             .expect("request");
         assert_eq!(log.texts("entitle"), ["1 agent:vendor"]);
+        assert!(log.statuses().is_empty());
+        let grant = if entitled { granted() } else { Reply::new() };
         piece!(
             port,
             session,
             plane::FROM_CORE,
             0,
             plane::P_ENTITLE,
-            granted().as_bytes(),
-            log
-        );
-        assert_eq!(log.texts("judge"), [question.clone()], "one guard question");
-        piece!(
-            port,
-            session,
-            plane::FROM_CORE,
-            0,
-            plane::P_JUDGED,
-            judged(verdict).as_bytes(),
+            grant.as_bytes(),
             log
         );
         port.end(session, &mut |o| log.take(o)).expect("end");
-        let status = log.statuses();
-        assert!(
-            status.len() == 1 && (400..500).contains(&status[0]),
-            "verdict {verdict}: refused, got {status:?}"
-        );
+        assert_eq!(log.statuses(), [status]);
         let body: serde_json::Value = serde_json::from_slice(&log.body()).expect("JSON refusal");
-        assert!(body["error"].is_object(), "verdict {verdict}: {body}");
-        if verdict != plane::DEST_ALLOWED {
-            assert!(
-                contains(&log.body(), b"must be https"),
-                "verdict {verdict}: refused by scheme: {body}"
-            );
+        assert_eq!(contains(&log.body(), b"must be https"), entitled, "{body}");
+        if entitled {
+            assert_eq!(body["error"]["details"][0]["reason"], "INVALID_PARAMS");
         }
-        log.no_work(&format!("verdict {verdict}"));
-        assert_eq!(log.count("judge"), 1, "verdict {verdict}: asked once");
-        assert!(
-            !log.holds(b"caller-secret"),
-            "verdict {verdict}: the caller's credential went somewhere"
-        );
+        log.no_work("inline HTTP callback");
+        assert_eq!(log.count("judge"), 0);
+        assert!(!log.holds(b"caller-secret"));
     }
 }
 

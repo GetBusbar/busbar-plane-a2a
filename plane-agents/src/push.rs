@@ -289,15 +289,21 @@ impl Callback {
         self.scheme == "https"
     }
 
-    /// Why a callback is refused once core has answered `verdict`: its scheme first, then the verdict's words;
-    /// None for an `https` callback core allows.
+    /// The local refusal for a disallowed callback scheme, before any destination judgment.
+    pub(crate) fn scheme_refused(&self) -> Option<RpcFail> {
+        if self.https() {
+            return None;
+        }
+        self.refusal(plane::DEST_SCHEME)
+            .map(|text| RpcFail::invalid_params(&text))
+    }
+
+    /// Why a callback is refused once core has answered `verdict`. Its scheme remains mandatory.
     pub(crate) fn refused(&self, verdict: u32) -> Option<RpcFail> {
-        let text = if self.https() {
-            self.refusal(verdict)?
-        } else {
-            self.refusal(plane::DEST_SCHEME)?
-        };
-        Some(RpcFail::invalid_params(&text))
+        self.scheme_refused().or_else(|| {
+            self.refusal(verdict)
+                .map(|text| RpcFail::invalid_params(&text))
+        })
     }
 
     /// The answer to a config set inline on a message once core has answered: the refusal, or
