@@ -89,7 +89,7 @@ agents:
       hooks: [planner-audit]
 ```
 
-The inline form writes the same connection keys in the registration, as the example above the refusals table does. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
+The inline form writes the same connection keys in the registration, as the canonical format-2 example shows. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
 
 `pin`, the cadence (`reverify_ttl`, `recovery_backoff`) and `hooks` stay on the registration: they say what this deployment trusts and when it looks again, not how to reach the agent. `url`, `tls`, `auth`, `upstream_credentials`, `allow_private` and `insecure_transport` are the connection's, whichever form carries them.
 
@@ -108,7 +108,7 @@ The plane carries no auth policy of its own. A caller is admitted by the same `a
 
 A pool under the `agents:` section's reserved `pools` sub-key is an A2A failover pool; the top-level `pools:` map belongs to the model plane, and which plane a pool is on is where you wrote it. It tells Busbar that two registrations are **the same agent registered twice**. The host hands the section its own pools, each pool's members in declared order, the first the primary.
 
-It is **opt-in, and declaring no A2A pool is exactly today's behaviour**.
+This example shows the legacy, unstamped section syntax. The format-2 registration shape is documented above.
 
 ```yaml
 agents:
