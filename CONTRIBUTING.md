@@ -1,6 +1,6 @@
-# Contributing to busbar-plane-a2a
+# Contributing to busbar-plane-agents
 
-Thanks for your interest in improving `busbar-plane-a2a`.
+Thanks for your interest in improving `busbar-plane-agents`.
 
 ## Ground rules
 
@@ -12,7 +12,7 @@ Thanks for your interest in improving `busbar-plane-a2a`.
 
 ## Layout
 
-Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `plane-a2a/` holds the plugin's logic and `plane-a2a-plugin/` is the thin `cdylib` that packages it as a droppable `kind: plane` plugin. busbar itself is a git dependency
+Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `plane-agents/` holds the plugin's logic and `plane-agents-plugin/` is the thin `cdylib` that packages it as a droppable `kind: plane` plugin. busbar itself is a git dependency
 pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
@@ -39,8 +39,8 @@ this does not make the two complete dependency graphs or every resolved version 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-plane-a2a-plugin --lib
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_plane_a2a_plugin.so" cargo test --release --workspace --locked
+cargo build --release --locked -p busbar-plane-agents-plugin --lib
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_plane_agents_plugin.so" cargo test --release --workspace --locked
 ```
 
 The README's Tests section names any live backend the full suite needs. Add or update

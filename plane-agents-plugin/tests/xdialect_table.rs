@@ -14,7 +14,7 @@
 //!   VersionNotSupported (A2A 1.0 section 5.4), every other row expects the call served;
 //! - the verbs Busbar answers itself (`local.tsv`): one row per caller dialect and verb;
 //! - the pinned documents (`vendor_spec/PINS.tsv`): each file's SHA-256 is the one recorded at its fetch, and the
-//!   `a2a.proto` the plane is generated from (`plane-a2a/proto/a2a.proto`) is the pinned A2A 1.0 document byte for
+//!   `a2a.proto` the plane is generated from (`plane-agents/proto/a2a.proto`) is the pinned A2A 1.0 document byte for
 //!   byte.
 //!
 //! What a row expects is not what a run found: only the runner's `XDIALECT a2a` lines say PASS or FAIL.
@@ -256,12 +256,12 @@ fn every_pinned_document_is_the_one_fetched_and_the_plane_builds_from_the_pinned
         );
     }
     // The proto the plane's build.rs generates its gRPC messages from is the pinned A2A 1.0 document.
-    let built = plugin_dir().join("../plane-a2a/proto/a2a.proto");
+    let built = plugin_dir().join("../plane-agents/proto/a2a.proto");
     let built = std::fs::read(&built).unwrap_or_else(|e| panic!("{}: {e}", built.display()));
     let pinned = std::fs::read(vendor_spec().join("a2a-1.0.0.proto")).expect("the pinned proto");
     assert!(
         built == pinned,
-        "plane-a2a/proto/a2a.proto is not A2A v1.0.0's specification/a2a.proto (sha256 {} vs {})",
+        "plane-agents/proto/a2a.proto is not A2A v1.0.0's specification/a2a.proto (sha256 {} vs {})",
         sha256_hex(&built),
         sha256_hex(&pinned)
     );

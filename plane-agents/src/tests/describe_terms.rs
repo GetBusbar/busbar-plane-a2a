@@ -36,7 +36,7 @@ fn the_caller_record_is_route_then_class() {
 /// The plane states its stream ceiling, 600 seconds (`task::STREAM_CEILING_S`: predev's `RELAY_STREAM_TIMEOUT`,
 /// the site's "A stream runs at most 600 seconds"). Unstated, core would cut an A2A stream at the deployment's
 /// upstream request timeout instead, a number that is not the plane's. The behaviour is proven at the plugin
-/// boundary (`plane-a2a-plugin/tests/native_stream_and_breaker.rs`).
+/// boundary (`plane-agents-plugin/tests/native_stream_and_breaker.rs`).
 #[test]
 fn the_stream_ceiling_is_600_seconds() {
     assert_eq!(crate::task::STREAM_CEILING_S, 600);

@@ -1,7 +1,7 @@
-# busbar-plane-a2a: the A2A plane on the MIN-3 plugin interface (`busbar_plugin_abi`, IF section 8.6). The thin
-# cdylib twin `busbar-plane-a2a-plugin` exports the same `PLUGIN` header as the image's one symbol.
+# busbar-plane-agents: the A2A plane on the MIN-3 plugin interface (`busbar_plugin_abi`, IF section 8.6). The thin
+# cdylib twin `busbar-plane-agents-plugin` exports the same `PLUGIN` header as the image's one symbol.
 [package]
-name = "busbar-plane-a2a"
+name = "busbar-plane-agents"
 version = "1.6.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -13,9 +13,9 @@ description = "The A2A plane for busbar on the MIN-3 plugin interface: it maps A
 workspace = true
 
 [lib]
-name = "busbar_plane_a2a"
+name = "busbar_plane_agents"
 path = "src/lib.rs"
-# rlib only: the logic and its `PLUGIN` header (the dropped-in cdylib is `busbar-plane-a2a-plugin`).
+# rlib only: the logic and its `PLUGIN` header (the dropped-in cdylib is `busbar-plane-agents-plugin`).
 crate-type = ["rlib"]
 
 [dependencies]
