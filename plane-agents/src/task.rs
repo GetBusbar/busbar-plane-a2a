@@ -226,42 +226,42 @@ pub(crate) fn held(value: &[u8]) -> Option<Held> {
     })
 }
 
-/// The request the agent is sent for a task the caller names by busbar's id `ours`: wherever the request names
-/// that task (`params.id`, `params.taskId`, `params.name`'s `tasks/<id>`, and its message's `taskId`,
-/// `contextId` and `referenceTaskIds`) it names the agent's own id `far` instead. A reference to any other task
-/// is not sent: busbar's ids never reach an agent. `rpc`: a JSON-RPC body, whose params are its `params`; else
-/// the body is the params. None: nothing to change, the body goes as it came.
-pub(crate) fn to_agent(rpc: bool, body: &[u8], ours: &str, far: &str) -> Option<Vec<u8>> {
+/// Rewrite the task named in the request from Busbar's id to the agent's id. Only references to that task
+/// are sent. A fresh submission has no named task and sends no references. `rpc` selects the JSON-RPC
+/// envelope's `params`. None means the caller's body can go as it came.
+pub(crate) fn to_agent(rpc: bool, body: &[u8], named: Option<(&str, &str)>) -> Option<Vec<u8>> {
     let mut root = crate::json::parse(body).ok()?;
-    let params = if rpc {
-        root.get_mut("params")?
-    } else {
-        &mut root
-    };
-    let mut changed = false;
-    let mut splice = |slot: Option<&mut Value>| {
-        if let Some(slot) = slot.filter(|slot| slot.as_str() == Some(ours)) {
-            *slot = Value::from(far);
-            changed = true;
-        }
-    };
-    splice(params.get_mut("id"));
-    splice(params.get_mut("taskId"));
-    if let Some(message) = params.get_mut("message") {
-        splice(message.get_mut("taskId"));
-        splice(message.get_mut("contextId"));
-        if let Some(refs) = message
-            .get_mut("referenceTaskIds")
-            .and_then(JsonValueMutTrait::as_array_mut)
+    let changed = if rpc {
+        // Filter every occurrence because an agent may choose a different duplicate member.
+        let mut changed = false;
+        for (_, params) in root
+            .as_object_mut()?
+            .iter_mut()
+            .filter(|(key, _)| *key == "params")
         {
-            changed |= !refs.is_empty();
-            refs.retain(|r| r.as_str() == Some(ours));
-            for r in refs.iter_mut() {
-                *r = Value::from(far);
-            }
+            changed |= params_to_agent(params, named);
         }
+        changed
+    } else {
+        params_to_agent(&mut root, named)
+    };
+    if !changed {
+        return None;
     }
-    if let Some(name) = params.get_mut("name") {
+    sonic_rs::to_vec(&root).ok()
+}
+
+fn params_to_agent(params: &mut Value, named: Option<(&str, &str)>) -> bool {
+    let splice = |slot: Option<&mut Value>| match (slot, named) {
+        (Some(slot), Some((ours, far))) if slot.as_str() == Some(ours) => {
+            *slot = Value::from(far);
+            true
+        }
+        _ => false,
+    };
+    let mut changed = splice(params.get_mut("id"));
+    changed |= splice(params.get_mut("taskId"));
+    if let (Some(name), Some((ours, far))) = (params.get_mut("name"), named) {
         let renamed = name
             .as_str()
             .and_then(|name| name.strip_prefix("tasks/"))
@@ -274,10 +274,29 @@ pub(crate) fn to_agent(rpc: bool, body: &[u8], ours: &str, far: &str) -> Option<
             changed = true;
         }
     }
-    if !changed {
-        return None;
+    let Some(fields) = params.as_object_mut() else {
+        return changed;
+    };
+    for (_, message) in fields.iter_mut().filter(|(key, _)| *key == "message") {
+        changed |= splice(message.get_mut("taskId"));
+        changed |= splice(message.get_mut("contextId"));
+        let Some(fields) = message.as_object_mut() else {
+            continue;
+        };
+        for (_, slot) in fields
+            .iter_mut()
+            .filter(|(key, _)| matches!(*key, "referenceTaskIds" | "reference_task_ids"))
+        {
+            if let Some(refs) = slot.as_array_mut() {
+                changed |= !refs.is_empty();
+                refs.retain_mut(|r| splice(Some(r)));
+            } else if !slot.is_null() {
+                *slot = Value::new_array();
+                changed = true;
+            }
+        }
     }
-    sonic_rs::to_vec(&root).ok()
+    changed
 }
 
 /// An HTTP+JSON request's path (and query) as the agent is sent it: `/tasks/<ours>...` (A2A 0.3.0's

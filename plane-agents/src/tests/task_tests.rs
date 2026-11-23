@@ -221,7 +221,7 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
     // A get naming the minted id reaches the agent as "1", in every binding's shape.
     let get =
         format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{{"id":"{ours}"}}}}"#);
-    let sent = to_agent(true, get.as_bytes(), &ours, &far).expect("spliced");
+    let sent = to_agent(true, get.as_bytes(), Some((&ours, &far))).expect("spliced");
     assert_eq!(text_at(&sent, &["params", "id"]).as_deref(), Some("1"));
     assert_eq!(
         crate::json::parse(&sent)
@@ -234,20 +234,20 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
     let named = format!(
         r#"{{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{{"name":"tasks/{ours}"}}}}"#
     );
-    let sent = to_agent(true, named.as_bytes(), &ours, &far).expect("spliced");
+    let sent = to_agent(true, named.as_bytes(), Some((&ours, &far))).expect("spliced");
     assert_eq!(
         text_at(&sent, &["params", "name"]).as_deref(),
         Some("tasks/1")
     );
     let foreign = r#"{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"id":"1"}}"#;
     assert!(
-        to_agent(true, foreign.as_bytes(), &ours, &far).is_none(),
+        to_agent(true, foreign.as_bytes(), Some((&ours, &far))).is_none(),
         "only busbar's id is spliced"
     );
     let more = format!(
         r#"{{"message":{{"messageId":"m2","taskId":"{ours}","contextId":"{ours}","referenceTaskIds":["{ours}","x"]}}}}"#
     );
-    let sent = to_agent(false, more.as_bytes(), &ours, &far).expect("spliced");
+    let sent = to_agent(false, more.as_bytes(), Some((&ours, &far))).expect("spliced");
     assert_eq!(text_at(&sent, &["message", "taskId"]).as_deref(), Some("1"));
     assert_eq!(
         text_at(&sent, &["message", "contextId"]).as_deref(),

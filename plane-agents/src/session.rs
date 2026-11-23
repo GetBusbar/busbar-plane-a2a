@@ -1106,12 +1106,14 @@ fn encode_call<W: Writer>(
         let sent = leg::mirror(to, far_task, at, token)?;
         return put_outbound(out, base, &sent, to, opening, "application/json", None);
     }
+    // Only the upstream copy is rewritten, including fresh sends which have no agent task id yet.
+    let spliced = (s.mirror.is_none() && (named.is_some() || s.op.creates_task()))
+        .then(|| task::to_agent(s.binding != Binding::Rest, &s.body, named))
+        .flatten();
+    let body = spliced.as_deref().unwrap_or(s.body.as_slice());
     if let (Some(to), None) = (s.far, &s.mirror) {
         let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
         let tail = tail.as_deref().unwrap_or(s.tail.as_str());
-        let spliced = named
-            .and_then(|(ours, far)| task::to_agent(s.binding != Binding::Rest, &s.body, ours, far));
-        let body = spliced.as_deref().unwrap_or(s.body.as_slice());
         let sent = match leg::request(
             s.op,
             s.relay(),
@@ -1210,9 +1212,6 @@ fn encode_call<W: Writer>(
             )?;
         }
     }
-    let spliced = named
-        .and_then(|(ours, far)| task::to_agent(s.binding != Binding::Rest, &s.body, ours, far));
-    let body = spliced.as_deref().unwrap_or(s.body.as_slice());
     let accept = if s.op.streams() {
         "text/event-stream"
     } else {
@@ -3533,6 +3532,104 @@ fn grpc_events<W: Writer>(h: &Host, s: &mut Call, out: &mut W) -> Result<(), Fai
 #[cfg(test)]
 mod translated_tasks {
     use super::*;
+
+    #[test]
+    fn outbound_sends_keep_only_the_resolved_task_reference() {
+        for (binding, v1, op, method, tail) in [
+            (Binding::JsonRpc, false, Op::Send, "message/send", ""),
+            (
+                Binding::JsonRpc,
+                true,
+                Op::Stream,
+                "SendStreamingMessage",
+                "",
+            ),
+            (Binding::Rest, false, Op::Stream, "", "/v1/message:stream"),
+            (Binding::Rest, true, Op::Send, "", "/message:send"),
+            (Binding::Grpc, true, Op::Send, "SendMessage", ""),
+        ] {
+            for key in ["referenceTaskIds", "reference_task_ids"] {
+                for held in [false, true] {
+                    let mut message = serde_json::json!({
+                        "messageId": "message-1",
+                        "role": if v1 { "ROLE_USER" } else { "user" },
+                        "parts": [{"text": "hello"}],
+                    });
+                    message[key] = serde_json::json!(["local-task", "another-task"]);
+                    if held {
+                        message["taskId"] = serde_json::json!("local-task");
+                    }
+                    let params = serde_json::json!({"message": message});
+                    let request = if binding == Binding::Rest {
+                        params
+                    } else {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+                        })
+                    };
+                    let original = serde_json::to_vec(&request).expect("JSON");
+                    for to in [
+                        None,
+                        Some(Leg::new(Binding::JsonRpc, false)),
+                        Some(Leg::new(Binding::Rest, true)),
+                        Some(Leg::new(Binding::Grpc, true)),
+                    ] {
+                        let ids = if held {
+                            task::Ids::held("local-task".to_owned(), "agent-task".to_owned())
+                        } else {
+                            task::Ids::fresh("new-task".to_owned())
+                        };
+                        let mut call = Call {
+                            binding,
+                            v1,
+                            op,
+                            tail: tail.to_owned(),
+                            rpc_id: Some("1".to_owned()),
+                            body: original.clone(),
+                            ids: Some(ids),
+                            far: to,
+                            ..Call::default()
+                        };
+                        let mut out = Reply::new();
+                        encode_call(&mut call, "", &mut out, true).expect("encode");
+                        let field = |tag| {
+                            Records::new(out.as_bytes())
+                                .flatten()
+                                .find(|record| record.tag == tag)
+                                .expect("outbound record")
+                        };
+                        let wire = field(tag::UP_BODY).body;
+                        let to = to.unwrap_or_else(|| call.relay());
+                        let composed;
+                        let outbound = if to.binding == Binding::Grpc {
+                            let path = field(generic::H_PATH).text().expect("path");
+                            composed = grpc::compose(path, wire).expect("gRPC request");
+                            composed.as_slice()
+                        } else {
+                            wire
+                        };
+                        let sent: serde_json::Value =
+                            serde_json::from_slice(outbound).expect("JSON");
+                        let msg = if to.binding == Binding::Rest {
+                            &sent["message"]
+                        } else {
+                            &sent["params"]["message"]
+                        };
+                        let refs = msg.get("referenceTaskIds").or_else(|| msg.get(key));
+                        if held {
+                            assert_eq!(refs, Some(&serde_json::json!(["agent-task"])));
+                            assert_eq!(msg["taskId"], "agent-task");
+                        } else {
+                            assert!(refs.is_none_or(|refs| refs == &serde_json::json!([])));
+                            assert!(msg.get("taskId").is_none());
+                        }
+                        assert_eq!(msg["parts"][0]["text"], "hello");
+                        assert_eq!(call.body, original);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn encoding_a_resolved_task_uses_the_entire_agent_id() {
