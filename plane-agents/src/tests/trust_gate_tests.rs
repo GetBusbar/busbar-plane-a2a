@@ -36,7 +36,7 @@ const SIGNED: &[u8] =
     br#"{"name":"Vendor","version":"1.0","signatures":[{"protected":"e30","signature":"c2ln"}]}"#;
 
 /// The plane with one registration, `vendor`, pinned by `pin` and re-verified every `reverify_ttl`.
-fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
+pub(super) fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
     let bag = format!(
         r#"{{"format": 2, "public_url": null, "agents": {{"vendor": {{"pin": "{pin}", "reverify_ttl": "{reverify_ttl}"}}}}}}"#
     );
@@ -156,11 +156,11 @@ fn answered(out: &Reply) -> String {
 #[test]
 fn cancel_answers_locally_for_a_terminal_task_in_the_callers_scope() {
     let a2a = a2a("cert_spki", "0s");
-    let cancel = |binding, v1, agent: Option<&str>, row: Option<&str>| {
+    let request = |op, binding, v1, agent: Option<&str>, row: Option<&str>| {
         let mut s = Call {
             binding,
             v1,
-            op: Op::CancelTask,
+            op,
             rpc_id: Some("7".to_owned()),
             agent: agent.map(str::to_owned),
             task: Some("t1".to_owned()),
@@ -192,6 +192,7 @@ fn cancel_answers_locally_for_a_terminal_task_in_the_callers_scope() {
         .expect("answered");
         out
     };
+    let cancel = |binding, v1, agent, row| request(Op::CancelTask, binding, v1, agent, row);
     let status = |out: &Reply| {
         Records::new(out.as_bytes())
             .flatten()
@@ -225,6 +226,19 @@ fn cancel_answers_locally_for_a_terminal_task_in_the_callers_scope() {
                 Binding::Grpc => unreachable!(),
             }
         }
+    }
+    for row in ["vendor\nrejected", "vendor\ncompleted\nfar"] {
+        let out = request(
+            Op::Subscribe,
+            Binding::JsonRpc,
+            true,
+            Some("vendor"),
+            Some(row),
+        );
+        let body: serde_json::Value = serde_json::from_str(&answered(&out)).expect("JSON");
+        assert_eq!(body["error"]["code"], -32004);
+        assert_eq!(count(&out, tag::TRUST), 0);
+        assert_eq!(count(&out, tag::FORWARD), 0);
     }
     let missing = cancel(Binding::JsonRpc, true, Some("vendor"), None);
     assert_eq!(status(&missing), 404);

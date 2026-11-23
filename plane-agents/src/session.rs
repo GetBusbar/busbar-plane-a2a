@@ -37,7 +37,10 @@ use busbar_plugin_abi::plane::{
     self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, SightRec,
     StoreRec, Target, TrustAns, TrustRec, UpNew,
 };
-use busbar_plugin_abi::records::{tag as generic, FactRec, Out, Records, Reply, U32Rec, Writer};
+use busbar_plugin_abi::records::{
+    commit as record_commit, tag as generic, FactRec, Out, RecPredRec, RecPutRec, Records, Reply,
+    U32Rec, Writer,
+};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
 use sonic_rs::{JsonValueTrait, Value};
@@ -156,8 +159,15 @@ pub struct Call {
     delivered_state: Option<&'static str>,
     /// The last accepted state of this call's task, initially read from its record for an existing task.
     held_state: Option<&'static str>,
+    /// Wall-clock time of the last recorded state transition, when available.
+    held_at: Option<u64>,
     /// The context id last recorded for that task.
     held_context: Option<String>,
+    /// Exact key and value of the last active, contextless row, for a conditional update.
+    context_basis: Option<Vec<u8>>,
+    /// One proposed context, adopted only when core confirms the write.
+    pending_context: Option<String>,
+    context_check: u32,
     /// The task's id on each side (docs/a2a.md "Task ids"): busbar's minted for a create, or the one the caller
     /// named with the agent's from its record. Set, the agent's answer is held back until whole and leaves under
     /// busbar's id.
@@ -706,7 +716,7 @@ impl Plane for A2a {
         // A fronted agent's card, where core bound a `public_url` to rewrite it to, is asked for like a call.
         let fronted_card =
             call.op == Op::Card && req.route != route::CARD_ROOT && self.card.is_some();
-        if let Some(fail) = answered_here(call.op).filter(|_| !fronted_card) {
+        if let Some(fail) = answered_here(call.op, call.v1).filter(|_| !fronted_card) {
             call.refuse(out, &fail)?;
             return Ok(call);
         }
@@ -1345,7 +1355,7 @@ fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(),
     };
     handle(out, &id)?;
     let (key_len, record) =
-        task::record_stamped(&id, &agent, Some(REJECTED), "", Some((h.now_s(), &id)));
+        task::record_stamped(&id, &agent, Some(REJECTED), "", Some(h.now_s()), Some(&id));
     store(
         out,
         task::record_flags(Some(REJECTED)),
@@ -1735,38 +1745,43 @@ fn record_task<W: Writer>(
     let moved = ended
         .or(seen.state)
         .filter(|state| task::moves(s.held_state, state));
-    if s.op.streams() && !fresh && moved.is_none() {
-        return Ok(());
-    }
-    // The task id is the anonymous caller's caller reference (HANDLE): its records are made under it,
-    // and reached only by presenting it. Nothing for a verified caller.
-    handle(out, id)?;
     let state = moved.or(s.held_state);
-    // The task's context as the caller reads it: the agent's (busbar's id where it is the agent's task id), else
-    // the one the record held.
     let seen_context = seen
         .context
         .as_deref()
-        .map(|c| if c == far { id } else { c });
-    let context = seen_context.or(s.held_context.as_deref());
-    if fresh || moved.is_some() {
-        // Which agent holds the task, the last accepted state and the agent's own id, with ttl 0 while it is
-        // active and the terminal TTL once it has ended.
-        let (key_len, record) = task::record_stamped(
-            id,
-            agent,
-            state,
-            far,
-            Some((h.now_s(), context.unwrap_or_default())),
-        );
-        store(
-            out,
-            task::record_flags(state),
-            key_len,
-            task::ttl_for(state),
-            &record,
-        )?;
+        .filter(|context| !context.is_empty() && seen.id.as_deref() == Some(far))
+        .map(|context| if context == far { id } else { context });
+    if !fresh && moved.is_none() {
+        if let (Some(context), Some(previous)) = (seen_context, s.context_basis.as_deref()) {
+            let (key_len, record) =
+                task::record_stamped(id, agent, state, far, s.held_at, Some(context));
+            handle(out, id)?;
+            let check = s.context_check.wrapping_add(1);
+            commit_context(out, check, key_len, previous, &record)?;
+            s.context_check = check;
+            s.pending_context = Some(context.to_owned());
+            s.context_basis = None;
+        } else if !s.op.streams() {
+            handle(out, id)?;
+        }
+        return Ok(());
     }
+    handle(out, id)?;
+    let context = s.held_context.as_deref().or(seen_context);
+    let at = Some(h.now_s());
+    let (key_len, record) = task::record_stamped(id, agent, state, far, at, context);
+    store(
+        out,
+        task::record_flags(state),
+        key_len,
+        task::ttl_for(state),
+        &record,
+    )?;
+    s.context_basis =
+        (context.is_none() && !state.is_some_and(task::is_terminal)).then_some(record);
+    // An acknowledgement for an earlier row must not change the new state snapshot.
+    s.pending_context = None;
+    s.held_at = at;
     if fresh {
         out.put_fact_text(plane::F_TASK_ID, id)?;
     }
@@ -1782,10 +1797,45 @@ fn record_task<W: Writer>(
         chain(h, out, id, s.held_state, moved, context, agent)?;
     }
     s.held_state = state;
-    if let Some(context) = seen_context {
-        s.held_context = Some(context.to_owned());
+    if s.held_context.is_none() {
+        s.held_context = seen_context.map(str::to_owned);
     }
     s.recorded |= fresh;
+    Ok(())
+}
+
+/// Attach the first context only if core still holds the exact active row this call observed.
+fn commit_context<W: Writer>(
+    out: &mut W,
+    check: u32,
+    key_len: usize,
+    previous: &[u8],
+    record: &[u8],
+) -> Result<(), Fail> {
+    let key_len = u32::try_from(key_len).map_err(|_| Fail::unsupported())?;
+    let mut ops = Reply::new();
+    ops.put_pod_tail(
+        generic::REC_PRED,
+        &RecPredRec {
+            flags: record_commit::PRED_EQUALS | record_commit::REC_CALLER,
+            key_len,
+        },
+        previous,
+    )?;
+    ops.put_pod_tail(
+        generic::REC_PUT,
+        &RecPutRec {
+            flags: record_commit::REC_CALLER,
+            key_len,
+            ttl_s: 0,
+        },
+        record,
+    )?;
+    out.put_pod_tail(
+        tag::COMMIT,
+        &plane::CommitRec { check, _r: 0 },
+        ops.as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -2020,9 +2070,29 @@ impl A2a {
                             .and_then(|n| tail.get(n..))
                             .and_then(task::held);
                         if let Some(held) = held {
+                            // A conditional put must compare the original bytes, including legacy state spellings.
+                            s.context_basis = (s.stage == Stage::Looking
+                                && held.context.is_none()
+                                && !held.state.is_some_and(task::is_terminal)
+                                && s.task.as_deref().is_some_and(|id| {
+                                    tail.get(..head.key_len as usize)
+                                        == Some(task::record_key(id).as_bytes())
+                                }))
+                            .then(|| tail.to_vec());
                             s.held_state = held.state;
+                            s.held_at = held.at;
                             s.held_context.clone_from(&held.context);
                             hit = Some(held);
+                        }
+                    }
+                }
+                tag::COMMITTED if flags & plane::P_COMMITTED != 0 => {
+                    if let Ok(answer) = rec.pod::<plane::CommittedRec>() {
+                        if answer.check == s.context_check {
+                            let proposed = s.pending_context.take();
+                            if answer.outcome == record_commit::APPLIED && proposed.is_some() {
+                                s.held_context = proposed;
+                            }
                         }
                     }
                 }
@@ -2041,6 +2111,9 @@ impl A2a {
                     if self.agents.contains_key(&held.agent)
                         && s.agent.as_deref().is_none_or(|hint| hint == held.agent)
                         && (held.far.is_some()
+                            || (s.v1
+                                && s.op == Op::Subscribe
+                                && held.state.is_some_and(task::is_terminal))
                             || s.callback.is_some()
                             || (matches!(s.op, Op::GetTask | Op::CancelTask)
                                 && held.state.is_some_and(task::is_terminal))) =>
@@ -2061,6 +2134,14 @@ impl A2a {
                         match s.op {
                             Op::CancelTask => {
                                 return s.refuse(out, &RpcFail::task_not_cancelable())
+                            }
+                            Op::Subscribe if s.v1 => {
+                                return s.refuse(
+                                    out,
+                                    &RpcFail::unsupported_operation(
+                                        "a terminal task cannot be subscribed to",
+                                    ),
+                                )
                             }
                             Op::GetTask if unreached => return answer_unreached(s, state, out),
                             Op::PushSet => return s.refuse(out, &push::task_ended()),
@@ -2187,13 +2268,14 @@ impl A2a {
 /// answered in `request` and [`A2a::serve_card`]). `ListTasks` is answered by busbar too, but never refused outright: the caller's
 /// grant is asked first, and the list is built from the caller's own task records ([`A2a::list_entitle`]); the
 /// push-config verbs are answered by busbar once the caller's own task record is found ([`A2a::push_held`]).
-fn answered_here(op: Op) -> Option<RpcFail> {
+fn answered_here(op: Op, v1: bool) -> Option<RpcFail> {
     match op {
         Op::Card => Some(RpcFail::refused(
             404,
             "no agent card is served here: busbar does not relay an agent's own card, which names the agent's \
              addresses rather than this gateway's",
         )),
+        Op::ExtendedCard if v1 => Some(RpcFail::unsupported_operation("this gateway does not support an extended agent card")),
         Op::ExtendedCard => Some(RpcFail::extended_card_not_configured(
             "no extended agent card is served here: busbar does not relay an agent's own card",
         )),
@@ -3440,6 +3522,7 @@ mod grant_kind_tests {
             RpcFail::task_not_found("t"),
             RpcFail::push_not_supported("x"),
             RpcFail::extended_card_not_configured("x"),
+            RpcFail::unsupported_operation("x"),
         ];
         let at_status = [401, 403, 404, 429, 503].map(|http| RpcFail::refused(http, "x"));
         for fail in documented.iter().chain(at_status.iter()) {
@@ -3768,6 +3851,158 @@ mod grpc_conformance {
             service: None,
         },
     );
+
+    #[test]
+    fn a_first_context_compares_the_observed_active_row_before_adopting_it() {
+        let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+        let key = "task/public";
+        for (stored, at) in [
+            ("TASK_STATE_WORKING", None),
+            ("working\x1f41\x1f", Some(41)),
+        ] {
+            for (op, outcome) in [
+                (Op::GetTask, record_commit::APPLIED),
+                (Op::Subscribe, record_commit::CONFLICT),
+            ] {
+                let previous = format!("{key}vendor\n{stored}\nfar");
+                let mut call = Call {
+                    op,
+                    stage: Stage::Looking,
+                    task: Some("public".into()),
+                    ..Call::default()
+                };
+                let mut lookup = Reply::new();
+                lookup
+                    .put_pod_tail(
+                        tag::LOOKUP_HIT,
+                        &LookupHit {
+                            lookup: 0,
+                            key_len: key.len() as u32,
+                        },
+                        previous.as_bytes(),
+                    )
+                    .expect("lookup");
+                a2a.core_answer(
+                    &mut call,
+                    plane::P_LOOKUP,
+                    lookup.as_bytes(),
+                    &mut Reply::new(),
+                    &unhashed,
+                    unexpected_push_nonce,
+                )
+                .expect("lookup answer");
+
+                let observation = |id: Option<&str>| task::Seen {
+                    id: id.map(str::to_owned),
+                    context: Some("chat".into()),
+                    state: Some("working"),
+                };
+                let observe = |call: &mut Call, id| {
+                    let mut out = Reply::new();
+                    record_task(&HOST, call, &mut out, observation(id), None).expect("observe");
+                    assert!(
+                        !Records::new(out.as_bytes())
+                            .flatten()
+                            .any(|r| r.tag == tag::STORE),
+                        "no transition or unconditional write"
+                    );
+                    out
+                };
+                for id in [None, Some("another")] {
+                    let out = observe(&mut call, id);
+                    assert!(!Records::new(out.as_bytes())
+                        .flatten()
+                        .any(|r| r.tag == tag::COMMIT));
+                }
+                let out = observe(&mut call, Some("far"));
+                let mut commits = Records::new(out.as_bytes())
+                    .flatten()
+                    .filter(|r| r.tag == tag::COMMIT);
+                let (commit, ops) = commits
+                    .next()
+                    .expect("conditional update")
+                    .pod_tail::<plane::CommitRec>()
+                    .expect("commit header");
+                assert!(commits.next().is_none());
+                let mut ops = Records::new(ops).map(|op| op.expect("commit record"));
+                let pred = ops.next().expect("one predicate");
+                assert_eq!(pred.tag, generic::REC_PRED);
+                let (pred, expected) = pred.pod_tail::<RecPredRec>().expect("predicate");
+                assert_eq!(
+                    pred.flags,
+                    record_commit::PRED_EQUALS | record_commit::REC_CALLER
+                );
+                assert_eq!(pred.key_len as usize, key.len());
+                assert_eq!(
+                    expected,
+                    previous.as_bytes(),
+                    "compare the exact lookup bytes"
+                );
+                let put = ops.next().expect("one put");
+                assert_eq!(put.tag, generic::REC_PUT);
+                let (put, replacement) = put.pod_tail::<RecPutRec>().expect("put");
+                assert_eq!(
+                    (put.flags, put.ttl_s, put.key_len),
+                    (record_commit::REC_CALLER, 0, pred.key_len)
+                );
+                let (target, replacement) = replacement.split_at(put.key_len as usize);
+                assert_eq!(target, key.as_bytes());
+                let held = task::held(replacement).expect("new row");
+                assert_eq!(
+                    (
+                        held.at,
+                        held.state,
+                        held.context.as_deref(),
+                        held.far.as_deref()
+                    ),
+                    (at, Some("working"), Some("chat"), Some("far"))
+                );
+                assert!(ops.next().is_none());
+                assert!(call.held_context.is_none());
+
+                let mut answer = Reply::new();
+                answer
+                    .put_pod(
+                        tag::COMMITTED,
+                        &plane::CommittedRec {
+                            check: commit.check,
+                            outcome,
+                            failed: 0,
+                            status: 0,
+                        },
+                    )
+                    .expect("core answer");
+                a2a.core_answer(
+                    &mut call,
+                    plane::P_COMMITTED,
+                    answer.as_bytes(),
+                    &mut Reply::new(),
+                    &unhashed,
+                    unexpected_push_nonce,
+                )
+                .expect("commit answer");
+                assert_eq!(
+                    call.held_context.as_deref(),
+                    (outcome == record_commit::APPLIED).then_some("chat")
+                );
+                let mut out = Reply::new();
+                record_task(
+                    &HOST,
+                    &mut call,
+                    &mut out,
+                    task::Seen {
+                        context: Some("different".into()),
+                        ..observation(Some("far"))
+                    },
+                    None,
+                )
+                .expect("repeat observation");
+                assert!(!Records::new(out.as_bytes())
+                    .flatten()
+                    .any(|r| matches!(r.tag, tag::COMMIT | tag::STORE)));
+            }
+        }
+    }
 
     #[test]
     fn grpc_checks_the_complete_named_major_version() {

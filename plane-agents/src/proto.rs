@@ -175,6 +175,9 @@ impl RpcFail {
             "the task has already ended",
         )
     }
+    pub(crate) fn unsupported_operation(detail: &str) -> Self {
+        Self::new(-32004, "UNSUPPORTED_OPERATION", 400, detail)
+    }
     /// ContentTypeNotSupported: the request's `content-type` names a media type that is not JSON.
     pub(crate) fn content_type_not_supported(media: &str) -> Self {
         Self::new(

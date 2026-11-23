@@ -175,28 +175,41 @@ fn with_callback(op: Op, stage: Stage) -> Call {
 /// `fronted_tests`).
 #[test]
 fn a_card_fetch_is_refused_and_never_relayed() {
-    let f = answered_here(Op::Card).expect("a card fetch is answered here");
+    let f = answered_here(Op::Card, false).expect("a card fetch is answered here");
     assert_eq!(f.http, 404);
     assert!(!f.message.contains("vendor"));
 }
 
-/// The extended card in every spelling is refused with ExtendedAgentCardNotConfigured (-32007), never relayed.
+/// The 1.0 card disables this capability, while 0.3 retains its existing refusal.
 #[test]
 fn the_extended_card_is_refused_in_every_spelling() {
-    let ops = [
-        parse_rpc(&rpc("GetExtendedAgentCard", "{}"))
-            .expect("v1.0")
-            .op,
-        parse_rpc(&rpc("agent/getAuthenticatedExtendedCard", "{}"))
-            .expect("v0.3")
-            .op,
-        parse_rest("GET", "/extendedAgentCard").expect("rest").op,
-    ];
-    for op in ops {
-        let f = answered_here(op).expect("the extended card is answered here");
-        assert_eq!(f.code, -32007, "{op:?}");
-        assert_eq!(f.reason, "EXTENDED_AGENT_CARD_NOT_CONFIGURED");
-        assert!(f.http < 500);
+    for (op, v1) in [
+        (
+            parse_rpc(&rpc("GetExtendedAgentCard", "{}"))
+                .expect("v1")
+                .op,
+            true,
+        ),
+        (
+            parse_rpc(&rpc("agent/getAuthenticatedExtendedCard", "{}"))
+                .expect("v0.3")
+                .op,
+            false,
+        ),
+        (
+            parse_rest("GET", "/extendedAgentCard").expect("rest").op,
+            true,
+        ),
+        (parse_rest("GET", "/v1/card").expect("rest").op, false),
+    ] {
+        let f = answered_here(op, v1).expect("the extended card is answered here");
+        let expected = if v1 {
+            (-32004, "UNSUPPORTED_OPERATION")
+        } else {
+            (-32007, "EXTENDED_AGENT_CARD_NOT_CONFIGURED")
+        };
+        assert_eq!((f.code, f.reason), expected);
+        assert_eq!(f.http, 400);
     }
 }
 
@@ -222,7 +235,7 @@ fn push_config_reads_answer_from_busbar_and_never_relay() {
         Op::PushList,
         Op::PushDelete,
     ] {
-        assert!(answered_here(op).is_none(), "{op:?}");
+        assert!(answered_here(op, false).is_none(), "{op:?}");
     }
     let a2a = a2a();
     for (op, status) in [
