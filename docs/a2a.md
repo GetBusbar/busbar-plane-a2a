@@ -1,10 +1,10 @@
-# A2A
+# Agents over A2A
 
 Busbar fronts your A2A agents and delegates to the ones you register, over all three of the specification's bindings — JSON-RPC, HTTP+JSON and gRPC. A caller authenticates against Busbar with an audience-bound token, sees only the agents its key grants it, submits work that becomes a durable task, and gets a task id back. The key, its grants, its budget, hooks and the audit trail apply to an agent task as they do to a model request.
 
 This page is the operator's reference: what a deployment gets by turning it on, the configuration grammar and its refusals, how identity is established, the three bindings and their routes, the task lifecycle, push-notification delivery, what a tripped agent returns, and what the plane emits.
 
-The A2A plane is not code in this repository. It is the plane plugin built from GetBusbar/busbar-plane-a2a, which the host links and which can also be dropped in as a signed plugin. The plane maps the protocol; Busbar's core authenticates, routes, stores, meters and delivers.
+The agents plane is not code in this repository. It is the plane plugin built from GetBusbar/busbar-plane-a2a, which the host links and which can also be dropped in as a signed plugin. The plane maps the protocol; Busbar's core authenticates, routes, stores, meters and delivers.
 
 Cross-references: [MCP](/docs/mcp/) (the sibling plane, one vocabulary) · [Circuit breaker](/docs/circuit-breaker/) · [Configuration](/docs/configuration/) · [Observability](/docs/observability/) · [Hooks](/docs/hooks/).
 
@@ -31,6 +31,21 @@ Concretely, with `agents:` but no `public_url:` you get none of `/a2a`, `/a2a/`,
 Busbar's own push callback has one further condition: Busbar registers its callback with a backend only when `public_url` is `https`. A task token in cleartext is refused, with no knob.
 
 ---
+
+## Connecting a billing agent
+
+With an enabled `providers.billing` entry declaring `protocol: a2a` and the billing service URL, this format-2 fragment registers that service by name. The example uses discovery without a pin. For a production partner, configure its verified identity pin and approve the card before delegating.
+
+```yaml
+agents:
+  format: 2
+  agents:
+    billing-help:
+      provider: billing
+      pin: unpinned
+```
+
+A caller needs a grant for the agent. The agents plane maps A2A message parts through its own intermediate representation when translating supported bindings. The registration does not expose a CopilotKit AG-UI endpoint: `ag-ui` is not a served agents protocol in this build.
 
 ## Configuration
 
@@ -144,7 +159,7 @@ The inline form writes the same connection keys in the registration, as the exam
 
 ### Auth is core's, as on every plane
 
-The plane carries no auth policy of its own. A caller is admitted by the same `auth.chain`, role bindings and budgets as on every other plane: with a credentialed chain, an audience on a Busbar-minted token plus that key's `agent` grants; with `auth: { chain: [anonymous] }`, the principal `anonymous`, narrowed by `role_bindings.anonymous` exactly as on the LLM plane (each role names a scope, here `allowed_agents`; admin scopes and verbs are refused) and billed to that binding. An empty `auth.chain` is refused for every plane alike.
+The plane carries no auth policy of its own. A caller is admitted by the same `auth.chain`, role bindings and budgets as on every other plane: with a credentialed chain, an audience on a Busbar-minted token plus that key's `agent` grants; with `auth: { chain: [anonymous] }`, the principal `anonymous`, narrowed by `role_bindings.anonymous` exactly as on the models plane (each role names a scope, here `allowed_agents`; admin scopes and verbs are refused) and billed to that binding. An empty `auth.chain` is refused for every plane alike.
 
 **Anonymous tasks are reached by their id alone.** The anonymous principal is one subject every credential-less caller shares, so its task records are never keyed by it: the plane states the task id to core as the session's handle, and core derives the caller scope from that id alone. A task one anonymous caller created is reached only by presenting its id; a foreign or guessed id finds no record (`TaskNotFound`), and nothing lists tasks across anonymous callers (an anonymous `ListTasks` is empty). The id is Busbar's own, 16 bytes of the host's randomness (see [Task ids](#task-ids)), never the agent's, so its unguessability does not depend on which ids the agent issues, and the agent's own id for the task never reaches the caller.
 
@@ -251,7 +266,7 @@ The gRPC binding is a typed parse, so a proto field the SDK's conversions do not
 
 ### The audience
 
-The A2A plane's RFC 8707 resource indicator is **`<public_url>/a2a`**, derived rather than configured separately, so the audience a caller reads off the card and the one Busbar checks cannot be edited apart. The metadata document is at `<public_url>/.well-known/oauth-protected-resource/a2a` (`agents_snapshot_spec`). Both `/a2a` and `/lf.a2a.v1.A2AService` are claimed for the plane, so the gRPC leg's tokens are audience-checked too. An opaque bearer — one with no readable claims — is refused, for the reason given in [the MCP guide](/docs/mcp/#what-busbar-issues-and-what-it-does-not).
+The agents plane's RFC 8707 resource indicator is **`<public_url>/a2a`**, derived rather than configured separately, so the audience a caller reads off the card and the one Busbar checks cannot be edited apart. The metadata document is at `<public_url>/.well-known/oauth-protected-resource/a2a` (`agents_snapshot_spec`). Both `/a2a` and `/lf.a2a.v1.A2AService` are claimed for the plane, so the gRPC leg's tokens are audience-checked too. An opaque bearer — one with no readable claims — is refused, for the reason given in [the MCP guide](/docs/mcp/#what-busbar-issues-and-what-it-does-not).
 
 ### The scheme Busbar advertises
 
