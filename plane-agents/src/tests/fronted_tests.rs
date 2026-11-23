@@ -633,3 +633,30 @@ fn fronted_cards_disable_both_extended_card_declarations_and_keep_other_capabili
         assert_eq!(caps.get("streaming").and_then(|v| v.as_bool()), Some(true));
     }
 }
+
+#[test]
+fn encoded_documentation_links_are_checked_without_changing_public_metadata() {
+    let card = |documentation: &str| {
+        sonic_rs::to_vec(&sonic_rs::json!({
+            "supportedInterfaces": [
+                {"url": "https://planner.example/rpc", "protocolBinding": "JSONRPC"},
+                {"url": "service.example:7443", "protocolBinding": "GRPC"}
+            ],
+            "documentationUrl": documentation
+        }))
+        .expect("card")
+    };
+    let private = "https://docs.example/open?guide=https%3A%2F%2Fservice.example%2Fmanual";
+    assert_eq!(
+        fronted::rewrite(&card(private), AT),
+        Err(fronted::BACKEND_SURVIVES)
+    );
+
+    let public = "https://docs.example/open?guide=https%3A%2F%2Fpublic.example%2Fmanual";
+    assert_eq!(
+        served(&card(public), AT)
+            .get("documentationUrl")
+            .and_then(|v| v.as_str()),
+        Some(public)
+    );
+}
