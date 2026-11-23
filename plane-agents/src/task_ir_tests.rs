@@ -6,7 +6,7 @@ use crate::json;
 
 #[test]
 fn nested_task_round_trip_with_source_bytes_withheld() {
-    let source = br#"{"id":"t","contextId":"c","status":{"state":"working","message":{"messageId":"m","role":"agent","parts":[{"kind":"text","text":"hi"}]},"timestamp":"2026-11-22T00:00:00Z"},"artifacts":[{"artifactId":"a","parts":[{"kind":"data","data":{"n":7}}]}],"history":[],"metadata":{"x":true}}"#;
+    let source = br#"{"id":"t","contextId":"c","status":{"state":"working","message":{"kind":"message","messageId":"m","role":"agent","parts":[{"kind":"text","text":"hi"}]},"timestamp":"2026-11-22T00:00:00Z"},"artifacts":[{"artifactId":"a","parts":[{"kind":"data","data":{"n":7}}]}],"history":[],"metadata":{"x":true}}"#;
     let read = json::parse(source).expect("task");
     let v1 = bytes_of(&ir::write_task(ir::read_task(&read), true)).expect("v1");
     assert_eq!(v1, br#"{"id":"t","contextId":"c","status":{"state":"TASK_STATE_WORKING","message":{"messageId":"m","role":"ROLE_AGENT","parts":[{"text":"hi"}]},"timestamp":"2026-11-22T00:00:00Z"},"artifacts":[{"artifactId":"a","parts":[{"data":{"n":7}}]}],"history":[],"metadata":{"x":true}}"#);
