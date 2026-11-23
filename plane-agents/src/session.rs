@@ -59,10 +59,6 @@ use crate::task;
 use crate::wire;
 use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
-/// The most of a unary response's head the plane holds to find the task it names.
-const CAPTURE_MAX: usize = 256 * 1024;
-/// The most of a long unary response's tail the plane reads for the task's state.
-const TAIL_MAX: usize = 64 * 1024;
 /// `a2a-hook-rewrite-not-applied`: a hook's rewrite yields no params this request can carry.
 const ERR_REWRITE_NOT_APPLIED: u16 = 7045;
 /// `a2a-hook-rewrite-unreadable`: a hook's rewrite is not a conversation's messages list.
@@ -155,11 +151,7 @@ pub struct Call {
     cut: bool,
     /// A fresh task's record and its id fact were stated.
     recorded: bool,
-    /// The head of a unary answer (up to CAPTURE_MAX), read for the task it names.
-    captured: Vec<u8>,
-    /// The latest bytes past the head of a unary answer (TAIL_MAX read, up to twice that held).
-    seen_tail: Vec<u8>,
-    /// The latest accepted task state stated by an event sent to the caller.
+    /// The latest task state observed while rewriting the answer for the caller.
     delivered_state: Option<&'static str>,
     /// The last accepted state of this call's task, initially read from its record for an existing task.
     held_state: Option<&'static str>,
@@ -228,16 +220,6 @@ impl Call {
         self.rpc_id
             .as_deref()
             .and_then(|s| sonic_rs::from_str(s).ok())
-    }
-
-    fn answer_seen(&self) -> task::Seen {
-        // The tail is the latest TAIL_MAX bytes and starts mid-line: read it from its first line break.
-        let tail = &self.seen_tail[self.seen_tail.len().saturating_sub(TAIL_MAX)..];
-        let from = tail
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(tail.len(), |i| i + 1);
-        task::heard(&self.captured, &tail[from..]).0
     }
 
     /// The leg the caller spoke: its binding at its version.
@@ -846,8 +828,6 @@ impl Plane for A2a {
             s.withheld_searched = 0;
             s.grpc_pending.clear();
             s.grpc_searched = 0;
-            s.captured.clear();
-            s.seen_tail.clear();
             s.delivered_state = None;
         }
         exchange_zero(s, target.base_path.get(), out)
@@ -1620,33 +1600,21 @@ fn relayed(
             // A translated answer is billed as the agent answered it, by [`translated`].
             s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
         }
-        if tracks(s.op) && !s.op.streams() {
-            let room = CAPTURE_MAX.saturating_sub(s.captured.len());
-            let (head, rest) = bytes.split_at(bytes.len().min(room));
-            s.captured.extend_from_slice(head);
-            // The tail keeps a piece's last TAIL_MAX bytes and is trimmed when it holds twice that much.
-            s.seen_tail
-                .extend_from_slice(&rest[rest.len().saturating_sub(TAIL_MAX)..]);
-            if s.seen_tail.len() > 2 * TAIL_MAX {
-                let over = s.seen_tail.len() - TAIL_MAX;
-                s.seen_tail.drain(..over);
-            }
-        }
     }
     if flags & plane::P_END != 0 {
+        let mut seen = task::Seen::default();
         if s.binding == Binding::Grpc && !s.grpc_ended {
             if !s.op.streams() {
-                let named = s
-                    .ids
-                    .as_mut()
-                    .and_then(|ids| task::to_caller(&s.grpc_pending, ids, None));
-                let answer = named.as_deref().unwrap_or(s.grpc_pending.as_slice());
-                match grpc::answer(s.op, answer) {
-                    Ok(message) => grpc_message(out, &message)?,
+                match grpc_unary(s) {
+                    Ok((message, observation)) => {
+                        grpc_message(out, &message)?;
+                        seen = observation;
+                    }
                     Err(fail) => {
                         grpc::trailers(out, &fail)?;
                         out.put(tag::END, &[])?;
                         s.grpc_ended = true;
+                        return report_usage(s, out);
                     }
                 }
             } else if !s.grpc_pending.is_empty() {
@@ -1664,19 +1632,43 @@ fn relayed(
         }
         if !s.grpc_ended {
             commit(&mut s.held_head, &mut s.responded, out)?;
-            relay_withheld(h, s, out)?;
+            relay_withheld(h, s, out, &mut seen)?;
             out.put(tag::END, &[])?;
             s.grpc_ended = s.binding == Binding::Grpc;
         }
 
-        wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
-        wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
+        report_usage(s, out)?;
         if !s.op.streams() {
-            let seen = s.answer_seen();
+            s.delivered_state = seen.state;
             record_task(h, s, out, seen, None)?;
         }
     }
     Ok(())
+}
+
+/// Render a unary gRPC reply and keep the metadata only when its protobuf message is valid.
+fn grpc_unary(s: &mut Call) -> Result<(Vec<u8>, task::Seen), RpcFail> {
+    let mut seen = task::Seen::default();
+    let mut ids = s.ids.as_mut();
+    let fresh_mapping = ids.as_ref().is_some_and(|ids| ids.far.is_none());
+    let renamed = ids
+        .as_deref_mut()
+        .and_then(|ids| task::to_caller(&s.grpc_pending, ids, Some(&mut seen)));
+    let answer = renamed.as_deref().unwrap_or(&s.grpc_pending);
+    match grpc::answer(s.op, answer) {
+        Ok(message) => Ok((message, seen)),
+        Err(error) => {
+            if let Some(ids) = ids.filter(|_| fresh_mapping) {
+                ids.far = None;
+            }
+            Err(error)
+        }
+    }
+}
+
+fn report_usage(s: &Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
+    wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)
 }
 
 /// The operations whose answer names a task the plane keeps a record of: a create (or a message continuing a
@@ -1860,8 +1852,7 @@ fn cut(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fa
         out.put(tag::BODY, &event)?;
     }
     out.put(tag::END, &[])?;
-    wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
-    wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
+    report_usage(s, out)?;
     let ended = s.op.creates_task().then_some("failed");
     record_task(h, s, out, task::Seen::default(), ended)
 }
@@ -1891,25 +1882,29 @@ fn relay_events<W: Writer>(h: &Host, s: &mut Call, out: &mut W) -> Result<(), Fa
 
 /// At the answer's end, what was held back of it, under busbar's task id: a whole JSON answer, or a stream's last
 /// event that no blank line ended.
-fn relay_withheld<W: Writer>(h: &Host, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+fn relay_withheld<W: Writer>(
+    h: &Host,
+    s: &mut Call,
+    out: &mut W,
+    seen: &mut task::Seen,
+) -> Result<(), Fail> {
     if s.withheld.is_empty() {
         return Ok(());
     }
     let held = std::mem::take(&mut s.withheld);
     s.withheld_searched = 0;
     let streams = s.op.streams();
-    let mut seen = task::Seen::default();
     let relayed = match s.ids.as_mut() {
-        Some(ids) => match task::to_caller(&held, ids, streams.then_some(&mut seen)) {
+        Some(ids) => match task::to_caller(&held, ids, Some(seen)) {
             Some(json) => json,
-            None if streams => task::event_to_caller(&held, ids, Some(&mut seen)),
+            None if streams => task::event_to_caller(&held, ids, Some(seen)),
             None => held,
         },
         None => held,
     };
     out.put(tag::BODY, &relayed)?;
     if streams {
-        record_event(h, s, out, seen)?;
+        record_event(h, s, out, std::mem::take(seen))?;
     }
     Ok(())
 }
@@ -2561,10 +2556,9 @@ impl A2a {
         };
         let state = if s.cut || s.held_state.is_some_and(task::is_terminal) {
             s.held_state
-        } else if s.op.streams() {
+        } else if s.op.streams() || self.push_lookups.watching(&ids.ours) || !agent.pushes.is_idle()
+        {
             s.delivered_state
-        } else if self.push_lookups.watching(&ids.ours) || !agent.pushes.is_idle() {
-            s.answer_seen().state
         } else {
             None
         };
@@ -3767,6 +3761,39 @@ mod grpc_conformance {
             .iter()
             .any(|(name, value)| *name == "grpc-status-details-bin" && !value.is_empty()));
         assert!(call.grpc_ended);
+    }
+
+    #[test]
+    fn whole_unary_reply_supplies_task_metadata_past_the_former_capture_limit() {
+        let mut call = Call {
+            op: Op::Send,
+            ids: Some(task::Ids::fresh("ours".to_owned())),
+            withheld: format!(
+                r#"{{"padding":"{}","id":"far","contextId":"context","status":{{"state":"completed"}}}}"#,
+                "a".repeat(300 * 1024)
+            ).into_bytes(),
+            ..Call::default()
+        };
+        let mut seen = task::Seen::default();
+        relay_withheld(&HOST, &mut call, &mut Reply::new(), &mut seen).expect("rewrite");
+        assert_eq!(
+            call.ids.as_ref().and_then(|ids| ids.far.as_deref()),
+            Some("far")
+        );
+        assert_eq!(seen.context.as_deref(), Some("context"));
+        assert_eq!(seen.state, Some("completed"));
+    }
+
+    #[test]
+    fn an_unrenderable_unary_grpc_task_does_not_establish_a_remote_mapping() {
+        let mut call = Call {
+            op: Op::GetTask,
+            ids: Some(task::Ids::fresh("ours".to_owned())),
+            grpc_pending: br#"{"jsonrpc":"2.0","id":1,"result":{"id":"far","status":{"state":"TASK_STATE_COMPLETED","timestamp":"invalid"}}}"#.to_vec(),
+            ..Call::default()
+        };
+        assert!(grpc_unary(&mut call).is_err());
+        assert_eq!(call.ids.and_then(|ids| ids.far), None);
     }
 
     #[test]

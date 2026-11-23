@@ -780,7 +780,7 @@ fn a_terminal_observation_retires_a_pending_first_registration() {
         op: Op::GetTask,
         agent: Some("vendor".to_owned()),
         ids: Some(crate::task::Ids::held("t1".to_owned(), "far-1".to_owned())),
-        captured: br#"{"id":"far-1","status":{"state":"completed"}}"#.to_vec(),
+        delivered_state: Some("completed"),
         ..Call::default()
     });
 
