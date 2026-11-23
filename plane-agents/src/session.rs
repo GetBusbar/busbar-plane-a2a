@@ -200,6 +200,8 @@ pub struct Call {
     push_set: Option<push::SetCfg>,
     /// The config id a push-config get or delete names.
     push_named: Option<String>,
+    /// Watches for terminal state while the caller-scoped lookup is outstanding.
+    push_lookup: Option<push::Lookup>,
     /// The remote task reserved by a push-config set until its mirror finishes.
     push_reservation: Option<push::Reservation>,
     /// Busbar's own callback registration for the agent (the mirror of a set): while it is held, the call to the
@@ -293,6 +295,7 @@ impl Call {
     /// plane's own status), on JSON-RPC as on HTTP+JSON, never a `200`: a client tells a refusal from a served call
     /// by its status. gRPC ends the call with its own status in the trailers.
     fn refuse<W: Writer>(&mut self, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+        drop(self.push_lookup.take());
         drop(self.push_reservation.take());
         self.stage = Stage::Answered;
         self.responded = true;
@@ -760,15 +763,7 @@ impl Plane for A2a {
         if let Some(task) = &call.task {
             // An existing task: only the caller's own record says which agent holds it. Its id is the
             // anonymous caller's caller reference (HANDLE): a foreign or guessed id finds no record.
-            handle(out, task)?;
-            out.put_pod_tail(
-                tag::LOOKUP,
-                &LookupRec {
-                    flags: plane::LK_CALLER,
-                    limit: 1,
-                },
-                task::record_key(task).as_bytes(),
-            )?;
+            call.push_lookup = self.lookup_task(call.op, task, out)?;
             call.stage = Stage::Looking;
         } else {
             let Some(agent) = &call.agent else {
@@ -1903,6 +1898,25 @@ fn store<W: Writer>(
 }
 
 impl A2a {
+    fn lookup_task<W: Writer>(
+        &self,
+        op: Op,
+        task: &str,
+        out: &mut W,
+    ) -> Result<Option<push::Lookup>, Fail> {
+        let lookup = (op == Op::PushSet).then(|| self.push_lookups.begin(task));
+        handle(out, task)?;
+        out.put_pod_tail(
+            tag::LOOKUP,
+            &LookupRec {
+                flags: plane::LK_CALLER,
+                limit: 1,
+            },
+            task::record_key(task).as_bytes(),
+        )?;
+        Ok(lookup)
+    }
+
     /// Core's answers: lookup hits, entitlement answers, the trust book's word, or its refusal after the walk gave
     /// up. `sha256` hashes a card a verified signature lets be sighted. `push_nonce` supplies entropy for an
     /// admitted push registration that needs a token.
@@ -1965,6 +1979,9 @@ impl A2a {
                     && self.agents.contains_key(&agent)
                     && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
                 {
+                    if let Some(ours) = &s.task {
+                        self.push_lookups.retire(ours);
+                    }
                     s.agent = Some(agent);
                     answer_unreached(s, state, out)
                 }
@@ -1979,6 +1996,16 @@ impl A2a {
                         .zip(held.far)
                         .map(|(ours, far)| task::Ids::held(ours, far));
                     s.agent = Some(held.agent);
+                    if let Some(state) = s.held_state.filter(|state| task::is_terminal(state)) {
+                        if let Some((agent, ours, far)) = self.push_task(s) {
+                            agent.pushes.observe(&self.push_lookups, &far, &ours, state);
+                        } else if let Some(ours) = &s.task {
+                            self.push_lookups.retire(ours);
+                        }
+                        if s.op == Op::PushSet {
+                            return s.refuse(out, &push::task_ended());
+                        }
+                    }
                     if s.op.is_push_config() {
                         return self.push_held(s, out);
                     }
@@ -2237,7 +2264,7 @@ impl A2a {
             ..Call::default()
         };
         let books = self.agents.values().map(|agent| &agent.pushes);
-        match push::inbound(books, authorization, body, h.now_s()) {
+        match push::inbound(books, &self.push_lookups, authorization, body, h.now_s()) {
             push::Inbound::Refused {
                 status,
                 text,
@@ -2277,17 +2304,10 @@ impl A2a {
     /// registration for the task, never relayed, and never repeat the caller's credential.
     fn push_held<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
         let task = self.push_task(s);
-        if let Some(state) = s.held_state.filter(|state| task::is_terminal(state)) {
-            if let Some((agent, ours, far)) = &task {
-                agent.pushes.observe(far, ours, state);
-            }
-            if s.op == Op::PushSet {
-                return s.refuse(out, &push_task_ended());
-            }
-        }
         if s.op == Op::PushSet {
+            let lookup = s.push_lookup.take().ok_or_else(Fail::unsupported)?;
             let reservation = match task {
-                Some((agent, ours, far)) => match agent.pushes.reserve(&far, &ours) {
+                Some((agent, _, far)) => match agent.pushes.reserve(&far, &lookup) {
                     Ok(reservation) => Some(reservation),
                     Err(fail) => return s.refuse(out, &fail),
                 },
@@ -2450,7 +2470,7 @@ impl A2a {
         let set = s.push_set.as_ref().unwrap_or(&named);
         let reg = push::Reg::new(&ours, mac, set, &callback, s.v1, s.held_state);
         if !reservation.hold(reg) {
-            return s.refuse(out, &push_task_ended());
+            return s.refuse(out, &push::task_ended());
         }
         let (Some(mac), Some(at)) = (mac, at) else {
             return set_answer(s, out);
@@ -2478,22 +2498,19 @@ impl A2a {
         ) else {
             return;
         };
-        if agent.pushes.is_idle() {
-            return;
-        }
         let state = if s.cut || s.held_state.is_some_and(task::is_terminal) {
             s.held_state
-        } else {
+        } else if self.push_lookups.watching(&ids.ours) || !agent.pushes.is_idle() {
             s.answer_seen().state
+        } else {
+            None
         };
         if let Some(state) = state {
-            agent.pushes.observe(far, &ids.ours, state);
+            agent
+                .pushes
+                .observe(&self.push_lookups, far, &ids.ours, state);
         }
     }
-}
-
-fn push_task_ended() -> RpcFail {
-    RpcFail::invalid_params("the task has ended: no push notification can follow it")
 }
 
 /// A mirror is best effort and is never relayed. Respond at its head and reserve the task through its end.
@@ -3120,6 +3137,7 @@ mod grant_kind_tests {
             resource_metadata: None,
             converted: None,
             push_ca: None,
+            push_lookups: Default::default(),
         }
     }
 

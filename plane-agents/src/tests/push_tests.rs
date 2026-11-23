@@ -53,6 +53,7 @@ fn configured(bag: &[u8]) -> A2a {
         resource_metadata: None,
         converted: None,
         push_ca: None,
+        push_lookups: Default::default(),
     }
 }
 
@@ -457,7 +458,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
 #[test]
 fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
     let a2a = a2a();
-    let mut s = with_callback(Op::PushSet, Stage::Looking);
+    let mut s = looking_push_set(&a2a, CALLBACK);
     let mut out = Reply::new();
     a2a.core_answer(
         &mut s,
@@ -474,11 +475,18 @@ fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
     assert_eq!(s.stage, Stage::Judging);
 }
 
-fn admit_push_set(a2a: &A2a, url: &str) -> Call {
-    let mut s = Call {
+fn looking_push_set(a2a: &A2a, url: &str) -> Call {
+    Call {
+        push_lookup: a2a
+            .lookup_task(Op::PushSet, "t1", &mut Reply::new())
+            .expect("scoped lookup"),
         callback: Some(Callback::read(url).expect("a well-formed callback")),
         ..with_callback(Op::PushSet, Stage::Looking)
-    };
+    }
+}
+
+fn admit_push_set(a2a: &A2a, url: &str) -> Call {
+    let mut s = looking_push_set(a2a, url);
     let mut out = Reply::new();
     a2a.core_answer(
         &mut s,
@@ -599,7 +607,11 @@ fn a_push_set_reserves_its_task_through_the_mirror_end() {
     assert_eq!(response_status(&out), 200);
 
     for op in [Op::PushSet, Op::PushDelete] {
-        let mut waiting = with_callback(op, Stage::Looking);
+        let mut waiting = if op == Op::PushSet {
+            looking_push_set(&a2a, CALLBACK)
+        } else {
+            with_callback(op, Stage::Looking)
+        };
         let mut out = Reply::new();
         a2a.core_answer(
             &mut waiting,
@@ -615,7 +627,10 @@ fn a_push_set_reserves_its_task_through_the_mirror_end() {
     }
     let book = &a2a.agents["vendor"].pushes;
     assert_eq!(book.view("far-1", "t1").expect("config held").url, CALLBACK);
-    assert!(book.reserve("far-2", "t2").is_ok(), "another task is free");
+    assert!(
+        book.reserve("far-2", &a2a.push_lookups.begin("t2")).is_ok(),
+        "another task is free"
+    );
 
     super::mirror_piece(&mut active, plane::P_END, &mut Reply::new()).expect("mirror ended");
     assert!(active.push_reservation.is_none());
@@ -624,6 +639,51 @@ fn a_push_set_reserves_its_task_through_the_mirror_end() {
     assert!(book
         .delete("far-1", "t1", Some("t1"))
         .expect("slot released"));
+}
+
+#[test]
+fn terminal_state_during_scoped_lookup_retires_only_outstanding_sets_for_the_task() {
+    let a2a = configured(PUBLISHED);
+    let mut pending = looking_push_set(&a2a, CALLBACK);
+    let mut missing = looking_push_set(&a2a, CALLBACK);
+    let other = a2a.push_lookups.begin("t2");
+    drop(looking_push_set(&a2a, CALLBACK));
+    a2a.push_observe(&Call {
+        op: Op::GetTask,
+        agent: Some("vendor".to_owned()),
+        ids: Some(crate::task::Ids::held("t1".to_owned(), "far-1".to_owned())),
+        held_state: Some("completed"),
+        ..Call::default()
+    });
+
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut missing,
+        plane::P_LOOKUP,
+        &[],
+        &mut out,
+        &super::unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("scope miss");
+    assert_eq!(response_status(&out), 404);
+
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut pending,
+        plane::P_LOOKUP,
+        hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+        &mut out,
+        &super::unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("scoped record returned");
+    assert_eq!(response_status(&out), 400);
+    assert!(!tags(&out).contains(&tag::JUDGE));
+    assert!(!a2a.push_lookups.watching("t1"));
+    let book = &a2a.agents["vendor"].pushes;
+    assert!(book.is_idle());
+    assert!(book.reserve("far-2", &other).is_ok());
 }
 
 #[test]

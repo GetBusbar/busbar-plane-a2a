@@ -761,6 +761,65 @@ impl Reg {
     }
 }
 
+/// Sets awaiting a caller-scoped lookup share a generation for Busbar's globally minted task id.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lookups {
+    tasks: Arc<Mutex<BTreeMap<String, Generation>>>,
+}
+
+#[derive(Debug, Default)]
+struct Generation {
+    version: Arc<()>,
+    readers: usize,
+}
+
+impl Lookups {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Generation>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin(&self, ours: &str) -> Lookup {
+        let mut tasks = self.lock();
+        let generation = tasks.entry(ours.to_owned()).or_default();
+        generation.readers += 1;
+        Lookup {
+            lookups: self.clone(),
+            ours: ours.to_owned(),
+            version: generation.version.clone(),
+        }
+    }
+
+    pub(crate) fn retire(&self, ours: &str) {
+        if let Some(generation) = self.lock().get_mut(ours) {
+            generation.version = Arc::new(());
+        }
+    }
+
+    pub(crate) fn watching(&self, ours: &str) -> bool {
+        self.lock().contains_key(ours)
+    }
+}
+
+/// This watcher does not reserve a task or reveal its existence before the scoped lookup succeeds.
+#[derive(Debug)]
+pub(crate) struct Lookup {
+    lookups: Lookups,
+    ours: String,
+    version: Arc<()>,
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        let mut tasks = self.lookups.lock();
+        if let Some(generation) = tasks.get_mut(&self.ours) {
+            generation.readers -= 1;
+            if generation.readers == 0 {
+                tasks.remove(&self.ours);
+            }
+        }
+    }
+}
+
 /// One agent's registrations in this instance, keyed by the agent's own task id. Plane memory: a restart or a
 /// reload forgets every one (and refuses every earlier token); another replica holds its own.
 #[derive(Clone, Default)]
@@ -780,7 +839,8 @@ struct Pending {
 }
 
 impl BookState {
-    fn retire(&mut self, far: &str, ours: &str) {
+    fn retire(&mut self, lookups: &Lookups, far: &str, ours: &str) {
+        lookups.retire(ours);
         if self.held.get(far).is_some_and(|reg| reg.ours == ours) {
             self.held.remove(far);
         }
@@ -849,15 +909,24 @@ impl Book {
     }
 
     /// Reserve the agent's task for one set. Its current config remains live while the new one is prepared.
-    pub(crate) fn reserve(&self, far: &str, ours: &str) -> Result<Reservation, RpcFail> {
+    pub(crate) fn reserve(&self, far: &str, lookup: &Lookup) -> Result<Reservation, RpcFail> {
         let mut state = self.lock();
+        // Both retirement and promotion hold the agent book before examining the lookup generation.
+        if !lookup
+            .lookups
+            .lock()
+            .get(&lookup.ours)
+            .is_some_and(|generation| Arc::ptr_eq(&generation.version, &lookup.version))
+        {
+            return Err(task_ended());
+        }
         if state.pending.contains_key(far) {
             return Err(set_in_progress());
         }
         state.pending.insert(
             far.to_owned(),
             Pending {
-                ours: ours.to_owned(),
+                ours: lookup.ours.clone(),
                 retired: false,
             },
         );
@@ -902,10 +971,10 @@ impl Book {
 
     /// A relayed answer saw busbar's task `ours` (the agent's `far`) in `state`: the registration follows it, and
     /// a terminal state forgets it (the token dies with the task).
-    pub(crate) fn observe(&self, far: &str, ours: &str, state: &'static str) {
+    pub(crate) fn observe(&self, lookups: &Lookups, far: &str, ours: &str, state: &'static str) {
         let mut book = self.lock();
         if task::is_terminal(state) {
-            book.retire(far, ours);
+            book.retire(lookups, far, ours);
         } else if let Some(reg) = book
             .held
             .get_mut(far)
@@ -914,6 +983,10 @@ impl Book {
             reg.state = Some(state);
         }
     }
+}
+
+pub(crate) fn task_ended() -> RpcFail {
+    RpcFail::invalid_params("the task has ended: no push notification can follow it")
 }
 
 fn set_in_progress() -> RpcFail {
@@ -954,6 +1027,7 @@ impl Inbound {
 /// `now_s` is the operation's one clock reading.
 pub(crate) fn inbound<'b>(
     books: impl Iterator<Item = &'b Book>,
+    lookups: &Lookups,
     authorization: Option<&[u8]>,
     body: &[u8],
     now_s: u64,
@@ -1010,7 +1084,7 @@ pub(crate) fn inbound<'b>(
             at_s: now_s,
         };
         if task::is_terminal(state) {
-            registrations.retire(far, &onward.ours);
+            registrations.retire(lookups, far, &onward.ours);
         }
         return Inbound::Taken(Some(onward));
     }
