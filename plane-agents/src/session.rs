@@ -198,8 +198,6 @@ pub struct Call {
     push_set: Option<push::SetCfg>,
     /// The config id a push-config get or delete names.
     push_named: Option<String>,
-    /// The push-config verb is spelled in A2A v1.0 ([`push::v1`]): it is answered (and mirrored) in v1.0's shapes.
-    push_v1: bool,
     /// Busbar's own callback registration for the agent (the mirror of a set): while it is held, the call to the
     /// agent is this and nothing the caller sent, and the caller's answer is its config whatever the agent says.
     mirror: Option<Vec<u8>>,
@@ -228,15 +226,9 @@ impl Call {
             .and_then(|s| sonic_rs::from_str(s).ok())
     }
 
-    /// The leg the caller spoke: its binding at its version (busbar's own callback registration at the version
-    /// the caller's set was spelled in).
+    /// The leg the caller spoke: its binding at its version.
     fn caller_leg(&self) -> Leg {
-        let v1 = match self.binding {
-            Binding::Grpc => true,
-            _ if self.mirror.is_some() => self.push_v1,
-            _ => self.v1,
-        };
-        Leg::new(self.binding, v1)
+        Leg::new(self.binding, self.binding == Binding::Grpc || self.v1)
     }
 
     /// The leg the call is held in, and its answer relayed from: the caller's own, but a gRPC call, which is held
@@ -705,22 +697,8 @@ impl Plane for A2a {
                     Err(why) => Err(RpcFail::unread(why)),
                 },
             };
-            // A request is A2A v1.0 on the gRPC line, when it names a 1.x version, or when it spells the method
-            // the v1.0 way; any other is v0.3 (docs/a2a.md).
-            let v1 = call.binding == Binding::Grpc
-                || call
-                    .version
-                    .as_deref()
-                    .is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
-                || (call.binding == Binding::JsonRpc
-                    && read()
-                        .as_ref()
-                        .ok()
-                        .and_then(|root| root.get("method"))
-                        .and_then(|m| m.as_str())
-                        == Some("ListTasks"));
             match parsed {
-                Ok(query) => call.list = list::Query { v1, ..query },
+                Ok(query) => call.list = query,
                 Err(fail) => call.list_refused = Some(fail),
             }
             self.list_entitle(&mut call, out)?;
@@ -747,14 +725,7 @@ impl Plane for A2a {
             }
         }
         if call.op.is_push_config() {
-            // A push-config verb is answered by busbar in the version it is spelled in; a set's id and
-            // credential are read now (its body is never kept), a get's or delete's config id from its params.
-            let method = read()
-                .as_ref()
-                .ok()
-                .and_then(|root| root.get("method"))
-                .and_then(|m| m.as_str());
-            call.push_v1 = push::v1(call.binding, call.version.as_deref(), method);
+            // Read a set's id and credential (its body is never kept), or a get's or delete's config id.
             if call.op == Op::PushSet {
                 match push::set_fields(call.binding, read()) {
                     Ok(set) => call.push_set = Some(set),
@@ -1347,21 +1318,8 @@ fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(),
 /// from the caller's own record, in the version the request is spelled in; nothing is sent to any agent.
 fn answer_unreached<W: Writer>(s: &mut Call, state: &str, out: &mut W) -> Result<(), Fail> {
     let ours = s.task.clone().unwrap_or_default();
-    let v1 = s.binding == Binding::Grpc
-        || s.version
-            .as_deref()
-            .is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
-        || (s.binding == Binding::JsonRpc
-            && json::parse(&s.body)
-                .ok()
-                .and_then(|root| {
-                    root.get("method")
-                        .and_then(|m| m.as_str().map(str::to_owned))
-                })
-                .as_deref()
-                == Some("GetTask"));
     let task =
-        sonic_rs::to_vec(&task::unreached(&ours, state, v1)).map_err(|_| Fail::unsupported())?;
+        sonic_rs::to_vec(&task::unreached(&ours, state, s.v1)).map_err(|_| Fail::unsupported())?;
     let body = match s.binding {
         Binding::Rest => task,
         Binding::JsonRpc | Binding::Grpc => {
@@ -2191,9 +2149,9 @@ fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
     let rpc_id = s.rpc_id_value();
     let null = Value::default();
     let body = match s.binding {
-        Binding::Rest => list::render(&page, s.list.v1, None),
+        Binding::Rest => list::render(&page, s.v1, None),
         Binding::JsonRpc | Binding::Grpc => {
-            list::render(&page, s.list.v1, Some(rpc_id.as_ref().unwrap_or(&null)))
+            list::render(&page, s.v1, Some(rpc_id.as_ref().unwrap_or(&null)))
         }
     };
     // The gRPC line's message is built from the page itself, never read back from the JSON spelling.
@@ -2322,7 +2280,7 @@ impl A2a {
                     .unwrap_or_default()
             ))
         };
-        let v1 = s.push_v1;
+        let v1 = s.v1;
         match s.op {
             Op::PushGet => match &found {
                 Some(view) => push_reply(
@@ -2433,7 +2391,7 @@ impl A2a {
         let set = s.push_set.as_ref().unwrap_or(&named);
         agent.pushes.hold(
             &far,
-            push::Reg::new(&ours, mac, set, &callback, s.push_v1, s.held_state),
+            push::Reg::new(&ours, mac, set, &callback, s.v1, s.held_state),
         );
         let (Some(mac), Some(at)) = (mac, self.callback()) else {
             return set_answer(s, out);
@@ -2441,7 +2399,7 @@ impl A2a {
         let token = push::token(&far, &mac);
         s.mirror = Some(push::mirror(
             s.binding != Binding::Rest,
-            s.push_v1,
+            s.v1,
             &far,
             at,
             &token,
@@ -2493,7 +2451,7 @@ fn set_answer<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
         .as_ref()
         .map_or(ours.as_str(), |set| set.id_or(&ours))
         .to_owned();
-    let answer = push::Answer::One(push::Shown::of(s.push_v1, &ours, &id, callback.url()));
+    let answer = push::Answer::One(push::Shown::of(s.v1, &ours, &id, callback.url()));
     push_reply(s, out, &answer)
 }
 

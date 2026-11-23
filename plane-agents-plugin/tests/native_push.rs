@@ -914,14 +914,42 @@ fn native_push_get_list_and_delete_answer_from_busbar_and_never_echo_the_credent
     let host = harness();
     let port = host.open_plane("push-read", PUBLISHED).expect("open");
     register!(port, "t1", "far-1", 7);
-    for (method, path) in [
-        ("GET", "/a2a/tasks/t1/pushNotificationConfigs"),
-        ("GET", "/a2a/tasks/t1/pushNotificationConfigs/cb-1"),
-        ("DELETE", "/a2a/tasks/t1/pushNotificationConfigs/cb-1"),
+    let headers = [Pair {
+        name: Str::new("A2A-Version"),
+        value: Bytes::new(b"1.0"),
+    }];
+    for (method, path, query, headers) in [
+        (
+            "GET",
+            "/a2a/tasks/t1/pushNotificationConfigs",
+            "A2A-Version=1.0",
+            &[][..],
+        ),
+        (
+            "GET",
+            "/a2a/v1/tasks/t1/pushNotificationConfigs",
+            "",
+            headers.as_slice(),
+        ),
+        (
+            "GET",
+            "/a2a/tasks/t1/pushNotificationConfigs/cb-1",
+            "",
+            &[][..],
+        ),
+        (
+            "DELETE",
+            "/a2a/tasks/t1/pushNotificationConfigs/cb-1",
+            "",
+            &[][..],
+        ),
     ] {
         let mut log = Log::default();
+        let mut req = request(ROOT_REST, method, path);
+        req.query = query;
+        req.headers = headers;
         let mut session = port
-            .request(&request(ROOT_REST, method, path), &[], &mut |o| log.take(o))
+            .request(&req, &[], &mut |o| log.take(o))
             .expect("request");
         piece!(
             port,
@@ -956,6 +984,14 @@ fn native_push_get_list_and_delete_answer_from_busbar_and_never_echo_the_credent
                 "{method} {path}: {}",
                 String::from_utf8_lossy(&log.body())
             );
+        }
+        if path.ends_with("/pushNotificationConfigs") {
+            let response: serde_json::Value = serde_json::from_slice(&log.body()).expect("configs");
+            if query.is_empty() {
+                assert_eq!(response[0]["pushNotificationConfig"]["id"], "cb-1");
+            } else {
+                assert_eq!(response["configs"][0]["id"], "cb-1");
+            }
         }
     }
     let event = br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#;

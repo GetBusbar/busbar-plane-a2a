@@ -53,8 +53,6 @@ pub(crate) struct Query {
     pub changed_after: Option<(i64, i32)>,
     /// Only tasks last seen in this state.
     pub status: Option<&'static str>,
-    /// The request is A2A v1.0 (states are spelled `TASK_STATE_*`); else v0.3 (lowercase words).
-    pub v1: bool,
 }
 
 impl Default for Query {
@@ -65,7 +63,6 @@ impl Default for Query {
             context: None,
             changed_after: None,
             status: None,
-            v1: false,
         }
     }
 }
@@ -233,7 +230,6 @@ fn judge<'a>(get: impl Fn(&str) -> Option<Param<'a>>) -> Result<Query, RpcFail> 
         context,
         changed_after,
         status,
-        v1: false,
     })
 }
 

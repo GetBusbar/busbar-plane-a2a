@@ -30,6 +30,7 @@ mod unstamped;
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
 use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::PlaneOut;
 use gate::{ask, head, Ask, Book, FarEnd, CALL_EXCHANGE, GATE};
 use serde_json::{json, Value};
@@ -764,7 +765,22 @@ fn an_agent_the_book_does_not_serve_is_refused_before_any_forward_and_makes_no_t
 #[test]
 fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_rejected() {
     const TEXT: &str = "no upstream is available for this request";
-    for rpc in [false, true] {
+    let v1_header = [Pair {
+        name: Str::new("A2A-Version"),
+        value: Bytes::new(b"1.0"),
+    }];
+    for (rpc, mount, query, headers, state) in [
+        (false, "/a2a", "", &[][..], "rejected"),
+        (
+            false,
+            "/a2a",
+            "A2A-Version=1.0",
+            &[][..],
+            "TASK_STATE_REJECTED",
+        ),
+        (false, "/a2a/v1", "", v1_header.as_slice(), "rejected"),
+        (true, "/a2a", "", &[][..], "TASK_STATE_REJECTED"),
+    ] {
         let host = harness();
         let port = host.open_plane("ps8-tripped", CANONICAL).expect("open");
         let mut out = Caller::default();
@@ -821,14 +837,16 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
 
         // The caller polls the task: busbar answers it from the caller's record, and still reaches no agent.
         let mut read = Caller::default();
-        let path = format!("/a2a/tasks/{ours}");
+        let path = format!("{mount}/tasks/{ours}");
         let get =
             format!(r#"{{"jsonrpc":"2.0","id":9,"method":"GetTask","params":{{"id":"{ours}"}}}}"#);
-        let req = if rpc {
-            request(ROOT_RPC, "POST", "/a2a")
+        let mut req = if rpc {
+            request(ROOT_RPC, "POST", mount)
         } else {
             request(ROOT_REST, "GET", &path)
         };
+        req.query = query;
+        req.headers = headers;
         let body: &[u8] = if rpc { get.as_bytes() } else { b"" };
         let mut session = port
             .request(&req, body, &mut |item| read.take(item))
@@ -852,14 +870,16 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
             "no agent is asked"
         );
         let task: Value = serde_json::from_slice(&read.body).expect("the task");
-        if rpc {
+        let task = if rpc {
             assert_eq!(task["id"], 9);
-            assert_eq!(task["result"]["id"], ours.as_str());
-            assert_eq!(task["result"]["status"]["state"], "TASK_STATE_REJECTED");
+            &task["result"]
         } else {
-            assert_eq!(task["id"], ours.as_str());
+            &task
+        };
+        assert_eq!(task["id"], ours.as_str());
+        assert_eq!(task["status"]["state"], state, "{path}?{query}");
+        if state == "rejected" {
             assert_eq!(task["kind"], "task");
-            assert_eq!(task["status"]["state"], "rejected");
         }
         host.assert_needs_declared("ps8-tripped");
     }

@@ -16,6 +16,7 @@ mod unstamped;
 
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
 use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::PlaneOut;
 use gate::{ask, head, Ask, Book, FarEnd, CALL_EXCHANGE, GATE};
 use observed::Observed;
@@ -689,6 +690,67 @@ fn denied_agent_grants_never_forward_send_or_list_on_either_binding() {
         assert!(out.lookups.is_empty());
         host.assert_needs_declared("native-denied-grant");
     }
+}
+
+#[test]
+fn list_tasks_uses_the_rest_request_dialect() {
+    let host = harness();
+    let port = host
+        .open_plane("native-list-dialect", CANONICAL)
+        .expect("open");
+    let v1_header = [Pair {
+        name: Str::new("A2A-Version"),
+        value: Bytes::new(b"1.0"),
+    }];
+    for (path, query, headers, state) in [
+        (
+            "/a2a/tasks",
+            "A2A-Version=1.0",
+            &[][..],
+            "TASK_STATE_WORKING",
+        ),
+        ("/a2a/v1/tasks", "", v1_header.as_slice(), "working"),
+    ] {
+        let mut req = request(ROOT_REST, "GET", path);
+        req.query = query;
+        req.headers = headers;
+        let mut out = Observed::default();
+        let mut session = port
+            .request(&req, &[], &mut |item| out.take(item))
+            .expect("request");
+        assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
+        out.grants.clear();
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_ENTITLE,
+            entitlement(1).as_bytes(),
+            &mut |item| out.take(item),
+        )
+        .expect("grant");
+        assert_eq!(
+            out.lookups,
+            [(plane::LK_CALLER | plane::LK_PREFIX, 257, b"task/".to_vec())]
+        );
+        out.lookups.clear();
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_LOOKUP,
+            task_hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+            &mut |item| out.take(item),
+        )
+        .expect("look up tasks");
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(
+            out.json(200)["tasks"][0]["status"]["state"],
+            state,
+            "{path}?{query}"
+        );
+    }
+    host.assert_needs_declared("native-list-dialect");
 }
 
 #[test]

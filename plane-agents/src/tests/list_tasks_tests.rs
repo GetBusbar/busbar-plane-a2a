@@ -772,7 +772,7 @@ fn list_tasks_on_grpc_carries_context_and_status_time() {
     let mut core = Core::default();
     stamped(&mut core, "alice", &mine, "working", 1_761_559_200, "ctx-9");
     let mut s = listing(Binding::Grpc, "billing");
-    s.list.v1 = true;
+    s.v1 = true;
     let all = drive(&a2a, &mut s, &core, Some("alice"));
     let message = Records::new(&all)
         .flatten()
@@ -875,7 +875,7 @@ fn list_tasks_spells_states_as_the_request_version_does() {
     core.holds("alice", &busy, "billing", Some("input-required"), "f1");
     core.holds("alice", &unseen, "billing", None, "f2");
     let mut s = listing(Binding::Rest, "billing");
-    s.list.v1 = true;
+    s.v1 = true;
     let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
     let mut expected = vec![
         (busy, "TASK_STATE_INPUT_REQUIRED".to_owned()),
@@ -899,7 +899,7 @@ fn list_tasks_on_grpc_is_one_message_and_an_ok_status() {
     core.holds("alice", &mine, "billing", Some("completed"), "far-A");
     core.holds("bob", &theirs, "billing", Some("working"), "far-B");
     let mut s = listing(Binding::Grpc, "billing");
-    s.list.v1 = true;
+    s.v1 = true;
     let all = drive(&a2a, &mut s, &core, Some("alice"));
     assert_eq!(status(&all), Some(200));
     let trailers: Vec<(String, String)> = Records::new(&all)
