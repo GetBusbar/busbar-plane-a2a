@@ -611,6 +611,20 @@ fn an_authentication_pause_reaches_the_legacy_client_before_the_stream_resumes()
 }
 
 #[test]
+fn a_request_for_more_input_completes_the_current_legacy_stream() {
+    let mut answer = Answer::new(Op::Subscribe, REST_V10, REST_V03, None);
+    assert!(answer.head(200, Some("text/event-stream"), &[]));
+    let mut events = Vec::new();
+    answer.body(b"data: {\"statusUpdate\":{\"taskId\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"TASK_STATE_INPUT_REQUIRED\"}}}\n\n", &mut events);
+    let [event] = events.as_slice() else {
+        panic!("one event");
+    };
+    let legacy: serde_json::Value =
+        serde_json::from_slice(event.strip_prefix(b"data: ").expect("SSE")).expect("JSON");
+    assert_eq!(legacy["final"], true);
+}
+
+#[test]
 fn a_grpc_stream_is_read_back_message_by_message_and_its_status_last() {
     // StreamResponse { status_update (3): TaskStatusUpdateEvent { task_id "t", context_id "c", status { WORKING } } }.
     let mut update = vec![0x0a, 1, b't', 0x12, 1, b'c', 0x1a, 2, 0x08, 2];

@@ -428,7 +428,9 @@ pub(super) fn status_update<S: Serializer>(
                             StatusField::State(state) => *state,
                             _ => None,
                         })
-                        .is_some_and(crate::task::is_terminal),
+                        .is_some_and(|state| {
+                            state == "input-required" || crate::task::is_terminal(state)
+                        }),
                 ),
                 _ => None,
             })
