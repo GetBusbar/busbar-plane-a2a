@@ -465,6 +465,7 @@ impl Open for A2a {
         // M_PROBE: core's sighting probe (TGT_SIGHT) of an agent the trust book says is due. No FB_PROBES:
         // the plane runs no health probe.
         d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER | plane::M_PROBE)
+            .facts(plane::FB_TRIP_ONLY)
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url")
             .errors(ERRORS);
