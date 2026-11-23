@@ -1046,31 +1046,35 @@ fn finish_output<W: Writer>(
     records: &Reply,
     facts: Option<leg::Output>,
 ) -> Result<(), Fail> {
+    let mut facts = facts.unwrap_or_default();
     let mut payload = false;
     let mut ended = false;
-    let mut stated = false;
     for rec in Records::new(records.as_bytes()) {
         let rec = rec?;
-        payload |= matches!(rec.tag, tag::BODY | tag::MSG);
-        ended |= rec.tag == tag::END;
-        stated |= rec.tag == tag::OUTPUT;
-        out.put(rec.tag, rec.body)?;
+        match rec.tag {
+            tag::OUTPUT => facts.bytes.extend_from_slice(rec.body),
+            tag::OUTPUT_UNREAD => facts.unread = true,
+            _ => {
+                payload |= matches!(rec.tag, tag::BODY | tag::MSG);
+                ended |= rec.tag == tag::END;
+                out.put(rec.tag, rec.body)?;
+            }
+        }
     }
-    if stated || !(payload || ended) {
+    if !(payload || ended) {
         return Ok(());
     }
-    if let Some(facts) = facts.filter(|facts| !facts.bytes.is_empty()) {
-        out.put(tag::OUTPUT, &facts.bytes)?;
-        if facts.unread {
-            out.put(tag::OUTPUT_UNREAD, &[])?;
-        }
-    } else {
-        let answer = if payload {
+    if facts.bytes.is_empty() {
+        let fallback = if payload || facts.unread {
             crate::output::Answer::Unread
         } else {
             crate::output::Answer::End
         };
-        state_output(out, &answer)?;
+        return state_output(out, &fallback);
+    }
+    out.put(tag::OUTPUT, &facts.bytes)?;
+    if facts.unread {
+        out.put(tag::OUTPUT_UNREAD, &[])?;
     }
     Ok(())
 }
@@ -1774,16 +1778,20 @@ fn relayed<W: Writer>(
                 match grpc::answer(s.op, answer) {
                     Ok(message) => grpc_message(out, &message)?,
                     Err(fail) => {
+                        if s.screen_output {
+                            state_error(out, &fail)?;
+                        }
                         grpc::trailers(out, &fail)?;
                         out.put(tag::END, &[])?;
                         s.grpc_ended = true;
                     }
                 }
             } else if !s.grpc_pending.is_empty() {
-                grpc::trailers(
-                    out,
-                    &RpcFail::refused(500, "the agent ended an incomplete event"),
-                )?;
+                let fail = RpcFail::refused(500, "the agent ended an incomplete event");
+                if s.screen_output {
+                    state_error(out, &fail)?;
+                }
+                grpc::trailers(out, &fail)?;
                 out.put(tag::END, &[])?;
                 s.grpc_ended = true;
             }
@@ -3487,6 +3495,9 @@ fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
         match grpc::answer(s.op, named.as_deref().unwrap_or(data.as_bytes())) {
             Ok(message) => grpc_message(out, &message)?,
             Err(fail) => {
+                if s.screen_output {
+                    state_error(out, &fail)?;
+                }
                 grpc::trailers(out, &fail)?;
                 out.put(tag::END, &[])?;
                 s.grpc_ended = true;

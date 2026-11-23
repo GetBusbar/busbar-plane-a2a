@@ -230,13 +230,15 @@ enum Payload {
     ArtifactUpdate,
 }
 
+const PAYLOAD_ARMS: [(&str, Payload); 4] = [
+    ("task", Payload::Task),
+    ("message", Payload::Message),
+    ("statusUpdate", Payload::StatusUpdate),
+    ("artifactUpdate", Payload::ArtifactUpdate),
+];
+
 fn payload_of(value: &Value) -> (Payload, &Value) {
-    for (name, payload) in [
-        ("task", Payload::Task),
-        ("message", Payload::Message),
-        ("statusUpdate", Payload::StatusUpdate),
-        ("artifactUpdate", Payload::ArtifactUpdate),
-    ] {
+    for (name, payload) in PAYLOAD_ARMS {
         if let Some(inner) = value.get(name).filter(|inner| inner.is_object()) {
             return (payload, inner);
         }
@@ -742,8 +744,21 @@ impl Output {
     }
 
     fn payload(&mut self, value: &Value) {
-        self.unread |= unread_fields(value);
-        self.state(output_answer(value));
+        let mut arms = 0;
+        for (name, kind) in PAYLOAD_ARMS {
+            if let Some(inner) = value.get(name) {
+                arms += 1;
+                self.unread |= unread_fields(kind, inner);
+                self.state(output_answer(kind, inner));
+            }
+        }
+        if arms == 0 {
+            let (kind, inner) = payload_of(value);
+            self.unread |= unread_fields(kind, inner);
+            self.state(output_answer(kind, inner));
+        } else {
+            self.unread |= arms != 1 || members(value).count() != 1;
+        }
     }
 
     /// The unchanged JSON leg still reads the semantic payload. An error's extra details,
@@ -760,6 +775,9 @@ impl Output {
             match (error.get("code").as_i64(), error.get("message").as_str()) {
                 (Some(code), Some(message)) => self.state(Fact::Error { code, message }),
                 _ => self.state(Fact::Unread),
+            }
+            if let Some(result) = root.get("result") {
+                self.payload(result);
             }
         } else if binding == Binding::JsonRpc {
             self.unread |= extra(&root, &["jsonrpc", "id", "result"]);
@@ -1185,10 +1203,25 @@ fn output_part(value: &Value) -> crate::output::Part<'_> {
 }
 
 fn output_parts(value: &Value) -> Vec<crate::output::Part<'_>> {
-    match value.get("parts").and_then(Value::as_array) {
-        Some(parts) => parts.iter().map(output_part).collect(),
-        None => vec![crate::output::Part::Unread],
+    use crate::output::Part;
+    let Some(parts) = value.get("parts").and_then(Value::as_array) else {
+        return vec![Part::Unread];
+    };
+    let mut facts = Vec::with_capacity(parts.len());
+    for value in parts {
+        let part = output_part(value);
+        if matches!(part, Part::Unread) {
+            // A malformed oneof can still contain text/data sent on the unchanged leg.
+            if let Some(text) = value.get("text").as_str() {
+                facts.push(Part::Text { text });
+            }
+            if let Some(data) = value.get("data") {
+                facts.push(Part::Data { value: data });
+            }
+        }
+        facts.push(part);
     }
+    facts
 }
 
 fn output_message(value: &Value) -> crate::output::Message<'_> {
@@ -1259,14 +1292,14 @@ fn unread_artifact(value: &Value) -> bool {
         || unread_parts(value)
 }
 
-fn unread_fields(root: &Value) -> bool {
-    let (kind, value) = payload_of(root);
-    if !std::ptr::eq(root, value) && members(root).count() != 1 {
-        return true;
-    }
+fn unread_fields(kind: Payload, value: &Value) -> bool {
     let status = || {
         value.get("status").is_some_and(|s| {
             extra(s, &["state", "message", "timestamp"])
+                || s.get("state")
+                    .as_str()
+                    .and_then(crate::task::state_word)
+                    .is_none()
                 || s.get("message").is_some_and(unread_message)
         })
     };
@@ -1276,7 +1309,11 @@ fn unread_fields(root: &Value) -> bool {
             extra(
                 value,
                 &["kind", "id", "contextId", "status", "history", "artifacts"],
-            ) || status()
+            ) || value.get("status").is_none()
+                || ["history", "artifacts"]
+                    .iter()
+                    .any(|name| value.get(*name).is_some_and(|v| !v.is_array()))
+                || status()
                 || value
                     .get("history")
                     .and_then(Value::as_array)
@@ -1287,7 +1324,9 @@ fn unread_fields(root: &Value) -> bool {
                     .is_some_and(|v| v.iter().any(unread_artifact))
         }
         Payload::StatusUpdate => {
-            extra(value, &["kind", "taskId", "contextId", "status", "final"]) || status()
+            extra(value, &["kind", "taskId", "contextId", "status", "final"])
+                || value.get("status").is_none()
+                || status()
         }
         Payload::ArtifactUpdate => {
             extra(
@@ -1306,25 +1345,8 @@ fn unread_fields(root: &Value) -> bool {
 }
 
 /// Both versions' envelopes converge here; the output serializer only sees semantic IR.
-fn output_answer(value: &Value) -> crate::output::Answer<'_> {
+fn output_answer(kind: Payload, value: &Value) -> crate::output::Answer<'_> {
     use crate::output::Answer;
-    // A oneof must have one arm. Keep ambiguous or malformed arms unread instead of selecting
-    // the first one and silently hiding content in the others.
-    let arms = ["task", "message", "statusUpdate", "artifactUpdate"];
-    let mut present = arms.iter().filter_map(|name| value.get(*name));
-    if let Some(first) = present.next() {
-        if !first.is_object() || present.next().is_some() {
-            return Answer::Unread;
-        }
-    }
-    let (kind, value) = payload_of(value);
-    if matches!(kind, Payload::Task)
-        && ["history", "artifacts"]
-            .iter()
-            .any(|name| value.get(*name).is_some_and(|v| !v.is_array()))
-    {
-        return Answer::Unread;
-    }
     let status = value.get("status");
     let message = status.and_then(|s| s.get("message")).map(output_message);
     let state = status
@@ -1335,8 +1357,6 @@ fn output_answer(value: &Value) -> crate::output::Answer<'_> {
         Payload::Message => Answer::Message {
             message: output_message(value),
         },
-        Payload::Task if state.is_none() => Answer::Unread,
-        Payload::StatusUpdate if state.is_none() => Answer::Unread,
         Payload::Task => Answer::Task {
             state,
             message,
