@@ -396,6 +396,119 @@ fn a_stream_reaches_its_caller_event_by_event_before_the_agent_sends_the_next() 
 }
 
 #[test]
+fn a_stream_records_each_delivered_transition_in_order() {
+    for rpc in [false, true] {
+        let host = harness();
+        let port = host.open_plane("ps8-transitions", CANONICAL).expect("open");
+        let mut out = Caller::default();
+        let mut session = submitted!(port, rpc, true, out);
+        let _far = dialled!(port, session);
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_HEAD,
+            head(200, "text/event-stream").as_bytes()
+        );
+        let first = event(rpc, &json!({"task": {"id": FAR, "contextId": FAR}}));
+        agent!(port, session, out, plane::P_BODY, &first);
+        let ours = out.minted();
+        assert_eq!(
+            out.records(),
+            [(ours.clone(), 0, format!("vendor\n\n{FAR}"))]
+        );
+        assert_eq!(out.chain(&ours), 0);
+        let read = out.events();
+        assert_eq!(payload(rpc, &read[0])["task"]["id"], ours.as_str());
+        assert_eq!(payload(rpc, &read[0])["task"]["contextId"], ours.as_str());
+
+        let update =
+            |id, state| json!({"statusUpdate": {"taskId": id, "status": {"state": state}}});
+        let mut batch = event(rpc, &update(FAR, "TASK_STATE_SUBMITTED"));
+        let working = String::from_utf8(event(rpc, &update(FAR, "TASK_STATE_WORKING")))
+            .expect("event text")
+            .replacen("\"status\":{", "\"status\":{\r\ndata: ", 1);
+        batch.extend_from_slice(working.as_bytes());
+        batch.extend(event(rpc, &moved("TASK_STATE_WORKING", false)));
+        batch.extend(event(rpc, &moved("TASK_STATE_SUBMITTED", false)));
+        batch.extend(event(rpc, &update("other-task", "TASK_STATE_FAILED")));
+        let input = event(rpc, &update(FAR, "TASK_STATE_INPUT_REQUIRED"));
+        let (partial, blank) = input.split_at(input.len() - 2);
+        batch.extend_from_slice(partial);
+        agent!(port, session, out, plane::P_BODY, &batch);
+        assert_eq!(out.records().len(), 3, "two transitions in one callback");
+        assert_eq!(out.chain(&ours), 2);
+        assert_eq!(out.events().len(), 6);
+
+        agent!(port, session, out, plane::P_BODY, blank);
+        assert_eq!(out.records().len(), 4);
+        assert_eq!(out.chain(&ours), 3);
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_BODY,
+            &event(rpc, &update(FAR, "TASK_STATE_WORKING"))
+        );
+        assert_eq!(out.records().len(), 5);
+
+        let mut terminal = event(rpc, &update(FAR, "TASK_STATE_COMPLETED"));
+        if rpc {
+            terminal.truncate(terminal.len() - 2);
+            agent!(port, session, out, plane::P_BODY, &terminal);
+            assert_eq!(out.records().len(), 5, "the final event awaits the end");
+        } else {
+            terminal.extend(event(rpc, &moved("TASK_STATE_WORKING", false)));
+            agent!(port, session, out, plane::P_BODY, &terminal);
+            assert_eq!(out.records().len(), 6, "a terminal task cannot move again");
+        }
+        agent!(port, session, out, plane::P_END, &[]);
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(out.ends, 1);
+        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        let transitions = [
+            ("task.submitted", "submitted"),
+            ("task.working", "working"),
+            ("task.interrupted", "input-required"),
+            ("task.resumed", "working"),
+            ("task.terminal", "completed"),
+        ];
+        let key = format!("task/{ours}");
+        let chain = format!("task_event/{ours}");
+        assert_eq!(out.stores.len(), 1 + 2 * transitions.len());
+        for (stores, (kind, state)) in out.stores[1..].chunks_exact(2).zip(transitions) {
+            let (flags, ttl, stored, value) = &stores[0];
+            let terminal = state == "completed";
+            assert_eq!(*ttl, if terminal { 300 } else { 0 });
+            assert_eq!(
+                *flags,
+                plane::LK_CALLER | if terminal { plane::LK_RETAIN } else { 0 }
+            );
+            assert_eq!(stored.as_slice(), key.as_bytes());
+            assert_eq!(
+                value.as_slice(),
+                format!("vendor\n{state}\n{FAR}").as_bytes()
+            );
+
+            let (flags, ttl, stored, value) = &stores[1];
+            assert_eq!((*flags, *ttl), (plane::LK_CALLER | plane::LK_CHAIN, 0));
+            assert_eq!(stored.as_slice(), chain.as_bytes());
+            let mut fields = Vec::new();
+            for field in [kind, ours.as_str(), "vendor", state] {
+                fields.extend_from_slice(&u32::try_from(field.len()).expect("short").to_be_bytes());
+                fields.extend_from_slice(field.as_bytes());
+            }
+            assert!(value.ends_with(&fields), "{kind}: {value:?}");
+        }
+        let read = out.events();
+        let terminal = &payload(rpc, &read[8])["statusUpdate"];
+        assert_eq!(terminal["taskId"], ours.as_str());
+        assert_eq!(terminal["status"]["state"], "TASK_STATE_COMPLETED");
+        host.assert_needs_declared("ps8-transitions");
+    }
+}
+
+#[test]
 fn a_hop_failing_before_the_first_event_answers_502() {
     for rpc in [false, true] {
         let host = harness();
