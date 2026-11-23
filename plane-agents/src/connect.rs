@@ -378,7 +378,7 @@ impl Connect {
         Some(self.report(state, None))
     }
 
-    /// The report (docs/a2a.md A2aTrustView's words): `fingerprint` once the card may be
+    /// The agent connect report: `fingerprint` once the card may be
     /// fingerprinted, `approvable` only for a sighted card, `failure` for a failed sighting.
     fn report(&self, state: &str, failure: Option<&str>) -> Vec<u8> {
         let card = crate::json::parse(&self.card).unwrap_or_default();

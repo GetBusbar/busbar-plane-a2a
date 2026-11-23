@@ -34,68 +34,37 @@ Busbar's own push callback has one further condition: Busbar registers its callb
 
 ## Configuration
 
-### The `agents:` section
+### Canonical format-2 registration
 
-`agents:` is a sibling of `tools:` and the model plane's `pools:`: a map whose keys are registrations, with the same two words reserved at the section level on every plane.
-
-| Reserved section key | Type | Combine rule |
-|---|---|---|
-| `agents.hooks` | list of bare hook names | **ADDITIVE** — union with each agent's own `hooks:`, deduped by name |
-| `agents.upstream_credentials` | `own` (`passthrough` refused) | **OVERRIDE** — an entry's own value replaces it |
-| `agents.push` | `{ca: <PEM>}` | the operator CA every push delivery of this instance trusts **instead of** the public roots (see Push notifications) |
-
-Naming an agent `hooks` or `upstream_credentials` is refused by the shared section parser; `push` is reserved the same way.
-
-#### `agents.<name>` — one registered agent
-
-`deny_unknown_fields`: a typo'd key fails boot rather than silently un-pinning an agent.
-
-| Key | Type | Required | Default | Notes |
-|---|---|---|---|---|
-| `url` | string | **yes** | — | The agent's A2A endpoint. `http://` or `https://`, with a host and **no userinfo** (a `user@` or `user:password@` is refused without being repeated; the credential belongs under `upstream_credential:`). Never client-visible: callers reach it through Busbar. |
-| `pin` | object | **yes** | — | The out-of-band trust root. Required even when it is `unpinned`. A kernel-owned trust key: the kernel parses and judges it before the plane sees the section. |
-| `pin.mechanism` | `jws_issuer_key` \| `cert_spki` \| `mtls` \| `unpinned` | **yes** | — | The first three are authenticity roots; `unpinned` is not. Under `cert_spki` and `mtls` the pinned key is the far end's key, which the connector holds every connection to the agent to. `cert_spki`/`mtls` are checked on top of public-root chain validation; this build has no per-agent private root. |
-| `pin.key` | string | required for the three rooted mechanisms; refused for `unpinned` | — | JWS verification key, or a certificate SPKI hash. |
-| `pin.fingerprint` | string | no | absent | A canonical card fingerprint you already have. It is intent, not an approval: the registration still serves nothing until an operator runs `approve`. Absent is the normal first registration: capture the fingerprint at `connect` and approve it. |
-| `client_identity` | object | **required** when `pin.mechanism: mtls`; optional otherwise; **refused** on an `http://` URL | absent | The certificate Busbar PRESENTS to this endpoint. |
-| `client_identity.cert` | `SecretRef` | yes (within the block) | — | PEM chain, leaf first. |
-| `client_identity.key` | `SecretRef` | yes (within the block) | — | PEM private key (PKCS#8, PKCS#1 or SEC1). **There is deliberately no way to write PEM bytes here** — an inlined private key is a private key in every config dump, every `--validate` output and every admin GET. |
-| `reverify_ttl` | `<n><s\|m\|h\|d>` | no | `5s` | The longest a verification may be reused on the delegation path before the card is re-fetched and re-verified. `0` = strict-live; a larger value is an explicit security downgrade. A kernel-owned trust key. See [Tool and agent trust](/docs/tool-and-agent-trust/). |
-| `recovery_backoff` | `<n><s\|m\|h\|d>` | no | `15m` | How long after a DRIFT a clean answer is disbelieved. The only half of the cadence that is ever held. A kernel-owned trust key. |
-| `protocol_version` | string | no | absent | **Refused.** Neither the authored agent nor a 1.5 registration names this key, so a config that carries it fails to load with `unknown field` naming it. Remove it: the plane pins nothing on a version and fetches the card at both well-known paths, canonical first, whatever version the agent names. |
-| `allow_private` | bool | no | `false` | Lets this agent's own private, loopback or link-local host be reached. It is judged for this registration alone and widens nothing else; a cloud-metadata address stays refused whatever is written. |
-| `upstream_credentials` | `own` | no; **`passthrough` refused** | | |
-| `upstream_credential` | object | no | absent | Busbar's own credential for this agent. See below. Absent ⇒ the agent is dialled with no credential. |
-| `egress_scopes` | list of strings | no | `[]` | **Refused.** The authored agent does not name it (`unknown field`), and a 1.5 registration with a non-empty list is refused (`agents.<name>.egress_scopes is not enforced by this build`) rather than silently ignored; an empty list still migrates. What gates a hop is the caller key's own `agent:<id>` grant for the agent it reaches. |
-| `hooks` | list of bare names | no | `[]` | Adds to `agents.hooks:`. |
-
-**`upstream_credential`**, `deny_unknown_fields`, three fields and no more:
-
-| Field | Type | Required | Default | Notes |
-|---|---|---|---|---|
-| `secret` | `SecretRef` | **yes** | — | A reference, never the secret, never the caller's. |
-| `placement` | `bearer` \| `{ header: <name> }` | no | `bearer` | `bearer` sends `Authorization: Bearer <secret>`; `header:` sends the named header carrying the secret verbatim, which is several vendors' `APIKey` scheme. It is an enum precisely so a secret cannot be placed in a query string, which lands in every access log on the path. |
-| `lease_ttl_ms` | u64 milliseconds | **yes** | — | Must be > 0: a lease that expires at the instant it is minted is a credential that can never be presented. |
-
-The credential is **busbar's own**, never the caller's, and the plane never holds it: minting and presenting a lease is the host's. The plane's Statement lists `settings.*.upstream_credential.secret`, `settings.*.client_identity.cert` and `settings.*.client_identity.key` as the section's secret references, so `--validate` and boot resolve each one. A hop the host refuses because the agent's credential could not be leased is refused and logged as `BUSBAR-busbar-plane-agents-7013`. The host-side cause is logged beside it: `BUSBAR-8026` while a renewal fails (the held credential is still presented until its lease ends) and `BUSBAR-8027` when the lease ends unrenewed or the source confirms the credential revoked (not found or permission denied twice, one second apart). The door's public card fetch carries no credential.
+The plane declares the host configuration section `agents`. Put the format number, instance hooks, optional push trust, and the inner `agents` registration map in this section. The plugin’s standalone authored schema uses the alias `a2a` for the same bag. Configure `public_url` on the host. Core resolves outbound connection fields before loading the plane.
 
 ```yaml
-public_url: https://gateway.example.com     # REQUIRED for the receiving side
-
+public_url: https://gateway.example.com
 agents:
-  hooks: [pii-guard]                        # fires for every fronted agent
-
-  planner:
-    url: https://planner.vendor.example/a2a
-    pin: { mechanism: jws_issuer_key, key: "MCowBQYDK2Vw…" }
-    reverify_ttl: 5s
-    recovery_backoff: 15m
-    upstream_credential:
-      secret: { env: PLANNER_API_KEY }
-      placement: { header: X-API-Key }
-      lease_ttl_ms: 30000
-    hooks: [planner-audit]
+  format: 2
+  hooks: [pii-guard]
+  agents:
+    planner:
+      url: https://planner.vendor.example/a2a
+      pin: cert_spki
+      tls:
+        pin_spki: ["sha256:…"]  # supply the actual certificate public-key pin
+      auth: planner-outbound
+      reverify_ttl: 5s
+      recovery_backoff: 15m
+      hooks: [planner-audit]
 ```
+
+| Registration field | Meaning |
+|---|---|
+| `pin` | Required mechanism string. Supported values are `cert_spki`, `mtls`, `jws_issuer_key` and `unpinned`. For a signing root, the host trust book holds the approved key. |
+| `url` or `provider` | Supply the inline endpoint URL or the name of a connection in the host’s provider library. |
+| `tls` | Inline TLS settings. `tls.client_identity` is a single secret reference whose value contains the certificate chain and private key together. For example, `{module: file, settings: {path: /run/secrets/client.pem}}`. |
+| `auth`, `upstream_credentials` | Core owns the outbound credential binding and mode. A named `auth` instance can supply the registration’s credential. |
+| `allow_private`, `insecure_transport`, `resource` | Optional inline host connection policy. Core validates the endpoint, the transport acceptance and its reason, and the resource label. |
+| `reverify_ttl`, `recovery_backoff`, `hooks` | Trust cadence and hooks for this registration. |
+
+Unstamped 1.5 registrations used a `pin` object and `upstream_credential`. During migration, a split `client_identity.cert` and `client_identity.key` requires the operator to combine the PEM material in a single secret and update the reference.
 
 #### Registering an agent
 
@@ -111,36 +80,23 @@ providers:
     auth: planner-outbound
 
 agents:
-  planner:
-    provider: planner-a2a                  # the connection comes from the entry
-    pin: { mechanism: jws_issuer_key, key: "MCowBQYDK2Vw…" }   # stays on the registration
-    reverify_ttl: 5s                       # stays on the registration
-    hooks: [planner-audit]                 # stays on the registration
+  format: 2
+  agents:
+    planner:
+      provider: planner-a2a
+      pin: jws_issuer_key
+      reverify_ttl: 5s
+      hooks: [planner-audit]
 ```
 
-The inline form writes the same connection keys in the registration, as the example above the refusals table does. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
+The inline form writes the same connection keys in the registration, as the canonical format-2 example shows. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
 
 `pin`, the cadence (`reverify_ttl`, `recovery_backoff`) and `hooks` stay on the registration: they say what this deployment trusts and when it looks again, not how to reach the agent. `url`, `tls`, `auth`, `upstream_credentials`, `allow_private` and `insecure_transport` are the connection's, whichever form carries them.
 
-### Boot refusals: the `agents:` section
+### Registration validation
 
-`validate_agent` is called both when the section is read from the config file and from the host's admin write path, so the API refuses exactly what the file refuses. The pin and the two cadence durations are kernel-owned trust keys and are judged by the kernel before the section reaches the validator.
+Core checks the endpoint and TLS configuration, resolves outbound credentials and validates provider references before the plane opens. An authored format-2 registration requires a supported pin mechanism string. A provider reference cannot be combined with inline connection fields. Unknown registration fields such as `protocol_version` or `egress_scopes` are refused. The plane accepts only its declared settings after core resolves the connection.
 
-| Refusal | Condition | Judged by |
-|---|---|---|
-| `url:` must name the agent's A2A endpoint | empty | `validate_agent` |
-| `url:` must be an http:// or https:// endpoint | any other scheme, checked at boot rather than at the first delegation | `validate_agent` |
-| `url:` carries a userinfo | `user@` or `user:password@` in the authority | `validate_agent` |
-| rooted `pin.mechanism` with no `pin.key`; `unpinned` carrying `pin.key`; an unparseable `reverify_ttl:` / `recovery_backoff:` | | the kernel (trust keys) |
-| `pin.mechanism: mtls` with no `client_identity:` | a client with nothing to present is refused at the handshake with `CertificateRequired`, not at the pin | `validate_agent` |
-| `client_identity:` on an `http://` URL | plaintext has no handshake to present a certificate in | `validate_agent` |
-| **`upstream_credentials: passthrough`** | per entry, and at the section level | `validate_agent`; the kernel for the section key |
-| `upstream_credential.lease_ttl_ms: 0` | | `validate_agent` |
-| `upstream_credential.placement.header:` empty | | `validate_agent` |
-| `egress_scopes:` present in an authored agent, or non-empty in a 1.5 registration | a scope that is written but never judged reads as though it grants something | the plane's settings parser (`migrate.rs`) |
-| a dotted `hooks:` reference | the kernel sees every section; the plane's validator sees only its own | the kernel |
-
-**The `passthrough` refusal is the one to understand.** `passthrough` means "forward the CALLER's credential upstream". On the delegation plane that would hand a third-party vendor a working Busbar credential belonging to somebody else — the caller's key authenticated them *to Busbar* and authorised them against *Busbar's* scopes, and it means nothing anywhere else. **Busbar delegates as itself.** The word stays reserved on every plane so the vocabulary is learned once; the value is refused loudly.
 
 ### Auth is core's, as on every plane
 
@@ -152,7 +108,7 @@ The plane carries no auth policy of its own. A caller is admitted by the same `a
 
 A pool under the `agents:` section's reserved `pools` sub-key is an A2A failover pool; the top-level `pools:` map belongs to the model plane, and which plane a pool is on is where you wrote it. It tells Busbar that two registrations are **the same agent registered twice**. The host hands the section its own pools, each pool's members in declared order, the first the primary.
 
-It is **opt-in, and declaring no A2A pool is exactly today's behaviour**.
+This example shows the legacy, unstamped section syntax. The format-2 registration shape is documented above.
 
 ```yaml
 agents:
@@ -214,7 +170,7 @@ Both dialects are accepted. The method spelling decides the dialect: v0.3's are 
 An agent's own task list names every caller's tasks under the agent's own ids, and a task id is the whole capability to read or cancel a task, so Busbar never relays `ListTasks`: the agent is never asked and nothing is dialled. Busbar checks the caller's `agent:<id>` grant first (the plane's one scope kind, the same grant every call to the agent asks), and the call is admitted and metered as a call Busbar answers itself: nothing is sent to the agent, so no `a2a.request_bytes` or `a2a.response_bytes` are billed for it. A caller without the grant gets the usual `403`. Busbar then answers from the task records it keeps in the caller's own scope: one record for each task the caller created through Busbar, naming the agent that holds it. Only tasks on the agent the request names are listed. Another caller's tasks, and the agent's own ids for any task, are never in the answer. The parameters are judged after the grant, so a caller without it reads the `403` whatever it asked.
 
 - **What each task carries.** Each task is `{id, contextId, status: {state, timestamp}}`, the id Busbar's own (see [Task ids](#task-ids)). The state is the last one Busbar saw, spelled as the request's protocol version spells it: `TASK_STATE_WORKING` on a v1.0 request (the gRPC line, a request naming an `a2a-version` of 1.x, or the JSON-RPC method spelled `ListTasks`), `working` on a v0.3 one. When Busbar has seen none it is `TASK_STATE_UNSPECIFIED` (v0.3: `unknown`). `contextId` is the task's context as the agent named it (Busbar's id where the agent used its own task id), and `status.timestamp` is when Busbar last saw the state move (RFC 3339, UTC); either is omitted for a task whose record predates them. The answer has no history, status message or artifacts: Busbar keeps none, and `GetTask` returns the full task. A record from an earlier build that holds no agent's id for its task is not listed, since nothing can be done with that task (`GetTask` reads it as `TaskNotFound`).
-- **Paging.** Tasks are sorted by status timestamp, most recently moved first (A2A 3.1.4), the id breaking a tie; a task with no recorded time sorts last. `pageSize` is 1 to 100 (default 50); any other value is refused with `INVALID_PARAMS` (-32602). `nextPageToken` resumes after the last task of the page, and is empty on the last page; the token is opaque, names only a place in the caller's own list, and grants nothing. A `pageToken` Busbar did not issue is refused with `INVALID_PARAMS`. On the HTTP+JSON line the parameters are the query of `GET /tasks`; on JSON-RPC and gRPC they are the request's `params`.
+- **Paging.** Tasks are sorted by status timestamp, most recently moved first (A2A 3.1.4), the id breaking a tie; a task with no recorded time sorts last. `pageSize` is 1 to 100 (default 50); any other value is refused with `INVALID_PARAMS` (-32602). `nextPageToken` resumes after the last task of the page, and is empty on the last page; the token is opaque, names only a place in the caller's own list, and grants nothing. A malformed or unsupported cursor is refused with `INVALID_PARAMS`. The cursor is stateless and its contents do not authenticate who created it. On the HTTP+JSON line the parameters are the query of `GET /tasks`; on JSON-RPC and gRPC they are the request's `params`.
 - **`totalSize`** is the number of matching tasks when that page was read. A terminal task's record expires 300 seconds after Busbar saw it end, so the count can fall between pages.
 - **The bound.** If more than 256 tasks are held for this caller **across all agents**, the list is refused with `UNSUPPORTED_OPERATION` (-32004). Busbar refuses rather than answer with a truncated list. The count spans all agents because a task record's key does not name the agent.
 - **Filters.** `status` is applied, in either version's spelling; `TASK_STATE_UNSPECIFIED` filters nothing, and a word that names no state is refused with `INVALID_PARAMS`. `historyLength` is satisfied, since no history is returned (one that is not a non-negative integer is refused as malformed). `contextId` keeps only the caller's tasks of that context (an empty one filters nothing; another caller's task is never listed whatever its context). `statusTimestampAfter` (RFC 3339; on the HTTP+JSON line percent-encode `:` and `+`) keeps only tasks whose status moved strictly after it, and a task with no recorded time is not kept; a value that is not a timestamp is refused with `INVALID_PARAMS`. `includeArtifacts` must be a boolean, and is met either way: Busbar keeps no artifacts, so no task of the list carries an `artifacts` member (`GetTask` relays them). A filter is never silently ignored.
@@ -296,7 +252,7 @@ A `POST /a2a` names no agent, so Busbar resolves one from **this caller's grants
 
 ### The error vocabulary
 
-Every refusal on this plane is a JSON-RPC error whose HTTP status is the one A2A §5.4 binds to it, rather than `200`. `data` is a ProtoJSON **array** carrying a `google.rpc.ErrorInfo` with `domain: "a2a-protocol.org"` and the specification's `reason` token for the A2A-specific codes. On the gRPC line the error ends the call with a status and the `ErrorInfo` in its details.
+The table lists JSON-RPC error codes and their HTTP statuses. JSON-RPC places protocol details in `error.data`. HTTP+JSON uses a `google.rpc.Status` envelope with the HTTP code in `error.code`, a canonical status name in `error.status`, and details in `error.details`. A2A-specific details identify `a2a-protocol.org` and the protocol reason. gRPC returns its canonical status and structured details in trailers.
 
 | Error | Code | HTTP | `reason` |
 |---|---|---|---|
@@ -345,20 +301,11 @@ The agent's answer leaves under Busbar's identity: the far end's own task id is 
 
 The map from Busbar's task id to the far end's is **kept in the task's own record, in the caller's scope** (the agent that holds the task, the last state seen, the agent's id for it), so it survives a restart and the plane holds no map in memory. Every lookup goes through the caller's own scoped read, so an id only translates for a task that caller holds.
 
-### Durability and restore
+### Durability and chain verification
 
-Tasks are host records, never a store of the plane's own: one `task` record per task, keyed `<caller>/<task>` where `<caller>` is the kernel's opaque per-principal reference, a hash-chained `task_event` record per change, and a `push_config` record per task. A key under another caller's prefix is one this caller can never name, which is how a foreign task reads exactly as a missing one. Every write of a task first claims the next sequence of its chain, so concurrent writers cannot interleave.
+The host keeps a caller-scoped task record and its event chain. A named request reads the task from the caller’s scope. Push registrations live in the plane instance’s memory.
 
-A fresh task is submitted and its dispatch recorded before the hop; a task that cannot be recorded refuses the request `503`, `-32603`, "the task could not be recorded".
-
-When the plane's instance opens it restores (`tasks::restore`):
-
-- unreadable rows are counted, never silently skipped (`BUSBAR-busbar-plane-agents-7024`); a store that cannot be listed at all is `BUSBAR-busbar-plane-agents-7025`;
-- **terminal tasks are counted and their chains not read back**;
-- each in-flight task's chain is read back through the host, which verifies it;
-- **a chain the host reports broken is still held.** A break is named (`BUSBAR-busbar-plane-agents-2030`), never a deletion: refusing to restore it would let anyone able to corrupt one event erase a task.
-
-Serving does not wait on the restore: each task is read from its own record when a request names it.
+The administrative health read lists the caller’s tasks and asks the host to verify their event chains. Its response includes `chain_breaks` for verified damage, `unread` for chains that could not be checked, and `truncated` if the task list exceeded its bound. A reported break leaves the task record intact.
 
 ### Retention
 
@@ -388,7 +335,7 @@ A config's `authentication` must name a `scheme` (an HTTP authentication scheme 
 - a host that resolves to no addresses — "nothing was checked, so nothing is allowed";
 - an internal or metadata address.
 
-**Busbar's own callback at the agent.** Busbar does not hand the caller's URL or credential to the backend. When a set is taken, Busbar registers its own callback with the agent, `<public_url>/a2a/push`, under config id `busbar-<agent's task id>`, with `authentication: {scheme: Bearer, credentials: <token>}` (v0.3: `schemes: [Bearer]`), on the binding and version the agent's verified card declares (the caller's own when the card declares it), once the trust book serves the agent's card. The registration is best effort, never changes the caller's answer, and bills nothing. It is skipped when `public_url` is not `https`: the config is then held but nothing can be delivered, and Busbar's card says `pushNotifications: false`. A delete forgets the config and its token, so the agent's registration is inert; get and list are answered from Busbar's registration and never reach the agent.
+**Busbar's own callback at the agent.** Busbar does not hand the caller's URL or credential to the backend. When a set is taken, Busbar registers its own callback with the agent, `<public_url>/a2a/push`, under config id `busbar-<agent's task id>`, with `authentication: {scheme: Bearer, credentials: <token>}` (v0.3: `schemes: [Bearer]`), on the binding and version the agent's verified card declares (the caller's own when the card declares it), once the trust book serves the agent's card. The registration is best effort, never changes the caller's answer, and bills nothing. With a mounted HTTP `public_url`, the card declares `pushNotifications: false` and every push-config operation returns `PushNotificationNotSupported` before lookup or storage. A delete forgets the config and its token, so the agent's registration is inert; get and list are answered from Busbar's registration and never reach the agent.
 
 **The callback token** has the form `<agent's task id>.<64 lower-case hex>`. The hex encodes the first 32 bytes of the host signing service's signature. The signing input is `busbar-a2a-push-token/v1\0`, followed by Busbar's task id and a fresh 32-byte nonce from the host's random service. The agent receives its own task id and the signature fragment. The plane stores the signature bytes of the current registration and compares a presented token against them in constant time. If the random or signing service fails, the set returns `503` and the existing registration remains active. At most **4096** configs are held per instance. At capacity, a set for a task without a held config returns `503` until a slot is available.
 
@@ -458,7 +405,7 @@ Requests on the plane are counted by the host's shared plane request families, l
 
 | Code | Slug |
 |---|---|
-| `BUSBAR-busbar-plane-agents-2030` | `a2a-task-chain-verify-failed` |
+| `BUSBAR-busbar-plane-agents-2030` (retired) | `a2a-task-chain-verify-failed` |
 | `BUSBAR-busbar-plane-agents-7003` | `a2a-pool-not-interchangeable` |
 | `BUSBAR-busbar-plane-agents-7013` | `a2a-outbound-cred-unleased` |
 | `BUSBAR-busbar-plane-agents-7018` | `a2a-relayed-stream-refused` |
@@ -476,7 +423,7 @@ Requests on the plane are counted by the host's shared plane request families, l
 | `BUSBAR-busbar-plane-agents-7045` | `a2a-hook-rewrite-not-applied` |
 | `BUSBAR-busbar-plane-agents-7046` | `a2a-hook-rewrite-unreadable` |
 | `BUSBAR-busbar-plane-agents-7050` | `a2a-push-check-unavailable` |
-| `BUSBAR-busbar-plane-agents-7104` | `plane-sse-frame-not-utf8` |
+| `BUSBAR-busbar-plane-agents-7104` (retired) | `plane-sse-frame-not-utf8` |
 
 Codes the plane no longer raises stay reserved in its catalogue and are never reissued to another meaning.
 
@@ -490,7 +437,7 @@ Codes the plane no longer raises stay reserved in its catalogue and are never re
 
 **Hooks** attach as `agents.hooks:` ∪ `agents.<agent>.hooks:`. The plane's tail declares its hooks gated. Busbar runs an agent's rewrites first, then its gates, so a gate screens what would be sent to the agent, never the caller's original: the projected `{tool, arguments}` (the method as the target, `params` as the arguments), and the message parts for a gate granted `prompt`. A veto is answered at the hook's own status. A hook that fails, or a rewrite the plane cannot apply to the message, follows that hook's `on_error`: `reject` refuses the call, any other lets it go on unchanged. A `prompt: rw` hook that names no `on_error` gets `reject`.
 
-**The per-task provenance chain** is one hash chain per task, kept and verified by the host. Each event carries `ts`, `kind`, `context_id`, `principal`, `agent_id` and `state`, each length-prefixed so no byte can cross a field boundary unseen; the host frames the previous hash, the chain's scope and the sequence ahead of them. `request_id` is not chained. Event kinds include `task.submitted`, `task.delegated`, `task.artifact`, the state moves, and the three push kinds above. The claim is **tamper-evidence, not tamper-prevention**: the restore reports breaks while still holding the rows.
+**The per-task provenance chain** is one hash chain per task, kept and verified by the host. Each event carries `ts`, `kind`, `context_id`, `principal`, `agent_id` and `state`, each length-prefixed so no byte can cross a field boundary unseen; the host frames the previous hash, the chain's scope and the sequence ahead of them. `request_id` is not chained. Event kinds include `task.submitted`, `task.delegated`, `task.artifact`, the state moves, and the three push kinds above. The caller-scoped health read reports breaks while keeping the task rows.
 
 **Egress is gated by the caller's grant.** A hop reaches an agent only when the caller's key holds the `agent:<id>` grant for that agent; Busbar does not spend its own credential on behalf of a caller that is not itself authorised for the backend agent. `egress_scopes:` is refused, not read.
 
@@ -500,14 +447,8 @@ Codes the plane no longer raises stay reserved in its catalogue and are never re
 
 | Operation | What it does |
 |---|---|
-| `connect` operation under `/api/v1/admin/kinds/plane/instances/{instance}/ops` | **Reaches the network.** Fetches the agent's card, verifies it against the operator's root, records it as the agent's card records, and reports the fingerprint. It **approves nothing**. A card that could not be authenticated is still a `200`, with the reason in `failure` and the state `error`. Audited as `connect`. |
-| `approve` operation under `/api/v1/admin/kinds/plane/instances/{instance}/ops` | Body `{"fingerprint": "…"}` — the fingerprint `connect` reported, echoed back. The card is re-fetched and re-verified, and an approval naming any other fingerprint is refused. Audited as `approve`. |
-
-Both use the generic kind-instance admin mount. Discover the exact declared operation paths in runtime OpenAPI; the old absolute agent admin paths are removed. <!-- docs-truth: A-1 remount; connect and card verification depend on the approved a2a-five implementation --> Without them every registration stays pending and no fronted agent can serve.
-
-`connect` deliberately does not approve: adopting what was seen is a separate, explicit operator act, so a poisoned card cannot be adopted by the same call that fetched it. `unpinned` cannot be approved.
-
-Both verbs answer the same `A2aTrustView`: `{name, state, pin_mechanism, fingerprint, pin_changed, added, changed, removed, observed_skills, failure}`, where `state` is `pending`, `approved`, `quarantined`, `suspended` or `error`, derived on every read. The approved card and its skills are host records (`card`, `card_approval`), so a restart keeps what drift is judged against.
+| `POST /api/v1/admin/agents/{name}/connect` | The plane fetches and verifies the card and reports what was sighted. The report carries `agent`, `state`, `pin_mechanism`, `fingerprint`, `approvable`, `failure` and a `card` summary with `name`, `version`, `protocolVersion` and `url`. A failed verification reports `state: error`. |
+| `POST /api/v1/admin/agents/{name}/approve` | Core accepts `{"fingerprint":"…"}` for the current sighting and records the approval in the trust book. A changed fingerprint gives `409 reviewed_digest_stale`. A registration with `pin: unpinned` has no approvable root. |
 
 ---
 
