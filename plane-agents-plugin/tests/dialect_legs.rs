@@ -41,13 +41,13 @@ const CARD_JSONRPC_V03: &[u8] = br#"{"name":"vendor","description":"d","version"
 const CARD_HTTP_JSON_V03: &[u8] = br#"{"name":"vendor","description":"d","version":"1","protocolVersion":"0.3.0","url":"https://vendor.example/peer","preferredTransport":"HTTP+JSON","capabilities":{"streaming":true},"defaultInputModes":["text/plain"],"defaultOutputModes":["text/plain"],"skills":[]}"#;
 
 /// The XD-5 `send` case's message, in each version's own spelling (A2A 1.0 ProtoJSON; A2A 0.3.0 `kind`-tagged).
-const SEND_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+const SEND_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}}"#;
 const SEND_V10_PARAMS: &[u8] =
-    br#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
-const SEND_V03_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}}"#;
-const SEND_V03_PARAMS: &[u8] = br#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#;
-/// What a v1.0 JSON-RPC agent is sent for the `send` case, byte for byte (154 bytes, the case's request units).
-const SENT_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+    br#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}"#;
+const SEND_V03_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]},"configuration":{"blocking":false}}}"#;
+const SEND_V03_PARAMS: &[u8] = br#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]},"configuration":{"blocking":false}}"#;
+/// What a v1.0 JSON-RPC agent is sent for the `send` case, byte for byte (197 bytes, the case's request units).
+const SENT_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}}"#;
 
 /// The agent's completed task, in each version's spelling.
 const TASK_V10: &str = r#"{"id":"far-task-1","contextId":"ctx-1","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"a-1","parts":[{"text":"hi back"}]}]}"#;
@@ -585,7 +585,7 @@ fn a_1_0_http_json_caller_reaches_an_a2a_0_3_json_rpc_agent_in_0_3() {
     assert_eq!(
         String::from_utf8_lossy(&call.body),
         String::from_utf8_lossy(SEND_V03_RPC),
-        "the agent is sent A2A 0.3 JSON-RPC (181 bytes, the case's request units)"
+        "the agent is sent A2A 0.3 JSON-RPC (216 bytes, the case's request units)"
     );
     let agent = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{TASK_V03}}}"#);
     answer!(
@@ -785,6 +785,110 @@ fn a_grpc_caller_receives_unavailable_from_a_grpc_agent() {
 }
 
 #[test]
+fn an_interrupted_unary_reply_only_retries_task_operations_after_acceptance() {
+    let get = br#"{"jsonrpc":"2.0","id":7,"method":"GetTask","params":{"id":"t1"}}"#;
+    let cancel = br#"{"jsonrpc":"2.0","id":7,"method":"CancelTask","params":{"id":"t1"}}"#;
+    let task = Some(("t1", "vendor\nworking\nfar-t1"));
+    for card in [CARD_JSONRPC_V10, CARD_HTTP_JSON_V10] {
+        for (request_body, held) in [
+            (get.as_slice(), task),
+            (cancel.as_slice(), task),
+            (SEND_V10_RPC, None),
+        ] {
+            let host = harness();
+            let port = host
+                .open_plane("legs-interrupted-unary", CANONICAL)
+                .expect("open");
+            let req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
+            let (mut session, mut seen) = called!(port, req, request_body, held, card);
+            answer!(
+                port,
+                session,
+                seen,
+                &head(202, &[("content-type", "application/json")]),
+                &[
+                    (plane::P_BODY, b"{"),
+                    (plane::P_ERROR, &[]),
+                    (plane::P_ERROR, &[])
+                ]
+            );
+            if held.is_some() {
+                assert_eq!(seen.attempts.len(), 1);
+                assert_eq!(seen.attempts[0].0, plane::ATT_RETRY);
+                assert!(seen.statuses.is_empty());
+                assert_eq!(seen.ends, 0);
+            } else {
+                assert!(seen.attempts.is_empty());
+                assert_eq!(seen.statuses, [502]);
+                assert_eq!(seen.json()["error"]["code"], -32006);
+                assert_eq!(seen.ends, 1);
+                assert_eq!(seen.response_bytes(), 1);
+            }
+            port.end(session, &mut |item| seen.take(item)).expect("end");
+            host.assert_needs_declared("legs-interrupted-unary");
+        }
+    }
+}
+
+#[test]
+fn grpc_streams_retry_before_data_and_bill_a_definitive_error_once() {
+    let headers = [pair("content-type", b"application/grpc")];
+    let mut req = request(GRPC, "POST", "/lf.a2a.v1.A2AService/SubscribeToTask");
+    req.headers = &headers;
+    let body = framed(&field(2, b"t1"));
+    let streaming = head(200, &[("content-type", "text/event-stream")]);
+    let comment = b": heartbeat\r\n\r\n";
+    for (card, event) in [
+        (CARD_JSONRPC_V10, &b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32001,\"message\":\"missing\"}}\n\n"[..]),
+        (CARD_HTTP_JSON_V10, &b"data: {\"error\":{\"message\":\"missing\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"domain\":\"a2a-protocol.org\",\"reason\":\"TASK_NOT_FOUND\"}]}}\n\n"[..]),
+    ] {
+        for transport_error in [true, false] {
+            let host = harness();
+            let port = host.open_plane("legs-grpc-first-event", CANONICAL).expect("open");
+            let (mut session, mut seen) = called!(port, req, &body, Some(("t1", "vendor\nworking\nfar-t1")), card);
+            let sent = seen.call().body.len() as u64;
+            let split = event.len() - 1;
+            for (flags, bytes) in [
+                (plane::P_HEAD, streaming.as_bytes()),
+                (plane::P_BODY, comment.as_slice()),
+                (plane::P_BODY, &event[..split]),
+            ] {
+                deliver!(port, session, seen, SessionInput::answer(CALL, flags, bytes)).expect("pre-event piece");
+            }
+            assert!(seen.statuses.is_empty());
+            assert!(seen.msgs.is_empty());
+            if transport_error {
+                deliver!(port, session, seen, SessionInput::answer(CALL, plane::P_ERROR, &[])).expect("transport failure");
+                assert_eq!(seen.attempts.len(), 1);
+                assert_eq!(seen.attempts[0].0, plane::ATT_RETRY);
+                assert!(seen.statuses.is_empty());
+                assert!(seen.trailers.is_empty());
+                assert_eq!(seen.ends, 0);
+            } else {
+                for (flags, bytes) in [
+                    (plane::P_BODY | plane::P_END, &event[split..]),
+                    (plane::P_END, &[][..]),
+                    (plane::P_ERROR, &[][..]),
+                ] {
+                    deliver!(port, session, seen, SessionInput::answer(CALL, flags, bytes)).expect("terminal piece");
+                }
+                assert_eq!(seen.statuses, [200]);
+                assert!(seen.msgs.is_empty());
+                assert!(seen.attempts.is_empty());
+                assert_eq!(seen.trailers[0], ("grpc-status".to_owned(), b"5".to_vec()));
+                assert_eq!(seen.ends, 1);
+                assert_eq!(seen.usage, [
+                    ("a2a.request_bytes".to_owned(), sent),
+                    ("a2a.response_bytes".to_owned(), (comment.len() + event.len()) as u64)
+                ]);
+            }
+            port.end(session, &mut |item| seen.take(item)).expect("end");
+            host.assert_needs_declared("legs-grpc-first-event");
+        }
+    }
+}
+
+#[test]
 fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
     let headers = [pair("content-type", b"application/grpc")];
     let mut req = request(GRPC, "POST", "/lf.a2a.v1.A2AService/SendStreamingMessage");
@@ -962,7 +1066,7 @@ fn a_stream_from_an_a2a_0_3_http_json_agent_reaches_a_1_0_json_rpc_caller() {
     let call = seen.call();
     assert_eq!(call.path.as_deref(), Some("/peer/v1/message:stream"));
     assert_eq!(call.header("accept"), Some(&b"text/event-stream"[..]));
-    assert_eq!(call.body, SEND_V03_PARAMS, "the agent is sent A2A 0.3");
+    assert_eq!(call.body, br#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#);
     let first = "data: {\"kind\":\"task\",\"id\":\"far-task-1\",\"contextId\":\"ctx-1\",\"status\":{\"state\":\"working\"}}\n\n";
     let last = "data: {\"kind\":\"status-update\",\"taskId\":\"far-task-1\",\"contextId\":\"ctx-1\",\"status\":{\"state\":\"completed\"},\"final\":true}\n\n";
     let stream = format!("{first}{last}");

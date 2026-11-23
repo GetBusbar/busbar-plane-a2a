@@ -18,12 +18,12 @@ fn nested_task_round_trip_with_source_bytes_withheld() {
 }
 
 #[test]
-fn status_updates_preserve_explicit_final_and_infer_interruption() {
+fn status_updates_preserve_explicit_final_and_infer_terminal_states() {
     for (state, ends) in [
         ("working", false),
         ("completed", true),
-        ("input-required", true),
-        ("auth-required", true),
+        ("input-required", false),
+        ("auth-required", false),
         ("future", false),
     ] {
         let source = format!(r#"{{"taskId":"t","status":{{"state":"{state}"}}}}"#);
@@ -58,7 +58,7 @@ fn artifact_updates_keep_flags_metadata_and_file_fields() {
 #[test]
 fn send_configuration_inverts_blocking_without_forwarding_push() {
     let read = json::parse(br#"{"acceptedOutputModes":["text/plain"],"blocking":false,"historyLength":2,"pushNotificationConfig":{"url":"https://example.com/push"}}"#).expect("configuration");
-    let encoded = bytes_of(&configuration(&read, true)).expect("v1");
+    let encoded = bytes_of(&configuration(Some(&read), false, true, true)).expect("v1");
     assert_eq!(
         encoded,
         br#"{"acceptedOutputModes":["text/plain"],"returnImmediately":true,"historyLength":2}"#
@@ -66,7 +66,7 @@ fn send_configuration_inverts_blocking_without_forwarding_push() {
     drop(read);
     let read = json::parse(&encoded).expect("only target bytes");
     assert_eq!(
-        bytes_of(&configuration(&read, false)).expect("v03"),
+        bytes_of(&configuration(Some(&read), true, false, true)).expect("v03"),
         br#"{"acceptedOutputModes":["text/plain"],"blocking":false,"historyLength":2}"#
     );
 }

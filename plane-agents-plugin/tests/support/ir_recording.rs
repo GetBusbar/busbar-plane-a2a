@@ -137,6 +137,13 @@ fn proto(kind: &str, v: &Value) -> Vec<u8> {
     for (key, value) in v.as_object().expect("protobuf fixture object") {
         let (number, nested) = match (kind, key.as_str()) {
             ("send request", "message") => (2, "message"),
+            ("send request", "configuration") => (3, "configuration"),
+            ("configuration", "returnImmediately") => {
+                if value.as_bool().expect("returnImmediately boolean") {
+                    out.extend([4 << 3, 1]);
+                }
+                continue;
+            }
             ("task request", "id") => (2, ""),
             ("message", "messageId") => (1, ""),
             ("message", "contextId") => (2, ""),
@@ -195,6 +202,27 @@ fn proto(kind: &str, v: &Value) -> Vec<u8> {
     out
 }
 
+#[test]
+fn v1_agent_stream_fixtures_open_with_the_current_task() {
+    for case in ["stream", "subscribe"] {
+        let bytes = std::fs::read(fixture_root().join("cases").join(format!("{case}.json")))
+            .expect("case file");
+        let fixture: Value = serde_json::from_slice(&bytes).expect("case JSON");
+        for binding in ["jsonrpc-v10", "http_json-v10", "grpc-v10"] {
+            let first = &fixture["upstream"][binding]["stream"]["answer"]["events"][0]["data"];
+            let payload = if binding == "jsonrpc-v10" {
+                &first["result"]
+            } else {
+                first
+            };
+            assert_eq!(payload["task"]["id"], "far-task-1", "{case}/{binding}");
+            assert_eq!(payload["task"]["contextId"], "ctx-1");
+            assert_eq!(payload["task"]["status"]["state"], "TASK_STATE_WORKING");
+            assert!(payload.get("statusUpdate").is_none());
+        }
+    }
+}
+
 const HELD_TASK: &str = "t-1";
 
 fn caller_body(input: &Value, op: &str) -> Vec<u8> {
@@ -243,6 +271,11 @@ fn caller_messages_use_the_pinned_request_fields_and_keep_raw_wire_bytes() {
     assert_eq!(proto("message", &json!({"role":"ROLE_USER"})), [0x20, 1]);
     assert_eq!(proto("message", &json!({"messageId":"m"})), b"\x0a\x01m");
     assert_eq!(proto("message", &json!({"contextId":"c"})), b"\x12\x01c");
+    let configured = json!({"messages": [{"configuration": {"returnImmediately": true}}]});
+    assert_eq!(
+        caller_body(&configured, "SendMessage"),
+        b"\0\0\0\0\x04\x1a\x02\x20\x01"
+    );
     let named = json!({"messages": [{"id":"{task}"}]});
     let raw = json!({"messages": ["EgN0LTE="]});
     for op in ["GetTask", "CancelTask", "SubscribeToTask"] {
@@ -473,6 +506,38 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
         );
     } else {
         assert!(!seen.body.is_empty(), "{name}: caller response body");
+    }
+    if mode == "stream" && upstream.ends_with("-v10") && caller.ends_with("-v10") {
+        let public_id = if op == "SubscribeToTask" {
+            HELD_TASK.to_owned()
+        } else {
+            seen.minted()
+        };
+        if caller == "grpc-v10" {
+            let mut task = field(1, public_id.as_bytes());
+            task.extend(field(2, b"ctx-1"));
+            task.extend(field(3, &[0x08, 2])); // TaskStatus.state = WORKING.
+                                               // The native port emits the protobuf payload without its transport frame.
+            assert_eq!(
+                seen.msgs.first(),
+                Some(&field(1, &task)),
+                "{name}: first StreamResponse.task"
+            );
+        } else {
+            let events = seen.events();
+            let first = events.first().expect("initial event");
+            let payload = if caller == "jsonrpc-v10" {
+                &first["result"]
+            } else {
+                first
+            };
+            assert_eq!(
+                payload["task"]["id"], public_id,
+                "{name}: initial caller task"
+            );
+            assert_eq!(payload["task"]["contextId"], "ctx-1");
+            assert_eq!(payload["task"]["status"]["state"], "TASK_STATE_WORKING");
+        }
     }
     host.assert_needs_declared(&name);
     json!({"caller": caller, "upstream": upstream, "op": op, "mode": mode, "case": case,

@@ -1,7 +1,7 @@
 {
   "id": "stream",
   "op": "SendStreamingMessage",
-  "about": "The send case's message on the streaming operation; the agent streams working, one artifact `hi back`, completed. A2A 1.0 sections 3.1.2, 4.2, 9.4.2, 10.7, 11.7; A2A 0.3.0 sections 7.2 and 3.2. A far end failing mid-stream: the plane ends the caller's stream with one error event in the binding's shape (docs/a2a.md, PS-8 ruling); on gRPC with error trailers.",
+  "about": "The send case's message on the streaming operation; the 1.0 agent starts with a working Task and then streams one artifact `hi back`, completed. A2A 1.0 sections 3.1.2, 4.2, 9.4.2, 10.7, 11.7; A2A 0.3.0 sections 7.2 and 3.2. A far end failing mid-stream: the plane ends the caller's stream with one error event in the binding's shape (docs/a2a.md, PS-8 ruling); on gRPC with error trailers.",
   "caller": {
     "jsonrpc-v03": {
       "error": {
@@ -289,8 +289,8 @@
                 "jsonrpc": "2.0",
                 "id": 1,
                 "result": {
-                  "statusUpdate": {
-                    "taskId": "far-task-1",
+                  "task": {
+                    "id": "far-task-1",
                     "contextId": "ctx-1",
                     "status": {
                       "state": "TASK_STATE_WORKING"
@@ -400,8 +400,8 @@
           "events": [
             {
               "data": {
-                "statusUpdate": {
-                  "taskId": "far-task-1",
+                "task": {
+                  "id": "far-task-1",
                   "contextId": "ctx-1",
                   "status": {
                     "state": "TASK_STATE_WORKING"
@@ -452,8 +452,8 @@
           "events": [
             {
               "data": {
-                "statusUpdate": {
-                  "taskId": "far-task-1",
+                "task": {
+                  "id": "far-task-1",
                   "contextId": "ctx-1",
                   "status": {
                     "state": "TASK_STATE_WORKING"
@@ -631,7 +631,7 @@
     },
     "jsonrpc-v10": {
       "a2a.request_bytes": 163,
-      "a2a.response_bytes": 451
+      "a2a.response_bytes": 439
     },
     "http_json-v03": {
       "a2a.request_bytes": 123,
@@ -639,7 +639,7 @@
     },
     "http_json-v10": {
       "a2a.request_bytes": 97,
-      "a2a.response_bytes": 349
+      "a2a.response_bytes": 337
     },
     "grpc-v10": {
       "a2a.request_bytes": 30,

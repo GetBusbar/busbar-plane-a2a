@@ -276,13 +276,18 @@ fn answer_payload(op: Op, value: &Value, v1: bool) -> J<'_> {
 
 /// A send's `configuration`: A2A 0.3's `blocking` is A2A 1.0's `returnImmediately` negated. A push config set
 /// inline is never forwarded (the request is refused before), so none is carried.
-fn configuration(value: &Value, v1: bool) -> J<'_> {
-    ir::write_configuration(ir::read_configuration(value), v1)
+fn configuration(value: Option<&Value>, source_v1: bool, v1: bool, include_default: bool) -> J<'_> {
+    ir::write_configuration(
+        ir::read_configuration(value, source_v1, include_default),
+        v1,
+    )
 }
 
 /// A call's params at the target version, only the members the target's request carries.
-fn params(op: Op, value: &Value, target: Leg) -> J<'_> {
+fn params(op: Op, value: &Value, source_v1: bool, target: Leg) -> J<'_> {
     let v1 = target.v1;
+    // Only unary sends have binding-dependent defaults for the execution mode.
+    let include_default = op == Op::Send && source_v1 != v1;
     let keep: &[&str] = match op {
         Op::Send | Op::Stream => &["tenant", "metadata"],
         Op::GetTask => &["tenant", "id", "historyLength"],
@@ -295,12 +300,18 @@ fn params(op: Op, value: &Value, target: Leg) -> J<'_> {
         match name {
             "message" if op.creates_task() => out.push(("message", message(member, v1))),
             "configuration" if op.creates_task() => {
-                out.push(("configuration", configuration(member, v1)));
+                out.push((
+                    "configuration",
+                    configuration(Some(member), source_v1, v1, include_default),
+                ));
             }
             "tenant" if !v1 || target.binding == Binding::Rest => {}
             _ if keep.contains(&name) => out.push((name, J::Raw(member))),
             _ => {}
         }
+    }
+    if include_default && value.get("configuration").is_none() {
+        out.push(("configuration", configuration(None, source_v1, v1, true)));
     }
     J::Obj(out)
 }
@@ -449,7 +460,7 @@ pub(crate) fn request(
             params.insert("id", id);
         }
     }
-    let mapped = params(op, held, to);
+    let mapped = params(op, held, relay.v1, to);
     match to.binding {
         Binding::JsonRpc => {
             let method = method_name(op, to.v1).ok_or_else(never)?;
@@ -631,6 +642,22 @@ pub(crate) fn mirror(to: Leg, far: &str, callback: &str, token: &str) -> Result<
 
 /// The most of one answer (or one gRPC message) the translation holds: past it the answer is no answer busbar reads.
 pub(crate) const HELD_MAX: usize = 16 * 1024 * 1024;
+
+/// Fill the staging buffer up to one wire unit. The caller drains complete units before
+/// taking more input. A full buffer with input left and no completed unit is over the limit.
+pub(crate) fn stage_prefix<'a>(
+    held: &mut Vec<u8>,
+    bytes: &'a [u8],
+    limit: usize,
+) -> Option<&'a [u8]> {
+    let take = bytes.len().min(limit.saturating_sub(held.len()));
+    if take == 0 {
+        return None;
+    }
+    let (prefix, rest) = bytes.split_at(take);
+    held.extend_from_slice(prefix);
+    Some(rest)
+}
 
 /// The A2A error a JSON-RPC error code names (A2A 1.0 section 5.4), with the agent's message.
 pub(crate) fn fail_of(code: i64, message: &str) -> RpcFail {
@@ -852,6 +879,10 @@ impl Answer {
         self.stream
     }
 
+    pub(crate) fn accepted(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
     /// The agent's trailers: a gRPC agent's status.
     pub(crate) fn trailers(&mut self, bytes: &[u8]) {
         if self.from.binding == Binding::Grpc {
@@ -864,27 +895,39 @@ impl Answer {
 
     /// One piece of the agent's answer; a stream's events it completes are pushed to `events`, each in the relay form.
     pub(crate) fn body(&mut self, bytes: &[u8], events: &mut Vec<Vec<u8>>) {
-        if self.over {
-            return;
-        }
-        if self.held.len() + bytes.len() > HELD_MAX {
-            self.over = true;
-            self.held = Vec::new();
+        self.body_limited(bytes, events, HELD_MAX);
+    }
+
+    fn body_limited(&mut self, bytes: &[u8], events: &mut Vec<Vec<u8>>, payload_limit: usize) {
+        let limit = if self.from.binding == Binding::Grpc {
+            payload_limit + 5 // The bound is on the protobuf payload.
+        } else {
+            payload_limit
+        };
+        let mut rest = bytes;
+        while !self.over && !rest.is_empty() {
+            let Some(next) = stage_prefix(&mut self.held, rest, limit) else {
+                self.over = true;
+                self.held = Vec::new();
+                if self.stream {
+                    events.push(self.event(Err(grpc::invalid_answer(
+                        "the agent answered an event larger than busbar reads",
+                    ))));
+                }
+                return;
+            };
+            rest = next;
             if self.stream {
-                events.push(self.event(Err(grpc::invalid_answer(
-                    "the agent answered an event larger than busbar reads",
-                ))));
+                self.read_events(events, payload_limit);
             }
-            return;
         }
-        self.held.extend_from_slice(bytes);
-        if !self.stream {
-            return;
-        }
+    }
+
+    fn read_events(&mut self, events: &mut Vec<Vec<u8>>, payload_limit: usize) {
         let mut done = 0;
         if self.from.binding == Binding::Grpc {
             loop {
-                match grpc::unframe(&self.held[done..], HELD_MAX) {
+                match grpc::unframe(&self.held[done..], payload_limit) {
                     Ok(Some((start, end))) => {
                         let message = &self.held[done + start..done + end];
                         let read = grpc::answer_message(self.op, message);
@@ -1104,6 +1147,7 @@ impl Answer {
             Binding::JsonRpc | Binding::Grpc => envelope(&self.id, "result", None, &mapped),
             Binding::Rest => bytes_of(&mapped),
         }
+        .map_err(|fail| grpc::invalid_answer(&fail.message))
     }
 
     fn error_body(&self, fail: &RpcFail) -> Vec<u8> {
@@ -1220,6 +1264,7 @@ fn output_part(value: &Value) -> crate::output::Part<'_> {
             Some(text) => Part::Text { text },
             None => Part::Unread,
         },
+        Some("data") if !value.get("data").is_object() => Part::Unread,
         Some("data") | None if value.get("data").is_some() => Part::Data {
             value: &value["data"],
         },
