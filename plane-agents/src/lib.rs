@@ -37,6 +37,7 @@ mod fronted;
 mod grpc;
 mod grpc_model;
 mod health;
+mod ir;
 mod json;
 mod leg;
 mod list;
