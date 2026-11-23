@@ -15,7 +15,7 @@
 //!    HTTP request and reply. Without `W_SIGHT` an unapproved agent is refused, like any call to it.
 //! 2. `upstream`: exchange 0 is `GET <base>/.well-known/agent-card.json`.
 //! 3. `piece(FROM_UPSTREAM)`: the card is held (up to [`CARD_MAX`]); nothing is relayed.
-//! 4. at the end of the card, by the agent's pin (docs/a2a.md "What Busbar verifies"):
+//! 4. after checking that the card is a JSON object, proceed by the agent's pin (docs/a2a.md "What Busbar verifies"):
 //!    - `jws_issuer_key`: TRUST(TRUST_VERIFY) and nothing else ([`crate::card_verify`]); only a
 //!      `SIGNED_VERIFIED` answer goes on to step 5. Any other verdict, or a card with no
 //!      signatures, is a failed sighting: nothing is sighted and the report is `error` with its
@@ -30,6 +30,7 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, SightRec, TrustAns, TrustItemState, TrustRec};
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
+use sonic_rs::JsonValueTrait;
 
 use crate::card_verify::{self, Asked};
 use crate::migrate::Mechanism;
@@ -229,7 +230,7 @@ impl Connect {
         self.card.extend_from_slice(&bytes[..bytes.len().min(room)]);
     }
 
-    /// The card has ended. A card that was fetched whole and is JSON is put to core by the
+    /// The card has ended. A card that was fetched whole and is a JSON object is put to core by the
     /// agent's pin (`Ok(None)`: the report follows core's answer, [`Connect::answer`]); anything
     /// else is reported now (`Ok(Some(status, body))`). `sha256` hashes the card (the host's,
     /// [`sha256`]); it is called only for a card that is sighted or unpinned, and when it fails
@@ -251,8 +252,10 @@ impl Connect {
                 self.failure("the agent's card is larger than a card may be"),
             )));
         }
-        if crate::json::parse(&self.card).is_err() {
-            return Ok(Some((502, self.failure(card_verify::NOT_JSON))));
+        match crate::json::parse(&self.card) {
+            Ok(card) if card.is_object() => {}
+            Ok(_) => return Ok(Some((502, self.failure(card_verify::NOT_OBJECT)))),
+            Err(_) => return Ok(Some((502, self.failure(card_verify::NOT_JSON)))),
         }
         match self.pin {
             // No root: nothing to approve, so nothing is sighted (core holds no sighting to
@@ -590,8 +593,31 @@ mod tests {
     }
 
     fn text<'a>(report: &'a sonic_rs::Value, name: &str) -> Option<&'a str> {
-        use sonic_rs::JsonValueTrait;
         report.get(name).and_then(|value| value.as_str())
+    }
+
+    #[test]
+    fn an_invalid_card_is_rejected_before_hashing_or_sighting() {
+        for pin in [
+            None,
+            Some(Mechanism::Unpinned),
+            Some(Mechanism::CertSpki),
+            Some(Mechanism::Mtls),
+            Some(Mechanism::JwsIssuerKey),
+        ] {
+            for (card, expected) in [
+                (b"[".as_slice(), card_verify::NOT_JSON),
+                (b"[]".as_slice(), card_verify::NOT_OBJECT),
+                (br#""closed""#.as_slice(), card_verify::NOT_OBJECT),
+            ] {
+                let mut connect = fetched(pin, card);
+                let mut out = Reply::new();
+                let (status, body) = connect.finish(&mut out, not_hashed).unwrap().unwrap();
+                assert_eq!(status, 502);
+                assert_eq!(text(&json(&body)["error"], "message"), Some(expected));
+                assert!(out.as_bytes().is_empty());
+            }
+        }
     }
 
     #[test]
