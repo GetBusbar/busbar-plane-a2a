@@ -580,11 +580,78 @@ fn grpc_error_info_distinguishes_errors_with_the_same_status() {
 }
 
 #[test]
+fn translated_answers_require_a_task_identity_and_status() {
+    for (op, payload) in [
+        (Op::GetTask, "null"),
+        (Op::GetTask, "[]"),
+        (Op::CancelTask, r#"{"message":{"messageId":"m"}}"#),
+        (Op::Send, r#"{"task":null}"#),
+        (
+            Op::Send,
+            r#"{"id":"t","status":{"state":"working"},"kind":"other"}"#,
+        ),
+        (
+            Op::Send,
+            r#"{"task":{"id":"t","status":{"state":"working"}},"message":{}}"#,
+        ),
+        (Op::GetTask, r#"{"status":{"state":"working"}}"#),
+        (Op::GetTask, r#"{"id":"" ,"status":{"state":"working"}}"#),
+        (Op::GetTask, r#"{"id":"t"}"#),
+        (Op::GetTask, r#"{"id":"t","status":{}}"#),
+        (Op::GetTask, r#"{"id":"t","status":{"state":7}}"#),
+        (Op::GetTask, r#"{"id":"t","status":{"state":"other"}}"#),
+        (Op::Stream, r#"{"statusUpdate":{"taskId":"t"}}"#),
+    ] {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":7,"result":{payload}}}"#);
+        let (status, body) = whole(op, JSONRPC_V10, REST_V10, 200, body.as_bytes());
+        assert_eq!(status, 502, "{payload}");
+        assert_eq!(
+            body["error"]["details"][0]["reason"], "INVALID_AGENT_RESPONSE",
+            "{payload}"
+        );
+    }
+    let (status, body) = whole(
+        Op::GetTask,
+        REST_V03,
+        JSONRPC_V10,
+        200,
+        br#"{"kind":"task","id":"t","status":{"state":"unknown"}}"#,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body["result"]["status"]["state"], "TASK_STATE_UNSPECIFIED");
+}
+
+#[test]
+fn grpc_task_status_presence_is_checked_before_model_defaults() {
+    // A task or status update carrying just field 1 (the ID).
+    let id_only = [0x0a, 1, b't'];
+    let task = [0x0a, 3, 0x0a, 1, b't'];
+    let update = [0x1a, 3, 0x0a, 1, b't'];
+    for (op, bytes) in [
+        (Op::GetTask, id_only.as_slice()),
+        (Op::CancelTask, &id_only),
+        (Op::Send, &task),
+        (Op::Stream, &task),
+        (Op::Subscribe, &update),
+    ] {
+        let fail = grpc::answer_message(op, bytes).expect_err("a missing status");
+        assert_eq!((fail.http, fail.code), (502, -32006));
+    }
+    // A present, empty TaskStatus encodes the proto3 zero enum (indeterminate).
+    let task = [0x0a, 1, b't', 0x1a, 0];
+    let task = grpc::answer_message(Op::GetTask, &task).expect("explicit status");
+    assert_eq!(
+        task.get("status").unwrap().get("state").as_str(),
+        Some("TASK_STATE_UNSPECIFIED")
+    );
+}
+
+#[test]
 fn grpc_answers_need_valid_completion_status_after_complete_messages() {
     use busbar_plugin_abi::records::{Reply, Writer};
 
-    let task = [0x0a, 1, b't'];
-    let stream_task = [0x0a, 3, 0x0a, 1, b't'];
+    let task = [0x0a, 1, b't', 0x1a, 2, 0x08, 2];
+    let stream_task = [0x0a, 7, 0x0a, 1, b't', 0x1a, 2, 0x08, 2];
     for status in [
         None,
         Some(b"".as_slice()),
@@ -727,8 +794,9 @@ fn a_request_for_more_input_completes_the_current_legacy_stream() {
 
 #[test]
 fn batched_wire_events_each_get_the_full_payload_limit() {
-    let sse = b"data: {\"task\":{\"id\":\"t\"}}\r\n\r\n";
-    let message = [0x0a, 3, 0x0a, 1, b't']; // StreamResponse { task { id: "t" } }
+    let sse =
+        b"data: {\"task\":{\"id\":\"t\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}\r\n\r\n";
+    let message = [0x0a, 7, 0x0a, 1, b't', 0x1a, 2, 0x08, 2]; // StreamResponse with a working task.
     let framed = grpc::frame(&message);
     for (leg, content_type, event, max) in [
         (REST_V10, "text/event-stream", sse.as_slice(), sse.len()),
@@ -930,11 +998,10 @@ fn output_gate_stream_end_has_its_own_document() {
 #[test]
 fn output_gate_malformed_task_collections_are_unread() {
     for payload in [
-        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"history":{"parts":[{"text":"secret"}]}}}"#,
-        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"artifacts":{"parts":[{"text":"secret"}]}}}"#,
-        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"history":null}}"#,
-        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"artifacts":false}}"#,
-        r#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"history":[],"artifacts":[]},"message":{"parts":[{"text":"secret"}]}}"#,
+        r#"{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"},"history":{"parts":[{"text":"secret"}]}}}"#,
+        r#"{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":{"parts":[{"text":"secret"}]}}}"#,
+        r#"{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"},"history":null}}"#,
+        r#"{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":false}}"#,
     ] {
         let input = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{payload}}}"#);
         let mut answer = Answer::new(Op::Send, JSONRPC_V10, JSONRPC_V10, Some("1"));

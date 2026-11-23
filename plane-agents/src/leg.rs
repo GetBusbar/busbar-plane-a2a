@@ -234,30 +234,68 @@ enum Payload {
     ArtifactUpdate,
 }
 
-fn payload_of(value: &Value) -> (Payload, &Value) {
-    for (name, payload) in [
+fn payload_of(op: Op, value: &Value) -> Result<(Payload, &Value), RpcFail> {
+    let invalid = || {
+        grpc::invalid_answer("the agent's answer does not carry the payload its operation requires")
+    };
+    let mut arms = [
         ("task", Payload::Task),
         ("message", Payload::Message),
         ("statusUpdate", Payload::StatusUpdate),
         ("artifactUpdate", Payload::ArtifactUpdate),
-    ] {
-        if let Some(inner) = value.get(name).filter(|inner| inner.is_object()) {
-            return (payload, inner);
+    ]
+    .into_iter()
+    .filter_map(|(name, kind)| value.get(name).map(|inner| (kind, inner)));
+    let (kind, inner) = if let Some(arm) = arms.next() {
+        if arms.next().is_some() || !arm.1.is_object() {
+            return Err(invalid());
+        }
+        arm
+    } else {
+        let kind = match value.get("kind") {
+            None => Payload::Task, // GetTask and CancelTask also return bare tasks.
+            Some(kind) => match kind.as_str() {
+                Some("task") => Payload::Task,
+                Some("message") => Payload::Message,
+                Some("status-update") => Payload::StatusUpdate,
+                Some("artifact-update") => Payload::ArtifactUpdate,
+                _ => return Err(invalid()),
+            },
+        };
+        (kind, value)
+    };
+    if (matches!(op, Op::GetTask | Op::CancelTask) && kind != Payload::Task)
+        || (!op.streams() && matches!(kind, Payload::ArtifactUpdate | Payload::StatusUpdate))
+    {
+        return Err(invalid());
+    }
+    if matches!(kind, Payload::Task | Payload::StatusUpdate) {
+        let id = if kind == Payload::Task {
+            "id"
+        } else {
+            "taskId"
+        };
+        let state = inner
+            .get("status")
+            .and_then(|status| status.get("state"))
+            .and_then(Value::as_str);
+        if inner.get(id).as_str().is_none_or(str::is_empty)
+            || !state.is_some_and(|s| {
+                crate::task::state_word(s).is_some()
+                    || matches!(s, "unknown" | "TASK_STATE_UNSPECIFIED")
+            })
+        {
+            return Err(grpc::invalid_answer(
+                "the agent's task or status update requires an ID and a valid status state",
+            ));
         }
     }
-    let payload = match value.get("kind").as_str() {
-        Some("message") => Payload::Message,
-        Some("status-update") => Payload::StatusUpdate,
-        Some("artifact-update") => Payload::ArtifactUpdate,
-        _ => Payload::Task,
-    };
-    (payload, value)
+    Ok((kind, inner))
 }
 
 /// One answer's (or one event's) payload at the target version: `SendMessageResponse`/`StreamResponse` (A2A 1.0,
 /// wrapped) or the bare kind-tagged object (A2A 0.3); a `GetTask` or `CancelTask` answer is the task itself in both.
-fn answer_payload(op: Op, value: &Value, v1: bool) -> J<'_> {
-    let (payload, inner) = payload_of(value);
+fn answer_payload(op: Op, payload: Payload, inner: &Value, v1: bool) -> J<'_> {
     if matches!(op, Op::GetTask | Op::CancelTask) {
         return task_object(inner, v1);
     }
@@ -1078,10 +1116,10 @@ impl Answer {
         }
     }
 
-    fn project(&mut self, read: Result<&Value, &RpcFail>) {
+    fn project(&mut self, read: Result<(Payload, &Value), &RpcFail>) {
         if let Some(output) = &mut self.output {
             let facts = match read {
-                Ok(payload) => output_answer(payload),
+                Ok((kind, inner)) => output_answer(kind, inner),
                 Err(fail) => crate::output::Answer::Error {
                     code: fail.code,
                     message: &fail.message,
@@ -1096,8 +1134,10 @@ impl Answer {
 
     /// One answer in the relay form, preserving its classified failure until the caller binding renders it.
     fn render(&mut self, read: Result<&Value, RpcFail>) -> Result<Vec<u8>, RpcFail> {
+        let read = read.and_then(|value| payload_of(self.op, value));
         self.project(read.as_ref().copied());
-        let mapped = answer_payload(self.op, read?, self.to.v1);
+        let (kind, inner) = read?;
+        let mapped = answer_payload(self.op, kind, inner, self.to.v1);
         match self.to.binding {
             Binding::JsonRpc | Binding::Grpc => envelope(&self.id, "result", None, &mapped),
             Binding::Rest => bytes_of(&mapped),
@@ -1268,18 +1308,8 @@ fn output_artifact(value: &Value) -> crate::output::Artifact<'_> {
 }
 
 /// Both versions' envelopes converge here; the output serializer only sees semantic IR.
-fn output_answer(value: &Value) -> crate::output::Answer<'_> {
+fn output_answer(kind: Payload, value: &Value) -> crate::output::Answer<'_> {
     use crate::output::Answer;
-    // A oneof must have one arm. Keep ambiguous or malformed arms unread instead of selecting
-    // the first one and silently hiding content in the others.
-    let arms = ["task", "message", "statusUpdate", "artifactUpdate"];
-    let mut present = arms.iter().filter_map(|name| value.get(*name));
-    if let Some(first) = present.next() {
-        if !first.is_object() || present.next().is_some() {
-            return Answer::Unread;
-        }
-    }
-    let (kind, value) = payload_of(value);
     if matches!(kind, Payload::Task)
         && ["history", "artifacts"]
             .iter()
