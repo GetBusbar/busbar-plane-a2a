@@ -262,8 +262,25 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
     }
     let current: Current = sonic_rs::from_slice(bag)
         .map_err(|e| config_error(format!("the a2a plane's settings: {e}")))?;
-    for name in current.agents.keys() {
+    for (name, agent) in &current.agents {
         check_name(name)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for origin in &agent.browser_origins {
+            let authority = busbar_contract::net::url_authority(origin);
+            if !matches!(authority.scheme, Some("http" | "https"))
+                || authority.userinfo.is_some()
+                || !authority.tail.is_empty()
+                || authority.host_port.ends_with(':')
+                || !authority
+                    .host_port
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_[]:".contains(&b))
+                || busbar_contract::net::parse_url(origin).is_err()
+                || !seen.insert(origin)
+            {
+                return Err(config_error(format!("agents.{name}.browser_origins must contain distinct, exact HTTP or HTTPS origins")));
+            }
+        }
     }
     debug_assert_eq!(current.format, FORMAT);
     Ok(Settled {

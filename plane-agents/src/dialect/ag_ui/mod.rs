@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Browser ingress for agent runs. The request path selects the caller's wire.
 
+pub(super) mod stream;
+#[cfg(test)]
+mod tests;
+
 use crate::ir::RpcFail;
 use serde::Serialize;
+use sonic_rs::{JsonValueTrait, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum BrowserLine {
@@ -24,6 +29,24 @@ impl BrowserLine {
         }
     }
 
+    /// A browser submission accidentally sent to an A2A send endpoint. An A2A
+    /// envelope may itself carry opaque extension fields named by a browser.
+    pub(crate) fn submission(root: &Value) -> Option<Self> {
+        if root.get("message").is_some()
+            || root.get("method").is_some()
+            || !root.get("messages").is_array()
+        {
+            return None;
+        }
+        if root.get("threadId").is_str() && root.get("runId").is_str() {
+            Some(Self::Run)
+        } else if root.get("id").is_str() {
+            Some(Self::Chat)
+        } else {
+            None
+        }
+    }
+
     fn pattern(self) -> &'static str {
         match self {
             Self::Run => Self::RUN_ROUTE,
@@ -39,7 +62,7 @@ impl BrowserLine {
 
     pub(crate) fn incompatible(self, protocol: &str) -> RpcFail {
         let caller = match self {
-            Self::Run => "ag-ui",
+            Self::Run => stream::RUN_PROTOCOL,
             Self::Chat => "ui-message-stream",
         };
         RpcFail::invalid_request(&format!(

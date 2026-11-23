@@ -35,6 +35,7 @@ mod card_verify;
 mod connect;
 mod content;
 mod dialect;
+pub use dialect::{RunFrame, RunStream, RunSubmission, StreamError, RUN_PROTOCOL};
 mod fronted;
 mod grpc;
 mod grpc_model;

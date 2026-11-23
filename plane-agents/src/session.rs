@@ -347,7 +347,7 @@ impl A2a {
         if let Some(origin) = origins.next() {
             if origins.next().is_some()
                 || !std::str::from_utf8(origin).is_ok_and(|value| {
-                    busbar_contract::jsonrpc::origin_admitted(value, &agent.browser_origins)
+                    crate::dialect::origin_admitted(value, &agent.browser_origins)
                 })
             {
                 call.refuse(
@@ -682,16 +682,23 @@ impl Plane for A2a {
                     // No route takes any other method: the refusal names it as the routes spell methods.
                     None => proto::parse_rest(&req.method.get().to_ascii_uppercase(), loc.rest),
                 };
-                parsed.map(|mut p| {
+                parsed.and_then(|mut p| {
                     if p.op.creates_task() {
-                        p.task = read().as_ref().ok().and_then(proto::message_task);
+                        let root = read().as_ref().ok();
+                        if let Some(line) = root.and_then(BrowserLine::submission) {
+                            return Err(line.incompatible(crate::UPSTREAM_DIALECT));
+                        }
+                        p.task = root.and_then(proto::message_task);
                     }
-                    p
+                    Ok(p)
                 })
             }
             (Binding::Rest, _) => Err(RpcFail::method_not_found(path)),
             (Binding::JsonRpc | Binding::Grpc, _) => match read() {
-                Ok(root) => proto::parse_rpc(root),
+                Ok(root) => proto::parse_rpc(root).map_err(|fail| {
+                    BrowserLine::submission(root)
+                        .map_or(fail, |line| line.incompatible(crate::UPSTREAM_DIALECT))
+                }),
                 Err(why) => Err(RpcFail::unread(why)),
             },
         };

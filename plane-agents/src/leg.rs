@@ -617,7 +617,7 @@ mod task_ir_tests;
 fn output_part(value: &Value) -> crate::output::Part<'_> {
     use crate::output::Part;
     let metadata = |name| value.get(name).and_then(Value::as_str);
-    let kind = value.get("kind").as_str();
+    let kind = metadata("kind");
     let file = value.get("file");
     let alternatives = ["text", "data", "raw", "url", "file"]
         .iter()

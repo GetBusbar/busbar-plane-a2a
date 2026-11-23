@@ -1,0 +1,18 @@
+data: {"type":"RUN_STARTED","threadId":"thread-1","runId":"earlier"}
+
+data: {"type":"RUN_FINISHED","threadId":"thread-1","runId":"earlier"}
+
+: keepalive
+
+data: {"type":"RUN_STARTED","threadId":"thread-1","runId":"run-1"}
+
+data: {"type":"TEXT_MESSAGE_START","messageId":"assistant-1","role":"assistant"}
+
+data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"assistant-1","delta":"Hello"}
+
+data: {"type":"TEXT_MESSAGE_END","messageId":"assistant-1"}
+
+data: {"type":"FUTURE_EVENT","extension":{"value":42}}
+
+data: {"type":"RUN_FINISHED","threadId":"thread-1","runId":"run-1"}
+

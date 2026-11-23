@@ -349,3 +349,27 @@ fn browser_agent_lines_check_the_named_origin_and_grant_before_protocol_selectio
         }
     }
 }
+
+#[test]
+fn posting_a_browser_submission_to_an_a2a_send_endpoint_names_the_protocol() {
+    let table = declared();
+    let host = harness();
+    let port = host
+        .open_plane("cross-protocol-body", CANONICAL)
+        .expect("open");
+    for path in ["/a2a/agents/vendor", "/a2a/agents/vendor/message:send"] {
+        for (_, body) in WEB_CALLS {
+            let route = route_of(&table, POST, path).expect("A2A route");
+            let mut observed = Observed::default();
+            port.request(&request(route, "POST", path), body, &mut |item| {
+                observed.take(item)
+            })
+            .expect("request");
+            let error = observed.json(400);
+            assert!(error["error"]["message"]
+                .as_str()
+                .expect("error text")
+                .contains("a2a"));
+        }
+    }
+}
