@@ -30,6 +30,12 @@ static HOST: Host = Host::new(
     },
 );
 
+/// The `PlaneReq.auth` core hands a request on `ROOT_RPC`: the mask its caller class stands for (the route states
+/// class HOLDER and no mask; `route1::caller_mask` is the loader's one rule). The plane reads none of it.
+fn holder_mask() -> u32 {
+    busbar_plugin_abi::vocab::route1::caller_mask(crate::route::HOLDER, 0)
+}
+
 fn documents(out: &OutLease<'_>) -> Vec<serde_json::Value> {
     out.with_answer(|bytes| {
         Records::new(bytes)
@@ -61,7 +67,7 @@ fn request_and_lookup_refusals_state_one_output_only_when_screened() {
         let req = plane::PlaneReq {
             route: crate::route::ROOT_RPC,
             flags,
-            auth: plane::AUTH_PRINCIPAL,
+            auth: holder_mask(),
             _r: 0,
             method: Str::new("POST"),
             path: Str::new("/a2a"),
@@ -172,7 +178,7 @@ fn gate_refusal_after_a_released_window_ends_send_and_resubscribe_in_dialect() {
     let req = plane::PlaneReq {
         route: crate::route::ROOT_RPC,
         flags: plane::RQ_OUTPUT,
-        auth: plane::AUTH_PRINCIPAL,
+        auth: holder_mask(),
         _r: 0,
         method: Str::new("POST"),
         path: Str::new("/a2a"),

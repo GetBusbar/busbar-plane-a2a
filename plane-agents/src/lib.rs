@@ -124,7 +124,7 @@ pub(crate) const CLASS_REQUEST_BYTES: &str = "a2a.request_bytes";
 /// The billable class of the response bytes an agent answered with.
 pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 
-/// The routes this plane serves: id, method bits, auth mask, path pattern. Core owns the listener, the path
+/// The routes this plane serves: id, method bits, caller class, path pattern. Core owns the listener, the path
 /// claims and the authentication; the plane only names what it takes.
 pub(crate) mod route {
     /// `RouteRec.methods`: the kept encoding of core's route table (the abi names no method bits).
@@ -170,20 +170,29 @@ pub(crate) mod route {
     /// "The audience"): public by definition, since a caller who needs it has no token yet.
     pub(crate) const RESOURCE_METADATA: u32 = 13;
 
-    /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with auth exactly AUTH_OPERATOR, the pattern
-    /// relative to the instance's admin ops mount.
+    /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with caller class HOLDER (core runs its admin
+    /// chain because the route is ROUTE_ADMIN), the pattern relative to the instance's admin ops mount.
     pub(crate) const ADMIN: &[(u32, u32, &str)] = &[
         (ADMIN_HEALTH, GET, "/health"),
         (ADMIN_CONNECT, POST, "/agents/{name}/connect"),
     ];
 
-    /// The caller class a route's auth mask states: a public route admits anyone, every other route a
-    /// credential holder.
-    pub(crate) const fn caller_class(auth: u32) -> u32 {
-        if auth == super::plane::AUTH_PUBLIC {
-            super::plane::CALLER_ANYONE
+    /// A credential holder: core verifies the caller before the plane sees a byte (D_ROUTE_CALLER).
+    pub(crate) const HOLDER: u32 = super::plane::CALLER_HOLDER;
+    /// Anyone: the route reads no busbar credential (busbar's own card, the push callback, the RFC 9728 document).
+    pub(crate) const ANYONE: u32 = super::plane::CALLER_ANYONE;
+
+    /// The `RouteRec.auth` word a data route of caller class `class` states. A holder's route states 0: its
+    /// class alone says who it admits (D_ROUTE_CALLER, plane 1.6). An anyone route still states the PUBLIC
+    /// mask, which its class admits beside it: today's core reads a bare ANYONE class as the OPTIONAL mask
+    /// (`route1::caller_mask`), which runs the chain on a presented credential (the push callback's agent
+    /// presents its own bearer in `authorization`) and leaves the route unmounted on a seat bound to no
+    /// resource, so this plane keeps PUBLIC until core serves the class alone that way.
+    pub(crate) const fn stated_mask(class: u32) -> u32 {
+        if class == ANYONE {
+            super::plane::AUTH_PUBLIC
         } else {
-            super::plane::CALLER_HOLDER
+            0
         }
     }
 
@@ -224,76 +233,36 @@ pub(crate) mod route {
         (RESOURCE_METADATA, Admission::free()),
     ];
 
-    /// `(id, methods, auth, pattern)`. One agent's endpoint is `/a2a/agents/{agent_id}` under the mount (docs/a2a.md
-    /// "The three bindings, and what is mounted"); core puts a request on the most specific route that matches it,
-    /// so `POST` there is the agent's JSON-RPC endpoint and `GET` its card, never a row of `/a2a/{*rest}`. A
-    /// pattern matches its `/` spelling too.
+    /// `(id, methods, caller class, pattern)`. One agent's endpoint is `/a2a/agents/{agent_id}` under the mount
+    /// (docs/a2a.md "The three bindings, and what is mounted"); core puts a request on the most specific route that
+    /// matches it, so `POST` there is the agent's JSON-RPC endpoint and `GET` its card, never a row of
+    /// `/a2a/{*rest}`. A pattern matches its `/` spelling too.
     pub(crate) const TABLE: &[(u32, u32, u32, &str)] = &[
-        (
-            BrowserLine::RUN_ID,
-            POST,
-            super::plane::AUTH_PRINCIPAL,
-            BrowserLine::RUN_ROUTE,
-        ),
-        (
-            BrowserLine::CHAT_ID,
-            POST,
-            super::plane::AUTH_PRINCIPAL,
-            BrowserLine::CHAT_ROUTE,
-        ),
-        (
-            GRPC,
-            POST,
-            super::plane::AUTH_PRINCIPAL,
-            "/lf.a2a.v1.A2AService/{*method}",
-        ),
-        (
-            CARD_ROOT,
-            GET,
-            super::plane::AUTH_PUBLIC,
-            "/.well-known/agent-card.json",
-        ),
+        (BrowserLine::RUN_ID, POST, HOLDER, BrowserLine::RUN_ROUTE),
+        (BrowserLine::CHAT_ID, POST, HOLDER, BrowserLine::CHAT_ROUTE),
+        (GRPC, POST, HOLDER, "/lf.a2a.v1.A2AService/{*method}"),
+        (CARD_ROOT, GET, ANYONE, "/.well-known/agent-card.json"),
         (
             CARD,
             GET,
-            super::plane::AUTH_PRINCIPAL,
+            HOLDER,
             "/a2a/agents/{agent_id}/.well-known/agent-card.json",
         ),
-        (
-            AGENT_CARD,
-            GET,
-            super::plane::AUTH_PRINCIPAL,
-            "/a2a/agents/{agent_id}",
-        ),
-        (
-            AGENT_RPC,
-            POST,
-            super::plane::AUTH_PRINCIPAL,
-            "/a2a/agents/{agent_id}",
-        ),
+        (AGENT_CARD, GET, HOLDER, "/a2a/agents/{agent_id}"),
+        (AGENT_RPC, POST, HOLDER, "/a2a/agents/{agent_id}"),
         (
             AGENT_REST,
             GET | POST,
-            super::plane::AUTH_PRINCIPAL,
+            HOLDER,
             "/a2a/agents/{agent_id}/{*rest}",
         ),
-        (ROOT_RPC, POST, super::plane::AUTH_PRINCIPAL, "/a2a"),
-        (
-            PUSH_IN,
-            POST,
-            super::plane::AUTH_PUBLIC,
-            crate::push::CALLBACK_PATH,
-        ),
-        (
-            ROOT_REST,
-            GET | POST,
-            super::plane::AUTH_PRINCIPAL,
-            "/a2a/{*rest}",
-        ),
+        (ROOT_RPC, POST, HOLDER, "/a2a"),
+        (PUSH_IN, POST, ANYONE, crate::push::CALLBACK_PATH),
+        (ROOT_REST, GET | POST, HOLDER, "/a2a/{*rest}"),
         (
             RESOURCE_METADATA,
             GET,
-            super::plane::AUTH_PUBLIC,
+            ANYONE,
             crate::card::RESOURCE_METADATA_PATH,
         ),
     ];
@@ -505,22 +474,17 @@ impl Open for A2a {
         d.item_text(plane::tag::D_REGISTRATION_DEFAULT_DIALECT, UPSTREAM_DIALECT);
         // `agents.push.ca`: the operator CA push deliveries are pinned to. Core binds the PEM (`{"$trust": n}`).
         d.trust_path("/push/ca");
-        for (id, methods, auth, pattern) in route::TABLE {
+        for (id, methods, class, pattern) in route::TABLE {
             d.item(
                 plane::tag::D_ROUTE,
-                &wire::route_body(*id, *methods, 0, *auth, pattern),
+                &wire::route_body(*id, *methods, 0, route::stated_mask(*class), pattern),
             );
         }
+        // An admin verb states no mask: HOLDER on a ROUTE_ADMIN route is the operator's (core's admin chain).
         for (id, methods, pattern) in route::ADMIN {
             d.item(
                 plane::tag::D_ROUTE,
-                &wire::route_body(
-                    *id,
-                    *methods,
-                    plane::ROUTE_ADMIN,
-                    plane::AUTH_OPERATOR,
-                    pattern,
-                ),
+                &wire::route_body(*id, *methods, plane::ROUTE_ADMIN, 0, pattern),
             );
         }
         // Every route states its record, so none can be mounted unadmitted.
@@ -532,16 +496,13 @@ impl Open for A2a {
         }
         // The caller class of every route: core binds auth to a route from its own config; the plane states
         // only who the route admits.
-        for (id, _, auth, _) in route::TABLE {
-            d.item(
-                tag::D_ROUTE_CALLER,
-                &wire::route_caller_body(*id, route::caller_class(*auth)),
-            );
+        for (id, _, class, _) in route::TABLE {
+            d.item(tag::D_ROUTE_CALLER, &wire::route_caller_body(*id, *class));
         }
         for (id, ..) in route::ADMIN {
             d.item(
                 tag::D_ROUTE_CALLER,
-                &wire::route_caller_body(*id, plane::CALLER_HOLDER),
+                &wire::route_caller_body(*id, route::HOLDER),
             );
         }
         d.item_text(plane::tag::D_MOUNT, MOUNT);

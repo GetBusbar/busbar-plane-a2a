@@ -104,6 +104,49 @@ fn an_inline_registration_hands_its_connection_to_core_like_an_entry() {
     );
 }
 
+/// Every D_ROUTE the image states, as `(route, flags, auth)` (`RouteRec`: route, methods, flags, auth words).
+fn declared_routes(all: &[(u16, Vec<u8>)]) -> Vec<(u32, u32, u32)> {
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("a word"));
+    all.iter()
+        .filter(|(t, _)| *t == tag::D_ROUTE)
+        .map(|(_, b)| (word(b, 0), word(b, 8), word(b, 12)))
+        .collect()
+}
+
+/// Who may call each route is its caller class (D_ROUTE_CALLER, plane 1.6), stated exactly once per route. A
+/// credential holder's route, data or admin, states mask 0: no principal or operator bit is written. The one mask
+/// still stated is PUBLIC, on an anyone route only (held: today's core reads a bare ANYONE as OPTIONAL, which
+/// would run the chain on the push callback's own bearer). The admitted image (the real loader) agrees.
+#[test]
+fn every_route_states_its_caller_class_and_a_holder_route_no_mask() {
+    use busbar_plugin_abi::plane::{AUTH_PUBLIC, CALLER_ANYONE, CALLER_HOLDER};
+    let all = described();
+    let routes = declared_routes(&all);
+    assert!(!routes.is_empty());
+    let callers: Vec<(u32, u32)> = all
+        .iter()
+        .filter(|(t, _)| *t == tag::D_ROUTE_CALLER)
+        .map(|(_, b)| {
+            assert_eq!(b.len(), 8, "RouteCallerRec, no tail");
+            let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("a word"));
+            (word(0), word(4))
+        })
+        .collect();
+    assert_eq!(callers.len(), routes.len(), "one class per route, no more");
+    for (route, _flags, auth) in &routes {
+        let classes: Vec<u32> = callers
+            .iter()
+            .filter(|(r, _)| r == route)
+            .map(|(_, c)| *c)
+            .collect();
+        match classes.as_slice() {
+            [CALLER_HOLDER] => assert_eq!(*auth, 0, "holder route {route} states a mask"),
+            [CALLER_ANYONE] => assert_eq!(*auth, AUTH_PUBLIC, "anyone route {route}"),
+            other => panic!("route {route} states classes {other:?}"),
+        }
+    }
+}
+
 /// The plane states its mount once, `/a2a`: core binds every route of the instance to the resource
 /// `<public_url>/a2a` (D6).
 #[test]

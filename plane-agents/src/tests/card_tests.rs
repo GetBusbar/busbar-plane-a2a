@@ -152,13 +152,13 @@ fn the_protected_resource_is_public_url_a2a() {
 /// binds the route to the resource it names); the document itself is public and moves no money.
 #[test]
 fn every_credential_route_names_the_metadata_and_the_metadata_is_public() {
-    use busbar_plugin_abi::plane::{AUTH_PRINCIPAL, AUTH_PUBLIC};
-    for (id, methods, auth, pattern) in crate::route::TABLE {
+    use crate::route::{ANYONE, HOLDER};
+    for (id, methods, class, pattern) in crate::route::TABLE {
         let (_, admission) = crate::route::ADMISSIONS
             .iter()
             .find(|(route, _)| route == id)
             .expect("a record");
-        if *auth == AUTH_PRINCIPAL {
+        if *class == HOLDER {
             assert_eq!(
                 admission.challenge,
                 Some(crate::card::CHALLENGE),
@@ -169,10 +169,10 @@ fn every_credential_route_names_the_metadata_and_the_metadata_is_public() {
         }
         if *id == crate::route::RESOURCE_METADATA {
             assert_eq!(
-                (*methods, *auth, *pattern),
+                (*methods, *class, *pattern),
                 (
                     crate::route::GET,
-                    AUTH_PUBLIC,
+                    ANYONE,
                     "/.well-known/oauth-protected-resource/a2a"
                 )
             );

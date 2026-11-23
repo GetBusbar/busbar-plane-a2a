@@ -13,16 +13,22 @@ fn the_root_term_is_agents() {
     assert_eq!(crate::ROOT_TERM, "agents");
 }
 
+/// Exactly three routes read no busbar credential (busbar's own card, the push callback an agent calls with its
+/// own token, the RFC 9728 document a caller reads before it holds a token) and admit anyone; every other data
+/// route admits a credential holder. No route is a signed sender's.
 #[test]
 fn a_public_route_admits_anyone_and_every_other_a_holder() {
-    for (id, _, auth, pattern) in route::TABLE {
-        let class = route::caller_class(*auth);
-        if *auth == plane::AUTH_PUBLIC {
-            assert_eq!(class, plane::CALLER_ANYONE, "route {id} {pattern}");
+    let anyone = [route::CARD_ROOT, route::PUSH_IN, route::RESOURCE_METADATA];
+    for (id, _, class, pattern) in route::TABLE {
+        if anyone.contains(id) {
+            assert_eq!(*class, plane::CALLER_ANYONE, "route {id} {pattern}");
         } else {
-            assert_eq!(class, plane::CALLER_HOLDER, "route {id} {pattern}");
+            assert_eq!(*class, plane::CALLER_HOLDER, "route {id} {pattern}");
         }
+        assert_ne!(*class, plane::CALLER_SIGNED, "route {id} {pattern}");
     }
+    assert_eq!(route::HOLDER, plane::CALLER_HOLDER);
+    assert_eq!(route::ANYONE, plane::CALLER_ANYONE);
 }
 
 #[test]

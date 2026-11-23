@@ -264,7 +264,17 @@ fn health_is_declared_as_an_operator_only_admin_get() {
     assert_eq!(health.methods, 1);
     assert_eq!(&*health.pattern, "/health");
     assert_eq!(health.flags, plane::ROUTE_ADMIN);
-    assert_eq!(health.auth, plane::AUTH_OPERATOR);
+    // The image states class HOLDER and no mask; the admitted route is the operator's because it is ROUTE_ADMIN
+    // (the loader's one rule, `route1::caller_mask`), never a data holder's.
+    assert_eq!(port.route_caller(ADMIN_HEALTH), Some(plane::CALLER_HOLDER));
+    assert_eq!(
+        health.auth,
+        busbar_plugin_abi::vocab::route1::caller_mask(plane::CALLER_HOLDER, plane::ROUTE_ADMIN)
+    );
+    assert_ne!(
+        health.auth,
+        busbar_plugin_abi::vocab::route1::caller_mask(plane::CALLER_HOLDER, 0)
+    );
     assert_eq!(
         port.routes()
             .iter()
