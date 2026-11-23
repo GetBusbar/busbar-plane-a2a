@@ -2368,6 +2368,15 @@ impl A2a {
         self.agents.values().map(|agent| agent.pushes.len()).sum()
     }
 
+    /// Count and install under one instance-wide lock. Deletions may free space while this runs.
+    fn hold_push(&self, reservation: &push::Reservation, reg: push::Reg) -> Result<(), RpcFail> {
+        let _installs = self
+            .push_installs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reservation.hold(reg, self.pushes_held() >= push::HELD_MAX)
+    }
+
     /// A push-config verb on the caller's own task (its record found). A set on a task that has ended is refused;
     /// a live one has its callback judged by core next ([`admit`]). Get, list and delete are answered from busbar's
     /// registration for the task, never relayed, and never repeat the caller's credential.
@@ -2458,20 +2467,12 @@ impl A2a {
         if let Some(fail) = s.callback.as_ref().and_then(|cb| cb.refused(verdict)) {
             return s.refuse(out, &fail);
         }
-        let Some((agent, ours, far)) = self.push_task(s) else {
+        let Some((_, ours, _)) = self.push_task(s) else {
             let fail = RpcFail::invalid_params(
                 "the agent has not named this task yet: a push notification config can follow once it has",
             );
             return s.refuse(out, &fail);
         };
-        if agent.pushes.view(&far, &ours).is_none() && self.pushes_held() >= push::HELD_MAX {
-            let fail = RpcFail::refused(
-                503,
-                "this instance holds as many push notification configs as it may (4096); try again once a task \
-                 has ended",
-            );
-            return s.refuse(out, &fail);
-        }
         if self.callback().is_none() {
             return self.push_minted(s, None, out);
         }
@@ -2538,8 +2539,8 @@ impl A2a {
         let named = push::SetCfg::default();
         let set = s.push_set.as_ref().unwrap_or(&named);
         let reg = push::Reg::new(&ours, mac, set, &callback, s.v1, s.held_state);
-        if !reservation.hold(reg) {
-            return s.refuse(out, &push::task_ended());
+        if let Err(fail) = self.hold_push(&reservation, reg) {
+            return s.refuse(out, &fail);
         }
         let (Some(mac), Some(at)) = (mac, at) else {
             return set_answer(s, out);
@@ -3209,6 +3210,7 @@ mod grant_kind_tests {
             converted: None,
             push_ca: None,
             push_lookups: Default::default(),
+            push_installs: Default::default(),
         }
     }
 

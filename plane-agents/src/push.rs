@@ -868,18 +868,31 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    /// Replace the config and its token if the task has stayed live while the host prepared them.
-    pub(crate) fn hold(&self, reg: Reg) -> bool {
+    /// Install the config and its token if the task stayed live while the host prepared them.
+    /// The caller excludes other installers while checking instance capacity and holding the config.
+    pub(crate) fn hold(&self, reg: Reg, at_capacity: bool) -> Result<(), RpcFail> {
         let mut state = self.book.lock();
         if state
             .pending
             .get(&self.far)
-            .is_some_and(|set| !set.retired && set.ours == reg.ours)
+            .is_none_or(|set| set.retired || set.ours != reg.ours)
         {
-            state.held.insert(self.far.clone(), reg);
-            return true;
+            return Err(task_ended());
         }
-        false
+        if at_capacity
+            && state
+                .held
+                .get(&self.far)
+                .is_none_or(|old| old.ours != reg.ours)
+        {
+            return Err(RpcFail::refused(
+                503,
+                "this instance holds as many push notification configs as it may (4096); try again once a task \
+                 has ended",
+            ));
+        }
+        state.held.insert(self.far.clone(), reg);
+        Ok(())
     }
 }
 
