@@ -200,76 +200,173 @@ fn gate_refusal_after_a_released_window_ends_send_and_resubscribe_in_dialect() {
         records
     };
 
-    for (subscribe, request) in [
-        (false, br#"{"jsonrpc":"2.0","id":7,"method":"message/stream","params":{"message":{"role":"user","parts":[{"kind":"text","text":"hello"}]}}}"#.as_slice()),
-        (true, br#"{"jsonrpc":"2.0","id":7,"method":"tasks/resubscribe","params":{"id":"ours"}}"#.as_slice()),
-    ] {
+    const STREAM: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"message/stream","params":{"message":{"role":"user","parts":[{"kind":"text","text":"hello"}]}}}"#;
+    const SUBSCRIBE: &[u8] =
+        br#"{"jsonrpc":"2.0","id":7,"method":"tasks/resubscribe","params":{"id":"ours"}}"#;
+    for (subscribe, request) in [(false, STREAM), (true, SUBSCRIBE)] {
         let (status, session) = entry::guard_fixed(1, slot::request as u8, &mut backing, |out| {
-            pack::request(0, &req, Bytes::new(request), |call| instance.open_session(slot::request, call, out))
-        }).expect("request entry");
+            pack::request(0, &req, Bytes::new(request), |call| {
+                instance.open_session(slot::request, call, out)
+            })
+        })
+        .expect("request entry");
         assert_eq!(status, Status::OK);
         let mut session = session.unwrap();
 
         let mut access = Reply::new();
         let flags = if subscribe {
             let key = b"task/ours";
-            access.put_pod_tail(tag::LOOKUP_HIT, &plane::LookupHit{ lookup: 0, key_len: key.len() as u32 },
-                b"task/oursvendor\nworking\nfar").unwrap();
+            access
+                .put_pod_tail(
+                    tag::LOOKUP_HIT,
+                    &plane::LookupHit {
+                        lookup: 0,
+                        key_len: key.len() as u32,
+                    },
+                    b"task/oursvendor\nworking\nfar",
+                )
+                .unwrap();
             plane::P_LOOKUP
         } else {
-            access.put_pod(tag::ENTITLE_ANS, &plane::EntitleAns {check: 1, granted: 1}).unwrap();
+            access
+                .put_pod(
+                    tag::ENTITLE_ANS,
+                    &plane::EntitleAns {
+                        check: 1,
+                        granted: 1,
+                    },
+                )
+                .unwrap();
             plane::P_ENTITLE
         };
         let access = piece(&mut session, plane::FROM_CORE, 0, flags, access.as_bytes());
         assert_eq!(bodies(&access, tag::TRUST).len(), 1);
-        let forward = piece(&mut session, plane::FROM_CORE, 0, plane::P_TRUST, trust(1).as_bytes());
+        let forward = piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_TRUST,
+            trust(1).as_bytes(),
+        );
         assert_eq!(bodies(&forward, tag::FORWARD).len(), 1);
         let target = plane::Target {
-            attempt: 0, flags: 0, dialect: Str::new("a2a"), model: Str::EMPTY,
-            base_path: Str::new("/agent"), upstream: Str::new("vendor"),
-            provider: Str::EMPTY, params: Slice::EMPTY, admission: Bytes::EMPTY,
+            attempt: 0,
+            flags: 0,
+            dialect: Str::new("a2a"),
+            model: Str::EMPTY,
+            base_path: Str::new("/agent"),
+            upstream: Str::new("vendor"),
+            provider: Str::EMPTY,
+            params: Slice::EMPTY,
+            admission: Bytes::EMPTY,
         };
-        assert_eq!(pack::upstream(0, &target, |call| session.call(slot::upstream, call, &mut out)), Status::OK);
-        piece(&mut session, plane::FROM_UPSTREAM, 0, plane::P_HEAD, head("application/json").as_bytes());
-        piece(&mut session, plane::FROM_UPSTREAM, 0, plane::P_BODY | plane::P_END, br#"{"name":"Vendor","version":"1.0"}"#);
-        let call = piece(&mut session, plane::FROM_CORE, 0, plane::P_TRUST, trust(3).as_bytes());
+        assert_eq!(
+            pack::upstream(0, &target, |call| session.call(
+                slot::upstream,
+                call,
+                &mut out
+            )),
+            Status::OK
+        );
+        piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            0,
+            plane::P_HEAD,
+            head("application/json").as_bytes(),
+        );
+        piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            0,
+            plane::P_BODY | plane::P_END,
+            br#"{"name":"Vendor","version":"1.0"}"#,
+        );
+        let call = piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_TRUST,
+            trust(3).as_bytes(),
+        );
         assert_eq!(bodies(&call, tag::UP_NEW).len(), 1);
-        let start = piece(&mut session, plane::FROM_UPSTREAM, 1, plane::P_HEAD, head("text/event-stream").as_bytes());
+        let start = piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            1,
+            plane::P_HEAD,
+            head("text/event-stream").as_bytes(),
+        );
         assert!(bodies(&start, tag::OUTPUT).is_empty());
 
         let first = b"data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"kind\":\"task\",\"id\":\"far\",\"status\":{\"state\":\"working\"}}}\r\n\r\n";
         let second = b"data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"kind\":\"status-update\",\"taskId\":\"far\",\"status\":{\"state\":\"working\"}}}\n\n";
-        let good = piece(&mut session, plane::FROM_UPSTREAM, 1, plane::P_BODY, &[first.as_slice(),second].concat());
+        let good = piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            1,
+            plane::P_BODY,
+            &[first.as_slice(), second].concat(),
+        );
         assert_eq!(bodies(&good, tag::BODY).len(), 2);
         let docs = bodies(&good, tag::OUTPUT);
         assert_eq!(docs.len(), 1);
-        let lines = serde_json::Deserializer::from_slice(docs[0]).into_iter::<serde_json::Value>()
-            .collect::<Result<Vec<_>,_>>().unwrap();
+        let lines = serde_json::Deserializer::from_slice(docs[0])
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["kind"], "task");
         assert_eq!(lines[1]["kind"], "status");
 
         let artifact = b"data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"far\",\"artifact\":{\"parts\":[{\"kind\":\"text\",\"text\":\"hold-this-artifact\"}]}}}\n\n";
-        let held = piece(&mut session, plane::FROM_UPSTREAM, 1, plane::P_BODY, artifact);
+        let held = piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            1,
+            plane::P_BODY,
+            artifact,
+        );
         let docs = bodies(&held, tag::OUTPUT);
         assert_eq!(docs.len(), 1);
         let facts: serde_json::Value = serde_json::from_slice(docs[0]).unwrap();
         assert_eq!(facts["artifact"]["parts"][0]["text"], "hold-this-artifact");
 
         let mut refusal = Reply::new();
-        refusal.put_pod_tail(tag::REFUSAL, &plane::RefusalRec { code: R_POLICY, status: 403 }, b"output refused").unwrap();
-        let last = piece(&mut session, plane::FROM_UPSTREAM, 1, plane::P_ERROR, refusal.as_bytes());
+        refusal
+            .put_pod_tail(
+                tag::REFUSAL,
+                &plane::RefusalRec {
+                    code: R_POLICY,
+                    status: 403,
+                },
+                b"output refused",
+            )
+            .unwrap();
+        let last = piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            1,
+            plane::P_ERROR,
+            refusal.as_bytes(),
+        );
         assert_eq!(bodies(&last, tag::END).len(), 1);
         let wire = bodies(&last, tag::BODY);
         assert_eq!(wire.len(), 1);
-        let error: serde_json::Value = serde_json::from_slice(wire[0].strip_prefix(b"data: ").unwrap()).unwrap();
+        let error: serde_json::Value =
+            serde_json::from_slice(wire[0].strip_prefix(b"data: ").unwrap()).unwrap();
         assert_eq!(error["id"], 7);
         assert_eq!(error["error"]["code"], -32004);
         let docs = bodies(&last, tag::OUTPUT);
         assert_eq!(docs.len(), 1);
         let facts: serde_json::Value = serde_json::from_slice(docs[0]).unwrap();
         assert_eq!(facts["code"], -32004);
-        assert!(!last.windows(b"hold-this-artifact".len()).any(|s| s == b"hold-this-artifact"));
-        assert_eq!(pack::end(0, |call| session.end(slot::end, call, &mut out)), Status::OK);
+        assert!(!last
+            .windows(b"hold-this-artifact".len())
+            .any(|s| s == b"hold-this-artifact"));
+        assert_eq!(
+            pack::end(0, |call| session.end(slot::end, call, &mut out)),
+            Status::OK
+        );
     }
 }
