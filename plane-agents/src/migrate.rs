@@ -12,7 +12,7 @@
 //! - the plane keeps member names, the pin mechanism word, the two cadence strings and attached hooks.
 //!
 //! The marker is `format`: absent = the 1.5.x shape (flat section, or wrapped in `agents:`); `2` = current (one
-//! read, nothing written); anything newer is refused R_VERSION, text starting NEWER, and nothing is written.
+//! read, the canonical bag returned to core as CONFIG); anything newer is refused R_VERSION, text starting NEWER.
 
 use std::collections::BTreeMap;
 
