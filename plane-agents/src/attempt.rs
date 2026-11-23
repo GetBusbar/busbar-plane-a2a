@@ -28,7 +28,13 @@ const fn verdict(verdict: u32, class: u32, retry_after_s: u64) -> Verdict {
 /// Classify one upstream status. `retry_after` is the `retry-after` header's text, in seconds (an HTTP date or
 /// anything else states no delay).
 pub(crate) fn classify(status: u16, retry_after: Option<&str>) -> Verdict {
-    let retry_after_s = || retry_after.and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let retry_after_s = || {
+        retry_after
+            .map(|value| value.trim_matches([' ', '\t']))
+            .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    };
     match status {
         200..=299 => verdict(ATT_OK, FC_NONE, 0),
         // busbar presents its own credential: an agent refusing it is that member's failure, not the caller's.
