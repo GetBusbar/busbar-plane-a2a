@@ -249,12 +249,34 @@ fn proto_json(message: &impl serde::Serialize) -> Result<sonic_rs::Value, RpcFai
     sonic_rs::from_slice(&json).map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
 
+/// Direct Value deserialization loses the raw spelling of numbers under arbitrary_precision.
+/// Serializing first also preserves the selected object-key order for nullable protobuf oneof arms.
+fn requires_text_decode(value: &sonic_rs::Value) -> bool {
+    use sonic_rs::JsonValueTrait;
+    if value.is_number() {
+        return true;
+    }
+    if let Some(object) = value.as_object() {
+        return object
+            .iter()
+            .any(|(_, member)| member.is_null() || requires_text_decode(member));
+    }
+    value
+        .as_array()
+        .is_some_and(|array| array.iter().any(requires_text_decode))
+}
+
 fn encode<M>(value: &sonic_rs::Value) -> Result<Vec<u8>, RpcFail>
 where
     M: prost::Message + crate::grpc_model::Normal + serde::de::DeserializeOwned,
 {
-    let bytes = sonic_rs::to_vec(value).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    let mut message: M = sonic_rs::from_slice(&bytes)
+    let decoded = if requires_text_decode(value) {
+        let bytes = sonic_rs::to_vec(value).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
+        sonic_rs::from_slice(&bytes)
+    } else {
+        sonic_rs::from_value(value)
+    };
+    let mut message: M = decoded
         .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
     message
         .normal()
