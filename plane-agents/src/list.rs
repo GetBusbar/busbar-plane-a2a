@@ -32,6 +32,9 @@ const CODE_UNSUPPORTED: i64 = -32004;
 const TOKEN_VERSION: u8 = 2;
 /// The longest task id listed (the bound of a task id as a caller reference, `HANDLE`).
 const ID_MAX: usize = 128;
+const TOKEN_TIME_BYTES: usize = std::mem::size_of::<u64>();
+/// One version byte, the timestamp, and the longest ID, at six bits per unpadded base64url character.
+const TOKEN_MAX: usize = ((1 + TOKEN_TIME_BYTES + ID_MAX) * 8).div_ceil(6);
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// A task id a list names and a page token carries: 1 to [`ID_MAX`] printable ASCII characters, as every id
@@ -433,7 +436,7 @@ fn order(t: &Listed) -> (std::cmp::Reverse<u64>, &str) {
 /// A page token: the version byte, the last listed task's status time (8 bytes, big-endian) then its id, in
 /// unpadded base64url. It names a place in the caller's own list and grants nothing.
 fn token(at: u64, id: &str) -> String {
-    let mut raw = Vec::with_capacity(9 + id.len());
+    let mut raw = Vec::with_capacity(1 + TOKEN_TIME_BYTES + id.len());
     raw.push(TOKEN_VERSION);
     raw.extend_from_slice(&at.to_be_bytes());
     raw.extend_from_slice(id.as_bytes());
@@ -452,6 +455,9 @@ fn token(at: u64, id: &str) -> String {
 /// The id a page token this build issued names; None for any other text (not canonical unpadded base64url, a
 /// version this build does not write, or no id a task can have).
 fn token_id(text: &str) -> Option<(u64, String)> {
+    if text.len() > TOKEN_MAX {
+        return None;
+    }
     let mut raw = Vec::with_capacity(text.len() * 3 / 4);
     let mut bits = 0u32;
     let mut held = 0u32;
@@ -469,7 +475,7 @@ fn token_id(text: &str) -> Option<(u64, String)> {
         return None;
     }
     let (&version, rest) = raw.split_first()?;
-    let (at, id) = rest.split_at_checked(8)?;
+    let (at, id) = rest.split_at_checked(TOKEN_TIME_BYTES)?;
     if version != TOKEN_VERSION || !listable(id) {
         return None;
     }
@@ -585,6 +591,7 @@ mod tests {
         assert_eq!(token_id(&id), None, "a bare id is no token");
         assert_eq!(token_id(""), None);
         assert_eq!(token_id("not base64!"), None);
+        assert_eq!(token_id("AQAAAAAAAAAFdGFzaw"), None, "version 1 is refused");
         let issued = token(5, &id);
         let mut other_version = issued.clone();
         other_version.replace_range(..1, "B");
@@ -596,5 +603,17 @@ mod tests {
         let mut cut = issued;
         cut.push_str("AA");
         assert_eq!(token_id(&cut), None, "no whole number of bytes");
+    }
+
+    #[test]
+    fn list_tasks_token_length_is_bounded_by_the_longest_id() {
+        let id = "x".repeat(ID_MAX);
+        let longest = token(5, &id);
+        assert_eq!(longest.len(), 183);
+        assert_eq!(token_id(&longest), Some((5, id.clone())));
+
+        let oversized = token(5, &(id + "x"));
+        assert_eq!(oversized.len(), longest.len() + 1);
+        assert_eq!(token_id(&oversized), None);
     }
 }
