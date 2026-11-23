@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Plane-owned Message and Part IR. Only scalar values and opaque metadata/data borrow
+//! Plane-owned A2A content, Task, event and send-control IR. Only scalar values and opaque metadata/data borrow
 //! wire values; no Message or Part retains its source object. Member order is retained
 //! because the recorded upstream bytes are part of the compatibility contract.
 
@@ -66,3 +66,10 @@ pub(crate) enum FileField<'a> {
     Mime(&'a Value),
     Extension(&'a str, &'a Value),
 }
+
+mod model;
+pub(crate) use model::*;
+pub(crate) use read::{read_artifact_update, read_configuration, read_status_update, read_task};
+pub(crate) use write::{
+    write_artifact_update, write_configuration, write_status_update, write_task,
+};

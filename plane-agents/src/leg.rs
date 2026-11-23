@@ -28,7 +28,6 @@ use crate::grpc;
 use crate::ir::{self, wire::J};
 use crate::json;
 use crate::proto::{self, Binding, Op, RpcFail};
-use crate::task;
 
 /// One interface busbar can speak: a binding at an A2A version (`v1`: 1.0; else 0.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,144 +203,21 @@ fn members(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
         .flat_map(|object| object.iter())
 }
 
-fn list<'a>(value: &'a Value, each: impl Fn(&'a Value) -> J<'a>) -> J<'a> {
-    J::Arr(
-        value
-            .as_array()
-            .into_iter()
-            .flat_map(|items| items.iter())
-            .map(each)
-            .collect(),
-    )
-}
-
-/// A `Message` at the target version: A2A 0.3 tags it `kind: message` and spells the role `user`/`agent`, A2A 1.0
-/// spells it `ROLE_USER`/`ROLE_AGENT`. Read in either version's spelling; only the members the model carries.
+/// Message mapping through the plane-owned IR.
 fn message(value: &Value, v1: bool) -> J<'_> {
     ir::write_message(ir::read_message(value), v1)
 }
 
-fn part(value: &Value, v1: bool) -> J<'_> {
-    ir::write_part(ir::read_part(value), v1)
-}
-
-/// A2A 1.0's `TaskState` token for a folded state word ([`task::state_word`]).
-fn state_token(word: &str) -> &'static str {
-    match word {
-        "submitted" => "TASK_STATE_SUBMITTED",
-        "working" => "TASK_STATE_WORKING",
-        "input-required" => "TASK_STATE_INPUT_REQUIRED",
-        "auth-required" => "TASK_STATE_AUTH_REQUIRED",
-        "completed" => "TASK_STATE_COMPLETED",
-        "failed" => "TASK_STATE_FAILED",
-        "canceled" => "TASK_STATE_CANCELED",
-        "rejected" => "TASK_STATE_REJECTED",
-        _ => "TASK_STATE_UNSPECIFIED",
-    }
-}
-
-/// A task state at the target version: A2A 1.0's token, A2A 0.3's word (`unknown` for none).
-fn state(value: &Value, v1: bool) -> J<'_> {
-    match value.as_str().and_then(task::state_word) {
-        Some(word) if v1 => J::Str(state_token(word)),
-        Some(word) => J::Str(word),
-        None if v1 => J::Str("TASK_STATE_UNSPECIFIED"),
-        None => J::Str("unknown"),
-    }
-}
-
-fn status(value: &Value, v1: bool) -> J<'_> {
-    let mut out = Vec::new();
-    for (name, member) in members(value) {
-        match name {
-            "state" => out.push(("state", state(member, v1))),
-            "message" => out.push(("message", message(member, v1))),
-            "timestamp" => out.push((name, J::Raw(member))),
-            _ => {}
-        }
-    }
-    J::Obj(out)
-}
-
 fn task_object(value: &Value, v1: bool) -> J<'_> {
-    let mut out = Vec::new();
-    if !v1 {
-        out.push(("kind", J::Str("task")));
-    }
-    for (name, member) in members(value) {
-        match name {
-            "id" | "contextId" | "metadata" => out.push((name, J::Raw(member))),
-            "status" => out.push(("status", status(member, v1))),
-            "artifacts" => out.push(("artifacts", list(member, |a| artifact(a, v1)))),
-            "history" => out.push(("history", list(member, |m| message(m, v1)))),
-            _ => {}
-        }
-    }
-    J::Obj(out)
+    ir::write_task(ir::read_task(value), v1)
 }
 
-fn artifact(value: &Value, v1: bool) -> J<'_> {
-    let mut out = Vec::new();
-    for (name, member) in members(value) {
-        match name {
-            "artifactId" | "name" | "description" | "metadata" | "extensions" => {
-                out.push((name, J::Raw(member)));
-            }
-            "parts" => out.push(("parts", list(member, |p| part(p, v1)))),
-            _ => {}
-        }
-    }
-    J::Obj(out)
-}
-
-/// A status update: A2A 0.3 tags it `kind: status-update` and states `final` (true once the task is terminal or
-/// interrupted, when the agent did not say); A2A 1.0 has neither.
 fn status_update(value: &Value, v1: bool) -> J<'_> {
-    let mut out = Vec::new();
-    if !v1 {
-        out.push(("kind", J::Str("status-update")));
-    }
-    let mut said_final = false;
-    for (name, member) in members(value) {
-        match name {
-            "taskId" | "contextId" | "metadata" => out.push((name, J::Raw(member))),
-            "status" => out.push(("status", status(member, v1))),
-            "final" if !v1 => {
-                said_final = true;
-                out.push((name, J::Raw(member)));
-            }
-            _ => {}
-        }
-    }
-    if !v1 && !said_final {
-        let ends = value
-            .get("status")
-            .get("state")
-            .as_str()
-            .and_then(task::state_word)
-            .is_some_and(|word| {
-                task::is_terminal(word) || matches!(word, "input-required" | "auth-required")
-            });
-        out.push(("final", J::Bool(ends)));
-    }
-    J::Obj(out)
+    ir::write_status_update(ir::read_status_update(value), v1)
 }
 
 fn artifact_update(value: &Value, v1: bool) -> J<'_> {
-    let mut out = Vec::new();
-    if !v1 {
-        out.push(("kind", J::Str("artifact-update")));
-    }
-    for (name, member) in members(value) {
-        match name {
-            "taskId" | "contextId" | "append" | "lastChunk" | "metadata" => {
-                out.push((name, J::Raw(member)));
-            }
-            "artifact" => out.push(("artifact", artifact(member, v1))),
-            _ => {}
-        }
-    }
-    J::Obj(out)
+    ir::write_artifact_update(ir::read_artifact_update(value), v1)
 }
 
 /// What one answer or event carries, in either version's shape: A2A 1.0 wraps it in a one-member object
@@ -397,25 +273,7 @@ fn answer_payload(op: Op, value: &Value, v1: bool) -> J<'_> {
 /// A send's `configuration`: A2A 0.3's `blocking` is A2A 1.0's `returnImmediately` negated. A push config set
 /// inline is never forwarded (the request is refused before), so none is carried.
 fn configuration(value: &Value, v1: bool) -> J<'_> {
-    let mut out = Vec::new();
-    for (name, member) in members(value) {
-        match (name, v1) {
-            ("acceptedOutputModes" | "historyLength", _) => out.push((name, J::Raw(member))),
-            ("blocking", true) => {
-                if let Some(b) = member.as_bool() {
-                    out.push(("returnImmediately", J::Bool(!b)));
-                }
-            }
-            ("returnImmediately", false) => {
-                if let Some(b) = member.as_bool() {
-                    out.push(("blocking", J::Bool(!b)));
-                }
-            }
-            ("blocking", false) | ("returnImmediately", true) => out.push((name, J::Raw(member))),
-            _ => {}
-        }
-    }
-    J::Obj(out)
+    ir::write_configuration(ir::read_configuration(value), v1)
 }
 
 /// A call's params at the target version, only the members the target's request carries.
@@ -1013,7 +871,7 @@ impl Answer {
                 Ok(_) => {
                     return self.render(Err(grpc::invalid_answer(
                         "the agent's gRPC answer is not one message",
-                    )))
+                    )));
                 }
                 Err(fail) => return self.render(Err(fail)),
             };
@@ -1130,8 +988,8 @@ mod leg_tests;
 
 #[cfg(test)]
 mod ir_mapping_tests {
-    use super::{bytes_of, message, part};
-    use crate::json;
+    use super::{bytes_of, message};
+    use crate::{ir, json};
 
     #[test]
     fn message_parts_round_trip_across_versions_without_original_bytes() {
@@ -1149,7 +1007,11 @@ mod ir_mapping_tests {
     fn same_version_parts_keep_file_extensions_and_member_order() {
         let original = br#"{"metadata":{"a":1},"file":{"name":"a","vendor":"kept","uri":"https://example.com/a"},"kind":"file"}"#;
         let read = json::parse(original).expect("part");
-        assert_eq!(bytes_of(&part(&read, false)).expect("writer"), original);
+        let part = ir::read_part(&read);
+        assert_eq!(
+            bytes_of(&ir::write_part(&part, false)).expect("writer"),
+            original
+        );
     }
 
     #[test]

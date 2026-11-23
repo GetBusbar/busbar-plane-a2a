@@ -86,3 +86,128 @@ fn read_file(value: &Value) -> File<'_> {
             .collect(),
     )
 }
+
+use super::model::*;
+
+pub(crate) fn read_task(value: &Value) -> Task<'_> {
+    Task(
+        members(value)
+            .filter_map(|(name, value)| {
+                Some(match name {
+                    "id" => TaskField::Id(value),
+                    "contextId" => TaskField::Context(value),
+                    "metadata" => TaskField::Metadata(value),
+                    "status" => TaskField::Status(read_status(value)),
+                    "artifacts" => TaskField::Artifacts(
+                        value
+                            .as_array()
+                            .into_iter()
+                            .flat_map(|items| items.iter())
+                            .map(read_artifact)
+                            .collect(),
+                    ),
+                    "history" => TaskField::History(
+                        value
+                            .as_array()
+                            .into_iter()
+                            .flat_map(|items| items.iter())
+                            .map(read_message)
+                            .collect(),
+                    ),
+                    _ => return None,
+                })
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn read_artifact(value: &Value) -> Artifact<'_> {
+    Artifact(
+        members(value)
+            .filter_map(|(name, value)| {
+                Some(match name {
+                    "artifactId" => ArtifactField::Id(value),
+                    "name" => ArtifactField::Name(value),
+                    "description" => ArtifactField::Description(value),
+                    "metadata" => ArtifactField::Metadata(value),
+                    "extensions" => ArtifactField::Extensions(value),
+                    "parts" => ArtifactField::Parts(
+                        value
+                            .as_array()
+                            .into_iter()
+                            .flat_map(|items| items.iter())
+                            .map(super::read_part)
+                            .collect(),
+                    ),
+                    _ => return None,
+                })
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn read_status(value: &Value) -> Status<'_> {
+    Status(
+        members(value)
+            .filter_map(|(name, value)| {
+                Some(match name {
+                    "state" => StatusField::State(value.as_str().and_then(crate::task::state_word)),
+                    "message" => StatusField::Message(read_message(value)),
+                    "timestamp" => StatusField::Timestamp(value),
+                    _ => return None,
+                })
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn read_status_update(value: &Value) -> StatusUpdate<'_> {
+    StatusUpdate(
+        members(value)
+            .filter_map(|(name, value)| {
+                Some(match name {
+                    "taskId" => StatusUpdateField::Task(value),
+                    "contextId" => StatusUpdateField::Context(value),
+                    "metadata" => StatusUpdateField::Metadata(value),
+                    "status" => StatusUpdateField::Status(read_status(value)),
+                    "final" => StatusUpdateField::Final(value),
+                    _ => return None,
+                })
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn read_artifact_update(value: &Value) -> ArtifactUpdate<'_> {
+    ArtifactUpdate(
+        members(value)
+            .filter_map(|(name, value)| {
+                Some(match name {
+                    "taskId" => ArtifactUpdateField::Task(value),
+                    "contextId" => ArtifactUpdateField::Context(value),
+                    "append" => ArtifactUpdateField::Append(value),
+                    "lastChunk" => ArtifactUpdateField::LastChunk(value),
+                    "metadata" => ArtifactUpdateField::Metadata(value),
+                    "artifact" => ArtifactUpdateField::Artifact(read_artifact(value)),
+                    _ => return None,
+                })
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn read_configuration(value: &Value) -> Configuration<'_> {
+    Configuration(
+        members(value)
+            .filter_map(|(name, value)| {
+                Some(match name {
+                    "acceptedOutputModes" => ConfigurationField::OutputModes(value),
+                    "historyLength" => ConfigurationField::HistoryLength(value),
+                    "blocking" => ConfigurationField::Blocking(value),
+                    "returnImmediately" => ConfigurationField::Immediate(value),
+                    _ => return None,
+                })
+            })
+            .collect(),
+    )
+}

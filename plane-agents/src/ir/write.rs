@@ -11,7 +11,7 @@ pub(crate) fn write_message(message: Message<'_>, v1: bool) -> J<'_> {
     J::Message(message, v1)
 }
 
-pub(crate) fn write_part(part: Part<'_>, v1: bool) -> J<'_> {
+pub(crate) fn write_part<'a>(part: &'a Part<'a>, v1: bool) -> J<'a> {
     J::Part(part, v1)
 }
 
@@ -46,21 +46,14 @@ pub(super) fn message<S: Serializer>(
 }
 
 struct Parts<'a, 'b>(&'b [Part<'a>], bool);
-struct WrittenPart<'a, 'b>(&'b Part<'a>, bool);
 
 impl Serialize for Parts<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for part in self.0 {
-            seq.serialize_element(&WrittenPart(part, self.1))?;
+            seq.serialize_element(&super::write_part(part, self.1))?;
         }
         seq.end()
-    }
-}
-
-impl Serialize for WrittenPart<'_, '_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        part(self.0, self.1, serializer)
     }
 }
 
@@ -256,4 +249,260 @@ pub(super) fn part<S: Serializer>(
         map.serialize_entry("metadata", metadata)?;
     }
     map.end()
+}
+
+use super::model::*;
+
+pub(crate) fn write_task(value: Task<'_>, v1: bool) -> J<'_> {
+    J::Task(value, v1)
+}
+
+pub(crate) fn write_status_update(value: StatusUpdate<'_>, v1: bool) -> J<'_> {
+    J::StatusUpdate(value, v1)
+}
+
+pub(crate) fn write_artifact_update(value: ArtifactUpdate<'_>, v1: bool) -> J<'_> {
+    J::ArtifactUpdate(value, v1)
+}
+
+pub(crate) fn write_configuration(value: Configuration<'_>, v1: bool) -> J<'_> {
+    J::Configuration(value, v1)
+}
+
+struct WrittenArtifact<'a, 'b>(&'b Artifact<'a>, bool);
+impl Serialize for WrittenArtifact<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        artifact(self.0, self.1, serializer)
+    }
+}
+
+struct WrittenStatus<'a, 'b>(&'b Status<'a>, bool);
+impl Serialize for WrittenStatus<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        status(self.0, self.1, serializer)
+    }
+}
+
+struct ArtifactList<'a, 'b>(&'b [Artifact<'a>], bool);
+impl Serialize for ArtifactList<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for value in self.0 {
+            seq.serialize_element(&WrittenArtifact(value, self.1))?;
+        }
+        seq.end()
+    }
+}
+
+struct WrittenMessage<'a, 'b>(&'b Message<'a>, bool);
+impl Serialize for WrittenMessage<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        message(self.0, self.1, serializer)
+    }
+}
+
+struct MessageList<'a, 'b>(&'b [Message<'a>], bool);
+impl Serialize for MessageList<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for value in self.0 {
+            seq.serialize_element(&WrittenMessage(value, self.1))?;
+        }
+        seq.end()
+    }
+}
+
+pub(super) fn task<S: Serializer>(
+    value: &Task<'_>,
+    v1: bool,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(None)?;
+    if !v1 {
+        map.serialize_entry("kind", "task")?;
+    }
+    for field in &value.0 {
+        match field {
+            TaskField::Id(member) => map.serialize_entry("id", member)?,
+            TaskField::Context(member) => map.serialize_entry("contextId", member)?,
+            TaskField::Metadata(member) => map.serialize_entry("metadata", member)?,
+            TaskField::Status(member) => {
+                map.serialize_entry("status", &WrittenStatus(member, v1))?
+            }
+            TaskField::Artifacts(member) => {
+                map.serialize_entry("artifacts", &ArtifactList(member, v1))?
+            }
+            TaskField::History(member) => {
+                map.serialize_entry("history", &MessageList(member, v1))?
+            }
+        }
+    }
+    map.end()
+}
+
+pub(super) fn artifact<S: Serializer>(
+    value: &Artifact<'_>,
+    v1: bool,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(None)?;
+    for field in &value.0 {
+        match field {
+            ArtifactField::Id(member) => map.serialize_entry("artifactId", member)?,
+            ArtifactField::Name(member) => map.serialize_entry("name", member)?,
+            ArtifactField::Description(member) => map.serialize_entry("description", member)?,
+            ArtifactField::Metadata(member) => map.serialize_entry("metadata", member)?,
+            ArtifactField::Extensions(member) => map.serialize_entry("extensions", member)?,
+            ArtifactField::Parts(member) => map.serialize_entry("parts", &Parts(member, v1))?,
+        }
+    }
+    map.end()
+}
+
+pub(super) fn status<S: Serializer>(
+    value: &Status<'_>,
+    v1: bool,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(None)?;
+    for field in &value.0 {
+        match field {
+            StatusField::State(member) => map.serialize_entry(
+                "state",
+                &(if v1 {
+                    state_token(*member)
+                } else {
+                    member.unwrap_or("unknown")
+                }),
+            )?,
+            StatusField::Message(member) => {
+                map.serialize_entry("message", &WrittenMessage(member, v1))?
+            }
+            StatusField::Timestamp(member) => map.serialize_entry("timestamp", member)?,
+        }
+    }
+    map.end()
+}
+
+pub(super) fn status_update<S: Serializer>(
+    value: &StatusUpdate<'_>,
+    v1: bool,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(None)?;
+    if !v1 {
+        map.serialize_entry("kind", "status-update")?;
+    }
+    let mut said_final = false;
+    for field in &value.0 {
+        match field {
+            StatusUpdateField::Task(member) => map.serialize_entry("taskId", member)?,
+            StatusUpdateField::Context(member) => map.serialize_entry("contextId", member)?,
+            StatusUpdateField::Metadata(member) => map.serialize_entry("metadata", member)?,
+            StatusUpdateField::Status(member) => {
+                map.serialize_entry("status", &WrittenStatus(member, v1))?
+            }
+            StatusUpdateField::Final(member) => {
+                if !v1 {
+                    said_final = true;
+                    map.serialize_entry("final", member)?;
+                }
+            }
+        }
+    }
+    if !v1 && !said_final {
+        let ends = value
+            .0
+            .iter()
+            .find_map(|field| match field {
+                StatusUpdateField::Status(status) => Some(
+                    status
+                        .0
+                        .iter()
+                        .find_map(|field| match field {
+                            StatusField::State(state) => *state,
+                            _ => None,
+                        })
+                        .is_some_and(|state| {
+                            crate::task::is_terminal(state)
+                                || matches!(state, "input-required" | "auth-required")
+                        }),
+                ),
+                _ => None,
+            })
+            .unwrap_or(false);
+        map.serialize_entry("final", &ends)?;
+    }
+    map.end()
+}
+
+pub(super) fn artifact_update<S: Serializer>(
+    value: &ArtifactUpdate<'_>,
+    v1: bool,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(None)?;
+    if !v1 {
+        map.serialize_entry("kind", "artifact-update")?;
+    }
+    for field in &value.0 {
+        match field {
+            ArtifactUpdateField::Task(member) => map.serialize_entry("taskId", member)?,
+            ArtifactUpdateField::Context(member) => map.serialize_entry("contextId", member)?,
+            ArtifactUpdateField::Append(member) => map.serialize_entry("append", member)?,
+            ArtifactUpdateField::LastChunk(member) => map.serialize_entry("lastChunk", member)?,
+            ArtifactUpdateField::Metadata(member) => map.serialize_entry("metadata", member)?,
+            ArtifactUpdateField::Artifact(member) => {
+                map.serialize_entry("artifact", &WrittenArtifact(member, v1))?
+            }
+        }
+    }
+    map.end()
+}
+
+pub(super) fn configuration<S: Serializer>(
+    value: &Configuration<'_>,
+    v1: bool,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(None)?;
+    for field in &value.0 {
+        match field {
+            ConfigurationField::OutputModes(member) => {
+                map.serialize_entry("acceptedOutputModes", member)?
+            }
+            ConfigurationField::HistoryLength(member) => {
+                map.serialize_entry("historyLength", member)?
+            }
+            ConfigurationField::Blocking(member) => {
+                if !v1 {
+                    map.serialize_entry("blocking", member)?;
+                } else if let Some(flag) = sonic_rs::JsonValueTrait::as_bool(*member) {
+                    map.serialize_entry("returnImmediately", &!flag)?;
+                }
+            }
+            ConfigurationField::Immediate(member) => {
+                if v1 {
+                    map.serialize_entry("returnImmediately", member)?;
+                } else if let Some(flag) = sonic_rs::JsonValueTrait::as_bool(*member) {
+                    map.serialize_entry("blocking", &!flag)?;
+                }
+            }
+        }
+    }
+    map.end()
+}
+
+fn state_token(state: Option<&str>) -> &'static str {
+    match state {
+        Some("submitted") => "TASK_STATE_SUBMITTED",
+        Some("working") => "TASK_STATE_WORKING",
+        Some("input-required") => "TASK_STATE_INPUT_REQUIRED",
+        Some("auth-required") => "TASK_STATE_AUTH_REQUIRED",
+        Some("completed") => "TASK_STATE_COMPLETED",
+        Some("failed") => "TASK_STATE_FAILED",
+        Some("canceled") => "TASK_STATE_CANCELED",
+        Some("rejected") => "TASK_STATE_REJECTED",
+        _ => "TASK_STATE_UNSPECIFIED",
+    }
 }
