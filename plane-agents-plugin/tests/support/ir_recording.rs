@@ -83,6 +83,20 @@ fn proto(kind: &str, v: &Value) -> Vec<u8> {
     let mut out = Vec::new();
     for (key, value) in v.as_object().expect("protobuf fixture object") {
         let (number, nested) = match (kind, key.as_str()) {
+            ("send request", "message") => (2, "message"),
+            ("task request", "id") => (2, ""),
+            ("message", "messageId") => (1, ""),
+            ("message", "contextId") => (2, ""),
+            ("message", "parts") => (5, "part"),
+            ("message", "role") => {
+                let role = match value.as_str().expect("message role") {
+                    "ROLE_USER" => 1,
+                    "ROLE_AGENT" => 2,
+                    other => panic!("unhandled fixture role {other}"),
+                };
+                out.extend([4 << 3, role]);
+                continue;
+            }
             ("task", "id") | ("artifact", "artifactId") | ("update", "taskId") => (1, ""),
             ("task" | "update", "contextId") => (2, ""),
             ("task" | "update", "status") => (3, "status"),
@@ -128,6 +142,62 @@ fn proto(kind: &str, v: &Value) -> Vec<u8> {
     out
 }
 
+const HELD_TASK: &str = "t-1";
+
+fn caller_body(input: &Value, op: &str) -> Vec<u8> {
+    if let Some(messages) = input["messages"].as_array() {
+        // Both gRPC caller rows target lf.a2a.v1. The 0.3 header exercises the version refusal.
+        let kind = match op {
+            "SendMessage" | "SendStreamingMessage" => "send request",
+            "GetTask" | "CancelTask" | "SubscribeToTask" => "task request",
+            other => panic!("unhandled gRPC fixture operation {other}"),
+        };
+        let mut body = Vec::new();
+        for message in messages {
+            let bytes = if let Some(raw) = message.as_str() {
+                STANDARD.decode(raw).expect("base64 protobuf message")
+            } else {
+                let mut message = message.clone();
+                if kind == "task request" && message["id"] == "{task}" {
+                    message["id"] = json!(HELD_TASK);
+                }
+                proto(kind, &message)
+            };
+            body.extend(framed(&bytes));
+        }
+        body
+    } else if input["body"].is_null() {
+        Vec::new()
+    } else {
+        let mut body = input["body"].clone();
+        if matches!(op, "GetTask" | "CancelTask" | "SubscribeToTask")
+            && body.pointer("/params/id").and_then(Value::as_str) == Some("{task}")
+        {
+            body["params"]["id"] = json!(HELD_TASK);
+        }
+        serde_json::to_vec(&body).expect("request JSON")
+    }
+}
+
+#[test]
+fn caller_messages_use_the_pinned_request_fields_and_keep_raw_wire_bytes() {
+    let send = json!({"messages": [{"message": {"parts": [{"text": "{task}"}]}}]});
+    // SendMessageRequest.message = 2, Message.parts = 5, Part.text = 1.
+    assert_eq!(
+        caller_body(&send, "SendMessage"),
+        b"\0\0\0\0\x0c\x12\x0a\x2a\x08\x0a\x06{task}"
+    );
+    assert_eq!(proto("message", &json!({"role":"ROLE_USER"})), [0x20, 1]);
+    assert_eq!(proto("message", &json!({"messageId":"m"})), b"\x0a\x01m");
+    assert_eq!(proto("message", &json!({"contextId":"c"})), b"\x12\x01c");
+    let named = json!({"messages": [{"id":"{task}"}]});
+    let raw = json!({"messages": ["EgN0LTE="]});
+    for op in ["GetTask", "CancelTask", "SubscribeToTask"] {
+        assert_eq!(caller_body(&named, op), b"\0\0\0\0\x05\x12\x03t-1");
+        assert_eq!(caller_body(&raw, op), caller_body(&named, op));
+    }
+}
+
 fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -> Value {
     let path = fixture_root().join("cases").join(format!("{case}.json"));
     let fixture: Value =
@@ -138,33 +208,9 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
         .as_str()
         .expect("caller path")
         .replace("{upstream}", "vendor")
-        .replace("{task}", "t-1");
+        .replace("{task}", HELD_TASK);
     let method = input["method"].as_str().unwrap_or("POST");
-    let body = if let Some(messages) = input["messages"].as_array() {
-        messages
-            .iter()
-            .flat_map(|m| {
-                framed(
-                    &STANDARD
-                        .decode(m.as_str().expect("base64 message"))
-                        .expect("protobuf"),
-                )
-            })
-            .collect()
-    } else if input["body"].is_null() {
-        Vec::new()
-    } else {
-        serde_json::to_vec(&input["body"]).expect("request JSON")
-    };
-    // Placeholders are input substitutions only. Captured output is never parsed or rewritten.
-    let body = if caller.starts_with("grpc") {
-        body
-    } else {
-        String::from_utf8(body)
-            .expect("JSON input")
-            .replace("{task}", "t-1")
-            .into_bytes()
-    };
+    let body = caller_body(input, op);
     let mut header_values = vec![(
         "content-type".to_owned(),
         if caller.starts_with("grpc") {
@@ -222,7 +268,7 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
             other => panic!("unknown upstream {other}"),
         };
         let held = if matches!(op, "GetTask" | "CancelTask" | "SubscribeToTask") {
-            Some(("t-1", "vendor\nworking\nfar-task-1"))
+            Some((HELD_TASK, "vendor\nworking\nfar-task-1"))
         } else {
             None
         };
