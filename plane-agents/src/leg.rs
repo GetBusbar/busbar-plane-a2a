@@ -654,7 +654,7 @@ fn sse_data(event: &[u8]) -> Option<Vec<u8>> {
             None => data = Some(part.to_vec()),
         }
     }
-    data.filter(|data| !blank(data))
+    data.filter(|data| !data.iter().all(u8::is_ascii_whitespace))
 }
 
 #[cfg(test)]
@@ -771,7 +771,7 @@ fn output_parts(value: &Value) -> Vec<crate::output::Part<'_>> {
         let part = output_part(value);
         if matches!(part, Part::Unread) {
             // A malformed oneof can still contain text/data sent on the unchanged leg.
-            if let Some(text) = value.get("text").as_str() {
+            if let Some(text) = value.get("text").and_then(Value::as_str) {
                 facts.push(Part::Text { text });
             }
             if let Some(data) = value.get("data") {
@@ -791,8 +791,8 @@ fn output_message(value: &Value) -> crate::output::Message<'_> {
 
 fn output_artifact(value: &Value) -> crate::output::Artifact<'_> {
     crate::output::Artifact {
-        name: value.get("name").as_str(),
-        description: value.get("description").as_str(),
+        name: value.get("name").and_then(Value::as_str),
+        description: value.get("description").and_then(Value::as_str),
         parts: output_parts(value),
     }
 }
