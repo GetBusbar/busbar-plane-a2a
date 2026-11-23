@@ -121,11 +121,11 @@ fn declared_routes(all: &[(u16, Vec<u8>)]) -> Vec<(u32, u32, u32)> {
 }
 
 /// Who may call each route is its caller class (D_ROUTE_CALLER, plane 1.6), stated exactly once per route, and
-/// no route states a mask: holder and anyone routes, data and admin, all write RouteRec.auth 0. The admitted
+/// no route states a mask: holder and public routes, data and admin, all write RouteRec.auth 0. The admitted
 /// image (the real loader) agrees.
 #[test]
 fn every_route_states_its_caller_class_and_no_mask() {
-    use busbar_plugin_abi::plane::{CALLER_ANYONE, CALLER_HOLDER};
+    use busbar_plugin_abi::plane::{CALLER_HOLDER, CALLER_PUBLIC};
     let all = described();
     let routes = declared_routes(&all);
     assert!(!routes.is_empty());
@@ -146,7 +146,7 @@ fn every_route_states_its_caller_class_and_no_mask() {
             .map(|(_, c)| *c)
             .collect();
         match classes.as_slice() {
-            [CALLER_HOLDER] | [CALLER_ANYONE] => {
+            [CALLER_HOLDER] | [CALLER_PUBLIC] => {
                 assert_eq!(*auth, 0, "route {route} states a mask")
             }
             other => panic!("route {route} states classes {other:?}"),

@@ -155,7 +155,7 @@ fn the_protected_resource_is_public_url_a2a() {
 /// The document itself is anyone's, a GET, and moves no money.
 #[test]
 fn core_challenges_for_the_mount_and_the_metadata_is_public() {
-    use crate::route::{ANYONE, HOLDER};
+    use crate::route::{HOLDER, PUBLIC};
     use crate::route_record::{Money, Scope};
     assert_eq!(
         crate::card::RESOURCE_METADATA_PATH,
@@ -191,7 +191,7 @@ fn core_challenges_for_the_mount_and_the_metadata_is_public() {
                 (*methods, *class, *pattern),
                 (
                     crate::route::GET,
-                    ANYONE,
+                    PUBLIC,
                     "/.well-known/oauth-protected-resource/a2a"
                 )
             );

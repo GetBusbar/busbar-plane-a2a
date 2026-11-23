@@ -39,7 +39,7 @@ fn a_call_walks_agent_with_a_unit_and_a_card_is_free() {
             .iter()
             .find(|(route, _)| route == id)
             .expect("a record");
-        if *class == route::ANYONE {
+        if *class == route::PUBLIC {
             assert_eq!(admission.scope, Scope::None, "{pattern}");
             assert_eq!(admission.money, Money::None, "{pattern}");
             assert_eq!(admission.callers, Callers::Shared, "{pattern}");
@@ -86,10 +86,10 @@ fn the_admin_verbs_are_health_and_connect() {
 /// Every route states one of the two classes this plane uses, and nothing else of who may call: no mask is in
 /// the table any more (D_ROUTE states 0 for every route; the plugin test `library_reference` reads the describe).
 #[test]
-fn every_route_is_a_holder_or_anyone_and_states_no_mask() {
+fn every_route_is_a_holder_or_public_and_states_no_mask() {
     for (id, _, class, pattern) in route::TABLE {
         assert!(
-            *class == plane::CALLER_HOLDER || *class == plane::CALLER_ANYONE,
+            *class == plane::CALLER_HOLDER || *class == plane::CALLER_PUBLIC,
             "route {id} {pattern}"
         );
     }

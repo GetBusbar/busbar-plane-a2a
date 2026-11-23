@@ -229,7 +229,7 @@ fn pushed<'a>(headers: &'a [Pair<'a>]) -> PlaneIn<'a> {
     PlaneIn {
         route: PUSH_IN,
         flags: 0,
-        auth: plane::CALLER_ANYONE,
+        auth: plane::CALLER_PUBLIC,
         method: "POST",
         path: "/a2a/push",
         query: "",
@@ -883,6 +883,46 @@ fn native_push_a_token_is_bound_to_its_task_and_dies_with_it() {
     assert_eq!(other.log.count("push"), 1, "{}", other.text());
 }
 
+/// The push callback is CALLER_PUBLIC on the admitted image, never ANYONE: core reads no busbar credential there and
+/// ignores a presented one, so the agent's own bearer (busbar's per-task token, which no busbar auth instance knows)
+/// is never verified by core, refused with core's 401 or stripped: it reaches the plane as sent, under
+/// `PlaneReq.auth` CALLER_PUBLIC with no identity, and the plane alone judges it. A foreign bearer is therefore
+/// answered by the plane's own push-token refusal, and the registered one is delivered. Busbar's card and the RFC
+/// 9728 document are public the same way.
+#[test]
+fn native_push_the_callback_is_public_so_the_agents_own_bearer_is_judged_by_the_plane() {
+    const RESOURCE_METADATA: u32 = 13;
+    let host = harness();
+    let port = host.open_plane("push-public", PUBLISHED).expect("open");
+    for route in [PUSH_IN, CARD_ROOT, RESOURCE_METADATA] {
+        assert_eq!(
+            port.route_caller(route),
+            Some(plane::CALLER_PUBLIC),
+            "route {route}"
+        );
+    }
+    assert_eq!(pushed(&[]).auth, plane::CALLER_PUBLIC);
+    assert!(pushed(&[]).identity.is_empty());
+    register!(port, "t1", "far-1", 7);
+    let event = br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#;
+
+    // A bearer busbar never issued: the plane saw it (core ignored it) and refuses it in its own words.
+    let foreign = push_event!(port, "not-a-busbar-token", event, plane::DEST_ALLOWED);
+    foreign.refused(401);
+    assert!(
+        foreign
+            .text()
+            .contains("addressed by the push token busbar registered with the agent"),
+        "{}",
+        foreign.text()
+    );
+
+    // The token busbar registered, presented as the agent's own bearer: delivered.
+    let delivered = push_event!(port, &token_of("far-1", 7), event, plane::DEST_ALLOWED);
+    assert_eq!(delivered.log.statuses(), [202], "{}", delivered.text());
+    assert_eq!(delivered.log.count("push"), 1, "{}", delivered.text());
+}
+
 /// The endpoint bounds what a token may cost: a body over 64 KiB is 413, a body that is not JSON is 400, and past
 /// 60 pushes in the task's 60-second window the answer is 429 with `Retry-After: 60`.
 #[test]
@@ -1115,7 +1155,7 @@ fn native_push_the_card_states_push_notifications_only_with_an_https_public_url(
         let session = port
             .request(
                 &PlaneIn {
-                    auth: plane::CALLER_ANYONE,
+                    auth: plane::CALLER_PUBLIC,
                     identity: &[],
                     ..request(CARD_ROOT, "GET", "/.well-known/agent-card.json")
                 },

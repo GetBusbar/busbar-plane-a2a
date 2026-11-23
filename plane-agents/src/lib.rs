@@ -179,8 +179,10 @@ pub(crate) mod route {
 
     /// A credential holder: core verifies the caller before the plane sees a byte (D_ROUTE_CALLER).
     pub(crate) const HOLDER: u32 = super::plane::CALLER_HOLDER;
-    /// Anyone: the route reads no busbar credential (busbar's own card, the push callback, the RFC 9728 document).
-    pub(crate) const ANYONE: u32 = super::plane::CALLER_ANYONE;
+    /// Public: core reads no credential on the route and ignores a presented one (busbar's own card, the push
+    /// callback whose agent presents its own bearer for the plane to judge, the RFC 9728 document a caller with a
+    /// stale token reads). Never ANYONE: that class verifies a presented credential and refuses a foreign one.
+    pub(crate) const PUBLIC: u32 = super::plane::CALLER_PUBLIC;
 
     /// The scope kind an agent's name is judged under: a key granted `agent: [billing]` reaches
     /// that agent and no other (`docs/a2a.md`).
@@ -225,7 +227,7 @@ pub(crate) mod route {
         (BrowserLine::RUN_ID, POST, HOLDER, BrowserLine::RUN_ROUTE),
         (BrowserLine::CHAT_ID, POST, HOLDER, BrowserLine::CHAT_ROUTE),
         (GRPC, POST, HOLDER, "/lf.a2a.v1.A2AService/{*method}"),
-        (CARD_ROOT, GET, ANYONE, "/.well-known/agent-card.json"),
+        (CARD_ROOT, GET, PUBLIC, "/.well-known/agent-card.json"),
         (
             CARD,
             GET,
@@ -241,12 +243,12 @@ pub(crate) mod route {
             "/a2a/agents/{agent_id}/{*rest}",
         ),
         (ROOT_RPC, POST, HOLDER, "/a2a"),
-        (PUSH_IN, POST, ANYONE, crate::push::CALLBACK_PATH),
+        (PUSH_IN, POST, PUBLIC, crate::push::CALLBACK_PATH),
         (ROOT_REST, GET | POST, HOLDER, "/a2a/{*rest}"),
         (
             RESOURCE_METADATA,
             GET,
-            ANYONE,
+            PUBLIC,
             crate::card::RESOURCE_METADATA_PATH,
         ),
     ];
