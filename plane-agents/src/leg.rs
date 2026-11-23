@@ -646,7 +646,7 @@ pub(crate) fn fail_of(code: i64, message: &str) -> RpcFail {
 }
 
 /// The JSON-RPC code an A2A `ErrorInfo.reason` names.
-fn code_of_reason(reason: &str) -> Option<i64> {
+pub(crate) fn code_of_reason(reason: &str) -> Option<i64> {
     Some(match reason {
         "TASK_NOT_FOUND" => -32001,
         "TASK_NOT_CANCELABLE" => -32002,
@@ -711,13 +711,15 @@ fn rest_error(root: &Value, status: u16) -> RpcFail {
 enum GrpcStatus {
     Missing,
     Malformed,
-    Present(u32, String),
+    Present(Option<RpcFail>),
 }
 
 /// The gRPC status and message in a head or trailers piece (`grpc-status`, `grpc-message` percent-decoded).
 fn grpc_status(bytes: &[u8]) -> GrpcStatus {
     let mut code = None;
     let mut message = String::new();
+    let mut details = None;
+    let mut duplicate_details = false;
     for rec in Records::new(bytes).flatten() {
         if rec.tag != generic::PAIR {
             continue;
@@ -740,11 +742,17 @@ fn grpc_status(bytes: &[u8]) -> GrpcStatus {
                 code = Some(parsed);
             } else if name.eq_ignore_ascii_case("grpc-message") {
                 message = grpc::unpercent(value);
+            } else if name.eq_ignore_ascii_case("grpc-status-details-bin") {
+                duplicate_details |= details.replace(value).is_some();
             }
         }
     }
     code.map_or(GrpcStatus::Missing, |code| {
-        GrpcStatus::Present(code, message)
+        GrpcStatus::Present(grpc::status_fail(
+            code,
+            &message,
+            details.filter(|_| !duplicate_details),
+        ))
     })
 }
 
@@ -940,7 +948,7 @@ impl Answer {
             GrpcStatus::Malformed => Some(grpc::invalid_answer(
                 "the agent's gRPC answer carried malformed grpc-status",
             )),
-            GrpcStatus::Present(code, message) => grpc::status_fail(*code, message),
+            GrpcStatus::Present(fail) => fail.clone(),
         }
     }
 

@@ -441,6 +441,29 @@ fn a_grpc_agent_s_status_is_the_caller_s_a2a_error() {
 }
 
 #[test]
+fn grpc_error_info_distinguishes_errors_with_the_same_status() {
+    for (code, head) in [(-32008, true), (-32009, false)] {
+        let mut trailers = busbar_plugin_abi::records::Reply::new();
+        grpc::trailers(&mut trailers, &fail_of(code, "agent refusal")).unwrap();
+
+        let mut answer = Answer::new(Op::Send, GRPC_V10, JSONRPC_V10, Some("7"));
+        if head {
+            answer.head(200, Some("application/grpc"), trailers.as_bytes());
+        } else {
+            answer.head(200, Some("application/grpc"), &[]);
+            answer.trailers(trailers.as_bytes());
+        }
+        let End::Whole { status, body, .. } = answer.end() else {
+            panic!("a whole answer");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["message"], "agent refusal");
+    }
+}
+
+#[test]
 fn grpc_answers_need_valid_completion_status_after_complete_messages() {
     use busbar_plugin_abi::records::{Reply, Writer};
 
