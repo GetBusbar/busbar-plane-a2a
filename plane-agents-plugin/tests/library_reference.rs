@@ -89,3 +89,15 @@ fn an_inline_registration_hands_its_connection_to_core_like_an_entry() {
         },
     );
 }
+
+/// The plane states its mount once, `/a2a`: core binds every route of the instance to the resource
+/// `<public_url>/a2a` (D6).
+#[test]
+fn the_plane_states_its_mount_a2a() {
+    let mounts: Vec<String> = described()
+        .into_iter()
+        .filter(|(t, _)| *t == tag::D_MOUNT)
+        .map(|(_, b)| String::from_utf8(b).expect("text"))
+        .collect();
+    assert_eq!(mounts, ["/a2a"]);
+}
