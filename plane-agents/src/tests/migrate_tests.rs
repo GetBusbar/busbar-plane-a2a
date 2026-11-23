@@ -302,11 +302,36 @@ fn the_documented_registration_with_url_still_converts_the_url() {
 }
 
 #[test]
-fn a_registration_named_agents_is_told_apart_by_its_pin() {
-    let s = settle(br#"{"agents": {"pin": {"mechanism": "unpinned"}}}"#).expect("registration");
-    assert!(s.agents.contains_key("agents"));
-    let neither = settle(br#"{"agents": {"allow_private": true}}"#).expect_err("neither");
-    assert_eq!(neither.code(), refused::R_CONFIG);
+fn legacy_agents_and_pin_names_settle_after_core_removes_the_url() {
+    for (bag, name) in [
+        (
+            br#"{"agents": {"pin": {"mechanism": "unpinned"}}}"#.as_slice(),
+            "agents",
+        ),
+        (
+            br#"{"agents": {"pin": {"pin": {"mechanism": "unpinned"}}}}"#.as_slice(),
+            "pin",
+        ),
+    ] {
+        let settled = settle(bag).expect("registration");
+        assert_eq!(settled.agents.len(), 1);
+        assert!(settled.agents.contains_key(name));
+        let config = parse(&settled.config.expect("canonical settings"));
+        assert_eq!(config["agents"][name]["pin"], "unpinned");
+        assert!(config["agents"][name].get("url").is_none());
+    }
+}
+
+#[test]
+fn ambiguous_legacy_names_still_require_a_valid_pin() {
+    for bag in [
+        br#"{"agents": {"allow_private": true}}"#.as_slice(),
+        br#"{"agents": {"pin": {"mechanism": "unknown"}}}"#.as_slice(),
+        br#"{"agents": {"pin": {"pin": {"mechanism": "unknown"}}}}"#.as_slice(),
+    ] {
+        let failure = settle(bag).expect_err("invalid registration");
+        assert_eq!(failure.code(), refused::R_CONFIG);
+    }
 }
 
 #[test]
