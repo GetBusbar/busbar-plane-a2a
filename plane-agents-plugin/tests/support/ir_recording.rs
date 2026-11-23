@@ -425,14 +425,38 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
         .expect("session end");
     assert_eq!(seen.ends, 1, "{name}: complete caller answer");
     assert_eq!(seen.statuses, [200], "{name}: transport status");
+    if caller.starts_with("grpc") {
+        let expected: &[u8] = if caller == "grpc-v03" { b"12" } else { b"0" };
+        let codes: Vec<_> = seen
+            .trailers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("grpc-status"))
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect();
+        assert_eq!(codes, [expected], "{name}: one final gRPC status");
+        let markers = seen
+            .tape
+            .iter()
+            .filter_map(|event| match event[0].as_str()? {
+                "header" if event[1].as_str()?.eq_ignore_ascii_case("grpc-status") => {
+                    Some("grpc-status")
+                }
+                kind @ ("trailers" | "end") => Some(kind),
+                _ => None,
+            });
+        assert!(
+            markers.eq(["trailers", "grpc-status", "end"]),
+            "{name}: final status before END"
+        );
+    }
     if caller == "grpc-v03" {
-        assert!(seen.exchanges.is_empty(), "refusal never dials");
-        assert_eq!(
-            seen.trailers
-                .iter()
-                .find(|(k, _)| k == "grpc-status")
-                .map(|(_, v)| v.as_slice()),
-            Some(b"12".as_slice())
+        assert!(
+            seen.exchanges.is_empty() && seen.forwards.is_empty(),
+            "{name}: refusal never dials"
+        );
+        assert!(
+            seen.msgs.is_empty() && seen.body.is_empty(),
+            "{name}: trailers-only refusal"
         );
         assert_eq!(
             seen.audits,
@@ -442,18 +466,13 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
                 "vendor".to_owned()
             )]
         );
+    } else if caller == "grpc-v10" {
+        assert!(
+            !seen.msgs.is_empty() && seen.body.is_empty(),
+            "{name}: gRPC messages"
+        );
     } else {
-        assert!(
-            seen.trailers
-                .iter()
-                .filter(|(k, _)| k == "grpc-status")
-                .all(|(_, v)| v == b"0"),
-            "{name}: successful gRPC"
-        );
-        assert!(
-            !seen.body.is_empty() || !seen.msgs.is_empty(),
-            "{name}: caller bytes"
-        );
+        assert!(!seen.body.is_empty(), "{name}: caller response body");
     }
     host.assert_needs_declared(&name);
     json!({"caller": caller, "upstream": upstream, "op": op, "mode": mode, "case": case,
