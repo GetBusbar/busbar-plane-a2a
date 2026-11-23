@@ -54,6 +54,7 @@ fn configured(bag: &[u8]) -> A2a {
         converted: None,
         push_ca: None,
         push_lookups: Default::default(),
+        push_installs: Default::default(),
     }
 }
 
@@ -639,6 +640,75 @@ fn a_push_set_reserves_its_task_through_the_mirror_end() {
     assert!(book
         .delete("far-1", "t1", Some("t1"))
         .expect("slot released"));
+}
+
+#[test]
+fn push_install_enforces_instance_capacity_across_agent_books() {
+    let a2a = configured(
+        br#"{"format":2,"public_url":"https://gw.example.com","agents":{"vendor":{"pin":"cert_spki"},"travel":{"pin":"cert_spki"}}}"#,
+    );
+    let reserved = |agent: &str, ours: &str, far: &str| {
+        let lookup = a2a.push_lookups.begin(ours);
+        let reservation = a2a.agents[agent]
+            .pushes
+            .reserve(far, &lookup)
+            .expect("a live task is reserved");
+        Call {
+            task: Some(ours.to_owned()),
+            agent: Some(agent.to_owned()),
+            ids: Some(crate::task::Ids::held(ours.to_owned(), far.to_owned())),
+            push_reservation: Some(reservation),
+            ..with_callback(Op::PushSet, Stage::Judging)
+        }
+    };
+    for index in 0..push::HELD_MAX - 1 {
+        let mut s = reserved("vendor", &format!("ours-{index}"), &format!("far-{index}"));
+        a2a.push_minted(&mut s, Some([1; 32]), &mut Reply::new())
+            .expect("fill an available slot");
+    }
+    assert_eq!(a2a.pushes_held(), push::HELD_MAX - 1);
+
+    // Both sets are ready for a signature while the instance has one slot left.
+    let mint = |s: &mut Call| {
+        let mut out = Reply::new();
+        a2a.push_judged(s, plane::DEST_ALLOWED, &mut out, || Ok([2; 32]))
+            .expect("callback accepted");
+        assert_eq!(s.stage, Stage::Minting);
+        assert!(tags(&out).contains(&tag::SIGN));
+    };
+    let mut first = reserved("vendor", "ours-vendor", "far-vendor");
+    let mut second = reserved("travel", "ours-travel", "far-travel");
+    mint(&mut first);
+    mint(&mut second);
+    a2a.push_minted(&mut first, Some([2; 32]), &mut Reply::new())
+        .expect("the final slot is installed");
+    assert_eq!(first.stage, Stage::Trusting);
+
+    let mut out = Reply::new();
+    a2a.push_minted(&mut second, Some([3; 32]), &mut out)
+        .expect("the second set is answered");
+    assert_eq!(response_status(&out), 503);
+    assert!(second.mirror.is_none());
+    assert!(!tags(&out).contains(&tag::TRUST));
+    assert!(a2a.agents["travel"].pushes.is_idle());
+    assert_eq!(a2a.pushes_held(), push::HELD_MAX);
+
+    let mut replacement = reserved("vendor", "ours-0", "far-0");
+    let replacement_url = "https://hooks.example.com/replacement";
+    replacement.callback = Some(Callback::read(replacement_url).expect("callback"));
+    mint(&mut replacement);
+    a2a.push_minted(&mut replacement, Some([4; 32]), &mut Reply::new())
+        .expect("a replacement is installed at capacity");
+    assert_eq!(replacement.stage, Stage::Trusting);
+    assert_eq!(
+        a2a.agents["vendor"]
+            .pushes
+            .view("far-0", "ours-0")
+            .expect("the replacement is held")
+            .url,
+        replacement_url
+    );
+    assert_eq!(a2a.pushes_held(), push::HELD_MAX);
 }
 
 #[test]

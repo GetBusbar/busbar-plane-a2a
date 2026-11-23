@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
+use std::sync::Mutex;
 
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::host::Host;
@@ -372,6 +373,8 @@ pub(crate) struct Published {
 pub struct A2a {
     pub(crate) agents: BTreeMap<String, Agent>,
     push_lookups: push::Lookups,
+    /// Serializes registration installation across the instance's agent books.
+    push_installs: Mutex<()>,
     /// What busbar publishes at core's `public_url`: its own agent card and, for an `https` one, its push callback;
     /// `None` when core bound no usable `public_url` (the card route then stays 404).
     pub(crate) card: Option<Published>,
@@ -405,6 +408,7 @@ impl Open for A2a {
         Ok(A2a {
             agents: registrations(&s.agents)?,
             push_lookups: push::Lookups::default(),
+            push_installs: Mutex::default(),
             card: s.public_url.as_deref().and_then(|url| {
                 Some(Published {
                     card: card::own(url)?,
