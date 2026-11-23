@@ -1444,6 +1444,9 @@ fn translated(
     bytes: &[u8],
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
+    if s.grpc_ended || s.cut {
+        return Ok(());
+    }
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
             return relayed(h, s, flags, bytes, out);
@@ -1468,7 +1471,7 @@ fn translated(
     if flags & plane::P_ERROR != 0 {
         return relayed(h, s, flags, bytes, out);
     }
-    if s.failed || s.grpc_ended || s.cut {
+    if s.failed {
         return Ok(());
     }
     if flags & plane::P_TRAILERS != 0 {
@@ -1561,6 +1564,9 @@ fn relayed(
     bytes: &[u8],
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
+    if s.grpc_ended || s.cut {
+        return Ok(());
+    }
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
             s.failed = true;
@@ -1582,13 +1588,10 @@ fn relayed(
         let content_type = content_type.as_deref().unwrap_or("application/json");
         return head_ok(s, status, content_type, out);
     }
-    if s.binding == Binding::Grpc && flags & plane::P_ERROR != 0 && s.responded {
-        let (status, text) = refusal_of(bytes);
-        grpc::trailers(out, &RpcFail::refused(status, &text))?;
-        s.grpc_ended = true;
-        return out.put(tag::END, &[]).map_err(Fail::from);
-    }
-    if flags & plane::P_ERROR != 0 && !s.responded {
+    if flags & plane::P_ERROR != 0 {
+        if s.responded {
+            return cut(h, s, bytes, out);
+        }
         s.failed = true;
         s.held_head = None;
         let v = Verdict {
@@ -1598,10 +1601,7 @@ fn relayed(
         };
         return wire::attempt(out, v, "the exchange with the agent failed");
     }
-    if flags & plane::P_ERROR != 0 && !s.grpc_ended {
-        return cut(h, s, bytes, out);
-    }
-    if s.failed || s.grpc_ended || s.cut {
+    if s.failed {
         return Ok(());
     }
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
@@ -1678,6 +1678,7 @@ fn relayed(
             commit(&mut s.held_head, &mut s.responded, out)?;
             relay_withheld(s, out)?;
             out.put(tag::END, &[])?;
+            s.grpc_ended = s.binding == Binding::Grpc;
         }
 
         wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
@@ -1825,17 +1826,20 @@ fn commit<W: Writer>(
 
 /// The agent's answer broke after the caller's answer began (core's `P_ERROR`: the hop failed mid-answer, or core
 /// cut it at the plane's stream ceiling, [`task::STREAM_CEILING_S`]). What was held of an unfinished event is
-/// dropped; a stream ends with one event stating the failure in the binding's error shape; the answer ends; and a
-/// submission's task ends `failed` rather than being left in its last state (docs/a2a.md "Delegating work").
+/// dropped. A gRPC answer ends with error trailers, and an HTTP event stream ends with one error event. An
+/// active submission's task ends `failed` (docs/a2a.md "Delegating work").
 fn cut(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
-    if s.cut {
-        return Ok(());
-    }
     s.cut = true;
     s.withheld.clear();
     s.withheld_searched = 0;
     commit(&mut s.held_head, &mut s.responded, out)?;
-    if s.op.streams() {
+    if s.binding == Binding::Grpc {
+        s.grpc_pending.clear();
+        s.grpc_searched = 0;
+        let (status, text) = refusal_of(bytes);
+        grpc::trailers(out, &RpcFail::refused(status, &text))?;
+        s.grpc_ended = true;
+    } else if s.op.streams() {
         let (status, text) = refusal_of(bytes);
         let fail = RpcFail::refused(status, &text);
         let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), &fail);
