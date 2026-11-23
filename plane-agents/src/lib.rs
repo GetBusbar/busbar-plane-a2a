@@ -182,20 +182,6 @@ pub(crate) mod route {
     /// Anyone: the route reads no busbar credential (busbar's own card, the push callback, the RFC 9728 document).
     pub(crate) const ANYONE: u32 = super::plane::CALLER_ANYONE;
 
-    /// The `RouteRec.auth` word a data route of caller class `class` states. A holder's route states 0: its
-    /// class alone says who it admits (D_ROUTE_CALLER, plane 1.6). An anyone route still states the PUBLIC
-    /// mask, which its class admits beside it: today's core reads a bare ANYONE class as the OPTIONAL mask
-    /// (`route1::caller_mask`), which runs the chain on a presented credential (the push callback's agent
-    /// presents its own bearer in `authorization`) and leaves the route unmounted on a seat bound to no
-    /// resource, so this plane keeps PUBLIC until core serves the class alone that way.
-    pub(crate) const fn stated_mask(class: u32) -> u32 {
-        if class == ANYONE {
-            super::plane::AUTH_PUBLIC
-        } else {
-            0
-        }
-    }
-
     /// The scope kind an agent's name is judged under: a key granted `agent: [billing]` reaches
     /// that agent and no other (`docs/a2a.md`).
     pub(crate) const KIND_AGENT: &str = "agent";
@@ -472,10 +458,11 @@ impl Open for A2a {
         d.item_text(plane::tag::D_REGISTRATION_DEFAULT_DIALECT, UPSTREAM_DIALECT);
         // `agents.push.ca`: the operator CA push deliveries are pinned to. Core binds the PEM (`{"$trust": n}`).
         d.trust_path("/push/ca");
-        for (id, methods, class, pattern) in route::TABLE {
+        // No route states a mask: its caller class (D_ROUTE_CALLER, below) is the whole statement of who it admits.
+        for (id, methods, _, pattern) in route::TABLE {
             d.item(
                 plane::tag::D_ROUTE,
-                &wire::route_body(*id, *methods, 0, route::stated_mask(*class), pattern),
+                &wire::route_body(*id, *methods, 0, 0, pattern),
             );
         }
         // An admin verb states no mask: HOLDER on a ROUTE_ADMIN route is the operator's (core's admin chain).

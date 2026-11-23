@@ -11,7 +11,6 @@ use busbar_plugin_abi::plane::{
     self, tag, ChainState, LookupHit, LookupRec, CALLER_HOLDER, ROUTE_ADMIN,
 };
 use busbar_plugin_abi::records::{Records, Reply, Writer};
-use busbar_plugin_abi::vocab::route1::caller_mask;
 
 use super::{Call, Stage};
 use crate::health::{Health, PAGE};
@@ -294,13 +293,10 @@ fn the_verb_is_a_route_admin_operator_route_with_its_openapi_entry() {
     assert_eq!(pattern, "/health");
     assert!(route::TABLE.iter().all(|(other, ..)| *other != id));
     assert_eq!(ROUTE_ADMIN, 2);
-    // The plane states the class only; HOLDER on a ROUTE_ADMIN route is the operator's (core's admin chain), never
-    // the data chain a holder's data route runs under (`route1::caller_mask`, the loader's one rule).
+    // The plane states the class only; HOLDER on a ROUTE_ADMIN route is the operator's (core's admin chain, derived
+    // by the loader from the class and the flag), never the data chain. The admitted form is proven at the plugin
+    // boundary (`plane-agents-plugin/tests/native_health.rs`).
     assert_eq!(route::HOLDER, CALLER_HOLDER);
-    assert_ne!(
-        caller_mask(CALLER_HOLDER, ROUTE_ADMIN),
-        caller_mask(CALLER_HOLDER, 0)
-    );
     let fragment: serde_json::Value =
         serde_json::from_str(crate::ADMIN_OPENAPI).expect("the fragment is JSON");
     assert!(fragment["/health"]["get"].is_object());

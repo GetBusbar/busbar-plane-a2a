@@ -113,13 +113,12 @@ fn declared_routes(all: &[(u16, Vec<u8>)]) -> Vec<(u32, u32, u32)> {
         .collect()
 }
 
-/// Who may call each route is its caller class (D_ROUTE_CALLER, plane 1.6), stated exactly once per route. A
-/// credential holder's route, data or admin, states mask 0: no principal or operator bit is written. The one mask
-/// still stated is PUBLIC, on an anyone route only (held: today's core reads a bare ANYONE as OPTIONAL, which
-/// would run the chain on the push callback's own bearer). The admitted image (the real loader) agrees.
+/// Who may call each route is its caller class (D_ROUTE_CALLER, plane 1.6), stated exactly once per route, and
+/// no route states a mask: holder and anyone routes, data and admin, all write RouteRec.auth 0. The admitted
+/// image (the real loader) agrees.
 #[test]
-fn every_route_states_its_caller_class_and_a_holder_route_no_mask() {
-    use busbar_plugin_abi::plane::{AUTH_PUBLIC, CALLER_ANYONE, CALLER_HOLDER};
+fn every_route_states_its_caller_class_and_no_mask() {
+    use busbar_plugin_abi::plane::{CALLER_ANYONE, CALLER_HOLDER};
     let all = described();
     let routes = declared_routes(&all);
     assert!(!routes.is_empty());
@@ -140,8 +139,9 @@ fn every_route_states_its_caller_class_and_a_holder_route_no_mask() {
             .map(|(_, c)| *c)
             .collect();
         match classes.as_slice() {
-            [CALLER_HOLDER] => assert_eq!(*auth, 0, "holder route {route} states a mask"),
-            [CALLER_ANYONE] => assert_eq!(*auth, AUTH_PUBLIC, "anyone route {route}"),
+            [CALLER_HOLDER] | [CALLER_ANYONE] => {
+                assert_eq!(*auth, 0, "route {route} states a mask")
+            }
             other => panic!("route {route} states classes {other:?}"),
         }
     }

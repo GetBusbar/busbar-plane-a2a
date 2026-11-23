@@ -10,7 +10,6 @@ use busbar_plugin_test::FakeNeeds;
 /// "Re-verification is on the call"): every call walks the whole gate, so no test depends on a clock.
 pub const CANONICAL: &[u8] =
     br#"{"format":2,"public_url":null,"agents":{"vendor":{"pin":"cert_spki","reverify_ttl":"0s"}}}"#;
-pub const ADMIN_HEALTH: u32 = 8;
 const SUBJECT: &[u8] = &[
     0x50, 0, 0, 0, 5, 0, 0, 0, b'a', b'l', b'i', b'c', b'e', 0, 0, 0,
 ];
@@ -24,7 +23,8 @@ pub fn request<'a>(route: u32, method: &'a str, path: &'a str) -> PlaneIn<'a> {
     PlaneIn {
         route,
         flags: 0,
-        auth: if route == ADMIN_HEALTH { 32 } else { 1 },
+        // PlaneReq.auth is the admitted caller class: every route here, the admin verb too, is a holder's.
+        auth: busbar_plugin_abi::plane::CALLER_HOLDER,
         method,
         path,
         query: "",

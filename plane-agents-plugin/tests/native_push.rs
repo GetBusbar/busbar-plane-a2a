@@ -229,7 +229,7 @@ fn pushed<'a>(headers: &'a [Pair<'a>]) -> PlaneIn<'a> {
     PlaneIn {
         route: PUSH_IN,
         flags: 0,
-        auth: plane::AUTH_PUBLIC,
+        auth: plane::CALLER_ANYONE,
         method: "POST",
         path: "/a2a/push",
         query: "",
@@ -1115,7 +1115,7 @@ fn native_push_the_card_states_push_notifications_only_with_an_https_public_url(
         let session = port
             .request(
                 &PlaneIn {
-                    auth: plane::AUTH_PUBLIC,
+                    auth: plane::CALLER_ANYONE,
                     identity: &[],
                     ..request(CARD_ROOT, "GET", "/.well-known/agent-card.json")
                 },

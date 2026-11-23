@@ -12,7 +12,10 @@ use busbar_plugin_abi::plane::{self, tag, ChainState, LookupHit, LookupRec};
 use busbar_plugin_abi::records::{Reply, Writer};
 use observed::Observed;
 use std::collections::BTreeMap;
-use support::{harness, request, ADMIN_HEALTH, CANONICAL};
+use support::{harness, request, CANONICAL};
+
+/// The `health` admin verb's route id (`route::ADMIN_HEALTH`).
+const ADMIN_HEALTH: u32 = 8;
 
 const PAGE: u32 = 100;
 
@@ -264,17 +267,11 @@ fn health_is_declared_as_an_operator_only_admin_get() {
     assert_eq!(health.methods, 1);
     assert_eq!(&*health.pattern, "/health");
     assert_eq!(health.flags, plane::ROUTE_ADMIN);
-    // The image states class HOLDER and no mask; the admitted route is the operator's because it is ROUTE_ADMIN
-    // (the loader's one rule, `route1::caller_mask`), never a data holder's.
+    // The image states class HOLDER and no mask; the loader derives core's admission from the class and the
+    // ROUTE_ADMIN flag: the operator's (`busbar_ports::plane::route_who::OPERATOR`, 32), never a data holder's
+    // principal (1).
     assert_eq!(port.route_caller(ADMIN_HEALTH), Some(plane::CALLER_HOLDER));
-    assert_eq!(
-        health.auth,
-        busbar_plugin_abi::vocab::route1::caller_mask(plane::CALLER_HOLDER, plane::ROUTE_ADMIN)
-    );
-    assert_ne!(
-        health.auth,
-        busbar_plugin_abi::vocab::route1::caller_mask(plane::CALLER_HOLDER, 0)
-    );
+    assert_eq!(health.auth, 32, "the operator's admission");
     assert_eq!(
         port.routes()
             .iter()

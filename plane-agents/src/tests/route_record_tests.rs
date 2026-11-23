@@ -60,27 +60,6 @@ fn a_call_walks_agent_with_a_unit_and_a_card_is_free() {
     }
 }
 
-/// Every route states one of the two classes this plane uses, and the mask its D_ROUTE carries follows from the
-/// class alone: a holder's route states 0 (the class is the whole statement, plane 1.6), and the one mask still
-/// written is PUBLIC on an anyone route, the bit that class admits (`route::stated_mask`, held while core reads a
-/// bare ANYONE as OPTIONAL). No route states a principal, operator, optional, ticket or signed-ingress mask.
-#[test]
-fn a_holder_route_states_no_mask_and_an_anyone_route_only_public() {
-    for (id, _, class, pattern) in route::TABLE {
-        assert!(
-            *class == route::HOLDER || *class == route::ANYONE,
-            "route {id} {pattern}"
-        );
-        let mask = route::stated_mask(*class);
-        if *class == route::HOLDER {
-            assert_eq!(mask, 0, "route {id} {pattern}");
-        } else {
-            assert_eq!(mask, plane::AUTH_PUBLIC, "route {id} {pattern}");
-        }
-    }
-    assert_eq!(route::stated_mask(route::HOLDER), 0);
-}
-
 #[test]
 fn the_admin_verbs_are_health_and_connect() {
     let verbs: Vec<(u32, &str)> = route::ADMIN
@@ -101,5 +80,17 @@ fn the_admin_verbs_are_health_and_connect() {
             .expect("a record");
         assert_eq!(admission.scope, Scope::None);
         assert_eq!(admission.money, Money::None);
+    }
+}
+
+/// Every route states one of the two classes this plane uses, and nothing else of who may call: no mask is in
+/// the table any more (D_ROUTE states 0 for every route; the plugin test `library_reference` reads the describe).
+#[test]
+fn every_route_is_a_holder_or_anyone_and_states_no_mask() {
+    for (id, _, class, pattern) in route::TABLE {
+        assert!(
+            *class == plane::CALLER_HOLDER || *class == plane::CALLER_ANYONE,
+            "route {id} {pattern}"
+        );
     }
 }
