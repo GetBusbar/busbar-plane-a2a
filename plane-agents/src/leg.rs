@@ -19,14 +19,13 @@
 //!
 //! Every map is pure and writes its members in a fixed order ([`J`]), so one call is always spelled the same bytes.
 
-use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Serialize, Serializer};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::records::{tag as generic, Records};
 
 use crate::grpc;
+use crate::ir::{self, wire::J};
 use crate::json;
 use crate::proto::{self, Binding, Op, RpcFail};
 use crate::task;
@@ -193,44 +192,6 @@ pub(crate) fn reach(word: u64, caller: Leg, relay: Leg) -> Reach {
     legs(word).next().map_or(Reach::Unreachable, Reach::Over)
 }
 
-/// A JSON document written in a fixed member order: what every map here builds, borrowing what it keeps.
-enum J<'a> {
-    /// A value kept as the input wrote it.
-    Raw(&'a Value),
-    Str(&'a str),
-    Text(String),
-    Bool(bool),
-    Num(u64),
-    Obj(Vec<(&'a str, J<'a>)>),
-    Arr(Vec<J<'a>>),
-}
-
-impl Serialize for J<'_> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self {
-            J::Raw(value) => value.serialize(s),
-            J::Str(text) => s.serialize_str(text),
-            J::Text(text) => s.serialize_str(text),
-            J::Bool(b) => s.serialize_bool(*b),
-            J::Num(n) => s.serialize_u64(*n),
-            J::Obj(members) => {
-                let mut map = s.serialize_map(Some(members.len()))?;
-                for (name, value) in members {
-                    map.serialize_entry(name, value)?;
-                }
-                map.end()
-            }
-            J::Arr(items) => {
-                let mut seq = s.serialize_seq(Some(items.len()))?;
-                for item in items {
-                    seq.serialize_element(item)?;
-                }
-                seq.end()
-            }
-        }
-    }
-}
-
 fn bytes_of(j: &J<'_>) -> Result<Vec<u8>, RpcFail> {
     sonic_rs::to_vec(j).map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
@@ -257,119 +218,11 @@ fn list<'a>(value: &'a Value, each: impl Fn(&'a Value) -> J<'a>) -> J<'a> {
 /// A `Message` at the target version: A2A 0.3 tags it `kind: message` and spells the role `user`/`agent`, A2A 1.0
 /// spells it `ROLE_USER`/`ROLE_AGENT`. Read in either version's spelling; only the members the model carries.
 fn message(value: &Value, v1: bool) -> J<'_> {
-    let mut out = Vec::new();
-    if !v1 {
-        out.push(("kind", J::Str("message")));
-    }
-    for (name, member) in members(value) {
-        match name {
-            "messageId" | "contextId" | "taskId" | "metadata" | "extensions"
-            | "referenceTaskIds" => out.push((name, J::Raw(member))),
-            "role" => out.push(("role", role(member, v1))),
-            "parts" => out.push(("parts", list(member, |p| part(p, v1)))),
-            _ => {}
-        }
-    }
-    J::Obj(out)
+    ir::write_message(ir::read_message(value), v1)
 }
 
-fn role(value: &Value, v1: bool) -> J<'_> {
-    match value.as_str() {
-        Some(r) if r.eq_ignore_ascii_case("user") || r == "ROLE_USER" => {
-            J::Str(if v1 { "ROLE_USER" } else { "user" })
-        }
-        Some(r) if r.eq_ignore_ascii_case("agent") || r == "ROLE_AGENT" => {
-            J::Str(if v1 { "ROLE_AGENT" } else { "agent" })
-        }
-        _ => J::Raw(value),
-    }
-}
-
-/// A `Part`: A2A 0.3's `kind`-tagged `text`, `file` (`bytes` or `uri`, `mimeType`, `name`) and `data`, and A2A
-/// 1.0's one-of `text`, `raw`, `url`, `data` beside `filename` and `mediaType`.
 fn part(value: &Value, v1: bool) -> J<'_> {
-    let kind = value.get("kind").and_then(|k| k.as_str());
-    let metadata = value.get("metadata");
-    let mut out = Vec::new();
-    if v1 {
-        match kind {
-            Some("text") => out.push(("text", value.get("text").map_or(J::Str(""), J::Raw))),
-            Some("file") => {
-                let file = value.get("file");
-                if let Some(bytes) = file.and_then(|f| f.get("bytes")) {
-                    out.push(("raw", J::Raw(bytes)));
-                } else if let Some(uri) = file.and_then(|f| f.get("uri")) {
-                    out.push(("url", J::Raw(uri)));
-                }
-                if let Some(name) = file.and_then(|f| f.get("name")) {
-                    out.push(("filename", J::Raw(name)));
-                }
-                if let Some(mime) = file.and_then(|f| f.get("mimeType")) {
-                    out.push(("mediaType", J::Raw(mime)));
-                }
-            }
-            Some("data") => {
-                if let Some(data) = value.get("data") {
-                    out.push(("data", J::Raw(data)));
-                }
-            }
-            _ => {
-                for (name, member) in members(value) {
-                    if matches!(
-                        name,
-                        "text" | "raw" | "url" | "data" | "filename" | "mediaType"
-                    ) {
-                        out.push((name, J::Raw(member)));
-                    }
-                }
-                return with_metadata(out, metadata);
-            }
-        }
-        return with_metadata(out, metadata);
-    }
-    if kind.is_some() {
-        for (name, member) in members(value) {
-            if matches!(name, "kind" | "text" | "file" | "data" | "metadata") {
-                out.push((name, J::Raw(member)));
-            }
-        }
-        return J::Obj(out);
-    }
-    if let Some(text) = value.get("text") {
-        out.push(("kind", J::Str("text")));
-        out.push(("text", J::Raw(text)));
-    } else if let Some(raw) = value.get("raw") {
-        out.push(("kind", J::Str("file")));
-        out.push(("file", file_v03("bytes", raw, value)));
-    } else if let Some(url) = value.get("url") {
-        out.push(("kind", J::Str("file")));
-        out.push(("file", file_v03("uri", url, value)));
-    } else if let Some(data) = value.get("data") {
-        out.push(("kind", J::Str("data")));
-        out.push(("data", J::Raw(data)));
-    } else {
-        out.push(("kind", J::Str("text")));
-        out.push(("text", J::Str("")));
-    }
-    with_metadata(out, metadata)
-}
-
-/// An A2A 0.3 `file` object for an A2A 1.0 part's `raw` (`bytes`) or `url` (`uri`), its `mediaType` and `filename`.
-fn file_v03<'a>(key: &'static str, content: &'a Value, part: &'a Value) -> J<'a> {
-    let mut inner = vec![(key, J::Raw(content))];
-    if let Some(mime) = part.get("mediaType") {
-        inner.push(("mimeType", J::Raw(mime)));
-    }
-    if let Some(name) = part.get("filename") {
-        inner.push(("name", J::Raw(name)));
-    }
-    J::Obj(inner)
-}
-fn with_metadata<'a>(mut out: Vec<(&'a str, J<'a>)>, metadata: Option<&'a Value>) -> J<'a> {
-    if let Some(metadata) = metadata {
-        out.push(("metadata", J::Raw(metadata)));
-    }
-    J::Obj(out)
+    ir::write_part(ir::read_part(value), v1)
 }
 
 /// A2A 1.0's `TaskState` token for a folded state word ([`task::state_word`]).
@@ -1301,8 +1154,12 @@ mod ir_mapping_tests {
 
     #[test]
     fn missing_content_and_unknown_roles_keep_existing_mapping() {
-        let read = json::parse(br#"{"role":"future-role","parts":[{}, {"kind":"text"}]}"#).expect("message");
-        assert_eq!(bytes_of(&message(&read, true)).expect("writer"), br#"{"role":"future-role","parts":[{},{"text":""}]}"#);
+        let read = json::parse(br#"{"role":"future-role","parts":[{}, {"kind":"text"}]}"#)
+            .expect("message");
+        assert_eq!(
+            bytes_of(&message(&read, true)).expect("writer"),
+            br#"{"role":"future-role","parts":[{},{"text":""}]}"#
+        );
         assert_eq!(bytes_of(&message(&read, false)).expect("writer"), br#"{"kind":"message","role":"future-role","parts":[{"kind":"text","text":""},{"kind":"text"}]}"#);
     }
 }
