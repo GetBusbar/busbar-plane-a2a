@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Browser ingress for agent runs. The request path selects the caller's wire.
 
+mod exchange;
 pub(super) mod stream;
+pub use exchange::RunExchange;
+#[cfg(test)]
+mod exchange_tests;
 #[cfg(test)]
 mod tests;
 

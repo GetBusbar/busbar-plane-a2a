@@ -353,7 +353,8 @@ name = "busbar-plane-agents"
 version = "1.6.0"
 dependencies = [
  "agui-sdk",
- "busbar-contract", "busbar-plugin-abi",
+ "busbar-contract",
+ "busbar-plugin-abi",
  "jsonschema",
  "pbjson",
  "pbjson-build",

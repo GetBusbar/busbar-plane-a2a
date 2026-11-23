@@ -3,9 +3,11 @@
 
 //! Record writing the plane repeats: describe item bodies and the answers every flow ends in.
 
+use std::borrow::Cow;
+
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{self, tag, AttemptRec, AuditRec, Forward, Respond, UsageRec};
-use busbar_plugin_abi::records::{tag as generic, Out, Writer};
+use busbar_plugin_abi::records::{tag as generic, Records, U32Rec, Writer};
 
 /// A D_ROUTE body: `RouteRec { route, methods, flags, auth }` (four little-endian u32) then the pattern text.
 pub(crate) fn route_body(
@@ -132,7 +134,7 @@ pub(crate) fn attempt<W: Writer>(
 }
 
 /// The running total of one billable class (cumulative: a later USAGE replaces an earlier one).
-pub(crate) fn usage(out: &mut Out<'_>, class: &str, amount: u64) -> Result<(), Fail> {
+pub(crate) fn usage(out: &mut impl Writer, class: &str, amount: u64) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::USAGE,
         &UsageRec {
@@ -152,4 +154,57 @@ pub(crate) fn route_caller_body(route: u32, class: u32) -> Vec<u8> {
         body.extend_from_slice(&word.to_le_bytes());
     }
     body
+}
+
+/// A header value an upstream sent, lent from the head it came in.
+type Sent<'a> = Option<Cow<'a, str>>;
+
+/// The head an upstream answered with: status, content type and `retry-after`.
+pub(crate) fn upstream_head(bytes: &[u8]) -> Option<(u16, Sent<'_>, Sent<'_>)> {
+    let mut status = None;
+    let mut content_type = None;
+    let mut retry_after = None;
+    for rec in Records::new(bytes).flatten() {
+        match rec.tag {
+            generic::H_STATUS => {
+                status = rec
+                    .pod::<U32Rec>()
+                    .ok()
+                    .and_then(|r| u16::try_from(r.value).ok());
+            }
+            generic::PAIR => {
+                if let Ok((name, value)) = rec.pair() {
+                    if name.eq_ignore_ascii_case("content-type") {
+                        content_type = Some(String::from_utf8_lossy(value));
+                    } else if name.eq_ignore_ascii_case("retry-after") {
+                        retry_after = Some(String::from_utf8_lossy(value));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    status.map(|s| (s, content_type, retry_after))
+}
+
+/// The held head of a streamed answer, written as the caller's once the stream's first bytes are relayed (or it
+/// ends): from then on the caller's answer is committed to the stream.
+pub(crate) fn commit<W: Writer>(
+    held: &mut Option<(u16, String)>,
+    responded: &mut bool,
+    out: &mut W,
+) -> Result<(), Fail> {
+    let Some((status, content_type)) = held.take() else {
+        return Ok(());
+    };
+    *responded = true;
+    out.put_pod(
+        tag::RESPOND,
+        &plane::Respond {
+            status: u32::from(status),
+            flags: 0,
+        },
+    )?;
+    out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
+    Ok(())
 }

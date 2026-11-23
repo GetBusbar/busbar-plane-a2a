@@ -13,7 +13,8 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 use crate::ir::{ContentFacts, OutputAnswer, OutputMessage, OutputPart};
 
 const MAX_FRAME: usize = 512 * 1024;
-const RUN_ERROR: &[u8] = b"data: {\"type\":\"RUN_ERROR\",\"message\":\"agent run failed\"}\n\n";
+pub(super) const RUN_ERROR: &[u8] =
+    b"data: {\"type\":\"RUN_ERROR\",\"message\":\"agent run failed\"}\n\n";
 
 /// The protocol word of a run backend.
 pub const RUN_PROTOCOL: &str = "ag-ui";
@@ -260,7 +261,7 @@ fn decode(
     processor
         .push_json(data.as_bytes(), reporter, &mut verified)
         .map_err(|_| StreamError::InvalidEvent)?;
-    let value: Value = sonic_rs::from_str(&data).map_err(|_| StreamError::InvalidEvent)?;
+    let value = crate::json::parse(data.as_bytes()).map_err(|_| StreamError::InvalidEvent)?;
     let event_type = value
         .get("type")
         .and_then(Value::as_str)
@@ -271,13 +272,7 @@ fn decode(
     let sanitized;
     if event_type == "RUN_ERROR" {
         rendered = RUN_ERROR;
-        write(
-            &OutputAnswer::Error {
-                code: 0,
-                message: "agent run failed",
-            },
-            &mut output,
-        )?;
+        write(&failure_output("agent run failed"), &mut output)?;
         unread = false;
     } else if event_type == "SUBAGENT_ERROR" {
         let id = value
@@ -287,13 +282,7 @@ fn decode(
         let id = sonic_rs::to_string(id).map_err(|_| StreamError::InvalidEvent)?;
         sanitized = format!("data: {{\"type\":\"SUBAGENT_ERROR\",\"subagentRunId\":{id},\"message\":\"subagent failed\"}}\n\n");
         rendered = sanitized.as_bytes();
-        write(
-            &OutputAnswer::Error {
-                code: 0,
-                message: "subagent failed",
-            },
-            &mut output,
-        )?;
+        write(&failure_output("subagent failed"), &mut output)?;
         unread = true; // The caller still receives the provider's subagent identifier.
     } else {
         // The raw semantic data covers extension fields even when the SDK discarded them.
@@ -317,6 +306,15 @@ fn decode(
         output: &output,
         unread,
     })
+}
+
+pub(super) fn failure_output(message: &str) -> OutputAnswer<'_> {
+    OutputAnswer::Status {
+        state: Some("failed"),
+        message: Some(OutputMessage {
+            parts: vec![OutputPart::Text { text: message }],
+        }),
+    }
 }
 
 fn write(answer: &OutputAnswer<'_>, output: &mut Vec<u8>) -> Result<(), StreamError> {
