@@ -5,6 +5,7 @@
 //! Input fixtures are encoded below; only `Seen::take` supplies recorded output bytes.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use busbar_plugin_test::spec::{MessageKind, Shapes, Table};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -77,58 +78,23 @@ fn output() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ci-reports/cargo-timings/a2a-ir-wire")
 }
 
-// A tiny fixture-only protobuf encoder, using the pinned a2a.proto field numbers.
-// Refuse any unhandled member: a new case must extend this encoder explicitly.
-fn proto(kind: &str, v: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (key, value) in v.as_object().expect("protobuf fixture object") {
-        let (number, nested) = match (kind, key.as_str()) {
-            ("task", "id") | ("artifact", "artifactId") | ("update", "taskId") => (1, ""),
-            ("task" | "update", "contextId") => (2, ""),
-            ("task" | "update", "status") => (3, "status"),
-            ("task", "artifacts") => (4, "artifact"),
-            ("artifact", "parts") => (4, "part"),
-            ("part", "text") => (1, ""),
-            ("response", "task") => (1, "task"),
-            ("response", "statusUpdate") => (3, "update"),
-            ("response", "artifactUpdate") => (4, "update"),
-            ("update", "artifact") => (3, "artifact"),
-            ("status", "state") => {
-                let state = match value.as_str().expect("state") {
-                    "TASK_STATE_WORKING" => 2,
-                    "TASK_STATE_COMPLETED" => 3,
-                    "TASK_STATE_CANCELED" => 5,
-                    other => panic!("unhandled fixture state {other}"),
-                };
-                out.extend([8, state]);
-                continue;
-            }
-            _ => panic!("unhandled protobuf fixture member {kind}.{key}"),
-        };
-        let values: Vec<&Value> = match value.as_array() {
-            Some(values) => values.iter().collect(),
-            None => vec![value],
-        };
-        for value in values {
-            let bytes = if nested.is_empty() {
-                value.as_str().expect("string field").as_bytes().to_vec()
-            } else {
-                proto(nested, value)
-            };
-            out.push(number << 3 | 2);
-            let mut length = bytes.len();
-            while length >= 128 {
-                out.push((length as u8 & 127) | 128);
-                length >>= 7;
-            }
-            out.push(u8::try_from(length).expect("last varint byte"));
-            out.extend(bytes);
-        }
-    }
-    out
+/// One fixture message (ProtoJSON, as the case authors it) encoded with the pinned A2A 1.0 protobuf
+/// document the table's `shapes.tsv` names: the same encoder the table's own guard bills bytes with.
+fn proto(shapes: &Shapes, op: &str, kind: MessageKind, message: &Value) -> Vec<u8> {
+    let message = serde_json::from_value(message.clone()).expect("ProtoJSON fixture message");
+    shapes
+        .encode_proto("grpc-v10", op, kind, &message)
+        .unwrap_or_else(|why| panic!("{op} {kind:?}: the pinned protobuf encodes: {why}"))
 }
 
-fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -> Value {
+fn record_cell(
+    shapes: &Shapes,
+    caller: &str,
+    upstream: &str,
+    op: &str,
+    mode: &str,
+    case: &str,
+) -> Value {
     let path = fixture_root().join("cases").join(format!("{case}.json"));
     let fixture: Value =
         serde_json::from_slice(&std::fs::read(path).expect("case")).expect("case JSON");
@@ -141,14 +107,22 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
         .replace("{task}", "t-1");
     let method = input["method"].as_str().unwrap_or("POST");
     let body = if let Some(messages) = input["messages"].as_array() {
+        // A caller with a `before` prerequisite names the task by the Busbar id that prerequisite
+        // returned (the table's runner captures it); here that id is the held task, t-1.
+        let captured = fixture["caller"][caller]["before"].is_array();
         messages
             .iter()
             .flat_map(|m| {
-                framed(
-                    &STANDARD
-                        .decode(m.as_str().expect("base64 message"))
-                        .expect("protobuf"),
+                let mut message: Value = serde_json::from_str(
+                    &serde_json::to_string(m)
+                        .expect("message JSON")
+                        .replace("{task}", "t-1"),
                 )
+                .expect("message JSON");
+                if captured && message.get("id").is_some() {
+                    message["id"] = json!("t-1");
+                }
+                framed(&proto(shapes, op, MessageKind::Request, &message))
             })
             .collect()
     } else if input["body"].is_null() {
@@ -259,7 +233,7 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
         if let Some(events) = answer["events"].as_array() {
             for event in events {
                 chunks.push(if grpc {
-                    framed(&proto("response", &event["data"]))
+                    framed(&proto(shapes, op, MessageKind::Event, &event["data"]))
                 } else {
                     format!(
                         "data: {}\n\n",
@@ -271,14 +245,7 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
         } else {
             let value = &answer["body"];
             chunks.push(if grpc {
-                framed(&proto(
-                    if op == "SendMessage" {
-                        "response"
-                    } else {
-                        "task"
-                    },
-                    value,
-                ))
+                framed(&proto(shapes, op, MessageKind::Answer, value))
             } else {
                 serde_json::to_vec(value).expect("answer input")
             });
@@ -377,6 +344,9 @@ fn record_cell(caller: &str, upstream: &str, op: &str, mode: &str, case: &str) -
 #[test]
 fn every_cell_records_both_wires_as_a_ci_artifact() {
     let table = std::fs::read_to_string(fixture_root().join("cells.tsv")).expect("cells");
+    let shapes = Table::load(&fixture_root())
+        .unwrap_or_else(|why| panic!("the xdialect table loads:\n{why}"))
+        .shapes;
     let mut cells = Vec::new();
     for row in table
         .lines()
@@ -384,7 +354,7 @@ fn every_cell_records_both_wires_as_a_ci_artifact() {
         .skip(1)
     {
         let c: Vec<_> = row.split('\t').collect();
-        cells.push(record_cell(c[0], c[1], c[2], c[3], c[4]));
+        cells.push(record_cell(&shapes, c[0], c[1], c[2], c[3], c[4]));
     }
     assert_eq!(
         cells.len(),
