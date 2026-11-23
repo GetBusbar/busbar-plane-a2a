@@ -30,7 +30,6 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::sync::atomic::Ordering;
 
 use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{CryptoErr, Host, HostExt};
@@ -2782,22 +2781,26 @@ fn failed_look<W: Writer>(s: &mut Call, out: &mut W, why: &str) -> Result<(), Fa
 }
 
 impl crate::Agent {
-    /// Whether a call at the reading `now` must look at the card before it goes out: `reverify_ttl` 0, never
-    /// verified, a verification at least `reverify_ttl` old, or a clock that failed (0) or moved backwards.
-    fn due(&self, now: u64) -> bool {
-        let last = self.verified.load(Ordering::Acquire);
-        self.reverify_ns == 0
-            || now == 0
-            || last == 0
-            || now < last
-            || now - last >= self.reverify_ns
+    /// Interfaces from a verified card still within its TTL at this reading. A clock failure or
+    /// backward step requires another look.
+    fn cached_legs(&self, now: u64) -> Option<u64> {
+        let card = self
+            .verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let age = now.checked_sub(card.at)?;
+        (card.at != 0 && age < self.reverify_ns).then_some(card.legs)
     }
 
-    /// A look at the reading `now` verified the card (and, on a call, the book served it): later calls reuse it
-    /// while it is younger than `reverify_ttl`. A failed clock read (0) records nothing.
-    fn passed(&self, now: u64) {
-        if now != 0 {
-            self.verified.fetch_max(now, Ordering::AcqRel);
+    /// Record the timestamp and interfaces from the newest look. A zero clock reading, an older
+    /// completion, or a second completion at the same reading leaves the published card intact.
+    fn passed(&self, now: u64, legs: u64) {
+        let mut card = self
+            .verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if now > card.at {
+            *card = crate::VerifiedCard { at: now, legs };
         }
     }
 }
@@ -2812,12 +2815,17 @@ impl A2a {
             return s.refuse(out, &fail);
         };
         // A card read always looks: what is served is the card fetched and verified now, never a remembered one.
-        if s.op == Op::Card || agent.due(s.now_ns) {
-            // The look reads the card's interfaces afresh ([`A2a::look_answer`]).
+        let cached = if s.op == Op::Card {
+            None
+        } else {
+            agent.cached_legs(s.now_ns)
+        };
+        if let Some(legs) = cached {
+            if let Err(fail) = s.take_leg(legs) {
+                return unreachable(s, out, &fail);
+            }
+        } else {
             s.look = Some(Look::call(agent.pin));
-        } else if let Err(fail) = s.take_leg(agent.legs.load(Ordering::Acquire)) {
-            // The card the last look verified, still within `reverify_ttl`, names the leg.
-            return unreachable(s, out, &fail);
         }
         wire::forward_as(out, &name, s.op.streams(), action_of(s.op))?;
         s.stage = Stage::Forwarded;
@@ -2929,10 +2937,7 @@ impl A2a {
             if let Some(registered) = self.agents.get(agent) {
                 // The probe's sighting is this instance's verification: the calls that reuse it go out over the
                 // interfaces this card declares.
-                registered
-                    .legs
-                    .store(leg::declared(&look.card), Ordering::Release);
-                registered.passed(s.now_ns);
+                registered.passed(s.now_ns, leg::declared(&look.card));
             }
             return Ok(());
         }
@@ -2975,8 +2980,7 @@ impl A2a {
                 // agent over the binding its card declares"); it is kept for the calls that reuse this look.
                 let word = s.look.as_ref().map_or(0, |look| leg::declared(&look.card));
                 if let Some(agent) = s.agent.as_deref().and_then(|name| self.agents.get(name)) {
-                    agent.legs.store(word, Ordering::Release);
-                    agent.passed(s.now_ns);
+                    agent.passed(s.now_ns, word);
                 }
                 if s.op == Op::Card {
                     return self.serve_card(s, out);

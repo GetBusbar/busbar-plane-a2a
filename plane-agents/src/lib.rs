@@ -20,7 +20,6 @@
 #![deny(missing_docs)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;
 
 use busbar_plugin_abi::fail::{refused, Fail};
@@ -283,6 +282,13 @@ pub(crate) mod route {
 /// `reverify_ttl` when a registration names none (docs/a2a.md: default `5s`), in nanoseconds.
 const REVERIFY_DEFAULT_NS: u64 = 5_000_000_000;
 
+/// The monotonic clock reading and the declared interfaces from one verified card.
+#[derive(Debug, Default)]
+struct VerifiedCard {
+    at: u64,
+    legs: u64,
+}
+
 /// One registration as the plane serves it: what its card must prove, how long one verification of the card is
 /// reused on the delegation path, and when this instance last verified it. Its url, pin key and credential are
 /// core's.
@@ -292,12 +298,8 @@ pub(crate) struct Agent {
     pub(crate) pin: migrate::Mechanism,
     /// `reverify_ttl` in nanoseconds; 0 = the card is looked at before every call.
     pub(crate) reverify_ns: u64,
-    /// The monotonic reading (`h.mono_ns`) of the call or probe whose look last verified the card and was
-    /// served; 0 = never (a reading of 0 is a failed clock read and is never recorded).
-    pub(crate) verified: AtomicU64,
-    /// The interfaces the card the last look verified declares (`leg::declared`; 0 = no card read yet): the leg a
-    /// call that reuses that verification goes out on.
-    pub(crate) legs: AtomicU64,
+    /// Last verified card, published together so later calls reuse the interfaces from that sighting.
+    verified: Mutex<VerifiedCard>,
     /// The push callbacks callers registered for this agent's tasks, in this instance's memory ([`push::Book`]).
     pub(crate) pushes: push::Book,
 }
@@ -319,8 +321,7 @@ impl Agent {
         Ok(Agent {
             pin: cfg.pin,
             reverify_ns,
-            verified: AtomicU64::new(0),
-            legs: AtomicU64::new(0),
+            verified: Mutex::default(),
             pushes: push::Book::default(),
         })
     }
