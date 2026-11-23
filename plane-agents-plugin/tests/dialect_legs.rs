@@ -15,7 +15,8 @@
 
 mod support;
 
-use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, TrustAns};
+use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec, TrustAns};
 use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, Writer};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::{PlaneOut, TargetIn};
@@ -708,6 +709,117 @@ fn a_grpc_only_agent_is_reached_over_grpc() {
     assert_eq!(answered["status"]["state"], "TASK_STATE_COMPLETED");
     assert_eq!(seen.response_bytes(), message.len() as u64);
     host.assert_needs_declared("legs-rest-to-grpc");
+}
+
+#[test]
+fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
+    let headers = [pair("content-type", b"application/grpc")];
+    let mut req = request(GRPC, "POST", "/lf.a2a.v1.A2AService/SendStreamingMessage");
+    req.headers = &headers;
+    let mut message = field(1, b"m-1");
+    message.extend(field(2, b"ctx-1"));
+    message.extend([0x20, 1]);
+    message.extend(field(5, &field(1, b"hello")));
+    let body = framed(&field(2, &message));
+    let mut failure = Reply::new();
+    failure
+        .put_pod_tail(
+            tag::REFUSAL,
+            &RefusalRec {
+                status: 502,
+                code: refused::R_NO_ROUTE,
+            },
+            b"the upstream disconnected",
+        )
+        .expect("the upstream refusal");
+
+    let working = TASK_V10.replace("TASK_STATE_COMPLETED", "TASK_STATE_WORKING");
+    let rejected = TASK_V10.replace("TASK_STATE_COMPLETED", "TASK_STATE_REJECTED");
+    for (card, rpc) in [(CARD_JSONRPC_V10, true), (CARD_HTTP_JSON_V10, false)] {
+        let event = |task: &str| {
+            if rpc {
+                format!("data: {{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"task\":{task}}}}}\n\n")
+            } else {
+                format!("data: {{\"task\":{task}}}\n\n")
+            }
+        };
+        let first = event(&working);
+        let terminal = event(TASK_V10);
+        let later = event(&rejected);
+        // A complete JSON line in the same piece as a forwarded event still needs its blank line.
+        let unfinished = terminal.strip_suffix('\n').expect("the event's blank line");
+        let later = later.strip_suffix('\n').expect("the event's blank line");
+        for (initial, rest, state, messages) in [
+            (format!("{first}{unfinished}"), String::new(), "failed", 1),
+            (first, format!("{terminal}{later}"), "completed", 2),
+        ] {
+            let host = harness();
+            let port = host.open_plane("legs-grpc-cut", CANONICAL).expect("open");
+            let (mut session, mut seen) = called!(port, req, &body, None, card);
+            let sent = seen.call().body.len() as u64;
+            answer!(
+                port,
+                session,
+                seen,
+                &head(200, &[("content-type", "text/event-stream")]),
+                &[
+                    (plane::P_BODY, initial.as_bytes()),
+                    (plane::P_BODY, rest.as_bytes()),
+                    (plane::P_ERROR, failure.as_bytes()),
+                    (plane::P_ERROR, failure.as_bytes()),
+                ],
+            );
+            port.end(session, &mut |item| seen.take(item)).expect("end");
+            assert_eq!(seen.statuses, [200]);
+            assert_eq!(seen.msgs.len(), messages);
+            assert!(seen.body.is_empty());
+            assert!(seen.attempts.is_empty());
+            assert_eq!(seen.ends, 1);
+            assert_eq!(seen.trailers.len(), 3);
+            assert_eq!(seen.trailers[0], ("grpc-status".to_owned(), b"13".to_vec()));
+            assert_eq!(
+                seen.trailers[1],
+                (
+                    "grpc-message".to_owned(),
+                    b"the%20upstream%20disconnected".to_vec()
+                )
+            );
+            assert_eq!(
+                seen.usage,
+                [
+                    ("a2a.request_bytes".to_owned(), sent),
+                    (
+                        "a2a.response_bytes".to_owned(),
+                        (initial.len() + rest.len()) as u64
+                    )
+                ]
+            );
+
+            let ours = seen.minted();
+            let key = format!("task/{ours}");
+            let (flags, _, value) = seen
+                .stores
+                .iter()
+                .rev()
+                .find(|(_, stored, _)| stored == key.as_bytes())
+                .expect("the last task record");
+            assert_eq!(*flags, plane::LK_CALLER | plane::LK_RETAIN);
+            assert!(value.starts_with(format!("vendor\n{state}\x1f").as_bytes()));
+            let key = format!("task_event/{ours}");
+            let chain: Vec<_> = seen
+                .stores
+                .iter()
+                .filter(|(flags, stored, _)| {
+                    *flags == plane::LK_CALLER | plane::LK_CHAIN && stored == key.as_bytes()
+                })
+                .map(|(_, _, value)| value)
+                .collect();
+            assert_eq!(chain.len(), 2);
+            assert!(chain[0].ends_with(b"working"));
+            assert!(chain[1].ends_with(state.as_bytes()));
+            host.assert_needs_declared("legs-grpc-cut");
+        }
+    }
 }
 
 #[test]
