@@ -47,6 +47,32 @@ fn a_0_3_card_declares_its_preferred_transport_then_its_additional_interfaces() 
 }
 
 #[test]
+fn only_omitted_card_versions_use_the_binding_schema_default() {
+    let listed = br#"{"supportedInterfaces":[{"protocolBinding":"JSONRPC","protocolVersion":"2.0"},{"protocolBinding":"HTTP+JSON","protocolVersion":"10.0"},{"protocolBinding":"GRPC","protocolVersion":"1invalid"},{"protocolBinding":"GRPC","protocolVersion":null},{"protocolBinding":"HTTP+JSON","protocolVersion":""},{"protocolBinding":"JSONRPC"}]}"#;
+    assert_eq!(legs(declared(listed)).collect::<Vec<_>>(), [JSONRPC_V10]);
+
+    let legacy = br#"{"url":"u","preferredTransport":"HTTP+JSON","additionalInterfaces":[{"transport":"JSONRPC"}]}"#;
+    assert_eq!(
+        legs(declared(legacy)).collect::<Vec<_>>(),
+        [REST_V03, JSONRPC_V03]
+    );
+
+    for card in [
+        r#"{"url":"u","protocolVersion":"20.0"}"#,
+        r#"{"url":"u","protocolVersion":"0invalid"}"#,
+        r#"{"url":"u","protocolVersion":"10.0"}"#,
+        r#"{"url":"u","protocolVersion":null}"#,
+        r#"{"supportedInterfaces":[{"protocolBinding":"JSONRPC","protocolVersion":"2.0"}]}"#,
+    ] {
+        assert_eq!(
+            reach(declared(card.as_bytes()), JSONRPC_V10, JSONRPC_V10),
+            Reach::Unreachable,
+            "{card}"
+        );
+    }
+}
+
+#[test]
 fn the_caller_s_own_leg_then_the_relay_form_then_the_card_s_first() {
     let card = br#"{"supportedInterfaces":[{"url":"g","protocolBinding":"GRPC","protocolVersion":"1.0"},{"url":"j","protocolBinding":"JSONRPC","protocolVersion":"1.0"}]}"#;
     let word = declared(card);

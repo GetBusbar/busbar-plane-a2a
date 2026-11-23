@@ -404,7 +404,7 @@ fn query_param(query: &str, name: &str) -> Option<String> {
 /// bindings"): the line serves `lf.a2a.v1`, A2A 1.0, only. A call that names none is a 1.0 call.
 fn grpc_version(version: Option<&[u8]>) -> Option<RpcFail> {
     let named = version?.trim_ascii();
-    if named.is_empty() || named.starts_with(b"1") {
+    if named.is_empty() || proto::version_major(named) == Some(b"1") {
         return None;
     }
     // The version is the caller's own text: it is repeated only when it is a short `major.minor`.
@@ -3362,6 +3362,18 @@ fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
 mod grpc_conformance {
     use super::*;
     use busbar_plugin_abi::records::Reply;
+
+    #[test]
+    fn grpc_checks_the_complete_named_major_version() {
+        assert!(grpc_version(None).is_none());
+        for version in [b"".as_slice(), b"1.0", b"1.7.2", b" 1.2 "] {
+            assert!(grpc_version(Some(version)).is_none());
+        }
+        for version in [b"10.0".as_slice(), b"0.3", b"1invalid", b"1."] {
+            let error = grpc_version(Some(version)).expect("unsupported version");
+            assert_eq!(error.code, -32009);
+        }
+    }
 
     #[test]
     fn c_plane_trailers_two_messages_then_refusal() {

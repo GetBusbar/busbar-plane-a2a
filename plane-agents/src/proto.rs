@@ -18,6 +18,14 @@ const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
 /// implementation-defined server error.
 pub(crate) const CODE_REFUSED: i64 = -32000;
 
+/// The complete major component of a dotted numeric A2A version.
+pub(crate) fn version_major(version: &[u8]) -> Option<&[u8]> {
+    let mut parts = version.trim_ascii().split(|&b| b == b'.');
+    let major = parts.next()?;
+    let numeric = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    (numeric(major) && parts.all(numeric)).then_some(major)
+}
+
 /// One A2A operation, spelling-independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Op {
