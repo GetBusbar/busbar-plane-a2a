@@ -3,6 +3,7 @@
 
 //! THE gRPC LINE'S MESSAGES, generated from the a2aproject's own `a2a.proto` (vendored verbatim in `proto/`, with the minimal `google.api` option stubs it imports, from the `a2a-pb` 0.2.0 crate, Apache-2.0), as `a2a-pb` generated them: the prost messages with the well-known types mapped to the plane's own (`crate::wkt`, `pbjson-types`' mapping without its calendar crate), and pbjson's ProtoJSON serde for the `lf.a2a.v1` package, patched as `a2a-pb` patched it so a JSON `null` for a repeated or map member reads as empty (ARCHITECT ruling Q1 (C), 2026-10-04: the plane generates its messages; no gRPC server stack in a plane's closure).
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -109,21 +110,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
     generated = generated.replace(NULL_MAP.0, NULL_MAP.1);
-    for member in NULL_REPEATED {
-        let needle = format!("{member}__ = Some(map_.next_value()?);");
-        let patch =
-            format!("{member}__ = Some(map_.next_value::<Option<_>>()?.unwrap_or_default());");
-        let (patched, hits) = replace_whole(&generated, &needle, &patch);
-        let declared = repeated_fields(&proto, member);
-        if declared == 0 || hits != declared {
-            return Err(format!(
-                "the null-repeated patch for `{member}` matched {hits} field(s), not the vendored \
-                 proto's {declared}"
-            )
-            .into());
-        }
-        generated = patched;
-    }
+    generated = patch_null_repeated(&generated, &proto)?;
     // pbjson writes its visitors' expectation as `write!(.., "{:?}", &FIELDS)`: the borrow is
     // redundant (`FIELDS` is already a reference), and clippy says so over the included file.
     generated = generated.replace("&FIELDS)", "FIELDS)");
@@ -181,42 +168,57 @@ fn replace_lines(text: &str, needle: &str) -> (String, usize) {
     (out, hits)
 }
 
-/// How many fields named `name` the proto source `proto` declares `repeated`: every line `repeated <type> <name> = <tag>;`.
-fn repeated_fields(proto: &str, name: &str) -> usize {
-    proto
-        .lines()
-        .filter(|line| {
-            let mut words = line.split_whitespace();
-            words.next() == Some("repeated")
-                && words.next().is_some()
-                && words
-                    .next()
-                    .is_some_and(|field| field.split('=').next() == Some(name))
-        })
-        .count()
-}
+/// Treat null as empty for the listed repeated fields, matching each occurrence to a proto declaration.
+fn patch_null_repeated(text: &str, proto: &str) -> Result<String, Box<dyn Error>> {
+    const ASSIGNMENT: &str = "__ = Some(map_.next_value()?);";
+    const NULL_ASSIGNMENT: &str = "__ = Some(map_.next_value::<Option<_>>()?.unwrap_or_default());";
 
-/// `text` with every `needle` that starts a whole identifier replaced by `with`, and how many were:
-fn replace_whole(text: &str, needle: &str, with: &str) -> (String, usize) {
-    let mut out = String::with_capacity(text.len());
-    let (mut at, mut hits) = (0, 0);
-    while let Some(found) = text[at..].find(needle) {
-        let start = at + found;
-        let whole = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
-        out.push_str(&text[at..start]);
-        if whole {
-            out.push_str(with);
-            hits += 1;
-        } else {
-            out.push_str(needle);
+    let mut counts: BTreeMap<_, (usize, usize)> =
+        NULL_REPEATED.iter().map(|&name| (name, (0, 0))).collect();
+    for line in proto.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("repeated") {
+            continue;
         }
-        at = start + needle.len();
+        let count = words
+            .nth(1)
+            .and_then(|field| field.split('=').next())
+            .and_then(|name| counts.get_mut(name));
+        if let Some((declared, _)) = count {
+            *declared += 1;
+        }
     }
-    out.push_str(&text[at..]);
-    (out, hits)
+
+    let total: usize = counts.values().map(|&(declared, _)| declared).sum();
+    let mut out =
+        String::with_capacity(text.len() + total * (NULL_ASSIGNMENT.len() - ASSIGNMENT.len()));
+    let mut copied = 0;
+    for (at, _) in text.match_indices(ASSIGNMENT) {
+        // Read the complete name so `default_input_modes` counts only for itself.
+        let before = &text[..at];
+        let start = before
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            .len();
+        if let Some((_, hits)) = counts.get_mut(&text[start..at]) {
+            out.push_str(&text[copied..at]);
+            out.push_str(NULL_ASSIGNMENT);
+            copied = at + ASSIGNMENT.len();
+            *hits += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+
+    for &member in NULL_REPEATED {
+        let (declared, hits) = counts[member];
+        if declared == 0 || hits != declared {
+            return Err(format!(
+                "the null-repeated patch for `{member}` matched {hits} field(s), not the vendored \
+                 proto's {declared}"
+            )
+            .into());
+        }
+    }
+    Ok(out)
 }
 
 /// The lints the generators are known to allow, one `#[allow(..)]` line each. Dropping one of
