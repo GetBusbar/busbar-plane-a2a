@@ -281,12 +281,15 @@ fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
     let public_url = top
         .remove(PUBLIC_URL)
         .and_then(|v| v.as_str().map(str::to_owned));
-    // The 1.5.x bag is the section itself; a host that wrapped it in `agents:` is read the same way. An agent
-    // named `agents` is told apart by its required `pin` (core lifts `url` off the bag, so `url` cannot tell).
+    // Core may lift `url` out of either shape. A flat entry named `agents` has a pin with a `mechanism`.
+    // In a wrapped section an entry named `pin` has its own nested `pin`.
     let wrapped = top.len() == 1
-        && top
-            .get("agents")
-            .is_some_and(|inner| inner.is_object() && inner.get("pin").is_none());
+        && top.get("agents").is_some_and(|inner| {
+            inner.is_object()
+                && inner
+                    .get("pin")
+                    .is_none_or(|pin| pin.get("mechanism").is_none() && pin.get("pin").is_some())
+        });
     let section: BTreeMap<String, Value> = if wrapped {
         sonic_rs::from_value(&top["agents"])
             .map_err(|e| config_error(format!("agents: the section must be an object: {e}")))?
