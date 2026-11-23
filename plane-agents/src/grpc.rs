@@ -436,28 +436,16 @@ pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcF
         crate::json::Unread::Invalid(_) => RpcFail::refused(500, "the agent answered invalid JSON"),
     })?;
     if let Some(error) = root.get("error").filter(|v| !v.is_null()) {
-        let mut fail = RpcFail::refused(
-            500,
-            error
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("the request was refused"),
-        );
-        fail.code = error.get("code").and_then(|v| v.as_i64()).unwrap_or(-32603);
+        let code = error.get("code").and_then(|v| v.as_i64()).unwrap_or(-32603);
+        let message = error
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("the request was refused");
         // The reason token is protocol-defined; never accept backend-provided free text as a reason.
-        fail.reason = match fail.code {
-            -32001 => "TASK_NOT_FOUND",
-            -32002 => "TASK_NOT_CANCELABLE",
-            -32003 => "PUSH_NOTIFICATION_NOT_SUPPORTED",
-            -32004 => "UNSUPPORTED_OPERATION",
-            -32006 => "INVALID_AGENT_RESPONSE",
-            -32600 => "INVALID_REQUEST",
-            -32601 => "METHOD_NOT_FOUND",
-            -32602 => "INVALID_PARAMS",
-            -32700 => "PARSE_ERROR",
-            _ => "INTERNAL",
-        };
-        return Err(fail);
+        return Err(RpcFail {
+            http: 500,
+            ..crate::leg::fail_of(code, message)
+        });
     }
     let value = root.get("result").unwrap_or(&root);
     match op {
@@ -525,6 +513,29 @@ mod tests {
             );
         }
         assert_eq!(super::message("a b%é"), "a%20b%25%C3%A9");
+    }
+
+    #[test]
+    fn rpc_errors_supply_canonical_grpc_reasons() {
+        for (code, status, reason) in [
+            (-32005, 3, "CONTENT_TYPE_NOT_SUPPORTED"),
+            (-32007, 9, "EXTENDED_AGENT_CARD_NOT_CONFIGURED"),
+            (-32008, 9, "EXTENSION_SUPPORT_REQUIRED"),
+            (-32009, 12, "VERSION_NOT_SUPPORTED"),
+            (-32601, 12, "METHOD_NOT_FOUND"),
+            (-32500, 13, "INTERNAL"),
+        ] {
+            let bytes = format!(
+                r#"{{"error":{{"code":{code},"message":"refused","data":[{{"reason":"UPSTREAM_REASON"}}]}}}}"#
+            );
+            let fail = super::answer(crate::proto::Op::Send, bytes.as_bytes())
+                .expect_err("an error answer");
+            assert_eq!(
+                (fail.code, super::code(&fail), fail.reason),
+                (code, status, reason)
+            );
+            assert_eq!(fail.message, "refused");
+        }
     }
 
     /// A2A v1.0 section 5.4 (GRPC-ERR-002): each A2A error's gRPC status.
