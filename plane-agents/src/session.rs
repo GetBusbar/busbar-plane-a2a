@@ -2382,7 +2382,9 @@ impl A2a {
                 None => None,
             };
             admit(s, out)?;
-            s.push_reservation = reservation;
+            if s.stage == Stage::Judging {
+                s.push_reservation = reservation;
+            }
             return Ok(());
         }
         let Some((agent, ours, far)) = task else {
@@ -2650,12 +2652,14 @@ fn push_reply<W: Writer>(s: &mut Call, out: &mut W, answer: &push::Answer<'_>) -
     Ok(())
 }
 
-/// The caller may reach the agent `s` names (its grant, or its record of the task). A request that sets a push
-/// callback is judged by core instead and never relayed, so the caller's URL and credential never reach the agent
-/// (C-A2A-PUSH-URL). Any other call first asks the trust book whether the agent's card serves (TRUST_SERVES, the
-/// card at its last sighting): nothing is forwarded or dialled before its answer.
+/// The caller may reach the agent `s` names (its grant, or its record of the task). A push callback is checked
+/// for HTTPS before core judges it and its URL and credential stay with Busbar (C-A2A-PUSH-URL). Any other call
+/// first asks the trust book whether the agent's card serves (TRUST_SERVES, the card at its last sighting).
 fn admit<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
     if let Some(callback) = &s.callback {
+        if let Some(fail) = callback.scheme_refused() {
+            return s.refuse(out, &fail);
+        }
         push::judge(out, callback)?;
         s.stage = Stage::Judging;
         return Ok(());
