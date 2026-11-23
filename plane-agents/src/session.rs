@@ -161,6 +161,8 @@ pub struct Call {
     /// The latest bytes past the head (TAIL_MAX of them are read, up to twice that held), for the task's last
     /// state in a long stream.
     seen_tail: Vec<u8>,
+    /// The last task state and context stated in complete events sent to the caller.
+    delivered: task::Seen,
     /// The state the caller's record held for the task this request names (None = none recorded, or a create).
     held_state: Option<&'static str>,
     /// The context id the caller's record held for that task.
@@ -226,6 +228,16 @@ impl Call {
         self.rpc_id
             .as_deref()
             .and_then(|s| sonic_rs::from_str(s).ok())
+    }
+
+    fn answer_seen(&self) -> task::Seen {
+        // The tail is the latest TAIL_MAX bytes and starts mid-line: read it from its first line break.
+        let tail = &self.seen_tail[self.seen_tail.len().saturating_sub(TAIL_MAX)..];
+        let from = tail
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(tail.len(), |i| i + 1);
+        task::heard(&self.captured, &tail[from..]).0
     }
 
     /// The leg the caller spoke: its binding at its version (busbar's own callback registration at the version
@@ -864,6 +876,7 @@ impl Plane for A2a {
                 self.look_upstream(s, flags, bytes, out, &sha256)
             }
             plane::FROM_UPSTREAM => {
+                let cut = s.cut;
                 from_upstream(h, s, flags, bytes, out)?;
                 if let Some(output) = s.answer.as_mut().and_then(leg::Answer::take_output) {
                     if !output.bytes.is_empty() {
@@ -873,7 +886,7 @@ impl Plane for A2a {
                         }
                     }
                 }
-                if flags & plane::P_END != 0 {
+                if !cut && (s.cut || flags & plane::P_END != 0) {
                     self.push_observe(s);
                 }
                 Ok(())
@@ -1444,7 +1457,7 @@ fn translated(
     bytes: &[u8],
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
-    if s.grpc_ended || s.cut {
+    if s.failed || s.grpc_ended || s.cut {
         return Ok(());
     }
     if flags & plane::P_HEAD != 0 {
@@ -1470,9 +1483,6 @@ fn translated(
     }
     if flags & plane::P_ERROR != 0 {
         return relayed(h, s, flags, bytes, out);
-    }
-    if s.failed {
-        return Ok(());
     }
     if flags & plane::P_TRAILERS != 0 {
         if let Some(answer) = s.answer.as_mut() {
@@ -1564,7 +1574,7 @@ fn relayed(
     bytes: &[u8],
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
-    if s.grpc_ended || s.cut {
+    if s.failed || s.grpc_ended || s.cut {
         return Ok(());
     }
     if flags & plane::P_HEAD != 0 {
@@ -1600,9 +1610,6 @@ fn relayed(
             retry_after_s: 0,
         };
         return wire::attempt(out, v, "the exchange with the agent failed");
-    }
-    if s.failed {
-        return Ok(());
     }
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
         if s.binding == Binding::Grpc {
@@ -1642,7 +1649,8 @@ fn relayed(
         // caller holds its id, so a GetTask (after a restart too) finds it in flight (docs/a2a.md "Task ids").
         let named = s.ids.as_ref().is_some_and(|ids| ids.far.is_some());
         if s.op.streams() && s.op.creates_task() && s.task.is_none() && !s.recorded && named {
-            record_task(h, s, out, None)?;
+            let seen = s.delivered.clone();
+            record_task(h, s, out, seen, None)?;
         }
     }
     if flags & plane::P_END != 0 {
@@ -1651,7 +1659,7 @@ fn relayed(
                 let named = s
                     .ids
                     .as_mut()
-                    .and_then(|ids| task::to_caller(&s.grpc_pending, ids));
+                    .and_then(|ids| task::to_caller(&s.grpc_pending, ids, None));
                 let answer = named.as_deref().unwrap_or(s.grpc_pending.as_slice());
                 match grpc::answer(s.op, answer) {
                     Ok(message) => grpc_message(out, &message)?,
@@ -1683,7 +1691,8 @@ fn relayed(
 
         wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
         wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
-        record_task(h, s, out, None)?;
+        let seen = s.answer_seen();
+        record_task(h, s, out, seen, None)?;
     }
     Ok(())
 }
@@ -1707,6 +1716,7 @@ fn record_task(
     h: &Host,
     s: &mut Call,
     out: &mut Out<'_>,
+    seen: task::Seen,
     ended: Option<&'static str>,
 ) -> Result<(), Fail> {
     let (true, Some(agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
@@ -1718,18 +1728,13 @@ fn record_task(
     let (id, Some(far)) = (ids.ours.as_str(), ids.far.as_deref()) else {
         return Ok(());
     };
-    // The tail is the latest TAIL_MAX bytes and starts mid-line: read it from its first line break.
-    let tail = &s.seen_tail[s.seen_tail.len().saturating_sub(TAIL_MAX)..];
-    let from = tail
-        .iter()
-        .position(|b| *b == b'\n')
-        .map_or(tail.len(), |i| i + 1);
-    let (seen, _) = task::heard(&s.captured, &tail[from..]);
-    // A task the agent already ended keeps the agent's word; any other ends as `ended` says.
-    let agent_said = seen.state.or(s.held_state);
+    // On a cut, a terminal state already delivered or held is authoritative.
     let seen_state = match ended {
-        Some(_) if agent_said.is_some_and(task::is_terminal) => agent_said,
-        Some(end) => Some(end),
+        Some(end) => seen
+            .state
+            .filter(|state| task::is_terminal(state))
+            .or_else(|| s.held_state.filter(|state| task::is_terminal(state)))
+            .or(Some(end)),
         None => seen.state,
     };
     let fresh = s.op.creates_task() && s.task.is_none() && !s.recorded;
@@ -1853,7 +1858,8 @@ fn cut(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fa
     wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
     wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
     let ended = s.op.creates_task().then_some("failed");
-    record_task(h, s, out, ended)
+    let seen = std::mem::take(&mut s.delivered);
+    record_task(h, s, out, seen, ended)
 }
 
 /// Relay every whole event of the agent's stream held so far, each under busbar's task id
@@ -1867,10 +1873,10 @@ fn relay_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
     let mut searched = s.withheld_searched;
     while let Some(len) = event_len(&s.withheld[done..], searched) {
         commit(&mut s.held_head, &mut s.responded, out)?;
-        out.put(
-            tag::BODY,
-            &task::event_to_caller(&s.withheld[done..done + len], ids),
-        )?;
+        let mut seen = task::Seen::default();
+        let event = task::event_to_caller(&s.withheld[done..done + len], ids, Some(&mut seen));
+        out.put(tag::BODY, &event)?;
+        s.delivered.observe(seen);
         done += len;
         searched = 0;
     }
@@ -1888,9 +1894,9 @@ fn relay_withheld<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
     let held = std::mem::take(&mut s.withheld);
     s.withheld_searched = 0;
     let relayed = match s.ids.as_mut() {
-        Some(ids) => match task::to_caller(&held, ids) {
+        Some(ids) => match task::to_caller(&held, ids, None) {
             Some(json) => json,
-            None if s.op.streams() => task::event_to_caller(&held, ids),
+            None if s.op.streams() => task::event_to_caller(&held, ids, None),
             None => held,
         },
         None => held,
@@ -2472,12 +2478,12 @@ impl A2a {
         if agent.pushes.is_empty() {
             return;
         }
-        let tail = &s.seen_tail[s.seen_tail.len().saturating_sub(TAIL_MAX)..];
-        let from = tail
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(tail.len(), |i| i + 1);
-        if let Some(state) = task::heard(&s.captured, &tail[from..]).0.state {
+        let state = if s.cut {
+            s.held_state
+        } else {
+            s.answer_seen().state
+        };
+        if let Some(state) = state {
             agent.pushes.observe(far, &ids.ours, state);
         }
     }
@@ -3358,12 +3364,16 @@ fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
             continue;
         }
         // The event leaves under busbar's task id (docs/a2a.md "Task ids").
+        let mut seen = task::Seen::default();
         let named = s
             .ids
             .as_mut()
-            .and_then(|ids| task::to_caller(data.as_bytes(), ids));
+            .and_then(|ids| task::to_caller(data.as_bytes(), ids, Some(&mut seen)));
         match grpc::answer(s.op, named.as_deref().unwrap_or(data.as_bytes())) {
-            Ok(message) => grpc_message(out, &message)?,
+            Ok(message) => {
+                grpc_message(out, &message)?;
+                s.delivered.observe(seen);
+            }
             Err(fail) => {
                 grpc::trailers(out, &fail)?;
                 out.put(tag::END, &[])?;

@@ -173,7 +173,7 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
     assert_eq!(ours.len(), 22);
     let mut ids = Ids::fresh(ours.clone());
     let answer = br#"{"jsonrpc":"2.0","id":"1","result":{"kind":"task","id":"1","contextId":"1","status":{"state":"submitted","message":{"kind":"message","messageId":"m","taskId":"1","contextId":"1","parts":[{"kind":"data","data":{"taskId":"1"}}]}},"history":[{"messageId":"h","taskId":"1","referenceTaskIds":["1","elsewhere"]}]}}"#;
-    let relayed = to_caller(answer, &mut ids).expect("a JSON answer is rewritten");
+    let relayed = to_caller(answer, &mut ids, None).expect("a JSON answer is rewritten");
     assert_eq!(ids.far.as_deref(), Some("1"), "the agent's id is held");
     // The JSON-RPC id is the caller's own, and a data part is the agent's content: neither is a task id.
     assert_eq!(text_at(&relayed, &["id"]).as_deref(), Some("1"));
@@ -307,7 +307,7 @@ fn a_stream_event_and_a_continued_task_leave_under_busbars_id() {
     let ours = mint(&[1; MINT_BYTES]);
     let mut ids = Ids::held(ours.clone(), "far-1".to_owned());
     let event = b"event: update\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"statusUpdate\":\r\ndata: {\"taskId\":\"far-1\",\"contextId\":\"ctx\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\r\n\r\n";
-    let relayed = event_to_caller(event, &mut ids);
+    let relayed = event_to_caller(event, &mut ids, None);
     let text = String::from_utf8(relayed).expect("utf-8");
     assert!(text.starts_with("event: update\n"), "{text}");
     assert!(text.ends_with("\n\n"), "{text}");
@@ -325,8 +325,12 @@ fn a_stream_event_and_a_continued_task_leave_under_busbars_id() {
         "a context that is not the agent's task id is the caller's to read"
     );
     // An answer naming another id of the agent's still leaves as the task this call is about.
-    let other =
-        to_caller(br#"{"task":{"id":"far-2","contextId":"far-1"}}"#, &mut ids).expect("json");
+    let other = to_caller(
+        br#"{"task":{"id":"far-2","contextId":"far-1"}}"#,
+        &mut ids,
+        None,
+    )
+    .expect("json");
     assert_eq!(
         text_at(&other, &["task", "id"]).as_deref(),
         Some(ours.as_str())
@@ -337,7 +341,7 @@ fn a_stream_event_and_a_continued_task_leave_under_busbars_id() {
     );
     assert_eq!(ids.far.as_deref(), Some("far-1"));
     // Not JSON: nothing to rewrite.
-    assert!(to_caller(b"upstream exploded", &mut ids).is_none());
+    assert!(to_caller(b"upstream exploded", &mut ids, None).is_none());
 }
 
 /// The status time and context a record keeps round-trip whatever the context holds, and a record from before

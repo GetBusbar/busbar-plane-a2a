@@ -312,9 +312,13 @@ pub(crate) fn tail_to_agent(tail: &str, ours: &str, far: &str) -> Option<String>
 /// every shape the protocol answers with ([`heard`]'s), is busbar's id `ids.ours`; a context id that is the
 /// agent's task id is too, and a task reference other than this task is not relayed. The first task id the
 /// answer states is the agent's, held in `ids.far` when it was not known. The JSON-RPC envelope's `id`, an error
-/// and a part's content are left as the agent wrote them. None: not JSON, nothing to rewrite.
-pub(crate) fn to_caller(json: &[u8], ids: &mut Ids) -> Option<Vec<u8>> {
+/// and a part's content are left as the agent wrote them. When given, `seen` reads task metadata before the
+/// ids are rewritten. None: not JSON, nothing to rewrite.
+pub(crate) fn to_caller(json: &[u8], ids: &mut Ids, seen: Option<&mut Seen>) -> Option<Vec<u8>> {
     let mut root = crate::json::parse(json).ok()?;
+    if let Some(seen) = seen {
+        note(&root, seen, None);
+    }
     if root.get("jsonrpc").is_some() {
         payload(root.get_mut("result")?, ids);
     } else {
@@ -326,7 +330,7 @@ pub(crate) fn to_caller(json: &[u8], ids: &mut Ids) -> Option<Vec<u8>> {
 /// One server-sent event of an agent's stream as the caller reads it: its data, read as one JSON text, is
 /// [`to_caller`]'s, stated on one `data:` line where its first data line stood; every other line is kept, and
 /// the event ends with its blank line. An event whose data is not JSON is relayed as it came.
-pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids) -> Vec<u8> {
+pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids, seen: Option<&mut Seen>) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(event) else {
         return event.to_vec();
     };
@@ -343,7 +347,7 @@ pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids) -> Vec<u8> {
             }
         }
     }
-    let Some(json) = data.and_then(|data| to_caller(data.as_bytes(), ids)) else {
+    let Some(json) = data.and_then(|data| to_caller(data.as_bytes(), ids, seen)) else {
         return event.to_vec();
     };
     let mut out = Vec::with_capacity(event.len() + json.len());
@@ -554,6 +558,18 @@ pub(crate) struct Seen {
     pub id: Option<String>,
     pub context: Option<String>,
     pub state: Option<&'static str>,
+}
+
+impl Seen {
+    /// Keep the latest context and state stated by a forwarded event. A terminal state cannot move again.
+    pub(crate) fn observe(&mut self, later: Self) {
+        if !self.state.is_some_and(is_terminal) {
+            self.state = later.state.or(self.state);
+        }
+        if later.context.is_some() {
+            self.context = later.context;
+        }
+    }
 }
 
 /// What an agent's answer says about the task it answers about, in every shape the protocol answers with: a

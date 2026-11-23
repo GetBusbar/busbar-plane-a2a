@@ -409,15 +409,22 @@ fn a_hop_failing_before_the_first_event_answers_502() {
             plane::P_HEAD,
             head(200, "text/event-stream").as_bytes()
         );
-        // The hop breaks before any event: nothing reached the caller, so core's walk ends it (no member left)
-        // with its 502.
-        from_core!(
-            port,
-            session,
-            out,
-            plane::P_EXHAUSTED,
-            refusal(502, "the upstream failed before its reply ended").as_bytes()
+        // The hop breaks before any event: core may retry, then answers 502 once its walk is exhausted.
+        let failure = refusal(502, "the upstream failed before its reply ended");
+        for _ in 0..2 {
+            agent!(port, session, out, plane::P_ERROR, failure.as_bytes());
+        }
+        assert!(out.statuses.is_empty());
+        assert_eq!(
+            out.attempts,
+            [(
+                plane::ATT_RETRY,
+                plane::FC_SERVER,
+                0,
+                "the exchange with the agent failed".to_owned()
+            )]
         );
+        from_core!(port, session, out, plane::P_EXHAUSTED, failure.as_bytes());
         port.end(session, &mut |item| out.take(item)).expect("end");
         assert_eq!(out.statuses, [502], "the caller's answer is the 502 alone");
         assert_eq!(out.ends, 1);
@@ -456,8 +463,10 @@ fn a_hop_failing_after_the_first_event_ends_the_stream_and_the_task_failed() {
             plane::P_BODY,
             &event(rpc, &opened("TASK_STATE_WORKING"))
         );
-        // Half an event, then the hop breaks: core states P_ERROR on the call exchange.
-        agent!(port, session, out, plane::P_BODY, b"data: {\"statusUp");
+        // The terminal event is missing its blank line when the hop breaks.
+        let mut terminal = event(rpc, &moved("TASK_STATE_COMPLETED", true));
+        terminal.truncate(terminal.len() - 2);
+        agent!(port, session, out, plane::P_BODY, &terminal);
         agent!(
             port,
             session,
@@ -483,8 +492,8 @@ fn a_hop_failing_after_the_first_event_ends_the_stream_and_the_task_failed() {
             assert_eq!(read[1]["id"], 7, "the failure answers the request");
         }
         assert!(
-            !contains(&out.body, b"statusUp\n"),
-            "half an event is never relayed"
+            !contains(&out.body, b"TASK_STATE_COMPLETED"),
+            "an unfinished event is never relayed"
         );
         let ours = out.minted();
         let records = out.records();

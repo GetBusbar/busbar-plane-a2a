@@ -734,7 +734,7 @@ fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
         .expect("the upstream refusal");
 
     let working = TASK_V10.replace("TASK_STATE_COMPLETED", "TASK_STATE_WORKING");
-    let partial = b"data: {";
+    let rejected = TASK_V10.replace("TASK_STATE_COMPLETED", "TASK_STATE_REJECTED");
     for (card, rpc) in [(CARD_JSONRPC_V10, true), (CARD_HTTP_JSON_V10, false)] {
         let event = |task: &str| {
             if rpc {
@@ -744,9 +744,14 @@ fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
             }
         };
         let first = event(&working);
-        for (second, state, messages) in [
-            (String::new(), "failed", 1),
-            (event(TASK_V10), "completed", 2),
+        let terminal = event(TASK_V10);
+        let later = event(&rejected);
+        // A complete JSON line in the same piece as a forwarded event still needs its blank line.
+        let unfinished = terminal.strip_suffix('\n').expect("the event's blank line");
+        let later = later.strip_suffix('\n').expect("the event's blank line");
+        for (initial, rest, state, messages) in [
+            (format!("{first}{unfinished}"), String::new(), "failed", 1),
+            (first, format!("{terminal}{later}"), "completed", 2),
         ] {
             let host = harness();
             let port = host.open_plane("legs-grpc-cut", CANONICAL).expect("open");
@@ -758,9 +763,8 @@ fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
                 seen,
                 &head(200, &[("content-type", "text/event-stream")]),
                 &[
-                    (plane::P_BODY, first.as_bytes()),
-                    (plane::P_BODY, second.as_bytes()),
-                    (plane::P_BODY, partial),
+                    (plane::P_BODY, initial.as_bytes()),
+                    (plane::P_BODY, rest.as_bytes()),
                     (plane::P_ERROR, failure.as_bytes()),
                     (plane::P_ERROR, failure.as_bytes()),
                 ],
@@ -786,7 +790,7 @@ fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
                     ("a2a.request_bytes".to_owned(), sent),
                     (
                         "a2a.response_bytes".to_owned(),
-                        (first.len() + second.len() + partial.len()) as u64
+                        (initial.len() + rest.len()) as u64
                     )
                 ]
             );
