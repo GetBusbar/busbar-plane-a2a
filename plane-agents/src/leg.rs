@@ -1079,10 +1079,19 @@ impl Answer {
 
     /// Project an unchanged error on a screened JSON-RPC leg. Its envelope and vendor details belong to the caller.
     fn project_rpc_error(&mut self, root: &Value, status: u16) -> bool {
-        if self.output.is_none() || self.from != self.to || self.from.binding != Binding::JsonRpc {
+        if self.from != self.to || self.from.binding != Binding::JsonRpc {
             return false;
         }
-        let Some(error) = root.get("error").filter(|v| v.is_object()) else {
+        let Some(output) = &mut self.output else {
+            return false;
+        };
+        let Some(envelope) = root.as_object() else {
+            return false;
+        };
+        let Some(error) = root.get("error") else {
+            return false;
+        };
+        let Some(error_object) = error.as_object() else {
             return false;
         };
         let valid_id = root
@@ -1097,15 +1106,19 @@ impl Answer {
             return false;
         }
         // The parsed object retains repeated keys. Raw forwarding requires unique protocol members.
-        let envelope_fields =
-            members(root).filter(|(name, _)| matches!(*name, "jsonrpc" | "id" | "error"));
-        let error_fields =
-            members(error).filter(|(name, _)| matches!(*name, "code" | "message" | "data"));
+        let envelope_fields = envelope
+            .iter()
+            .filter(|(name, _)| matches!(*name, "jsonrpc" | "id" | "error"));
+        let error_fields = error_object
+            .iter()
+            .filter(|(name, _)| matches!(*name, "code" | "message" | "data"));
         if envelope_fields.count() != 3
             || error_fields.count() != 2 + usize::from(error.get("data").is_some())
         {
             return false;
         }
+        // The error facts cover code and message. Any retained extra member is outside the projection.
+        output.unread |= envelope.len() > 3 || error_object.len() > 2;
         self.project(Err(&rpc_error(error, status)));
         true
     }

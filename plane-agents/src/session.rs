@@ -4207,13 +4207,18 @@ mod grpc_conformance {
                 assert_eq!(body.tag, tag::BODY);
                 assert_eq!(body.body, raw);
                 assert_eq!(end.tag, tag::END);
-                let facts = call
+                let output = call
                     .answer
                     .as_mut()
                     .and_then(leg::Answer::take_output)
                     .expect("error projection");
-                assert!(!facts.bytes.is_empty());
-                assert!(!facts.unread);
+                assert!(output.unread);
+                let facts: serde_json::Value =
+                    serde_json::from_slice(&output.bytes).expect("error facts");
+                assert_eq!(
+                    facts,
+                    serde_json::json!({"kind": "error", "code": -32001, "message": "missing"})
+                );
                 assert!(call.ids.expect("task ids").far.is_none());
             }
         }

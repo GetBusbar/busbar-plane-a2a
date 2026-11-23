@@ -247,26 +247,59 @@ fn translated_tenant_is_one_path_segment_on_the_v1_http_binding() {
 
 #[test]
 fn output_screening_preserves_a_same_leg_rpc_error_on_unary_and_streams() {
-    let raw = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"vendor text","data":[{"origin":"peer","metadata":{"correlation":"keep"}}]}}"#;
+    let cases = [
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"vendor text","data":[{"origin":"peer","metadata":{"correlation":"keep"}}]}}"#.as_slice(),
+            true,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"vendor text","data":null}}"#,
+            true,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"vendor text","hint":"extra error member"}}"#,
+            true,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"vendor text"},"hint":"extra envelope member"}"#,
+            true,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":"remote-id","error":{"code":-32001,"message":"vendor text"}}"#,
+            false,
+        ),
+    ];
+    let assert_facts = |answer: &mut Answer, unread| {
+        let output = answer.take_output().expect("facts");
+        assert_eq!(output.unread, unread);
+        let facts: serde_json::Value = serde_json::from_slice(&output.bytes).expect("error facts");
+        assert_eq!(
+            facts,
+            serde_json::json!({"kind": "error", "code": -32001, "message": "vendor text"})
+        );
+    };
     for leg in [JSONRPC_V03, JSONRPC_V10] {
-        let mut unary = Answer::new(Op::GetTask, leg, leg, Some("7"));
-        unary.screen_output();
-        assert!(!unary.head(404, Some("application/json"), &[]));
-        unary.body(raw, &mut Vec::new());
-        let End::RpcError { status, body } = unary.end() else {
-            panic!("whole error")
-        };
-        assert_eq!(status, 404);
-        assert_eq!(body, raw);
-        assert!(!unary.take_output().expect("facts").bytes.is_empty());
         let mut stream = Answer::new(Op::Subscribe, leg, leg, Some("7"));
         stream.screen_output();
         assert!(stream.head(200, Some("text/event-stream"), &[]));
-        let event = [b"data: ".as_slice(), raw, b"\n\n"].concat();
-        let mut events = Vec::new();
-        stream.body(&event, &mut events);
-        assert_eq!(events, [event]);
-        assert!(!stream.take_output().expect("facts").bytes.is_empty());
+        for (raw, unread) in cases {
+            let mut unary = Answer::new(Op::GetTask, leg, leg, Some("7"));
+            unary.screen_output();
+            assert!(!unary.head(404, Some("application/json"), &[]));
+            unary.body(raw, &mut Vec::new());
+            let End::RpcError { status, body } = unary.end() else {
+                panic!("whole error")
+            };
+            assert_eq!(status, 404);
+            assert_eq!(body, raw);
+            assert_facts(&mut unary, unread);
+
+            let event = [b"data: ".as_slice(), raw, b"\n\n"].concat();
+            let mut events = Vec::new();
+            stream.body(&event, &mut events);
+            assert_eq!(events, [event]);
+            assert_facts(&mut stream, unread);
+        }
     }
 }
 
