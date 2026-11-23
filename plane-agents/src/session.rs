@@ -2983,6 +2983,7 @@ impl A2a {
                     return unreachable(s, out, &fail);
                 }
                 if let Some(look) = s.look.as_mut() {
+                    look.card = Vec::new();
                     look.step = Step::Passed;
                 }
                 // Exchange 0 carried the card: the call goes out on its own exchange, over the agent's leg.
