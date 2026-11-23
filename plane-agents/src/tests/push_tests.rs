@@ -343,8 +343,16 @@ fn a_callback_is_read_before_core_judges_it() {
     }
     let no_host = Callback::read("https:///cb").expect_err("no host");
     assert!(no_host.contains("no host"), "{no_host}");
-    let long = format!("https://hooks.example.com/{}", "a".repeat(3000));
-    assert!(Callback::read(&long).is_err());
+    let prefix = "https://hooks.example.com/";
+    let at_limit = format!("{prefix}{}", "x".repeat(2048 - prefix.len()));
+    assert!(Callback::read(&at_limit).is_ok());
+    for suffix in ["x".to_owned(), "x".repeat(3000)] {
+        let long = format!("{at_limit}{suffix}");
+        assert_eq!(
+            Callback::read(&long).expect_err("URL over the limit"),
+            "push callback URL is malformed: exceeds 2048 bytes"
+        );
+    }
 }
 
 /// Each verdict core answers is refused in its own words (today's texts); DEST_ALLOWED is not a refusal.
