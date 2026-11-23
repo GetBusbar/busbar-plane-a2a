@@ -1136,7 +1136,7 @@ fn encode_call<W: Writer>(
             s.extensions.as_deref(),
         )?;
         s.sent_bytes = s.sent_bytes.saturating_add(sent.body.len() as u64);
-        let mut answer = leg::Answer::new(s.op, to, s.relay(), s.rpc_id.as_deref());
+        let mut answer = leg::Answer::new(s.op, to, s.caller_leg(), s.rpc_id.as_deref());
         if s.screen_output {
             answer.screen_output();
         }
@@ -1216,7 +1216,7 @@ fn encode_call<W: Writer>(
     let sent = body.len() as u64;
     s.sent_bytes = s.sent_bytes.saturating_add(sent);
     if s.screen_output {
-        let mut answer = leg::Answer::new(s.op, s.relay(), s.relay(), s.rpc_id.as_deref());
+        let mut answer = leg::Answer::new(s.op, s.relay(), s.caller_leg(), s.rpc_id.as_deref());
         answer.screen_output();
         s.answer = Some(answer);
     }
@@ -1478,6 +1478,15 @@ fn translated(
             return Ok(());
         };
         match end {
+            leg::End::GrpcFailure(fail) => {
+                if !s.responded {
+                    head_ok(s, 200, "application/grpc", out)?;
+                }
+                grpc::trailers(out, &fail)?;
+                out.put(tag::END, &[])?;
+                s.grpc_ended = true;
+                return report_usage(s, out);
+            }
             leg::End::Events(events) => {
                 for event in &events {
                     relayed(h, s, plane::P_BODY, event, out)?;
@@ -1488,7 +1497,7 @@ fn translated(
                 content_type,
                 body,
             } => {
-                if s.op.streams() && (s.binding == Binding::Grpc || (200..300).contains(&status)) {
+                if s.op.streams() && (200..300).contains(&status) {
                     // A stream verb the agent answered whole: one event, the stream's only.
                     let mut event = Vec::with_capacity(body.len() + 8);
                     event.extend_from_slice(b"data: ");
@@ -1497,11 +1506,6 @@ fn translated(
                     head_ok(s, 200, "text/event-stream", out)?;
                     relayed(h, s, plane::P_BODY, &event, out)?;
                 } else {
-                    let status = if s.binding == Binding::Grpc {
-                        200
-                    } else {
-                        status
-                    };
                     head_ok(s, status, content_type, out)?;
                     relayed(h, s, plane::P_BODY, &body, out)?;
                 }

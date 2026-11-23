@@ -320,7 +320,7 @@ fn whole(op: Op, from: Leg, to: Leg, status: u16, body: &[u8]) -> (u16, serde_js
             status,
             serde_json::from_slice(&body).expect("the relayed answer is JSON"),
         ),
-        End::Events(_) => panic!("a whole answer"),
+        End::Events(_) | End::GrpcFailure(_) => panic!("a whole JSON answer"),
     }
 }
 
@@ -438,6 +438,39 @@ fn a_grpc_agent_s_status_is_the_caller_s_a2a_error() {
     let answered: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
     assert_eq!(answered["error"]["code"], -32001);
     assert_eq!(answered["error"]["message"], "no such task");
+}
+
+#[test]
+fn translated_grpc_failures_retain_the_transport_refusal() {
+    use busbar_plugin_abi::records::{Reply, Writer};
+    for (transport, http) in [(16, 401), (7, 403), (8, 429), (14, 503)] {
+        let mut trailers = Reply::new();
+        trailers
+            .put_pair(
+                generic::PAIR,
+                "grpc-status",
+                transport.to_string().as_bytes(),
+            )
+            .unwrap();
+        for op in [Op::Send, Op::Stream] {
+            let mut answer = Answer::new(op, GRPC_V10, GRPC_V10, None);
+            answer.head(200, Some("application/grpc"), &[]);
+            answer.trailers(trailers.as_bytes());
+            let End::GrpcFailure(fail) = answer.end() else {
+                panic!("a gRPC refusal")
+            };
+            assert_eq!((fail.code, fail.http), (proto::CODE_REFUSED, http));
+            let mut rendered = Reply::new();
+            grpc::trailers(&mut rendered, &fail).unwrap();
+            let status = Records::new(rendered.as_bytes())
+                .flatten()
+                .filter_map(|rec| rec.pair().ok())
+                .find(|(name, _)| *name == "grpc-status")
+                .unwrap()
+                .1;
+            assert_eq!(status, transport.to_string().as_bytes());
+        }
+    }
 }
 
 #[test]
