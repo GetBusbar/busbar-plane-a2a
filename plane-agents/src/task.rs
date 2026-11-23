@@ -143,7 +143,7 @@ impl Ids {
 /// any character).
 #[cfg(test)]
 pub(crate) fn record(ours: &str, agent: &str, state: Option<&str>, far: &str) -> (usize, Vec<u8>) {
-    record_stamped(ours, agent, state, far, None)
+    record_stamped(ours, agent, state, far, None, None)
 }
 
 /// Encode the task record with its optional status timestamp (UNIX seconds) and context id for listing.
@@ -154,16 +154,19 @@ pub(crate) fn record_stamped(
     agent: &str,
     state: Option<&str>,
     far: &str,
-    stamp: Option<(u64, &str)>,
+    at: Option<u64>,
+    context: Option<&str>,
 ) -> (usize, Vec<u8>) {
     let mut tail = record_key(ours).into_bytes();
     let key_len = tail.len();
     let mut state = state.unwrap_or_default().to_owned();
-    if let Some((at, context)) = stamp {
+    if at.is_some() || context.is_some() {
         state.push(UNIT);
-        state.push_str(&at.to_string());
+        if let Some(at) = at {
+            state.push_str(&at.to_string());
+        }
         state.push(UNIT);
-        for c in context.chars() {
+        for c in context.unwrap_or_default().chars() {
             match c {
                 '%' => state.push_str("%25"),
                 '\n' => state.push_str("%0A"),
@@ -405,7 +408,7 @@ fn payload(holder: &mut Value, ids: &mut Ids) {
         return loose(holder, ids);
     }
     if let Some(message) = holder.get_mut("message") {
-        message_object(message, ids);
+        standalone_message(message, ids);
         return loose(holder, ids);
     }
     match holder.get("kind").and_then(|k| k.as_str()) {
@@ -415,7 +418,7 @@ fn payload(holder: &mut Value, ids: &mut Ids) {
             loose(holder, ids);
         }
         Some("message") => {
-            message_object(holder, ids);
+            standalone_message(holder, ids);
             loose(holder, ids);
         }
         _ => task_object(holder, ids),
@@ -427,7 +430,7 @@ fn task_slot(slot: Option<&mut Value>, ids: &mut Ids) {
     let Some(slot) = slot else {
         return;
     };
-    let Some(text) = slot.as_str() else {
+    let Some(text) = slot.as_str().filter(|text| !text.is_empty()) else {
         return;
     };
     if ids.far.is_none() {
@@ -474,19 +477,64 @@ fn status_update(update: &mut Value, ids: &mut Ids) {
     }
 }
 
-/// A message: its task, its context and the tasks it references (only this one is relayed).
-fn message_object(message: &mut Value, ids: &mut Ids) {
-    task_slot(message.get_mut("taskId"), ids);
-    context_slot(message.get_mut("contextId"), ids);
-    if let Some(refs) = message
-        .get_mut("referenceTaskIds")
-        .and_then(JsonValueMutTrait::as_array_mut)
-    {
-        refs.retain(|r| r.as_str().is_some_and(|text| ids.far_is(text)));
-        for r in refs.iter_mut() {
-            *r = Value::from(ids.ours.as_str());
-        }
+/// A standalone message can identify its task. A message nested in a task or update can only reference it.
+fn standalone_message(message: &mut Value, ids: &mut Ids) {
+    if ids.far.is_none() {
+        ids.far = message
+            .get("taskId")
+            .or_else(|| message.get("task_id"))
+            .and_then(|value| value.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
     }
+    message_object(message, ids);
+}
+
+/// Translate only references to the selected task. A historic message cannot create a public task.
+fn message_object(message: &mut Value, ids: &Ids) {
+    let Some(fields) = message.as_object_mut() else {
+        return;
+    };
+    // If the nested task used its own private id for its context, omit that reference as well.
+    let private_task = fields
+        .get(&"taskId")
+        .or_else(|| fields.get(&"task_id"))
+        .and_then(|value| value.as_str())
+        .filter(|id| !id.is_empty() && !ids.far_is(id))
+        .map(str::to_owned);
+    fields.retain(|key, slot| {
+        match key {
+            "taskId" | "task_id" => match slot.as_str() {
+                Some("") => {}
+                Some(id) if ids.far_is(id) => *slot = Value::from(ids.ours.as_str()),
+                _ => return false,
+            },
+            "contextId" | "context_id" => {
+                if private_task
+                    .as_deref()
+                    .is_some_and(|id| slot.as_str() == Some(id))
+                {
+                    return false;
+                }
+                context_slot(Some(slot), ids);
+            }
+            "referenceTaskIds" | "reference_task_ids" => {
+                let Some(refs) = slot.as_array_mut() else {
+                    return false;
+                };
+                refs.retain_mut(|reference| {
+                    if reference.as_str().is_some_and(|id| ids.far_is(id)) {
+                        *reference = Value::from(ids.ours.as_str());
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            _ => {}
+        }
+        true
+    });
 }
 
 /// The chain key of one task's events.

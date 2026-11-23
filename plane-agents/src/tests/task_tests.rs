@@ -366,7 +366,8 @@ fn record_keeps_status_time_and_context_and_reads_the_old_form() {
             "planner",
             Some("working"),
             "far\nid",
-            Some((42, context)),
+            Some(42),
+            Some(context),
         );
         let held = held(&tail[key_len..]).expect("a record");
         assert_eq!(held.agent, "planner");
@@ -383,5 +384,66 @@ fn record_keeps_status_time_and_context_and_reads_the_old_form() {
     assert_eq!(
         (old.state, old.at, old.context),
         (Some("working"), None, None)
+    );
+}
+
+#[test]
+fn empty_remote_ids_never_become_a_new_public_mapping() {
+    for (input, path) in [
+        (
+            r#"{"task":{"id":"","status":{"state":"working"}}}"#,
+            ["task", "id"],
+        ),
+        (r#"{"message":{"taskId":""}}"#, ["message", "taskId"]),
+        (
+            r#"{"statusUpdate":{"taskId":""}}"#,
+            ["statusUpdate", "taskId"],
+        ),
+    ] {
+        let mut ids = Ids::fresh("public".to_owned());
+        let answer = to_caller(input.as_bytes(), &mut ids, None).expect("JSON");
+        let json: serde_json::Value = serde_json::from_slice(&answer).expect("rewritten JSON");
+        assert_eq!(json[path[0]][path[1]], "");
+        assert!(ids.far.is_none());
+    }
+}
+
+#[test]
+fn a_nested_message_can_only_reference_an_already_selected_task() {
+    let nested = serde_json::json!({
+        "taskId": "private", "contextId": "private", "referenceTaskIds": ["private"],
+        "reference_task_ids": ["private"]
+    });
+    for wrap in ["task", "statusUpdate"] {
+        for id in [None, Some("")] {
+            let mut payload = serde_json::json!({"status": {"message": nested}});
+            if wrap == "task" {
+                payload["history"] = serde_json::json!([nested]);
+            }
+            if let Some(id) = id {
+                payload[if wrap == "task" { "id" } else { "taskId" }] = id.into();
+            }
+            let answer = serde_json::json!({(wrap):payload});
+            let mut ids = Ids::fresh("public".into());
+            let result = to_caller(answer.to_string().as_bytes(), &mut ids, None).expect("answer");
+            assert!(ids.far.is_none());
+            let result = String::from_utf8(result).expect("JSON");
+            assert!(
+                !result.contains("private") && !result.contains("public"),
+                "{result}"
+            );
+        }
+    }
+    let mut ids = Ids::fresh("public".into());
+    let message = serde_json::json!({"message": nested});
+    let answer = to_caller(message.to_string().as_bytes(), &mut ids, None).expect("answer");
+    assert_eq!(ids.far.as_deref(), Some("private"));
+    assert_eq!(
+        text_at(&answer, &["message", "taskId"]).as_deref(),
+        Some("public")
+    );
+    assert_eq!(
+        text_at(&answer, &["message", "referenceTaskIds", "0"]).as_deref(),
+        Some("public")
     );
 }

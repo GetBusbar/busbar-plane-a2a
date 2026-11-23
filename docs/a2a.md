@@ -14,7 +14,7 @@ Cross-references: [MCP](/docs/mcp/) (the sibling plane, one vocabulary) · [Circ
 
 The `agents:` section registers external A2A agents. Registering one turns on **two** directions, and they are gated separately.
 
-**The receiving side** — Busbar *fronts* those agents. It serves its own agent card, an extended card that lists the agents a caller is entitled to, and the A2A operation surface on three bindings. A caller talks to Busbar; Busbar relays to the registered backend.
+**The receiving side** — Busbar *fronts* those agents. It serves its own agent card and the A2A operation surface on three bindings. A caller talks to Busbar; Busbar relays to the registered backend.
 
 **The delegating side** — Busbar reaches each registered agent as a client, at that agent's own `url`, over the binding its verified card declares (see [Reaching an agent over the binding its card declares](#reaching-an-agent-over-the-binding-its-card-declares)), presenting busbar's own credential for it where one is configured.
 
@@ -243,7 +243,7 @@ Busbar's own card advertises every binding the plane serves at its mount — `JS
 
 ### A gRPC-specific limit, stated
 
-The gRPC binding is a typed parse, so a proto field the SDK's conversions do not carry is a field dropped on this binding only. Busbar's own card is narrowed to what the protobuf `AgentCard` carries before it is transcoded for `GetExtendedAgentCard`; the card served over the two HTTP bindings is untouched.
+The gRPC binding transcodes requests and responses through the A2A protobuf types. Fields outside those types are omitted on this binding.
 
 ---
 
@@ -288,7 +288,7 @@ allowed_scopes:
 
 **The public card** at `/.well-known/agent-card.json` is unauthenticated and therefore carries **no enumeration of fronted agents** — it cannot ask who is asking.
 
-**The extended card** (`GetExtendedAgentCard`, authenticated) is built from the caller's own catalogue. On `POST /a2a` it names no agent and is billed against the plane pool (see [Governance](#governance)).
+**The extended card** is disabled. The gateway answers the A2A 1.0 operation with `UnsupportedOperation` and the legacy 0.3 operation with `ExtendedAgentCardNotConfigured`.
 
 ### Resolving an agent at the plane endpoint
 
@@ -341,7 +341,7 @@ A repeated `completed` is refused because it is the shape of a duplicate deliver
 
 A fresh task's id is Busbar's own: **16 bytes from the host's random service, written as 22 characters of unpadded base64url** (RFC 4648 section 5). It names nothing: not the agent the caller addressed, not the pool member the walk placed it on, and not the agent's own id for the task, which never reaches a caller. A host whose randomness fails refuses the request `503` ("the task could not be recorded"); no other id is ever made up. No new id is minted when the request names a task the caller holds (in its `params`, or its message's `taskId`), or when its `contextId` names one of the caller's interrupted tasks on that agent — the newest such task moves back to `working` instead.
 
-The agent's answer leaves under Busbar's identity: the far end's own task id is read first, then every task-id slot of the answer (the task's id, each `taskId`, its status message and its history) is written as Busbar's id, and a `contextId` equal to the far end's task id becomes Busbar's id too. A `referenceTaskIds` entry naming this task is translated; any other reference is dropped, in both directions, so neither side's ids cross. A JSON answer is held back until whole, a stream is rewritten one event at a time, and the JSON-RPC envelope's `id`, error objects and part content are left as the agent wrote them. A later request naming Busbar's id is sent on with the far end's id spliced in, every other byte as the caller wrote it.
+The agent's answer leaves under Busbar's identity: the far end's own task id is read from the task, update or standalone message. References to that task in the status message and history are written as Busbar's id, and an unmapped task reference in a nested message is omitted. A `contextId` equal to the far end's task id becomes Busbar's id too. A `referenceTaskIds` entry naming this task is translated; any other reference is dropped, in both directions, so neither side's ids cross. A JSON answer is held back until whole, a stream is rewritten one event at a time, and the JSON-RPC envelope's `id`, error objects and part content are left as the agent wrote them. A later request naming Busbar's id is sent on with the far end's id spliced in, every other byte as the caller wrote it.
 
 The map from Busbar's task id to the far end's is **kept in the task's own record, in the caller's scope** (the agent that holds the task, the last state seen, the agent's id for it), so it survives a restart and the plane holds no map in memory. Every lookup goes through the caller's own scoped read, so an id only translates for a task that caller holds.
 
