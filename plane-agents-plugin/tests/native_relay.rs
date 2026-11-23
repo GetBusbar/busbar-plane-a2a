@@ -760,6 +760,10 @@ fn list_tasks_uses_the_rest_request_dialect() {
         name: Str::new("A2A-Version"),
         value: Bytes::new(b"1.0"),
     }];
+    let empty_header = [Pair {
+        name: Str::new("A2A-Version"),
+        value: Bytes::new(b""),
+    }];
     for (path, query, headers, state) in [
         (
             "/a2a/tasks",
@@ -767,7 +771,29 @@ fn list_tasks_uses_the_rest_request_dialect() {
             &[][..],
             "TASK_STATE_WORKING",
         ),
+        (
+            "/a2a/tasks",
+            "A2A%2dVersion=1%2E0",
+            &[][..],
+            "TASK_STATE_WORKING",
+        ),
+        ("/a2a/tasks", "", &[][..], "working"),
+        ("/a2a/tasks", "A2A-Version=", &[][..], "working"),
+        ("/a2a/tasks", "A2A-Version=0.3", &[][..], "working"),
+        (
+            "/a2a/tasks",
+            "A2A%2DVersion=1%2E0",
+            empty_header.as_slice(),
+            "working",
+        ),
+        (
+            "/a2a/tasks",
+            "A2A%2DVersion=10.0",
+            v1_header.as_slice(),
+            "TASK_STATE_WORKING",
+        ),
         ("/a2a/v1/tasks", "", v1_header.as_slice(), "working"),
+        ("/a2a/v1/tasks", "A2A%2DVersion=10.0", &[][..], "working"),
     ] {
         let mut req = request(ROOT_REST, "GET", path);
         req.query = query;
@@ -809,6 +835,40 @@ fn list_tasks_uses_the_rest_request_dialect() {
         );
     }
     host.assert_needs_declared("native-list-dialect");
+}
+
+#[test]
+fn unversioned_rest_routes_refuse_an_unsupported_version() {
+    let host = harness();
+    let port = host
+        .open_plane("native-unsupported-rest-version", CANONICAL)
+        .expect("open");
+    for (version, query) in [
+        (Some(b"10.0".as_slice()), "A2A-Version=1.0"),
+        (None, "A2A-Version=10.0"),
+        (None, "A2A-Version=2.0"),
+        (None, "A2A-Version=1invalid"),
+        (None, "A2A%2DVersion=2%2E0"),
+        (None, "A2A-Version=1%252E0"),
+    ] {
+        let headers = version.map(|value| Pair {
+            name: Str::new("A2A-Version"),
+            value: Bytes::new(value),
+        });
+        let mut req = request(ROOT_REST, "GET", "/a2a/tasks");
+        req.query = query;
+        req.headers = headers.as_slice();
+        let mut out = Observed::default();
+        let session = port
+            .request(&req, &[], &mut |item| out.take(item))
+            .expect("request");
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(
+            out.json(400)["error"]["details"][0]["reason"],
+            "VERSION_NOT_SUPPORTED"
+        );
+    }
+    host.assert_needs_declared("native-unsupported-rest-version");
 }
 
 #[test]

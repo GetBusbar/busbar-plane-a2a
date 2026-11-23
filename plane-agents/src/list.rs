@@ -141,7 +141,7 @@ pub(crate) fn query_rest(query: &str) -> Result<Query, RpcFail> {
 }
 
 /// A query component, percent-decoded (`+` is a space); a malformed escape stays as written.
-fn unquery(text: &str) -> String {
+pub(crate) fn unquery(text: &str) -> String {
     let bytes = text.as_bytes();
     let hex = |at: usize| {
         bytes

@@ -100,11 +100,12 @@ pub(crate) fn declared(card: &[u8]) -> u64 {
     let Ok(root) = json::parse(card) else {
         return word;
     };
-    let mut add = |binding: Option<&str>, v1: bool| {
+    let mut add = |binding: Option<&str>, v1: Option<bool>| {
         word |= ANY;
-        let Some(leg) = binding.and_then(binding_of).map(|b| Leg::new(b, v1)) else {
+        let (Some(binding), Some(v1)) = (binding.and_then(binding_of), v1) else {
             return;
         };
+        let leg = Leg::new(binding, v1);
         let held = legs(word).count() as u64;
         if leg.speakable() && held < SLOTS && legs(word).all(|have| have != leg) {
             word |= leg.code() << (4 * held);
@@ -118,14 +119,14 @@ pub(crate) fn declared(card: &[u8]) -> u64 {
         for interface in list.iter() {
             add(
                 interface.get("protocolBinding").as_str(),
-                version_v1(interface.get("protocolVersion").as_str(), true),
+                version_v1(interface.get("protocolVersion"), true),
             );
         }
     } else if ["url", "preferredTransport", "additionalInterfaces"]
         .iter()
         .any(|key| root.get(*key).is_some())
     {
-        let v1 = version_v1(root.get("protocolVersion").as_str(), false);
+        let v1 = version_v1(root.get("protocolVersion"), false);
         add(
             Some(root.get("preferredTransport").as_str().unwrap_or("JSONRPC")),
             v1,
@@ -154,12 +155,15 @@ fn binding_of(word: &str) -> Option<Binding> {
     }
 }
 
-/// A version text is 1.x (`true`) or 0.x (`false`); none, or another, is `default`.
-fn version_v1(version: Option<&str>, default: bool) -> bool {
-    match version.map(str::trim) {
-        Some(v) if v.starts_with('0') => false,
-        Some(v) if v.starts_with('1') => true,
-        _ => default,
+/// The card's version is 1.x (`true`) or 0.x (`false`), defaulting only when the field is absent.
+fn version_v1(version: Option<&Value>, default: bool) -> Option<bool> {
+    let Some(version) = version else {
+        return Some(default);
+    };
+    match proto::version_major(version.as_str()?.as_bytes())? {
+        b"0" => Some(false),
+        b"1" => Some(true),
+        _ => None,
     }
 }
 
