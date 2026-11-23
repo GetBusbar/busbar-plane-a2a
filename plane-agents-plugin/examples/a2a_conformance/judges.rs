@@ -18,10 +18,12 @@
 //! HTTP/1.1 token). The raw row (no front, straight at the data port) is kept beside it. Keys are never printed.
 //!
 //!   CONTROL           the same tool against the known-good agent directly (no busbar).
-//!   NEGATIVE CONTROL  the same tool against that agent behind a front that answers JSON-RPC 1.0: it must come
-//!                     back red, with more failed MUSTs than the control.
+//!   NEGATIVE CONTROL  the same tool against that agent behind a front that answers JSON-RPC 1.0.
+//!                     A case that passed on the reference must fail with evidence of the changed version.
 //!   SUBJECT           the tool against busbar. `pass` only when its own exit status is 0.
 //! A tool that cannot judge busbar unmodified is written `not-run` with the reason, never a count.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
@@ -39,6 +41,8 @@ const COMPLIANCE_HOME: &str = "/opt/busbar-conformance/a2a-compliance";
 const BEHAVIORS: &str = include_str!("acts-behaviors.yaml");
 const JUDGE_BUDGET: Duration = Duration::from_secs(40 * 60);
 const ACTS_BINDINGS: &[&str] = &["jsonrpc", "grpc", "rest"];
+const ACTS_ENVELOPE_CASE: &str = "JSONRPC-ENV-001";
+const ACTS_VERSION_MISMATCH: &str = "JSONRPC-ENV-001: body.jsonrpc should equal 2.0, got 1.0";
 
 fn home(var: &str, default: &str) -> PathBuf {
     std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
@@ -209,9 +213,15 @@ impl Acts {
     }
 }
 
+struct ActsMustScore {
+    passed: usize,
+    executed: usize,
+    skipped_on_pass: Option<usize>,
+}
+
 /// The pinned runner prints the number of passed and executed MUST cases for each binding.
-/// The executed denominator excludes skips.
-fn acts_must_score(stdout: &str, binding: &str) -> Option<(usize, usize)> {
+/// The executed denominator excludes skips, which are reported in the suffix.
+fn acts_must_score(stdout: &str, binding: &str) -> Option<ActsMustScore> {
     let heading = format!("ACTS busbar / {binding} — ");
     let score = stdout
         .lines()
@@ -224,13 +234,28 @@ fn acts_must_score(stdout: &str, binding: &str) -> Option<(usize, usize)> {
     if fields.next()? != "passed" {
         return None;
     }
-    Some((passed.parse().ok()?, executed.parse().ok()?))
+    let skipped_on_pass = match (fields.next(), fields.next(), fields.next()) {
+        (None, None, None) => Some(0),
+        (Some(count), Some("skipped)"), None) => {
+            count.strip_prefix('(').and_then(|count| count.parse().ok())
+        }
+        _ => None,
+    };
+    Some(ActsMustScore {
+        passed: passed.parse().ok()?,
+        executed: executed.parse().ok()?,
+        skipped_on_pass,
+    })
 }
 
 fn acts_reports(dir: &Path, expected: &[&str], code: i32, stdout: &str) -> Res<Value> {
     let mut per_binding = serde_json::Map::new();
     let mut report_paths = serde_json::Map::new();
     let mut failed_must = Vec::new();
+    let mut all_pass_labels = BTreeMap::new();
+    let mut jsonrpc_results = None;
+    let mut envelope_results = Vec::new();
+    let mut envelope_mismatch = false;
     for reported in stdout
         .lines()
         .filter_map(|line| line.strip_prefix("report: "))
@@ -259,6 +284,8 @@ fn acts_reports(dir: &Path, expected: &[&str], code: i32, stdout: &str) -> Res<V
             .ok_or_else(|| error("missing suites"))?;
         let failures_before = failed_must.len();
         let mut must_rows = 0;
+        let mut must_ids = BTreeSet::new();
+        let mut must_results = BTreeMap::new();
         for suite in suites {
             let tests = suite["tests"]
                 .as_array()
@@ -273,12 +300,21 @@ fn acts_reports(dir: &Path, expected: &[&str], code: i32, stdout: &str) -> Res<V
                     .filter(|result| !result.trim().is_empty())
                     .ok_or_else(|| error(&format!("MUST case {id} is missing a result")))?;
                 must_rows += 1;
+                must_ids.insert(id.trim());
+                *must_results.entry(result.to_owned()).or_insert(0) += 1;
+                if binding == "jsonrpc" && id == ACTS_ENVELOPE_CASE {
+                    envelope_results.push(result.to_owned());
+                }
                 if matches!(result, "fail" | "error") {
                     failed_must.push(format!("{binding}: {id}"));
                 }
             }
         }
-        let (passed, executed) = acts_must_score(stdout, binding)
+        let ActsMustScore {
+            passed,
+            executed,
+            skipped_on_pass,
+        } = acts_must_score(stdout, binding)
             .ok_or_else(|| error("missing MUST execution tally in acts.out"))?;
         let failures = failed_must.len() - failures_before;
         if executed > must_rows || executed.checked_sub(passed) != Some(failures) {
@@ -288,6 +324,30 @@ fn acts_reports(dir: &Path, expected: &[&str], code: i32, stdout: &str) -> Res<V
         // case identities and corroborate failures.
         if code == 0 && (passed == 0 || failures != 0) {
             return Err(error("no successful MUST run despite exit 0"));
+        }
+        let complete_pass = code == 0
+            && must_ids.len() == must_rows
+            && skipped_on_pass.and_then(|skipped| executed.checked_add(skipped)) == Some(must_rows);
+        if complete_pass && passed == must_rows && must_results.len() == 1 {
+            // Every named MUST row passed, so its shared label is affirmative in this run.
+            all_pass_labels.insert(
+                binding.to_owned(),
+                must_results
+                    .keys()
+                    .next()
+                    .expect("one result label")
+                    .clone(),
+            );
+        }
+        if binding == "jsonrpc" {
+            if complete_pass {
+                jsonrpc_results = Some((passed, must_results));
+            }
+            envelope_mismatch = code == 1
+                && envelope_results.as_slice() == ["fail"]
+                && stdout
+                    .lines()
+                    .any(|line| line.trim() == ACTS_VERSION_MISMATCH);
         }
         per_binding.insert(binding.to_owned(), summary.clone());
         report_paths.insert(binding.to_owned(), json!(path.to_string_lossy()));
@@ -300,27 +360,34 @@ fn acts_reports(dir: &Path, expected: &[&str], code: i32, stdout: &str) -> Res<V
             ));
         }
     }
+    let pass_label_from_binding = jsonrpc_results.and_then(|(passed, results)| {
+        let [target] = envelope_results.as_slice() else {
+            return None;
+        };
+        if results.get(target) != Some(&passed) {
+            return None;
+        }
+        if all_pass_labels.get("jsonrpc") == Some(target) {
+            return Some("jsonrpc");
+        }
+        // A different binding can identify the passing label when JSON-RPC had skips.
+        let (binding, label) = all_pass_labels.first_key_value()?;
+        (label == target && all_pass_labels.values().all(|observed| observed == label))
+            .then_some(binding.as_str())
+    });
     failed_must.sort();
     Ok(json!({
         "exit": code,
         "per_binding": per_binding,
         "failed_must": failed_must,
         "reports": report_paths,
+        "jsonrpc_envelope_case": {
+            "id": ACTS_ENVELOPE_CASE,
+            "report_results": envelope_results,
+            "pass_label_from_binding": pass_label_from_binding,
+            "observed_version_mismatch": envelope_mismatch,
+        },
     }))
-}
-
-/// The failed MUST ids of `report` on `binding`.
-fn failed_on(report: &Value, binding: &str) -> usize {
-    let prefix = format!("{binding}: ");
-    report
-        .get("failed_must")
-        .and_then(Value::as_array)
-        .map_or(0, |f| {
-            f.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| s.starts_with(&prefix))
-                .count()
-        })
 }
 
 fn exit_of(report: &Value) -> i64 {
@@ -355,13 +422,18 @@ fn acts(work: &Path) -> (Legs, Counts) {
             Some((reduced, auth)),
         )
     })();
-    legs.push((
-        "control",
-        control
-            .as_ref()
-            .map(|c| format!("ACTS against its own reference agent exited {}", exit_of(c)))
-            .map_err(Clone::clone),
-    ));
+    let control_result = control.as_ref().map_err(Clone::clone).and_then(|report| {
+        let exit = exit_of(report);
+        if exit == 0 {
+            Ok("ACTS passed its own reference agent on every binding".to_owned())
+        } else {
+            Err(format!(
+                "ACTS against its own reference agent exited {exit}; failed MUSTs: {}",
+                report["failed_must"]
+            ))
+        }
+    });
+    legs.push(("control", control_result.clone()));
     counts.insert(
         "control".to_owned(),
         control.clone().unwrap_or_else(|e| json!({ "error": e })),
@@ -369,32 +441,43 @@ fn acts(work: &Path) -> (Legs, Counts) {
 
     // NEGATIVE CONTROL: the same agent behind a JSON-RPC 1.0 front, JSON-RPC binding.
     let neg_dir = work.join("negative-control");
-    let negative = (|| -> Res<String> {
+    let negative = (|| -> Res<Value> {
         std::fs::create_dir_all(&neg_dir).map_err(|e| e.to_string())?;
         let (_agent, port) = a.agent(&neg_dir, "default", &[])?;
         let front = front_backend(port, None, true)?;
         wait_until("the corrupting front serving the card", 30, None, || {
             status(front, CARD, None) == 200
         })?;
-        let red = a.run(
+        a.run(
             &neg_dir,
             &format!("http://127.0.0.1:{front}"),
             &["jsonrpc"],
             None,
-        )?;
-        let base = control
-            .as_ref()
-            .map_err(|e| format!("no control to compare with: {e}"))?;
-        let (neg, good) = (failed_on(&red, "jsonrpc"), failed_on(base, "jsonrpc"));
-        if exit_of(&red) == 0 || neg <= good {
+        )
+    })();
+    let negative_result = negative.as_ref().map_err(Clone::clone).and_then(|red| {
+        let exit = exit_of(red);
+        if let Err(why) = &control_result {
+            return Err(format!("ACTS negative control is inconclusive (exit {exit}): {why}"));
+        }
+        if red["jsonrpc_envelope_case"]["observed_version_mismatch"].as_bool() != Some(true) {
             return Err(format!(
-                "ACTS did not grade the JSON-RPC 1.0 peer worse than its reference agent (exit {}, failed MUSTs {neg} against {good})",
-                exit_of(&red)
+                "ACTS negative control is inconclusive (exit {exit}): no verified 2.0 vs 1.0 assertion failure in {ACTS_ENVELOPE_CASE}"
             ));
         }
-        Ok(format!("ACTS graded the JSON-RPC 1.0 peer red: {neg} failed MUSTs against {good} for the reference agent"))
-    })();
-    legs.push(("negative-control", negative));
+        let baseline = control.as_ref().map_err(Clone::clone)?;
+        if baseline["jsonrpc_envelope_case"]["pass_label_from_binding"].as_str().is_none() {
+            return Err(format!(
+                "ACTS negative control is inconclusive (exit {exit}): {ACTS_ENVELOPE_CASE} observed JSON-RPC 1.0. A verified reference pass for the same case is required."
+            ));
+        }
+        Ok(format!("ACTS detected the injected JSON-RPC 1.0 in {ACTS_ENVELOPE_CASE} after the same case passed on its reference"))
+    });
+    legs.push(("negative-control", negative_result));
+    counts.insert(
+        "negative-control".to_owned(),
+        negative.unwrap_or_else(|e| json!({ "error": e })),
+    );
 
     // SUBJECT.
     let subject = (|| -> Res<String> {
@@ -508,23 +591,41 @@ impl Compliance {
             .args(["run", base, "--json", "--fail-on", "must", "--junit"])
             .arg(&junit);
         let (code, out) = run_tool(cmd, dir, "compliance", JUDGE_BUDGET)?;
-        let report: Value = serde_json::from_str(&out)
-            .map_err(|e| format!("a2a-compliance (exit {code}) wrote no JSON report: {e}"))?;
+        let report_path = dir.join("compliance.out");
+        let report: Value = serde_json::from_str(&out).map_err(|e| {
+            format!(
+                "{}: a2a-compliance (exit {code}) wrote no JSON report: {e}",
+                report_path.display()
+            )
+        })?;
         let checks = report
             .get("checks")
             .and_then(Value::as_array)
             .ok_or("the report has no checks")?;
-        let failed_must: Vec<String> = checks
+        let failed_must: Vec<&str> = checks
             .iter()
             .filter(|c| {
                 c.get("status").and_then(Value::as_str) == Some("fail")
                     && c.get("severity").and_then(Value::as_str) == Some("must")
             })
-            .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_owned))
+            .map(|c| c["id"].as_str().unwrap_or("?"))
             .collect();
-        Ok(
-            json!({ "exit": code, "summary": report.get("summary").cloned().unwrap_or(Value::Null), "failed_must": failed_must }),
-        )
+        let passed_must = checks
+            .iter()
+            .filter(|c| {
+                c["status"] == "pass"
+                    && c["severity"] == "must"
+                    && c["id"].as_str().is_some_and(|id| !id.is_empty())
+            })
+            .count();
+        Ok(json!({
+            "exit": code,
+            "summary": report.get("summary").cloned().unwrap_or(Value::Null),
+            "failed_must": failed_must,
+            "passed_must": passed_must,
+            "report": report_path.to_string_lossy(),
+            "junit": junit.is_file().then(|| junit.to_string_lossy()),
+        }))
     }
 }
 
@@ -544,55 +645,50 @@ fn compliance(work: &Path) -> (Legs, Counts) {
         let (_sut, port) = c.agent(&dir)?;
         c.run(&dir, &format!("http://127.0.0.1:{port}"))
     })();
-    legs.push((
-        "control",
-        control
-            .as_ref()
-            .map(|r| {
-                format!(
-                    "a2a-compliance against its own reference agent exited {}",
-                    exit_of(r)
-                )
-            })
-            .map_err(Clone::clone),
-    ));
+    let control_result = control.as_ref().map_err(Clone::clone).and_then(|report| {
+        let exit = exit_of(report);
+        if exit == 0
+            && report["passed_must"].as_u64().is_some_and(|n| n > 0)
+            && report["failed_must"].as_array().is_some_and(Vec::is_empty)
+        {
+            Ok("a2a-compliance passed its own reference agent".to_owned())
+        } else {
+            Err(format!(
+                "a2a-compliance against its own reference agent exited {exit}; passed MUSTs: {}; failed MUSTs: {}",
+                report["passed_must"], report["failed_must"]
+            ))
+        }
+    });
+    legs.push(("control", control_result.clone()));
     counts.insert(
         "control".to_owned(),
         control.clone().unwrap_or_else(|e| json!({ "error": e })),
     );
 
     let neg_dir = work.join("negative-control");
-    let negative = (|| -> Res<String> {
+    let negative = (|| -> Res<Value> {
         std::fs::create_dir_all(&neg_dir).map_err(|e| e.to_string())?;
         let (_sut, port) = c.agent(&neg_dir)?;
         let front = front_backend(port, None, true)?;
         wait_until("the corrupting front serving the card", 30, None, || {
             status(front, CARD, None) == 200
         })?;
-        let red = c.run(&neg_dir, &format!("http://127.0.0.1:{front}"))?;
-        let base = control
-            .as_ref()
-            .map_err(|e| format!("no control to compare with: {e}"))?;
-        let count = |r: &Value| {
-            r.get("failed_must")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len)
-        };
-        if exit_of(&red) == 0 || count(&red) <= count(base) {
-            return Err(format!(
-                "a2a-compliance did not grade the JSON-RPC 1.0 peer worse than its own reference agent (exit {}, failed MUSTs {} against {})",
-                exit_of(&red),
-                count(&red),
-                count(base)
-            ));
-        }
-        Ok(format!(
-            "a2a-compliance graded the JSON-RPC 1.0 peer red: {} failed MUSTs against {}",
-            count(&red),
-            count(base)
-        ))
+        c.run(&neg_dir, &format!("http://127.0.0.1:{front}"))
     })();
-    legs.push(("negative-control", negative));
+    let negative_result = negative.as_ref().map_err(Clone::clone).and_then(|red| {
+        let exit = exit_of(red);
+        if let Err(why) = &control_result {
+            return Err(format!("a2a-compliance negative control is inconclusive (exit {exit}): {why}"));
+        }
+        // The local evidence for the pinned CLI v0.3.3 establishes diagnostics for
+        // the expected version only. A paired proof needs the observed version too.
+        Err(format!("a2a-compliance negative control is inconclusive (exit {exit}): no report evidence that a passing reference case received JSON-RPC 1.0"))
+    });
+    legs.push(("negative-control", negative_result));
+    counts.insert(
+        "negative-control".to_owned(),
+        negative.unwrap_or_else(|e| json!({ "error": e })),
+    );
 
     let subject = (|| -> Res<String> {
         let start = |dir: &Path| c.agent(dir);
