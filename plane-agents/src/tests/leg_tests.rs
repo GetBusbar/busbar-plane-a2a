@@ -321,7 +321,7 @@ fn whole(op: Op, from: Leg, to: Leg, status: u16, body: &[u8]) -> (u16, serde_js
             status,
             serde_json::from_slice(&body).expect("the relayed answer is JSON"),
         ),
-        End::Events(_) => panic!("a whole answer"),
+        End::Events(_) | End::GrpcFailure(_) => panic!("a whole JSON answer"),
     }
 }
 
@@ -347,6 +347,51 @@ fn an_answer_is_read_back_into_every_relay_form() {
         "TASK_STATE_COMPLETED"
     );
     assert!(answered["result"].get("kind").is_none());
+}
+
+#[test]
+fn json_rpc_result_cannot_turn_an_http_refusal_into_success() {
+    let result = br#"{"jsonrpc":"2.0","id":7,"result":{"id":"t"}}"#;
+    let (status, body) = whole(Op::GetTask, JSONRPC_V10, REST_V10, 404, result);
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["code"], 404);
+
+    let error = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32002,"message":"already done"}}"#;
+    let (status, body) = whole(Op::GetTask, JSONRPC_V10, REST_V10, 404, error);
+    assert_eq!(status, 409);
+    assert_eq!(body["error"]["details"][0]["reason"], "TASK_NOT_CANCELABLE");
+
+    let refusal = br#"{"error":{"code":-32000,"message":"gateway refusal"}}"#;
+    let (status, body) = whole(Op::GetTask, JSONRPC_V10, REST_V10, 404, refusal);
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["message"], "gateway refusal");
+}
+
+#[test]
+fn rest_error_selects_a_recognized_a2a_error_info() {
+    let mut refusal = serde_json::json!({"error": {"message": "missing", "details": [
+        {"@type":"type.googleapis.com/google.rpc.ResourceInfo", "domain":"a2a-protocol.org", "reason":"UNSUPPORTED_OPERATION"},
+        {"@type":"type.googleapis.com/google.rpc.ErrorInfo", "domain":"example.org", "reason":"TASK_NOT_CANCELABLE"},
+        {"@type":"type.googleapis.com/google.rpc.ErrorInfo", "domain":"a2a-protocol.org", "reason":"UNKNOWN"}
+    ]}});
+    let translate = |refusal: &serde_json::Value| {
+        whole(
+            Op::GetTask,
+            REST_V10,
+            JSONRPC_V10,
+            403,
+            &serde_json::to_vec(refusal).unwrap(),
+        )
+    };
+    let (status, answered) = translate(&refusal);
+    assert_eq!(status, 403);
+    assert_eq!(answered["error"]["code"], proto::CODE_REFUSED);
+    refusal["error"]["details"].as_array_mut().unwrap().push(serde_json::json!({
+        "@type":"type.googleapis.com/google.rpc.ErrorInfo", "domain":"a2a-protocol.org", "reason":"TASK_NOT_FOUND"
+    }));
+    let (status, answered) = translate(&refusal);
+    assert_eq!(status, 404);
+    assert_eq!(answered["error"]["code"], -32001);
 }
 
 #[test]
@@ -394,6 +439,62 @@ fn a_grpc_agent_s_status_is_the_caller_s_a2a_error() {
     let answered: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
     assert_eq!(answered["error"]["code"], -32001);
     assert_eq!(answered["error"]["message"], "no such task");
+}
+
+#[test]
+fn translated_grpc_failures_retain_the_transport_refusal() {
+    use busbar_plugin_abi::records::{Reply, Writer};
+    for (transport, http) in [(16, 401), (7, 403), (8, 429), (14, 503)] {
+        let mut trailers = Reply::new();
+        trailers
+            .put_pair(
+                generic::PAIR,
+                "grpc-status",
+                transport.to_string().as_bytes(),
+            )
+            .unwrap();
+        for op in [Op::Send, Op::Stream] {
+            let mut answer = Answer::new(op, GRPC_V10, GRPC_V10, None);
+            answer.head(200, Some("application/grpc"), &[]);
+            answer.trailers(trailers.as_bytes());
+            let End::GrpcFailure(fail) = answer.end() else {
+                panic!("a gRPC refusal")
+            };
+            assert_eq!((fail.code, fail.http), (proto::CODE_REFUSED, http));
+            let mut rendered = Reply::new();
+            grpc::trailers(&mut rendered, &fail).unwrap();
+            let status = Records::new(rendered.as_bytes())
+                .flatten()
+                .filter_map(|rec| rec.pair().ok())
+                .find(|(name, _)| *name == "grpc-status")
+                .unwrap()
+                .1;
+            assert_eq!(status, transport.to_string().as_bytes());
+        }
+    }
+}
+
+#[test]
+fn grpc_error_info_distinguishes_errors_with_the_same_status() {
+    for (code, head) in [(-32008, true), (-32009, false)] {
+        let mut trailers = busbar_plugin_abi::records::Reply::new();
+        grpc::trailers(&mut trailers, &fail_of(code, "agent refusal")).unwrap();
+
+        let mut answer = Answer::new(Op::Send, GRPC_V10, JSONRPC_V10, Some("7"));
+        if head {
+            answer.head(200, Some("application/grpc"), trailers.as_bytes());
+        } else {
+            answer.head(200, Some("application/grpc"), &[]);
+            answer.trailers(trailers.as_bytes());
+        }
+        let End::Whole { status, body, .. } = answer.end() else {
+            panic!("a whole answer");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["message"], "agent refusal");
+    }
 }
 
 #[test]

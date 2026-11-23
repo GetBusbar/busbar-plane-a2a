@@ -4,11 +4,16 @@
 //! A2A gRPC final status and protobuf wire custody.
 
 use crate::proto::RpcFail;
+use base64::{
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    Engine as _,
+};
 use busbar_plugin_abi::{
     fail::Fail,
     plane::{tag, Respond},
     records::{tag as generic, Writer},
 };
+use prost::Message as _;
 
 /// The gRPC status of `fail`. A refusal ([`crate::proto::CODE_REFUSED`]) is keyed on its HTTP status (DES-a2a-rq C4):
 /// 401 UNAUTHENTICATED, 403 and any other policy 4xx PERMISSION_DENIED, 429 RESOURCE_EXHAUSTED, 503 UNAVAILABLE;
@@ -62,20 +67,6 @@ fn field(out: &mut Vec<u8>, number: u8, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let bits = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for shift in [18, 12, 6, 0].into_iter().take(chunk.len() + 1) {
-            out.push(char::from(ALPHABET[((bits >> shift) & 63) as usize]));
-        }
-    }
-    out
-}
-
 /// The historical google.rpc.Status / Any / ErrorInfo bytes, without a body message.
 pub(crate) fn refuse<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
     out.put_pod(
@@ -121,9 +112,9 @@ fn status_trailers<W: Writer>(out: &mut W, fail: &RpcFail, more: &[u8]) -> Resul
     let code = code(fail);
     let mut info = Vec::new();
     field(&mut info, 1, fail.reason.as_bytes());
-    field(&mut info, 2, b"a2a-protocol.org");
+    field(&mut info, 2, crate::proto::ERROR_INFO_DOMAIN.as_bytes());
     let mut any = Vec::new();
-    field(&mut any, 1, b"type.googleapis.com/google.rpc.ErrorInfo");
+    field(&mut any, 1, crate::proto::ERROR_INFO_TYPE.as_bytes());
     field(&mut any, 2, &info);
     let mut status = vec![8, code as u8];
     field(&mut status, 2, fail.message.as_bytes());
@@ -141,7 +132,7 @@ fn status_trailers<W: Writer>(out: &mut W, fail: &RpcFail, more: &[u8]) -> Resul
     out.put_pair(
         generic::PAIR,
         "grpc-status-details-bin",
-        base64(&status).as_bytes(),
+        STANDARD_NO_PAD.encode(&status).as_bytes(),
     )
     .map_err(Fail::from)
 }
@@ -430,11 +421,71 @@ pub(crate) fn unframe(held: &[u8], max: usize) -> Result<Option<(usize, usize)>,
     Ok((held.len() >= 5 + len).then_some((5, 5 + len)))
 }
 
+// The fields of google.rpc.Status, google.protobuf.Any, and google.rpc.ErrorInfo
+// used for classification. Prost skips other fields, including provider metadata.
+#[derive(Clone, PartialEq, prost::Message)]
+struct StatusDetails {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<StatusDetail>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct StatusDetail {
+    #[prost(string, tag = "1")]
+    type_url: String,
+    #[prost(bytes = "vec", tag = "2")]
+    value: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ErrorInfo {
+    #[prost(string, tag = "1")]
+    reason: String,
+    #[prost(string, tag = "2")]
+    domain: String,
+}
+
+/// A recognized A2A reason consistent with both the rich status and the transport status.
+fn detailed_fail(status: u32, message: &str, encoded: &[u8]) -> Option<RpcFail> {
+    // Bound the allocation for an optional metadata field independently of the agent's message size.
+    if encoded.len() > 64 * 1024 {
+        return None;
+    }
+    let engine = if encoded.ends_with(b"=") {
+        &STANDARD
+    } else {
+        &STANDARD_NO_PAD
+    };
+    let bytes = engine.decode(encoded).ok()?;
+    let rich = StatusDetails::decode(bytes.as_slice()).ok()?;
+    if u32::try_from(rich.code).ok() != Some(status) {
+        return None;
+    }
+    rich.details
+        .iter()
+        .filter(|detail| detail.type_url == crate::proto::ERROR_INFO_TYPE)
+        .find_map(|detail| {
+            let info = ErrorInfo::decode(detail.value.as_slice()).ok()?;
+            if info.domain != crate::proto::ERROR_INFO_DOMAIN {
+                return None;
+            }
+            let fail = crate::leg::fail_of(crate::leg::code_of_reason(&info.reason)?, message);
+            (code(&fail) == status).then_some(fail)
+        })
+}
+
 /// The A2A error a gRPC status names (A2A 1.0 section 5.4, read the other way), `message` the agent's
 /// `grpc-message` (percent-decoded). `None` for OK.
-pub(crate) fn status_fail(code: u32, message: &str) -> Option<RpcFail> {
-    let (code, reason, http) = match code {
-        0 => return None,
+pub(crate) fn status_fail(status: u32, message: &str, details: Option<&[u8]>) -> Option<RpcFail> {
+    if status == 0 {
+        return None;
+    }
+    if let Some(fail) = details.and_then(|encoded| detailed_fail(status, message, encoded)) {
+        return Some(fail);
+    }
+    let (code, reason, http) = match status {
         3 => (-32602, "INVALID_PARAMS", 400),
         5 => (-32001, "TASK_NOT_FOUND", 404),
         9 => (-32002, "TASK_NOT_CANCELABLE", 409),
@@ -574,6 +625,49 @@ mod tests {
             );
         }
         assert_eq!(super::message("a b%é"), "a%20b%25%C3%A9");
+    }
+
+    #[test]
+    fn only_matching_grpc_details_refine_the_transport_status() {
+        use base64::Engine as _;
+        use prost::Message as _;
+        let detail = |ty: &str, domain: &str, reason: &str| super::StatusDetail {
+            type_url: ty.to_owned(),
+            value: super::ErrorInfo {
+                reason: reason.to_owned(),
+                domain: domain.to_owned(),
+            }
+            .encode_to_vec(),
+        };
+        let ty = crate::proto::ERROR_INFO_TYPE;
+        let domain = crate::proto::ERROR_INFO_DOMAIN;
+        let mut rich = super::StatusDetails {
+            code: 9,
+            details: vec![
+                detail("other.Detail", domain, "EXTENSION_SUPPORT_REQUIRED"),
+                detail(ty, "example.org", "EXTENSION_SUPPORT_REQUIRED"),
+                detail(ty, domain, "VERSION_NOT_SUPPORTED"),
+                detail(ty, domain, "OTHER_REASON"),
+            ],
+        };
+        let mapped = |rich: &super::StatusDetails| {
+            let data = super::STANDARD.encode(rich.encode_to_vec());
+            super::status_fail(9, "refused", Some(data.as_bytes()))
+                .unwrap()
+                .code
+        };
+        assert_eq!(mapped(&rich), -32002);
+        rich.details
+            .push(detail(ty, domain, "EXTENSION_SUPPORT_REQUIRED"));
+        assert_eq!(mapped(&rich), -32008);
+        rich.code = 12;
+        assert_eq!(mapped(&rich), -32002);
+        assert_eq!(
+            super::status_fail(9, "refused", Some(b"invalid!"))
+                .unwrap()
+                .code,
+            -32002
+        );
     }
 
     #[test]

@@ -646,7 +646,7 @@ pub(crate) fn fail_of(code: i64, message: &str) -> RpcFail {
 }
 
 /// The JSON-RPC code an A2A `ErrorInfo.reason` names.
-fn code_of_reason(reason: &str) -> Option<i64> {
+pub(crate) fn code_of_reason(reason: &str) -> Option<i64> {
     Some(match reason {
         "TASK_NOT_FOUND" => -32001,
         "TASK_NOT_CANCELABLE" => -32002,
@@ -666,13 +666,17 @@ fn code_of_reason(reason: &str) -> Option<i64> {
 }
 
 /// A JSON-RPC `error` member, as the A2A error it names.
-fn rpc_error(error: &Value) -> RpcFail {
+fn rpc_error(error: &Value, status: u16) -> RpcFail {
     let code = error.get("code").as_i64().unwrap_or(-32603);
     let message = error
         .get("message")
         .and_then(|m| m.as_str())
         .unwrap_or("the agent refused the request");
-    fail_of(code, message)
+    if code == proto::CODE_REFUSED && (400..600).contains(&status) {
+        RpcFail::refused(status, message)
+    } else {
+        fail_of(code, message)
+    }
 }
 
 /// An HTTP+JSON error (`google.rpc.Status` as JSON, A2A 1.0 section 11.6) at `status`, as the A2A error its
@@ -683,13 +687,20 @@ fn rest_error(root: &Value, status: u16) -> RpcFail {
         .and_then(|e| e.get("message"))
         .and_then(|m| m.as_str())
         .unwrap_or("the agent refused the request");
-    let reason = error
+    let code = error
         .and_then(|e| e.get("details"))
         .and_then(|details| details.as_array())
         .into_iter()
         .flat_map(|details| details.iter())
-        .find_map(|detail| detail.get("reason").and_then(|r| r.as_str()));
-    match reason.and_then(code_of_reason) {
+        .find_map(|detail| {
+            if detail.get("@type").as_str() != Some(proto::ERROR_INFO_TYPE)
+                || detail.get("domain").as_str() != Some(proto::ERROR_INFO_DOMAIN)
+            {
+                return None;
+            }
+            detail.get("reason").as_str().and_then(code_of_reason)
+        });
+    match code {
         Some(code) => fail_of(code, message),
         None if (400..600).contains(&status) => RpcFail::refused(status, message),
         None => RpcFail::refused(502, message),
@@ -700,13 +711,15 @@ fn rest_error(root: &Value, status: u16) -> RpcFail {
 enum GrpcStatus {
     Missing,
     Malformed,
-    Present(u32, String),
+    Present(Option<RpcFail>),
 }
 
 /// The gRPC status and message in a head or trailers piece (`grpc-status`, `grpc-message` percent-decoded).
 fn grpc_status(bytes: &[u8]) -> GrpcStatus {
     let mut code = None;
     let mut message = String::new();
+    let mut details = None;
+    let mut duplicate_details = false;
     for rec in Records::new(bytes).flatten() {
         if rec.tag != generic::PAIR {
             continue;
@@ -729,11 +742,17 @@ fn grpc_status(bytes: &[u8]) -> GrpcStatus {
                 code = Some(parsed);
             } else if name.eq_ignore_ascii_case("grpc-message") {
                 message = grpc::unpercent(value);
+            } else if name.eq_ignore_ascii_case("grpc-status-details-bin") {
+                duplicate_details |= details.replace(value).is_some();
             }
         }
     }
     code.map_or(GrpcStatus::Missing, |code| {
-        GrpcStatus::Present(code, message)
+        GrpcStatus::Present(grpc::status_fail(
+            code,
+            &message,
+            details.filter(|_| !duplicate_details),
+        ))
     })
 }
 
@@ -741,6 +760,7 @@ fn grpc_status(bytes: &[u8]) -> GrpcStatus {
 /// in the relay form.
 #[derive(Debug)]
 pub(crate) enum End {
+    GrpcFailure(RpcFail),
     Events(Vec<Vec<u8>>),
     Whole {
         status: u16,
@@ -893,6 +913,10 @@ impl Answer {
                         "the agent ended its stream inside a gRPC message",
                     ))));
                 } else if let Some(fail) = self.grpc_fail() {
+                    if self.to.binding == Binding::Grpc {
+                        self.project(Err(&fail));
+                        return End::GrpcFailure(fail);
+                    }
                     events.push(self.event(Err(fail)));
                 }
             } else if let Some(data) = sse_data(&held) {
@@ -907,12 +931,17 @@ impl Answer {
             }
             return End::Events(events);
         }
-        let (status, body) = if self.over {
+        let result = if self.over {
             self.render(Err(grpc::invalid_answer(
                 "the agent answered more than busbar reads",
             )))
         } else {
             self.whole(&held)
+        };
+        let (status, body) = match result {
+            Ok(body) => (200, body),
+            Err(fail) if self.to.binding == Binding::Grpc => return End::GrpcFailure(fail),
+            Err(fail) => (fail.http, self.error_body(&fail)),
         };
         End::Whole {
             status,
@@ -929,12 +958,12 @@ impl Answer {
             GrpcStatus::Malformed => Some(grpc::invalid_answer(
                 "the agent's gRPC answer carried malformed grpc-status",
             )),
-            GrpcStatus::Present(code, message) => grpc::status_fail(*code, message),
+            GrpcStatus::Present(fail) => fail.clone(),
         }
     }
 
     /// A whole answer, in the relay form.
-    fn whole(&mut self, held: &[u8]) -> (u16, Vec<u8>) {
+    fn whole(&mut self, held: &[u8]) -> Result<Vec<u8>, RpcFail> {
         if self.from.binding == Binding::Grpc {
             if let Some(fail) = self.grpc_fail() {
                 return self.render(Err(fail));
@@ -981,7 +1010,15 @@ impl Answer {
         match self.from.binding {
             Binding::JsonRpc => {
                 if let Some(error) = root.get("error").filter(|e| !e.is_null()) {
-                    return Err(rpc_error(error));
+                    return Err(rpc_error(error, status));
+                }
+                if !(200..300).contains(&status) {
+                    let http = if (400..600).contains(&status) {
+                        status
+                    } else {
+                        502
+                    };
+                    return Err(RpcFail::refused(http, "the agent refused the request"));
                 }
                 root.get("result").ok_or_else(|| {
                     grpc::invalid_answer("the agent's JSON-RPC answer carries no result")
@@ -997,10 +1034,9 @@ impl Answer {
         }
     }
 
-    /// One answer in the relay form: its status and body.
-    fn render(&mut self, read: Result<&Value, RpcFail>) -> (u16, Vec<u8>) {
+    fn project(&mut self, read: Result<&Value, &RpcFail>) {
         if let Some(output) = &mut self.output {
-            let facts = match &read {
+            let facts = match read {
                 Ok(payload) => output_answer(payload),
                 Err(fail) => crate::output::Answer::Error {
                     code: fail.code,
@@ -1012,35 +1048,32 @@ impl Answer {
                 output.unread = true;
             }
         }
-        let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
+    }
 
-        let fail = match read {
-            Ok(payload) => {
-                let mapped = answer_payload(self.op, payload, self.to.v1);
-                let body = match self.to.binding {
-                    Binding::JsonRpc | Binding::Grpc => envelope(&self.id, "result", None, &mapped),
-                    Binding::Rest => bytes_of(&mapped),
-                };
-                match body {
-                    Ok(body) => return (200, body),
-                    Err(fail) => fail,
-                }
-            }
-            Err(fail) => fail,
-        };
+    /// One answer in the relay form, preserving its classified failure until the caller binding renders it.
+    fn render(&mut self, read: Result<&Value, RpcFail>) -> Result<Vec<u8>, RpcFail> {
+        self.project(read.as_ref().copied());
+        let mapped = answer_payload(self.op, read?, self.to.v1);
+        match self.to.binding {
+            Binding::JsonRpc | Binding::Grpc => envelope(&self.id, "result", None, &mapped),
+            Binding::Rest => bytes_of(&mapped),
+        }
+    }
+
+    fn error_body(&self, fail: &RpcFail) -> Vec<u8> {
+        let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
         let binding = match self.to.binding {
             Binding::Rest => Binding::Rest,
             Binding::JsonRpc | Binding::Grpc => Binding::JsonRpc,
         };
-        (
-            fail.http,
-            proto::error_body(binding, Some(&id_value), &fail),
-        )
+        proto::error_body(binding, Some(&id_value), fail)
     }
 
     /// One event in the relay form: `data: <json>` and a blank line.
     fn event(&mut self, read: Result<&Value, RpcFail>) -> Vec<u8> {
-        let (_, body) = self.render(read);
+        let body = self
+            .render(read)
+            .unwrap_or_else(|fail| self.error_body(&fail));
         let mut out = Vec::with_capacity(body.len() + 8);
         out.extend_from_slice(b"data: ");
         out.extend_from_slice(&body);
