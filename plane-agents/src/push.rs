@@ -25,7 +25,7 @@
 //! A config set inline on a message (`configuration.pushNotificationConfig`) is never taken: a message carrying
 //! one is never relayed, and the caller is told to set it with the push-config verb once the task exists.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -66,8 +66,8 @@ const CHECK_SIGN: u32 = 1;
 const MAC_LEN: usize = 32;
 /// The most registrations one instance holds (docs/a2a.md: at most 4096 tokens per instance).
 pub(crate) const HELD_MAX: usize = 4096;
-/// A task's push budget: at most [`WINDOW_PUSHES`] in each fixed window of [`WINDOW_S`] seconds (docs/a2a.md).
-const WINDOW_S: u64 = 60;
+/// A task's push budget: at most [`WINDOW_PUSHES`] in each fixed window of 60 seconds (docs/a2a.md).
+const WINDOW_NS: u64 = 60_000_000_000;
 const WINDOW_PUSHES: u32 = 60;
 /// The `Retry-After` of a spent budget: the window (docs/a2a.md).
 pub(crate) const RETRY_AFTER: &str = "60";
@@ -777,9 +777,67 @@ pub(crate) fn mirror(
     body.map_err(|_| Fail::unsupported())
 }
 
+/// The instance retains each authenticated task's count for the whole fixed window, even after
+/// its token is revoked. The expiry queue and the counts share one task id allocation per window.
+#[derive(Debug, Default)]
+pub(crate) struct Budgets {
+    counts: BTreeMap<Arc<str>, u32>,
+    starts: VecDeque<(u64, Arc<str>)>,
+    latest_ns: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BudgetRefusal {
+    Spent,
+    Capacity,
+}
+
+impl Budgets {
+    /// Advance only on a valid monotonic sample. Windows opened without one occupy the tail
+    /// with a zero start. Their first reliable sample starts the clock with their counts intact.
+    fn advance(&mut self, now_ns: u64) -> u64 {
+        if now_ns == 0 || now_ns < self.latest_ns {
+            return 0;
+        }
+        self.latest_ns = now_ns;
+        while let Some((start, task)) = self.starts.front() {
+            if *start == 0 || now_ns.saturating_sub(*start) < WINDOW_NS {
+                break;
+            }
+            self.counts.remove(task);
+            self.starts.pop_front();
+        }
+        for (start, _) in self.starts.iter_mut().rev() {
+            if *start != 0 {
+                break;
+            }
+            *start = now_ns;
+        }
+        now_ns
+    }
+
+    fn spend(&mut self, ours: &str, now_ns: u64) -> Result<(), BudgetRefusal> {
+        let start = self.advance(now_ns);
+        if let Some(count) = self.counts.get_mut(ours) {
+            if *count >= WINDOW_PUSHES {
+                return Err(BudgetRefusal::Spent);
+            }
+            *count += 1;
+        } else {
+            if self.counts.len() >= HELD_MAX {
+                return Err(BudgetRefusal::Capacity);
+            }
+            let task: Arc<str> = ours.into();
+            self.starts.push_back((start, Arc::clone(&task)));
+            self.counts.insert(task, 1);
+        }
+        Ok(())
+    }
+}
+
 /// One task's registration: busbar's id for it, the token's signature bytes (None: no token was minted, so the
 /// agent cannot push), the caller's config and credential, the version it was set in, the state the task was
-/// last seen in, and its push window.
+/// last seen in.
 pub(crate) struct Reg {
     ours: String,
     mac: Option<[u8; MAC_LEN]>,
@@ -788,8 +846,6 @@ pub(crate) struct Reg {
     credential: Option<Credential>,
     v1: bool,
     state: Option<&'static str>,
-    window_at: u64,
-    window_n: u32,
 }
 
 impl Reg {
@@ -810,8 +866,6 @@ impl Reg {
             credential: set.credential.clone(),
             v1,
             state,
-            window_at: 0,
-            window_n: 0,
         }
     }
 }
@@ -1089,15 +1143,16 @@ impl Inbound {
 
 /// One push the agent made to busbar's callback endpoint (docs/a2a.md "Busbar's callback endpoint"), judged in
 /// order. A missing or malformed token, or one that fails to match a held registration, is 401. A spent budget
-/// is 429, a body over 64 KiB is 413, and invalid JSON is 400. Otherwise 202, and a reported state that the
-/// transition rule admits becomes the [`Onward`] delivery (a terminal one forgets the registration once
-/// composed). `authorization` is the header's value;
-/// `now_s` is the operation's one clock reading.
+/// is 429, a new budget at instance capacity is 503, a body over 64 KiB is 413, and invalid JSON is 400.
+/// Otherwise 202, with an [`Onward`] delivery for each admitted transition. A terminal transition revokes
+/// the registration. `now_ns` is monotonic for admission and `now_s` dates the onward webhook.
 pub(crate) fn inbound<'b>(
     books: impl Iterator<Item = &'b Book>,
     lookups: &Lookups,
+    budgets: &Mutex<Budgets>,
     authorization: Option<&[u8]>,
     body: &[u8],
+    now_ns: u64,
     now_s: u64,
 ) -> Inbound {
     let Some((far, mac)) = authorization.and_then(bearer).and_then(read_token) else {
@@ -1112,16 +1167,24 @@ pub(crate) fn inbound<'b>(
         else {
             continue;
         };
-        if now_s < reg.window_at || now_s - reg.window_at >= WINDOW_S {
-            reg.window_at = now_s;
-            reg.window_n = 0;
-        }
-        reg.window_n = reg.window_n.saturating_add(1);
-        if reg.window_n > WINDOW_PUSHES {
-            return Inbound::Refused {
-                status: 429,
-                text:
+        if let Err(refusal) = budgets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spend(&reg.ours, now_ns)
+        {
+            let (status, text) = match refusal {
+                BudgetRefusal::Spent => (
+                    429,
                     "this task's push budget is spent: at most 60 pushes in each 60-second window",
+                ),
+                BudgetRefusal::Capacity => (
+                    503,
+                    "this instance is tracking 4096 active push windows; retry after a window expires",
+                ),
+            };
+            return Inbound::Refused {
+                status,
+                text,
                 retry_after: true,
             };
         }
@@ -1373,4 +1436,81 @@ pub(crate) fn render(answer: &Answer<'_>, rpc_id: Option<&Value>) -> Vec<u8> {
         None => sonic_rs::to_vec(answer),
     };
     rendered.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{
+        inbound, token, Book, BudgetRefusal, Budgets, Callback, Inbound, Lookups, Mutex, Reg,
+        SetCfg, HELD_MAX, MAC_LEN, WINDOW_NS, WINDOW_PUSHES,
+    };
+
+    #[test]
+    fn delete_and_reinstall_preserve_the_task_window() {
+        let book = Book::default();
+        let lookups = Lookups::default();
+        let budgets = Mutex::default();
+        let url = Callback::read("https://example.org/hook").expect("callback");
+        let register = |mac| {
+            let lookup = lookups.begin("ours");
+            let reservation = book.reserve("far", &lookup).expect("reserved");
+            let reg = Reg::new("ours", Some(mac), &SetCfg::default(), &url, false, None);
+            reservation.hold(reg, false).expect("installed");
+            format!("Bearer {}", token("far", &mac))
+        };
+        let send = |bearer: &str, now_ns| {
+            inbound(
+                std::iter::once(&book),
+                &lookups,
+                &budgets,
+                Some(bearer.as_bytes()),
+                b"{}",
+                now_ns,
+                0,
+            )
+        };
+        let first = register([1; MAC_LEN]);
+        assert!(matches!(send(&first, 0), Inbound::Taken(None)));
+        for _ in 1..WINDOW_PUSHES {
+            assert!(matches!(send(&first, WINDOW_NS), Inbound::Taken(None)));
+        }
+        let replacement = register([2; MAC_LEN]);
+        assert!(matches!(
+            send(&replacement, WINDOW_NS),
+            Inbound::Refused { status: 429, .. }
+        ));
+        assert!(book.delete("far", "ours", None).expect("deleted"));
+        let next = register([3; MAC_LEN]);
+        assert!(matches!(
+            send(&replacement, WINDOW_NS),
+            Inbound::Refused { status: 401, .. }
+        ));
+        for earlier in [0, WINDOW_NS - 1, 2 * WINDOW_NS - 1] {
+            assert!(matches!(
+                send(&next, earlier),
+                Inbound::Refused {
+                    status: 429,
+                    retry_after: true,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(send(&next, 2 * WINDOW_NS), Inbound::Taken(None)));
+    }
+
+    #[test]
+    fn full_instance_preserves_active_windows_until_their_monotonic_expiry() {
+        let mut budgets = Budgets::default();
+        for n in 0..HELD_MAX {
+            budgets.spend(&n.to_string(), 0).expect("space");
+        }
+        for now in [0, WINDOW_NS, WINDOW_NS - 1, 2 * WINDOW_NS - 1] {
+            assert_eq!(budgets.spend("new", now), Err(BudgetRefusal::Capacity));
+            assert!(budgets.spend("0", now).is_ok());
+            assert_eq!(budgets.counts.len(), HELD_MAX);
+        }
+        budgets.spend("new", 2 * WINDOW_NS).expect("expired slots");
+        assert_eq!(budgets.counts.len(), 1);
+        assert_eq!(budgets.starts.len(), 1);
+    }
 }

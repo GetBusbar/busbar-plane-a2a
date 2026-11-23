@@ -400,9 +400,12 @@ Once a caller-scoped lookup succeeds, a set reserves the agent task through the 
 |---|---|
 | missing token, malformed token, or token that fails to match a held registration | `401` |
 | the task's push-volume budget is spent: more than **60** pushes in its fixed **60-second** window | `429`, `Retry-After: 60` |
+| the instance already tracks **4096** active task windows and this task needs a new one | `503`, `Retry-After: 60` |
 | body over **64 KiB** | `413` |
 | body not JSON | `400` |
 | otherwise | `202` with an empty body |
+
+Each instance measures the task's window with its monotonic clock. Replacing or deleting the config preserves the count until that window expires.
 
 Every `401` carries the one sentence "this endpoint is addressed by the push token busbar registered with the agent", so existence is never revealed. Refusals are `{"error":{"message":…}}`, not a JSON-RPC error body.
 
