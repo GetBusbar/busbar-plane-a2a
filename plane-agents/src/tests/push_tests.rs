@@ -494,6 +494,16 @@ fn admit_push_set(a2a: &A2a, url: &str) -> Call {
     s
 }
 
+fn response_status(out: &Reply) -> u32 {
+    Records::new(out.as_bytes())
+        .flatten()
+        .find(|record| record.tag == tag::RESPOND)
+        .expect("response")
+        .pod::<plane::Respond>()
+        .expect("response status")
+        .status
+}
+
 #[test]
 fn repeated_push_sets_sign_distinct_registration_inputs() {
     let a2a = configured(PUBLISHED);
@@ -529,41 +539,120 @@ fn repeated_push_sets_sign_distinct_registration_inputs() {
 }
 
 #[test]
-fn unavailable_push_nonce_preserves_the_held_registration() {
+fn failed_push_token_mint_preserves_the_held_registration() {
     let a2a = configured(PUBLISHED);
     let mut original = admit_push_set(&a2a, CALLBACK);
     a2a.push_minted(&mut original, Some([7; 32]), &mut Reply::new())
         .expect("existing registration");
+    super::finish_set(&mut original, &mut Reply::new()).expect("the original set finished");
     let book = &a2a.agents["vendor"].pushes;
     let before = book.view("far-1", "t1").expect("config held");
 
-    let mut replacement = admit_push_set(&a2a, "https://hooks.example.com/replacement");
-    let mut out = Reply::new();
-    a2a.core_answer(
-        &mut replacement,
-        plane::P_JUDGED,
-        judged(plane::DEST_ALLOWED).as_bytes(),
-        &mut out,
-        &super::unhashed,
-        || Err(CryptoErr::Rng),
-    )
-    .expect("refusal written");
+    for nonce in [Err(CryptoErr::Rng), Ok([8; 32])] {
+        let mut replacement = admit_push_set(&a2a, "https://hooks.example.com/replacement");
+        let mut out = Reply::new();
+        let signing_requested = nonce.is_ok();
+        a2a.core_answer(
+            &mut replacement,
+            plane::P_JUDGED,
+            judged(plane::DEST_ALLOWED).as_bytes(),
+            &mut out,
+            &super::unhashed,
+            || nonce,
+        )
+        .expect("verdict processed");
+        if signing_requested {
+            assert!(tags(&out).contains(&tag::SIGN));
+            out = Reply::new();
+            a2a.core_answer(
+                &mut replacement,
+                plane::P_SIGNED,
+                &[],
+                &mut out,
+                &super::unhashed,
+                super::unexpected_push_nonce,
+            )
+            .expect("missing signature refused");
+        }
 
-    let response = Records::new(out.as_bytes())
-        .flatten()
-        .find(|record| record.tag == tag::RESPOND)
-        .expect("refusal")
-        .pod::<plane::Respond>()
-        .expect("response status");
-    assert_eq!(response.status, 503);
-    assert_eq!(replacement.stage, Stage::Answered);
-    assert_eq!(book.view("far-1", "t1"), Some(before));
-    assert_eq!(book.len(), 1);
-    assert!(replacement.mirror.is_none());
-    let emitted = tags(&out);
-    for tag in [tag::SIGN, tag::STORE, tag::TRUST, tag::FORWARD, tag::UP_NEW] {
-        assert!(!emitted.contains(&tag), "{emitted:?}");
+        assert_eq!(response_status(&out), 503);
+        assert_eq!(replacement.stage, Stage::Answered);
+        assert_eq!(book.view("far-1", "t1").as_ref(), Some(&before));
+        assert_eq!(book.len(), 1);
+        assert!(replacement.mirror.is_none());
+        assert!(replacement.push_reservation.is_none());
+        let emitted = tags(&out);
+        for tag in [tag::SIGN, tag::STORE, tag::TRUST, tag::FORWARD, tag::UP_NEW] {
+            assert!(!emitted.contains(&tag), "{emitted:?}");
+        }
     }
+}
+
+#[test]
+fn a_push_set_reserves_its_task_through_the_mirror_end() {
+    let a2a = configured(PUBLISHED);
+    let mut active = admit_push_set(&a2a, CALLBACK);
+    a2a.push_minted(&mut active, Some([7; 32]), &mut Reply::new())
+        .expect("registration held");
+    let mut out = Reply::new();
+    super::mirror_piece(&mut active, plane::P_HEAD, &mut out).expect("caller answered");
+    assert_eq!(response_status(&out), 200);
+
+    for op in [Op::PushSet, Op::PushDelete] {
+        let mut waiting = with_callback(op, Stage::Looking);
+        let mut out = Reply::new();
+        a2a.core_answer(
+            &mut waiting,
+            plane::P_LOOKUP,
+            hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+            &mut out,
+            &super::unhashed,
+            super::unexpected_push_nonce,
+        )
+        .expect("answered");
+        assert_eq!(response_status(&out), 503, "{op:?}");
+        assert!(!tags(&out).contains(&tag::JUDGE), "{op:?}");
+    }
+    let book = &a2a.agents["vendor"].pushes;
+    assert_eq!(book.view("far-1", "t1").expect("config held").url, CALLBACK);
+    assert!(book.reserve("far-2", "t2").is_ok(), "another task is free");
+
+    super::mirror_piece(&mut active, plane::P_END, &mut Reply::new()).expect("mirror ended");
+    assert!(active.push_reservation.is_none());
+    let retry = admit_push_set(&a2a, CALLBACK);
+    drop(retry);
+    assert!(book
+        .delete("far-1", "t1", Some("t1"))
+        .expect("slot released"));
+}
+
+#[test]
+fn a_terminal_observation_retires_a_pending_first_registration() {
+    let a2a = configured(PUBLISHED);
+    let mut pending = admit_push_set(&a2a, CALLBACK);
+    let book = &a2a.agents["vendor"].pushes;
+    a2a.push_judged(&mut pending, plane::DEST_ALLOWED, &mut Reply::new(), || {
+        Ok([7; 32])
+    })
+    .expect("waiting for the signer");
+    assert_eq!(pending.stage, Stage::Minting);
+    assert!(book.view("far-1", "t1").is_none());
+
+    a2a.push_observe(&Call {
+        op: Op::GetTask,
+        agent: Some("vendor".to_owned()),
+        ids: Some(crate::task::Ids::held("t1".to_owned(), "far-1".to_owned())),
+        captured: br#"{"id":"far-1","status":{"state":"completed"}}"#.to_vec(),
+        ..Call::default()
+    });
+
+    let mut out = Reply::new();
+    a2a.push_minted(&mut pending, Some([7; 32]), &mut out)
+        .expect("ended task refused");
+    assert_eq!(response_status(&out), 400);
+    assert!(book.is_idle());
+    assert!(pending.mirror.is_none());
+    assert!(!tags(&out).contains(&tag::TRUST));
 }
 
 /// The control: the same granted message without a callback is FORWARDed once the trust book serves the agent's
