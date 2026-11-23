@@ -8,8 +8,6 @@
 //! every call), exchange 0 is the card fetch: verified by the pin, sighted, the book asked again, and only then is
 //! the call sent. The plane is driven here with canned core answers.
 
-use std::sync::atomic::Ordering;
-
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
     self, tag, AuditRec, EntitleAns, TrustAns, TrustItemState, TrustRec, UpNew,
@@ -56,7 +54,25 @@ fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
 
 /// When the plane last verified `vendor`'s card (0 = never).
 fn verified(a2a: &A2a) -> u64 {
-    a2a.agents["vendor"].verified.load(Ordering::Acquire)
+    a2a.agents["vendor"]
+        .verified
+        .lock()
+        .expect("verified card")
+        .at
+}
+
+#[test]
+fn delayed_equal_or_failed_readings_preserve_the_newest_verified_interfaces() {
+    let a2a = a2a("cert_spki", "5s");
+    let agent = &a2a.agents["vendor"];
+    agent.passed(NOW, 1);
+    agent.passed(NOW + SECOND, 2);
+    agent.passed(NOW, 3);
+    agent.passed(NOW + SECOND, 4);
+    agent.passed(0, 5);
+    assert_eq!(agent.cached_legs(NOW + SECOND), Some(2));
+    assert_eq!(agent.cached_legs(NOW), None);
+    assert_eq!(agent.cached_legs(NOW + 6 * SECOND), None);
 }
 
 /// A JSON-RPC `message/send` to `vendor`, taken at the reading `now`, waiting on core's ENTITLE answer.
@@ -352,9 +368,7 @@ fn every_verdict_but_none_refuses_the_call_and_forwards_nothing() {
 #[test]
 fn none_on_a_fresh_verification_states_the_forward() {
     let a2a = a2a("cert_spki", "5s");
-    a2a.agents["vendor"]
-        .verified
-        .store(NOW - SECOND, Ordering::Release);
+    a2a.agents["vendor"].passed(NOW - SECOND, 0);
     let mut s = entitling(NOW);
     gate(&a2a, &mut s);
     let out = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
