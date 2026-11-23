@@ -585,3 +585,19 @@ fn unread_siblings_leave_recognized_text_in_the_same_window() {
         .any(|line| line["kind"] == "message"
             && line["message"]["parts"][0]["text"] == "message text"));
 }
+
+#[test]
+fn gated_whole_reply_keeps_its_media_type_and_marks_opaque_media_unread() {
+    let mut answer = Answer::new(Op::Stream, REST_V10, REST_V10, None);
+    answer.screen_output();
+    assert!(!answer.head(200, Some("application/octet-stream"), &[]));
+    answer.body(
+        br#"{"task":{"status":{"state":"working"}}}"#,
+        &mut Vec::new(),
+    );
+    let End::Whole { content_type, .. } = answer.end() else {
+        panic!("whole reply")
+    };
+    assert_eq!(content_type, "application/octet-stream");
+    assert!(answer.take_output().unwrap().unread);
+}
