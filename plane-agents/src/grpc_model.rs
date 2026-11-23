@@ -20,6 +20,7 @@
     )
 )]
 
+use crate::ir::{Op, Request, RpcFail};
 use crate::wkt::{value::Kind, Struct, Timestamp, Value};
 
 /// The `lf.a2a.v1` package (generated; `proto` is crate-private, so its items are not exported and
@@ -318,5 +319,107 @@ impl Normal for pb::AgentCard {
             metadata(&mut s.header);
         }
         Ok(())
+    }
+}
+
+/// Decode the method-specific prost model once and apply the SDK normalization before reading IR fields.
+pub(crate) fn read_request(op: Op, bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail> {
+    match op {
+        Op::Send | Op::Stream => read_model::<pb::SendMessageRequest>(bytes),
+        Op::GetTask => read_model::<pb::GetTaskRequest>(bytes),
+        Op::ListTasks => read_model::<pb::ListTasksRequest>(bytes),
+        Op::CancelTask => read_model::<pb::CancelTaskRequest>(bytes),
+        Op::Subscribe => read_model::<pb::SubscribeToTaskRequest>(bytes),
+        Op::PushSet => read_model::<pb::TaskPushNotificationConfig>(bytes),
+        Op::PushGet => read_model::<pb::GetTaskPushNotificationConfigRequest>(bytes),
+        Op::PushList => read_model::<pb::ListTaskPushNotificationConfigsRequest>(bytes),
+        Op::PushDelete => read_model::<pb::DeleteTaskPushNotificationConfigRequest>(bytes),
+        Op::ExtendedCard => read_model::<pb::GetExtendedAgentCardRequest>(bytes),
+        Op::Card => Err(RpcFail::invalid_params(
+            "this operation is never sent to an agent",
+        )),
+    }
+}
+
+fn read_model<M>(bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail>
+where
+    M: prost::Message + Default + Normal + serde::Serialize,
+{
+    // A message that is not the method's request is the caller's fault: INVALID_ARGUMENT, never INTERNAL.
+    let mut message = M::decode(bytes).map_err(RpcFail::invalid_params_detail)?;
+    message.normal().map_err(RpcFail::invalid_params_detail)?;
+    let json = sonic_rs::to_vec(&message).map_err(RpcFail::invalid_params_detail)?;
+    sonic_rs::from_slice(&json).map_err(RpcFail::invalid_params_detail)
+}
+
+fn encode<M>(value: &impl serde::Serialize) -> Result<Vec<u8>, RpcFail>
+where
+    M: prost::Message + Normal + serde::de::DeserializeOwned,
+{
+    let bytes = sonic_rs::to_vec(value).map_err(RpcFail::invalid_params_detail)?;
+    let mut message: M = sonic_rs::from_slice(&bytes)
+        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
+    message
+        .normal()
+        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
+    Ok(message.encode_to_vec())
+}
+
+/// Write the typed request as the normalized protobuf message for its service method.
+///
+/// # Errors
+/// `INVALID_PARAMS` for params the message cannot hold, or an operation that is never relayed.
+pub(crate) fn write_request(request: Request<'_>) -> Result<(&'static str, Vec<u8>), RpcFail> {
+    let op = request.op;
+    let json = sonic_rs::to_vec(&request.write(true)).map_err(RpcFail::invalid_params_detail)?;
+    Ok(match op {
+        Op::Send => ("SendMessage", to_proto::<pb::SendMessageRequest>(&json)?),
+        Op::Stream => (
+            "SendStreamingMessage",
+            to_proto::<pb::SendMessageRequest>(&json)?,
+        ),
+        Op::GetTask => ("GetTask", to_proto::<pb::GetTaskRequest>(&json)?),
+        Op::CancelTask => ("CancelTask", to_proto::<pb::CancelTaskRequest>(&json)?),
+        Op::Subscribe => (
+            "SubscribeToTask",
+            to_proto::<pb::SubscribeToTaskRequest>(&json)?,
+        ),
+        Op::PushSet => (
+            "CreateTaskPushNotificationConfig",
+            to_proto::<pb::TaskPushNotificationConfig>(&json)?,
+        ),
+        _ => {
+            return Err(RpcFail::invalid_params(
+                "this operation is never sent to an agent",
+            ))
+        }
+    })
+}
+
+fn to_proto<M>(json: &[u8]) -> Result<Vec<u8>, RpcFail>
+where
+    M: prost::Message + Normal + serde::de::DeserializeOwned,
+{
+    let refused = |why: &dyn std::fmt::Display| {
+        RpcFail::invalid_params_detail(format_args!(
+            "the request cannot be stated on the agent's gRPC interface: {why}"
+        ))
+    };
+    let mut message: M = sonic_rs::from_slice(json).map_err(|e| refused(&e))?;
+    message.normal().map_err(|e| refused(&e))?;
+    Ok(message.encode_to_vec())
+}
+
+/// Render either typed event fields or the relay's strict ProtoJSON reply with the same prost model.
+pub(crate) fn write_answer(op: Op, value: &impl serde::Serialize) -> Result<Vec<u8>, RpcFail> {
+    match op {
+        Op::Send => encode::<pb::SendMessageResponse>(value),
+        Op::Stream | Op::Subscribe => encode::<pb::StreamResponse>(value),
+        Op::GetTask | Op::CancelTask => encode::<pb::Task>(value),
+        Op::ListTasks => encode::<pb::ListTasksResponse>(value),
+        Op::PushSet | Op::PushGet => encode::<pb::TaskPushNotificationConfig>(value),
+        Op::PushList => encode::<pb::ListTaskPushNotificationConfigsResponse>(value),
+        Op::ExtendedCard | Op::Card => encode::<pb::AgentCard>(value),
+        Op::PushDelete => Ok(Vec::new()),
     }
 }

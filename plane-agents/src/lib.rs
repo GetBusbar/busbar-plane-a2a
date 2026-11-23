@@ -33,6 +33,8 @@ mod attempt;
 mod card;
 mod card_verify;
 mod connect;
+mod content;
+mod dialect;
 mod fronted;
 mod grpc;
 mod grpc_model;
@@ -447,6 +449,7 @@ impl Open for A2a {
     /// `D_SESSION_CEILING_S` is [`task::STREAM_CEILING_S`]: core ends a streamed answer that runs past it, and
     /// the plane ends the stream and its task (`session::cut`).
     fn describe(d: &mut Describe<'_>) {
+        content::describe(d);
         d.formats(busbar_plugin_abi::records::FormatsRec {
             settings: 2,
             settings_oldest: 0,

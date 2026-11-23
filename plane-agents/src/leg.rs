@@ -17,15 +17,16 @@
 //! * [`Answer`] reads the agent's answer on its leg (whole, or event by event) and states it in the relay form, which
 //!   the session then relays under busbar's task id exactly as it relays an agent on the caller's own leg.
 //!
-//! Every map is pure and writes its members in a fixed order ([`J`]), so one call is always spelled the same bytes.
+//! Every map is pure and writes its members in a fixed order ([`ir::wire::J`]), so one call is always spelled the same bytes.
 
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::records::{tag as generic, Records};
 
+pub(crate) use crate::dialect::Outbound;
 use crate::grpc;
-use crate::ir::{self, wire::J};
+use crate::ir::{self, payload_of, Payload};
 use crate::json;
 use crate::proto::{self, Binding, Op, RpcFail};
 
@@ -191,214 +192,6 @@ pub(crate) fn reach(word: u64, caller: Leg, relay: Leg) -> Reach {
     legs(word).next().map_or(Reach::Unreachable, Reach::Over)
 }
 
-fn bytes_of(j: &J<'_>) -> Result<Vec<u8>, RpcFail> {
-    sonic_rs::to_vec(j).map_err(|e| RpcFail::invalid_params(&e.to_string()))
-}
-
-/// An object's members in their order; nothing for any other value.
-fn members(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
-    value
-        .as_object()
-        .into_iter()
-        .flat_map(|object| object.iter())
-}
-
-/// Message mapping through the plane-owned IR.
-fn message(value: &Value, v1: bool) -> J<'_> {
-    ir::write_message(ir::read_message(value), v1)
-}
-
-fn task_object(value: &Value, v1: bool) -> J<'_> {
-    ir::write_task(ir::read_task(value), v1)
-}
-
-fn status_update(value: &Value, v1: bool) -> J<'_> {
-    ir::write_status_update(ir::read_status_update(value), v1)
-}
-
-fn artifact_update(value: &Value, v1: bool) -> J<'_> {
-    ir::write_artifact_update(ir::read_artifact_update(value), v1)
-}
-
-/// What one answer or event carries, in either version's shape: A2A 1.0 wraps it in a one-member object
-/// (`task`, `message`, `statusUpdate`, `artifactUpdate`), A2A 0.3 tags it with `kind`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Payload {
-    Task,
-    Message,
-    StatusUpdate,
-    ArtifactUpdate,
-}
-
-fn payload_of(value: &Value) -> (Payload, &Value) {
-    for (name, payload) in [
-        ("task", Payload::Task),
-        ("message", Payload::Message),
-        ("statusUpdate", Payload::StatusUpdate),
-        ("artifactUpdate", Payload::ArtifactUpdate),
-    ] {
-        if let Some(inner) = value.get(name).filter(|inner| inner.is_object()) {
-            return (payload, inner);
-        }
-    }
-    let payload = match value.get("kind").as_str() {
-        Some("message") => Payload::Message,
-        Some("status-update") => Payload::StatusUpdate,
-        Some("artifact-update") => Payload::ArtifactUpdate,
-        _ => Payload::Task,
-    };
-    (payload, value)
-}
-
-/// One answer's (or one event's) payload at the target version: `SendMessageResponse`/`StreamResponse` (A2A 1.0,
-/// wrapped) or the bare kind-tagged object (A2A 0.3); a `GetTask` or `CancelTask` answer is the task itself in both.
-fn answer_payload(op: Op, value: &Value, v1: bool) -> J<'_> {
-    let (payload, inner) = payload_of(value);
-    if matches!(op, Op::GetTask | Op::CancelTask) {
-        return task_object(inner, v1);
-    }
-    let (name, mapped) = match payload {
-        Payload::Task => ("task", task_object(inner, v1)),
-        Payload::Message => ("message", message(inner, v1)),
-        Payload::StatusUpdate => ("statusUpdate", status_update(inner, v1)),
-        Payload::ArtifactUpdate => ("artifactUpdate", artifact_update(inner, v1)),
-    };
-    if v1 {
-        J::Obj(vec![(name, mapped)])
-    } else {
-        mapped
-    }
-}
-
-/// A send's `configuration`: A2A 0.3's `blocking` is A2A 1.0's `returnImmediately` negated. A push config set
-/// inline is never forwarded (the request is refused before), so none is carried.
-fn configuration(value: &Value, v1: bool) -> J<'_> {
-    ir::write_configuration(ir::read_configuration(value), v1)
-}
-
-/// A call's params at the target version, only the members the target's request carries.
-fn params(op: Op, value: &Value, v1: bool) -> J<'_> {
-    let keep: &[&str] = match op {
-        Op::Send | Op::Stream => &["tenant", "metadata"],
-        Op::GetTask => &["tenant", "id", "historyLength"],
-        Op::CancelTask => &["tenant", "id", "metadata"],
-        Op::Subscribe => &["tenant", "id"],
-        _ => return J::Raw(value),
-    };
-    let mut out = Vec::new();
-    for (name, member) in members(value) {
-        match name {
-            "message" if op.creates_task() => out.push(("message", message(member, v1))),
-            "configuration" if op.creates_task() => {
-                out.push(("configuration", configuration(member, v1)));
-            }
-            "tenant" if !v1 => {}
-            _ if keep.contains(&name) => out.push((name, J::Raw(member))),
-            _ => {}
-        }
-    }
-    J::Obj(out)
-}
-
-/// One call as the agent's leg takes it: method, the path after the agent's base (empty: the base itself), the
-/// body's content type (none: no body) and the body.
-#[derive(Debug)]
-pub(crate) struct Outbound {
-    pub(crate) method: &'static str,
-    pub(crate) path: String,
-    pub(crate) content_type: Option<&'static str>,
-    pub(crate) body: Vec<u8>,
-}
-
-/// The JSON-RPC method of `op` at a version.
-const fn method_name(op: Op, v1: bool) -> Option<&'static str> {
-    Some(match (op, v1) {
-        (Op::Send, true) => "SendMessage",
-        (Op::Send, false) => "message/send",
-        (Op::Stream, true) => "SendStreamingMessage",
-        (Op::Stream, false) => "message/stream",
-        (Op::GetTask, true) => "GetTask",
-        (Op::GetTask, false) => "tasks/get",
-        (Op::CancelTask, true) => "CancelTask",
-        (Op::CancelTask, false) => "tasks/cancel",
-        (Op::Subscribe, true) => "SubscribeToTask",
-        (Op::Subscribe, false) => "tasks/resubscribe",
-        (Op::PushSet, true) => "CreateTaskPushNotificationConfig",
-        (Op::PushSet, false) => "tasks/pushNotificationConfig/set",
-        _ => return None,
-    })
-}
-
-fn never() -> RpcFail {
-    RpcFail::invalid_params("this operation is never sent to an agent")
-}
-
-fn blank(body: &[u8]) -> bool {
-    body.iter().all(u8::is_ascii_whitespace)
-}
-
-/// `name`'s value in a `a=b&c=d` query.
-fn query_param<'q>(query: &'q str, name: &str) -> Option<&'q str> {
-    query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(v))
-}
-
-/// An HTTP+JSON call's params, read from its path, query and body: the task its path names (`/tasks/<id>...`,
-/// `/v1/tasks/<id>...`), a `GetTask`'s `historyLength`, a `CancelTask`'s `metadata`; a send's body as it is.
-fn rest_params(op: Op, body: &[u8], tail: &str) -> Result<Value, RpcFail> {
-    let read = |bytes: &[u8]| json::parse(bytes).map_err(|e| RpcFail::unread(&e));
-    match op {
-        Op::Send | Op::Stream | Op::PushSet if blank(body) => Ok(Value::new_object()),
-        Op::Send | Op::Stream | Op::PushSet => read(body),
-        Op::GetTask | Op::CancelTask | Op::Subscribe => {
-            let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
-            let path = if proto::rest_v03(path) {
-                &path[proto::REST_V03_PREFIX.len()..]
-            } else {
-                path
-            };
-            let id = path
-                .strip_prefix("/tasks/")
-                .and_then(|rest| rest.split([':', '/']).next())
-                .filter(|id| !id.is_empty())
-                .map(|id| grpc::unpercent(id.as_bytes()))
-                .ok_or_else(|| RpcFail::invalid_params("the request names no task"))?;
-            let held = if op == Op::CancelTask && !blank(body) {
-                Some(read(body)?)
-            } else {
-                None
-            };
-            let mut out = vec![("id", J::Text(id))];
-            if op == Op::GetTask {
-                if let Some(n) = query_param(query, "historyLength").and_then(|n| n.parse().ok()) {
-                    out.push(("historyLength", J::Num(n)));
-                }
-            }
-            if let Some(metadata) = held.as_ref().and_then(|held| held.get("metadata")) {
-                out.push(("metadata", J::Raw(metadata)));
-            }
-            read(&bytes_of(&J::Obj(out))?)
-        }
-        _ => Err(never()),
-    }
-}
-
-/// One path segment, percent-encoded (RFC 3986 unreserved characters as they are).
-fn push_segment(out: &mut String, segment: &str) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for b in segment.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0f)]));
-        }
-    }
-}
-
 /// The call `op` the caller made, held in its `relay` form (`body`, and for HTTP+JSON its `tail`: the path after
 /// the agent, the agent's own task id in it), as the agent's leg `to` takes it. `rpc_id` is the caller's JSON-RPC
 /// id as JSON text (a call that had none is sent id `1`).
@@ -413,266 +206,30 @@ pub(crate) fn request(
     tail: &str,
     rpc_id: Option<&str>,
 ) -> Result<Outbound, RpcFail> {
-    let empty = Value::new_object();
-    let root;
-    let built;
-    let held: &Value = match relay.binding {
-        Binding::JsonRpc | Binding::Grpc => {
-            root = json::parse(body).map_err(|e| RpcFail::unread(&e))?;
-            root.get("params").unwrap_or(&empty)
-        }
-        Binding::Rest => {
-            built = rest_params(op, body, tail)?;
-            &built
-        }
-    };
-    let mapped = params(op, held, to.v1);
-    match to.binding {
-        Binding::JsonRpc => {
-            let method = method_name(op, to.v1).ok_or_else(never)?;
-            Ok(Outbound {
-                method: "POST",
-                path: String::new(),
-                content_type: Some("application/json"),
-                body: envelope(rpc_id.unwrap_or("1"), "method", Some(method), &mapped)?,
-            })
-        }
-        Binding::Rest => rest_outbound(op, to.v1, held, &mapped),
-        Binding::Grpc => {
-            let (name, message) = grpc::request_message(op, &bytes_of(&mapped)?)?;
-            Ok(Outbound {
-                method: "POST",
-                path: grpc_path(name),
-                content_type: Some("application/grpc"),
-                body: grpc::frame(&message),
-            })
-        }
-    }
+    crate::dialect::translate(op, relay, to, body, tail, rpc_id.unwrap_or("1"))
 }
 
-fn grpc_path(method: &str) -> String {
-    let mut path = String::with_capacity(24 + method.len());
-    path.push_str("/lf.a2a.v1.A2AService/");
-    path.push_str(method);
-    path
-}
-
-/// `{"jsonrpc":"2.0","id":<id>,<member>:...}`: a request (`member` "method", then `params`) or a response (`member`
-/// "result", `method` None).
-fn envelope(
-    id: &str,
-    member: &str,
-    method: Option<&str>,
-    value: &J<'_>,
-) -> Result<Vec<u8>, RpcFail> {
-    let value = bytes_of(value)?;
-    let mut out = Vec::with_capacity(value.len() + id.len() + 64);
-    out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
-    out.extend_from_slice(id.as_bytes());
-    out.extend_from_slice(b",\"");
-    out.extend_from_slice(member.as_bytes());
-    out.extend_from_slice(b"\":");
-    if let Some(method) = method {
-        out.extend_from_slice(&bytes_of(&J::Str(method))?);
-        out.extend_from_slice(br#","params":"#);
-    }
-    out.extend_from_slice(&value);
-    out.push(b'}');
-    Ok(out)
-}
-
-/// The HTTP+JSON route of `op` (A2A 1.0 section 11.3; A2A 0.3.0 section 3.2, under `/v1`): its method, path and
-/// body. The task is named by the path; a body is sent only where the route takes one.
-fn rest_outbound(op: Op, v1: bool, held: &Value, mapped: &J<'_>) -> Result<Outbound, RpcFail> {
-    let mut path = String::new();
-    if !v1 {
-        path.push_str(proto::REST_V03_PREFIX);
-    }
-    let task = |key: &str| {
-        held.get(key)
-            .and_then(|id| id.as_str())
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| RpcFail::invalid_params("the request names no task"))
-    };
-    let json = |body: Vec<u8>| (Some("application/json"), body);
-    let (method, (content_type, body)) = match op {
-        Op::Send => {
-            path.push_str("/message:send");
-            ("POST", json(bytes_of(mapped)?))
-        }
-        Op::Stream => {
-            path.push_str("/message:stream");
-            ("POST", json(bytes_of(mapped)?))
-        }
-        Op::GetTask => {
-            path.push_str("/tasks/");
-            push_segment(&mut path, task("id")?);
-            if let Some(n) = held.get("historyLength").as_u64() {
-                path.push_str("?historyLength=");
-                path.push_str(&n.to_string());
-            }
-            ("GET", (None, Vec::new()))
-        }
-        Op::CancelTask => {
-            path.push_str("/tasks/");
-            push_segment(&mut path, task("id")?);
-            path.push_str(":cancel");
-            let body = match held.get("metadata") {
-                Some(metadata) => json(bytes_of(&J::Obj(vec![("metadata", J::Raw(metadata))]))?),
-                None => (None, Vec::new()),
-            };
-            ("POST", body)
-        }
-        Op::Subscribe => {
-            path.push_str("/tasks/");
-            push_segment(&mut path, task("id")?);
-            path.push_str(":subscribe");
-            ("POST", (None, Vec::new()))
-        }
-        Op::PushSet => {
-            path.push_str("/tasks/");
-            push_segment(&mut path, task("taskId")?);
-            path.push_str("/pushNotificationConfigs");
-            ("POST", json(bytes_of(mapped)?))
-        }
-        _ => return Err(never()),
-    };
-    Ok(Outbound {
-        method,
-        path,
-        content_type,
-        body,
-    })
-}
-
-/// Busbar's own push-callback registration for the agent's task `far` ([`crate::push::mirror`]), on the agent's leg.
+/// Busbar's own push-callback registration for the agent's task `far`, on the agent's leg.
 ///
 /// # Errors
 /// The registration could not be written.
 pub(crate) fn mirror(to: Leg, far: &str, callback: &str, token: &str) -> Result<Outbound, Fail> {
-    let rpc = to.binding == Binding::JsonRpc;
-    let body = crate::push::mirror(
-        rpc,
-        to.v1 || to.binding == Binding::Grpc,
-        far,
-        callback,
-        token,
-    )?;
-    match to.binding {
-        Binding::JsonRpc => Ok(Outbound {
-            method: "POST",
-            path: String::new(),
-            content_type: Some("application/json"),
-            body,
+    let id = format!("busbar-{far}");
+    let config = ir::PushConfig {
+        tenant: None,
+        task_id: Some(far),
+        id: Some(&id),
+        url: callback,
+        authentication: Some(ir::Authentication {
+            scheme: "Bearer",
+            credentials: Some(token),
         }),
-        Binding::Rest => {
-            let mut path = String::new();
-            if !to.v1 {
-                path.push_str(proto::REST_V03_PREFIX);
-            }
-            path.push_str("/tasks/");
-            push_segment(&mut path, far);
-            path.push_str("/pushNotificationConfigs");
-            Ok(Outbound {
-                method: "POST",
-                path,
-                content_type: Some("application/json"),
-                body,
-            })
-        }
-        Binding::Grpc => {
-            let (name, message) =
-                grpc::request_message(Op::PushSet, &body).map_err(|_| Fail::unsupported())?;
-            Ok(Outbound {
-                method: "POST",
-                path: grpc_path(name),
-                content_type: Some("application/grpc"),
-                body: grpc::frame(&message),
-            })
-        }
-    }
+    };
+    crate::dialect::registration(to, config).map_err(|_| Fail::unsupported())
 }
 
 /// The most of one answer (or one gRPC message) the translation holds: past it the answer is no answer busbar reads.
 pub(crate) const HELD_MAX: usize = 16 * 1024 * 1024;
-
-/// The A2A error a JSON-RPC error code names (A2A 1.0 section 5.4), with the agent's message.
-fn fail_of(code: i64, message: &str) -> RpcFail {
-    let (reason, http) = match code {
-        -32001 => ("TASK_NOT_FOUND", 404),
-        -32002 => ("TASK_NOT_CANCELABLE", 409),
-        -32003 => ("PUSH_NOTIFICATION_NOT_SUPPORTED", 400),
-        -32004 => ("UNSUPPORTED_OPERATION", 400),
-        -32005 => ("CONTENT_TYPE_NOT_SUPPORTED", 415),
-        -32006 => ("INVALID_AGENT_RESPONSE", 502),
-        -32007 => ("EXTENDED_AGENT_CARD_NOT_CONFIGURED", 400),
-        -32008 => ("EXTENSION_SUPPORT_REQUIRED", 400),
-        -32009 => ("VERSION_NOT_SUPPORTED", 400),
-        -32700 => ("PARSE_ERROR", 400),
-        -32600 => ("INVALID_REQUEST", 400),
-        -32601 => ("METHOD_NOT_FOUND", 404),
-        -32602 => ("INVALID_PARAMS", 400),
-        _ => ("INTERNAL", 500),
-    };
-    RpcFail {
-        code,
-        reason,
-        message: message.to_owned(),
-        http,
-        id: None,
-    }
-}
-
-/// The JSON-RPC code an A2A `ErrorInfo.reason` names.
-fn code_of_reason(reason: &str) -> Option<i64> {
-    Some(match reason {
-        "TASK_NOT_FOUND" => -32001,
-        "TASK_NOT_CANCELABLE" => -32002,
-        "PUSH_NOTIFICATION_NOT_SUPPORTED" => -32003,
-        "UNSUPPORTED_OPERATION" => -32004,
-        "CONTENT_TYPE_NOT_SUPPORTED" => -32005,
-        "INVALID_AGENT_RESPONSE" => -32006,
-        "EXTENDED_AGENT_CARD_NOT_CONFIGURED" => -32007,
-        "EXTENSION_SUPPORT_REQUIRED" => -32008,
-        "VERSION_NOT_SUPPORTED" => -32009,
-        "INVALID_PARAMS" => -32602,
-        "METHOD_NOT_FOUND" => -32601,
-        "INVALID_REQUEST" => -32600,
-        "PARSE_ERROR" => -32700,
-        _ => return None,
-    })
-}
-
-/// A JSON-RPC `error` member, as the A2A error it names.
-fn rpc_error(error: &Value) -> RpcFail {
-    let code = error.get("code").as_i64().unwrap_or(-32603);
-    let message = error
-        .get("message")
-        .and_then(|m| m.as_str())
-        .unwrap_or("the agent refused the request");
-    fail_of(code, message)
-}
-
-/// An HTTP+JSON error (`google.rpc.Status` as JSON, A2A 1.0 section 11.6) at `status`, as the A2A error its
-/// `ErrorInfo.reason` names; one that names none is a refusal at the agent's status.
-fn rest_error(root: &Value, status: u16) -> RpcFail {
-    let error = root.get("error").filter(|e| e.is_object());
-    let message = error
-        .and_then(|e| e.get("message"))
-        .and_then(|m| m.as_str())
-        .unwrap_or("the agent refused the request");
-    let reason = error
-        .and_then(|e| e.get("details"))
-        .and_then(|details| details.as_array())
-        .into_iter()
-        .flat_map(|details| details.iter())
-        .find_map(|detail| detail.get("reason").and_then(|r| r.as_str()));
-    match reason.and_then(code_of_reason) {
-        Some(code) => fail_of(code, message),
-        None if (400..600).contains(&status) => RpcFail::refused(status, message),
-        None => RpcFail::refused(502, message),
-    }
-}
 
 /// The gRPC status and message in a head or trailers piece (`grpc-status`, `grpc-message` percent-decoded).
 pub(crate) fn grpc_status(bytes: &[u8]) -> Option<(u32, String)> {
@@ -928,23 +485,7 @@ impl Answer {
 
     /// What one JSON document from the agent carries: its payload, or the error it states.
     fn payload<'v>(&self, root: &'v Value, status: u16) -> Result<&'v Value, RpcFail> {
-        match self.from.binding {
-            Binding::JsonRpc => {
-                if let Some(error) = root.get("error").filter(|e| !e.is_null()) {
-                    return Err(rpc_error(error));
-                }
-                root.get("result").ok_or_else(|| {
-                    grpc::invalid_answer("the agent's JSON-RPC answer carries no result")
-                })
-            }
-            Binding::Rest | Binding::Grpc => {
-                if !(200..300).contains(&status) || root.get("error").is_some_and(Value::is_object)
-                {
-                    return Err(rest_error(root, status));
-                }
-                Ok(root)
-            }
-        }
+        (crate::dialect::codec(self.from)?.payload)(root, status)
     }
 
     /// One answer in the relay form: its status and body.
@@ -966,11 +507,9 @@ impl Answer {
 
         let fail = match read {
             Ok(payload) => {
-                let mapped = answer_payload(self.op, payload, self.to.v1);
-                let body = match self.to.binding {
-                    Binding::JsonRpc | Binding::Grpc => envelope(&self.id, "result", None, &mapped),
-                    Binding::Rest => bytes_of(&mapped),
-                };
+                let body = crate::dialect::codec(self.to).and_then(|codec| {
+                    (codec.answer)(self.op, ir::Event::read(self.op, payload), &self.id)
+                });
                 match body {
                     Ok(body) => return (200, body),
                     Err(fail) => fail,
@@ -1025,8 +564,14 @@ mod leg_tests;
 
 #[cfg(test)]
 mod ir_mapping_tests {
-    use super::{bytes_of, message};
+    use crate::dialect::bytes_of;
+    use crate::ir::wire::J;
     use crate::{ir, json};
+    use sonic_rs::Value;
+
+    fn message(value: &Value, v1: bool) -> J<'_> {
+        ir::write_message(ir::read_message(value), v1)
+    }
 
     #[test]
     fn message_parts_round_trip_across_versions_without_original_bytes() {
@@ -1163,7 +708,7 @@ fn output_answer(value: &Value) -> crate::output::Answer<'_> {
     let state = status
         .and_then(|s| s.get("state"))
         .and_then(Value::as_str)
-        .and_then(task::state_word);
+        .and_then(crate::task::state_word);
     match kind {
         Payload::Message => Answer::Message {
             message: output_message(value),

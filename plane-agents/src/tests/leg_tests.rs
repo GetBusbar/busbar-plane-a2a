@@ -521,3 +521,97 @@ fn output_gate_malformed_task_collections_are_unread() {
         );
     }
 }
+
+#[test]
+fn each_served_request_can_be_read_back_from_its_wire_alone() {
+    for target in [JSONRPC_V03, REST_V03, JSONRPC_V10, REST_V10, GRPC_V10] {
+        let sent = {
+            let input = SEND_V03_RPC.as_bytes().to_vec();
+            request(Op::Send, JSONRPC_V03, target, &input, "", Some("1")).expect("write request")
+        };
+        let back = request(
+            Op::Send,
+            target,
+            JSONRPC_V03,
+            &sent.body,
+            &sent.path,
+            Some("1"),
+        )
+        .expect("read only target wire");
+        assert_eq!(text(&back.body), SEND_V03_RPC);
+    }
+}
+
+#[test]
+fn unsupported_grpc_version_refuses_before_reading_a_message() {
+    let old = Leg::new(Binding::Grpc, false);
+    for (from, to) in [(old, REST_V10), (REST_V10, old)] {
+        let err = request(Op::Send, from, to, b"", "", None).expect_err("unsupported binding");
+        assert_eq!(err.reason, "VERSION_NOT_SUPPORTED");
+    }
+}
+
+#[test]
+fn registration_round_trips_through_each_binding_with_only_target_bytes() {
+    let callback = "https://busbar.example/a2a/push";
+    let expected = br#"{"jsonrpc":"2.0","id":1,"method":"tasks/pushNotificationConfig/set","params":{"taskId":"far-1","pushNotificationConfig":{"id":"busbar-far-1","url":"https://busbar.example/a2a/push","authentication":{"schemes":["Bearer"],"credentials":"tok"}}}}"#;
+    for target in [JSONRPC_V03, REST_V03, JSONRPC_V10, REST_V10, GRPC_V10] {
+        let sent = mirror(target, "far-1", callback, "tok").expect("registration");
+        let back = request(
+            Op::PushSet,
+            target,
+            JSONRPC_V03,
+            &sent.body,
+            &sent.path,
+            None,
+        )
+        .expect("read registration");
+        assert_eq!(back.body, expected, "{target:?}");
+    }
+}
+
+#[test]
+fn each_answer_writer_renders_ir_with_the_source_bytes_withheld() {
+    let root = {
+        let input = br#"{"kind":"message","messageId":"m","role":"user","parts":[{"kind":"text","text":"hello"}]}"#.to_vec();
+        crate::json::parse(&input).expect("message")
+    };
+    let expected = br#"{"kind":"message","messageId":"m","role":"agent","parts":[{"kind":"text","text":"hello"}]}"#;
+    for target in [JSONRPC_V03, REST_V03, JSONRPC_V10, REST_V10, GRPC_V10] {
+        let codec = crate::dialect::codec(target).expect("served");
+        let mut message = ir::read_message(&root);
+        let role = message
+            .0
+            .iter_mut()
+            .find_map(|field| match field {
+                ir::MessageField::Role(role) => Some(role),
+                _ => None,
+            })
+            .expect("role");
+        *role = ir::Role::Agent;
+        let bytes = (codec.answer)(Op::Send, ir::Event::Message(message), "5").expect("encode");
+        let mut answer = Answer::new(Op::Send, target, REST_V03, None);
+        answer.head(200, None, &[]);
+        answer.body(&bytes, &mut Vec::new());
+        let End::Whole {
+            body, status: 200, ..
+        } = answer.end()
+        else {
+            panic!("successful unary reply")
+        };
+        assert_eq!(body, expected, "{target:?}");
+    }
+}
+
+#[test]
+fn protobuf_refuses_unrepresentable_roles_and_part_oneofs() {
+    for params in [
+        br#"{"message":{"role":"future-role","parts":[{"text":"hello"}]}}"#.as_slice(),
+        br#"{"message":{"role":"ROLE_USER","parts":[{"text":"hello","url":"https://example.com/f"}]}}"#,
+    ] {
+        let err = request(Op::Send, REST_V10, GRPC_V10, params, "", None)
+            .expect_err("unrepresentable on the agent's interface");
+        assert_eq!((err.code, err.reason), (-32602, "INVALID_PARAMS"));
+        assert!(err.message.starts_with("the request cannot be stated on the agent's gRPC interface: "));
+    }
+}

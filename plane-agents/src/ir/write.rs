@@ -265,7 +265,7 @@ pub(crate) fn write_artifact_update(value: ArtifactUpdate<'_>, v1: bool) -> J<'_
     J::ArtifactUpdate(value, v1)
 }
 
-pub(crate) fn write_configuration(value: Configuration<'_>, v1: bool) -> J<'_> {
+pub(crate) fn write_configuration<'a>(value: &'a Configuration<'a>, v1: bool) -> J<'a> {
     J::Configuration(value, v1)
 }
 
@@ -294,7 +294,7 @@ impl Serialize for ArtifactList<'_, '_> {
     }
 }
 
-struct WrittenMessage<'a, 'b>(&'b Message<'a>, bool);
+pub(super) struct WrittenMessage<'a, 'b>(pub(super) &'b Message<'a>, pub(super) bool);
 impl Serialize for WrittenMessage<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         message(self.0, self.1, serializer)

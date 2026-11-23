@@ -70,8 +70,6 @@ const WINDOW_PUSHES: u32 = 60;
 pub(crate) const RETRY_AFTER: &str = "60";
 /// The largest pushed body taken (docs/a2a.md: 64 KiB).
 const BODY_MAX: usize = 64 * 1024;
-/// The longest config id taken: the key-text bound of the IF's handles (HANDLE, SIGNAL, CHANNEL keys).
-const ID_MAX: usize = 128;
 /// The one sentence of every 401 at the callback endpoint (docs/a2a.md): existence is never revealed.
 const UNADDRESSED: &str =
     "this endpoint is addressed by the push token busbar registered with the agent";
@@ -91,17 +89,6 @@ const NOT_INLINE: &str = "a push notification config is not taken inline on a me
 /// PushNotificationNotSupported (-32003), the answer to a config set inline that the judge does not refuse.
 pub(crate) fn not_served() -> RpcFail {
     RpcFail::push_not_supported(NOT_INLINE)
-}
-
-/// UnsupportedOperation (-32004).
-fn unsupported(detail: &str) -> RpcFail {
-    RpcFail {
-        code: -32004,
-        reason: "UNSUPPORTED_OPERATION",
-        message: detail.to_owned(),
-        http: 400,
-        id: None,
-    }
 }
 
 /// Where a push config carries its url, flat or nested.
@@ -401,36 +388,6 @@ pub(crate) fn error_body(text: &str) -> Vec<u8> {
     .unwrap_or_default()
 }
 
-/// Where a set verb's config sits under its params (or body): flat (v1.0), or nested (v0.3, and v1.0's `config`).
-const CONFIG_PATHS: [&[&str]; 4] = [
-    &[],
-    &["pushNotificationConfig"],
-    &["config"],
-    &["config", "pushNotificationConfig"],
-];
-
-/// An HTTP token (RFC 9110 `tchar`): what an authentication scheme is spelled in.
-fn is_token(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
-
-/// Bytes an HTTP field value can carry: no control byte but HTAB, no DEL.
-fn is_field_value(text: &str) -> bool {
-    text.bytes()
-        .all(|b| b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80)
-}
-
-/// A config id busbar holds and repeats in paths: 1..=[`ID_MAX`] bytes of URL-unreserved characters.
-fn is_config_id(text: &str) -> bool {
-    (1..=ID_MAX).contains(&text.len())
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
-}
-
 /// The id and credential a set verb names (its url is [`callback`]'s). A config `token` is UnsupportedOperation:
 /// there is no header or body member a delivery would put it in. An `authentication` must name its scheme
 /// (`scheme`, or `schemes[0]`), and its `credentials` must be bytes an HTTP header can carry.
@@ -446,66 +403,14 @@ pub(crate) fn set_fields(
         Binding::Rest => Some(root),
         Binding::JsonRpc | Binding::Grpc => root.get("params"),
     };
-    let config = scope.and_then(|scope| {
-        CONFIG_PATHS.iter().find_map(|path| {
-            let at = path.iter().try_fold(scope, |v, key| v.get(*key))?;
-            at.get("url").and_then(|u| u.as_str()).map(|_| at)
-        })
-    });
-    let Some(config) = config else {
-        return Err(RpcFail::invalid_params(
-            "a push notification config must name the `url` busbar is to call",
-        ));
-    };
-    if config
-        .get("token")
-        .is_some_and(|t| !t.is_null() && t.as_str() != Some(""))
-    {
-        return Err(unsupported(
-            "a push notification config `token` is not taken: no header or body member of a delivery would carry \
-             it; name the webhook's credential in `authentication`",
-        ));
-    }
-    let id = match config.get("id").filter(|v| !v.is_null()) {
-        None => None,
-        Some(id) => match id.as_str() {
-            Some(text) if text.is_empty() => None,
-            Some(text) if is_config_id(text) => Some(text.to_owned()),
-            _ => return Err(RpcFail::invalid_params(
-                "a push notification config `id` is 1 to 128 letters, digits, `-`, `.`, `_` or `~`",
-            )),
-        },
-    };
-    let credential = match config.get("authentication").filter(|v| !v.is_null()) {
-        None => None,
-        Some(auth) => {
-            let scheme = auth.get("scheme").and_then(|s| s.as_str()).or_else(|| {
-                auth.get("schemes")
-                    .and_then(|s| s.get(0))
-                    .and_then(|s| s.as_str())
-            });
-            let Some(scheme) = scheme.filter(|s| is_token(s)) else {
-                return Err(RpcFail::invalid_params(
-                    "a push notification config's `authentication` must name its HTTP authentication scheme \
-                     (`scheme`, or `schemes[0]`)",
-                ));
-            };
-            match auth.get("credentials").filter(|v| !v.is_null()) {
-                None => None,
-                Some(credentials) => match credentials.as_str() {
-                    Some(text) if is_field_value(text) => {
-                        Some(Credential(format!("{scheme} {text}")))
-                    }
-                    _ => {
-                        return Err(RpcFail::invalid_params(
-                            "a push notification config's `credentials` must be text an HTTP header can carry",
-                        ))
-                    }
-                },
-            }
-        }
-    };
-    Ok(SetCfg { id, credential })
+    let config = crate::ir::PushConfig::read(scope)?;
+    Ok(SetCfg {
+        id: config.id.map(str::to_owned),
+        credential: config.authentication.and_then(|a| {
+            a.credentials
+                .map(|text| Credential(format!("{} {text}", a.scheme)))
+        }),
+    })
 }
 
 /// The config id a get or delete names: the REST path's last segment, or `params.id` beside a `taskId` (v1.0),
@@ -634,100 +539,6 @@ pub(crate) fn bearer(value: &[u8]) -> Option<&str> {
     scheme
         .eq_ignore_ascii_case("bearer")
         .then_some(token.trim_start())
-}
-
-/// The mirror's body: busbar's own callback registered with the agent for its task `far` under `token`, in the
-/// caller's version; a JSON-RPC request when `rpc`, else the HTTP+JSON body. The caller's url and credential are
-/// not in it.
-pub(crate) fn mirror(
-    rpc: bool,
-    v1: bool,
-    far: &str,
-    callback: &str,
-    token: &str,
-) -> Result<Vec<u8>, Fail> {
-    #[derive(Serialize)]
-    struct AuthV1<'a> {
-        scheme: &'static str,
-        credentials: &'a str,
-    }
-    #[derive(Serialize)]
-    struct AuthV03<'a> {
-        schemes: [&'static str; 1],
-        credentials: &'a str,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct SetV1<'a> {
-        task_id: &'a str,
-        id: &'a str,
-        url: &'a str,
-        authentication: AuthV1<'a>,
-    }
-    #[derive(Serialize)]
-    struct InnerV03<'a> {
-        id: &'a str,
-        url: &'a str,
-        authentication: AuthV03<'a>,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct SetV03<'a> {
-        task_id: &'a str,
-        push_notification_config: InnerV03<'a>,
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum Params<'a> {
-        V1(SetV1<'a>),
-        V03(SetV03<'a>),
-    }
-    #[derive(Serialize)]
-    struct Rpc<'a> {
-        jsonrpc: &'static str,
-        id: u32,
-        method: &'static str,
-        params: Params<'a>,
-    }
-    let id = format!("busbar-{far}");
-    let params = if v1 {
-        Params::V1(SetV1 {
-            task_id: far,
-            id: &id,
-            url: callback,
-            authentication: AuthV1 {
-                scheme: "Bearer",
-                credentials: token,
-            },
-        })
-    } else {
-        Params::V03(SetV03 {
-            task_id: far,
-            push_notification_config: InnerV03 {
-                id: &id,
-                url: callback,
-                authentication: AuthV03 {
-                    schemes: ["Bearer"],
-                    credentials: token,
-                },
-            },
-        })
-    };
-    let body = if rpc {
-        sonic_rs::to_vec(&Rpc {
-            jsonrpc: "2.0",
-            id: 1,
-            method: if v1 {
-                "CreateTaskPushNotificationConfig"
-            } else {
-                "tasks/pushNotificationConfig/set"
-            },
-            params,
-        })
-    } else {
-        sonic_rs::to_vec(&params)
-    };
-    body.map_err(|_| Fail::unsupported())
 }
 
 /// One task's registration: busbar's id for it, the token's signature bytes (None: no token was minted, so the
@@ -1090,51 +901,7 @@ impl Onward {
 
 /// One config as a read or set verb answers it, in the caller's version: v1.0's flat
 /// `TaskPushNotificationConfig`, or v0.3's `{taskId, pushNotificationConfig}`. Never the credential.
-#[derive(Serialize)]
-#[serde(untagged)]
-pub(crate) enum Shown<'a> {
-    V1(ShownV1<'a>),
-    V03(ShownV03<'a>),
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ShownV1<'a> {
-    id: &'a str,
-    task_id: &'a str,
-    url: &'a str,
-}
-
-#[derive(Serialize)]
-pub(crate) struct ShownInner<'a> {
-    id: &'a str,
-    url: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ShownV03<'a> {
-    task_id: &'a str,
-    push_notification_config: ShownInner<'a>,
-}
-
-impl<'a> Shown<'a> {
-    /// Busbar's task `ours`'s config `id` at `url`.
-    pub(crate) fn of(v1: bool, ours: &'a str, id: &'a str, url: &'a str) -> Shown<'a> {
-        if v1 {
-            Shown::V1(ShownV1 {
-                id,
-                task_id: ours,
-                url,
-            })
-        } else {
-            Shown::V03(ShownV03 {
-                task_id: ours,
-                push_notification_config: ShownInner { id, url },
-            })
-        }
-    }
-}
+pub(crate) use crate::ir::WirePush as Shown;
 
 /// A verb's answer: one config (set, get), the task's configs (list: v1.0's `{configs}`, v0.3's array), or a
 /// delete's (v1.0's empty object, v0.3's null).

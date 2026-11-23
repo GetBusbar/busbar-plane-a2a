@@ -449,6 +449,8 @@ For a member of an `agents.pools` failover pool, a fresh submission is placed by
 
 Requests on the plane are counted by the host's shared plane request families, labelled with the binding the request arrived on; see [Observability](/docs/observability/). The plane's counter lane words are its three dialect names.
 
+For incoming send and stream submissions, the plane reports `submitted_messages_total` and `submitted_parts_total` once on ingress. Each entry in the message’s parts array counts once, including a data part that contains its own JSON arrays. Request projections carry the numeric facts `message_count` and `part_count`. A hook rewrite updates those facts. Billing continues to use the existing usage classes.
+
 **Diagnostics.** The plane declares nineteen catalogue codes (its own `docs/diagnostics.json` holds each code's meaning and action):
 
 | Code | Slug |
