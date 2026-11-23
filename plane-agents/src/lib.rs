@@ -27,7 +27,7 @@ use busbar_plugin_abi::host::Host;
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{self, tag, REQUIRED};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
+use busbar_plugin_abi::records::{core_cfg, settled, Full, Out, Writer as _};
 
 mod attempt;
 mod card;
@@ -116,6 +116,21 @@ pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
 
 /// D_ROOT_TERM: the one root config key this plane owns; core hands the whole `agents:` block to it.
 pub(crate) const ROOT_TERM: &str = "agents";
+
+/// D_GROUP_PATH: where this plane's member sets sit in its block, `agents.pools.<name>`. Disjoint from the
+/// `/agents/*` member path.
+pub(crate) const GROUP_PATH: &str = "/pools/*";
+
+/// D_METRIC_LABEL: the `(slot, word)` pairs this plane states: the label keys core publishes a member set and
+/// a member under, and the nouns it speaks them in.
+pub(crate) const METRIC_WORDS: &[(&str, &str)] = &[
+    ("member_set_label", "pool"),
+    ("member_label", "agent"),
+    ("noun.member_set", "pool"),
+    ("noun.member_sets", "pools"),
+    ("noun.member", "agent"),
+    ("noun.members", "agents"),
+];
 /// D_MOUNT: the path below core's `public_url` at which this plane instance is one protected resource.
 pub(crate) const MOUNT: &str = "/a2a";
 
@@ -494,6 +509,15 @@ impl Open for A2a {
             .public_url_path("/public_url")
             .errors(ERRORS);
         d.upstream_path("/agents/*");
+        // Where this plane's member sets sit in its `agents:` block (`agents.pools.<name>.members`), and the
+        // words it names them and its members by. Disjoint from the member path above.
+        d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+        for &(slot, word) in METRIC_WORDS {
+            d.item_nested(tag::D_METRIC_LABEL, |n| {
+                n.put_text(tag::ML_SLOT, slot)?;
+                n.put_text(tag::ML_WORD, word)
+            });
+        }
         // The upstream dialect words: a `providers:` entry with `protocol: a2a` or `protocol: ag-ui` is this plane's. The three bindings are negotiated from the
         // agent's card and stay the plane's business; the plane names no auth concept (the entry's `auth` is
         // core's), so no credential presentation row is declared.
