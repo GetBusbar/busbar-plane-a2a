@@ -263,11 +263,11 @@ where
 }
 
 /// The client leg's request (docs/a2a.md "Reaching an agent over the binding its card declares"): `json`, the
-/// call's A2A 1.0 ProtoJSON params, as the `lf.a2a.v1` request message its method takes, and the method's name.
+/// call's A2A 1.0 ProtoJSON params, as the framed `lf.a2a.v1` request its method takes, and the method's name.
 ///
 /// # Errors
 /// `INVALID_PARAMS` for params the message cannot hold, or an operation that is never relayed.
-pub(crate) fn request_message(
+pub(crate) fn request_frame(
     op: crate::proto::Op,
     json: &[u8],
 ) -> Result<(&'static str, Vec<u8>), RpcFail> {
@@ -307,7 +307,16 @@ where
     };
     let mut message: M = sonic_rs::from_slice(json).map_err(|e| refused(&e))?;
     message.normal().map_err(|e| refused(&e))?;
-    Ok(message.encode_to_vec())
+    let len = message.encoded_len();
+    let wire_len = u32::try_from(len).map_err(|e| refused(&e))?;
+    let capacity = len
+        .checked_add(5)
+        .ok_or_else(|| refused(&"message is too large"))?;
+    let mut frame = Vec::with_capacity(capacity);
+    frame.push(0);
+    frame.extend_from_slice(&wire_len.to_be_bytes());
+    message.encode(&mut frame).map_err(|e| refused(&e))?;
+    Ok(frame)
 }
 
 /// The client leg's answer: one `lf.a2a.v1` message an agent answered `op` with, as its A2A 1.0 ProtoJSON.
@@ -356,6 +365,7 @@ pub(crate) fn invalid_answer(text: &str) -> RpcFail {
 }
 
 /// One gRPC length-prefixed message (uncompressed): flag 0, the length big-endian, the message.
+#[cfg(test)]
 pub(crate) fn frame(message: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(message.len() + 5);
     out.push(0);

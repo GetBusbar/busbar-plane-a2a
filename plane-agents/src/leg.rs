@@ -461,12 +461,12 @@ pub(crate) fn request(
         }
         Binding::Rest => rest_outbound(op, to.v1, held, &mapped),
         Binding::Grpc => {
-            let (name, message) = grpc::request_message(op, &bytes_of(&mapped)?)?;
+            let (name, body) = grpc::request_frame(op, &bytes_of(&mapped)?)?;
             Ok(Outbound {
                 method: "POST",
                 path: grpc_path(name),
                 content_type: Some("application/grpc"),
-                body: grpc::frame(&message),
+                body,
             })
         }
     }
@@ -603,13 +603,13 @@ pub(crate) fn mirror(to: Leg, far: &str, callback: &str, token: &str) -> Result<
             })
         }
         Binding::Grpc => {
-            let (name, message) =
-                grpc::request_message(Op::PushSet, &body).map_err(|_| Fail::unsupported())?;
+            let (name, body) =
+                grpc::request_frame(Op::PushSet, &body).map_err(|_| Fail::unsupported())?;
             Ok(Outbound {
                 method: "POST",
                 path: grpc_path(name),
                 content_type: Some("application/grpc"),
-                body: grpc::frame(&message),
+                body,
             })
         }
     }
