@@ -438,3 +438,40 @@ fn unframed_sse_payload_waits_for_its_blank_line() {
     let framed = [partial.as_slice(), b"\n"].concat();
     assert_eq!(heard(&framed, &[]).state, Some("completed"));
 }
+
+#[test]
+fn sse_all_line_endings_and_chunk_boundaries() {
+    use crate::session::complete_events;
+    for first in ["\n", "\r", "\r\n"] {
+        for second in ["\n", "\r", "\r\n"] {
+            if first == "\r" && second == "\n" {
+                continue;
+            }
+            let wire = format!("data: {{}}{first}{second}data: {{}}\n\n").into_bytes();
+            for split in 0..=wire.len() {
+                let mut held = wire[..split].to_vec();
+                let mut got = Vec::new();
+                let mut done = 0;
+                for event in complete_events(&held, 0) {
+                    got.push(event.to_vec());
+                    done += event.len();
+                }
+                held.drain(..done);
+                let searched = held.len();
+                held.extend_from_slice(&wire[split..]);
+                got.extend(complete_events(&held, searched).map(<[u8]>::to_vec));
+                assert_eq!(got.concat(), wire, "{first:?} {second:?} at {split}");
+                assert_eq!(got.len(), 2, "{first:?} {second:?} at {split}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bare_cr_multiline_event_is_rewritten_and_observed() {
+    let event = b"data: {\rdata: \"id\":\"far\",\rdata: \"status\":{\"state\":\"completed\"}}\r\r";
+    let mut ids = Ids::fresh("ours".into());
+    let body = event_to_caller(event, &mut ids);
+    assert_eq!(ids.far.as_deref(), Some("far"));
+    assert!(String::from_utf8_lossy(&body).contains("ours"));
+}

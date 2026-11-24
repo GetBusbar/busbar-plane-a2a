@@ -129,9 +129,9 @@ fn a_card_fetch_is_refused_and_never_relayed() {
     assert!(!f.message.contains("vendor"));
 }
 
-/// The extended card in every spelling is refused with ExtendedAgentCardNotConfigured (-32007), never relayed.
+/// The common legacy fallback remains not-configured; request admission selects the 1.0 unsupported refusal.
 #[test]
-fn the_extended_card_is_refused_in_every_spelling() {
+fn the_extended_card_legacy_fallback_remains_not_configured() {
     let ops = [
         parse_rpc(&rpc("GetExtendedAgentCard", "{}"))
             .expect("v1.0")
@@ -800,4 +800,67 @@ fn terminal_during_scoped_lookup_invalidates_only_the_waiting_generation() {
     // No permanent tombstone: a fresh scoped lookup is the authoritative source of liveness.
     let fresh = pending_push_set(&gateway, "t1", "far-1");
     assert_eq!(fresh.stage, Stage::Minting);
+}
+
+#[test]
+fn failed_token_signing_refuses_without_replacing_an_existing_config() {
+    use busbar_plugin_abi::records::tag as generic;
+    for signature in [None, Some((1, "")), Some((0, "AQ"))] {
+        let a2a = push_lifetime_gateway();
+        let mut first = pending_push_set(&a2a, "t1", "far-1");
+        a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new())
+            .unwrap();
+        drop(first);
+        let mut pending = pending_push_set(&a2a, "t1", "far-1");
+        pending.callback = Some(Callback::read("https://replacement.example/cb").unwrap());
+        let mut answer = Reply::new();
+        if let Some((status, signature)) = signature {
+            let mut nested = Reply::new();
+            nested
+                .put_text(plane::tag::SG_SIGNATURE, signature)
+                .unwrap();
+            answer
+                .put_pod_tail(
+                    plane::tag::SIGNED,
+                    &plane::SignedRec { check: 1, status },
+                    nested.as_bytes(),
+                )
+                .unwrap();
+        }
+        let mut out = Reply::new();
+        a2a.core_answer(
+            &mut pending,
+            plane::P_SIGNED,
+            answer.as_bytes(),
+            &mut out,
+            &super::unhashed,
+        )
+        .unwrap();
+        let status = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == tag::RESPOND)
+            .unwrap()
+            .pod::<plane::Respond>()
+            .unwrap()
+            .status;
+        assert_eq!(status, 503);
+        assert_eq!(
+            a2a.agents["vendor"].pushes.view("far-1", "t1").unwrap().url,
+            CALLBACK
+        );
+        let authorization = format!("Bearer {}", push::token("far-1", &[7; 32]));
+        assert!(matches!(
+            push::inbound(
+                a2a.agents.values().map(|agent| &agent.pushes),
+                &a2a.push_lookups,
+                Some(authorization.as_bytes()),
+                br#"{"id":"far-1","status":{"state":"working"}}"#,
+                100
+            ),
+            push::Inbound::Taken(_)
+        ));
+        assert!(!Records::new(out.as_bytes())
+            .flatten()
+            .any(|r| r.tag == tag::TRUST || r.tag == generic::REC_PUT));
+    }
 }

@@ -3938,3 +3938,11 @@ mod interrupted_bookkeeping {
         assert_finished(&mut call, &mut out, 0, 1);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/retry_errors.rs"]
+mod retry_errors;
+
+#[cfg(test)]
+#[path = "tests/context_storage_tests.rs"]
+mod context_storage_tests;

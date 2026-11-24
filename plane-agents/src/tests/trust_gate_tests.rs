@@ -702,3 +702,23 @@ fn reverify_ttl_is_read_as_a_duration() {
     let s = crate::migrate::settle(bag).expect("settles: the cadence is the plane's to read");
     assert!(crate::registrations(&s.agents).is_err());
 }
+
+#[test]
+fn native_sse_discards_incomplete_eof_but_whole_json_survives() {
+    let mut call = super::Call {
+        op: crate::proto::Op::Stream,
+        ids: Some(crate::task::Ids::fresh("ours".into())),
+        withheld: b"data: {\"id\":\"far\",\"status\":{\"state\":\"completed\"}}\n".to_vec(),
+        ..Default::default()
+    };
+    let mut out = Reply::new();
+    super::relay_withheld(0, &mut call, &mut out).expect("EOF");
+    assert!(out.as_bytes().is_empty());
+    assert!(call.ids.as_ref().unwrap().far.is_none());
+    call.op = crate::proto::Op::Send;
+    call.withheld = br#"{"kind":"message","messageId":"m","parts":[]}"#.to_vec();
+    super::relay_withheld(0, &mut call, &mut out).expect("whole JSON");
+    assert!(Records::new(out.as_bytes())
+        .flatten()
+        .any(|r| r.tag == tag::BODY));
+}

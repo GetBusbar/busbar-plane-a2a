@@ -550,3 +550,66 @@ fn a_distrusted_agent_receives_no_call_byte_beyond_the_card_look() {
         host.assert_needs_declared("native-distrusted");
     }
 }
+
+#[test]
+fn extended_card_capability_refusal_is_version_specific() {
+    for (method, code, reason) in [
+        ("GetExtendedAgentCard", -32004, "UNSUPPORTED_OPERATION"),
+        (
+            "agent/getAuthenticatedExtendedCard",
+            -32007,
+            "EXTENDED_AGENT_CARD_NOT_CONFIGURED",
+        ),
+    ] {
+        let body = serde_json::json!({"jsonrpc":"2.0","id":"card","method":method});
+        let answer = error(body.to_string().as_bytes(), 400);
+        assert_eq!(answer["error"]["code"], code);
+        assert_eq!(answer["error"]["data"][0]["reason"], reason);
+        assert_eq!(answer["id"], "card");
+    }
+    for (path, reason) in [
+        ("/a2a/extendedAgentCard", "UNSUPPORTED_OPERATION"),
+        ("/a2a/v1/card", "EXTENDED_AGENT_CARD_NOT_CONFIGURED"),
+    ] {
+        let host = harness();
+        let port = host.open_plane("extended-card", CANONICAL).expect("open");
+        let mut req = request(ROOT_REST, "GET", path);
+        req.query = "a2a-version=1.0";
+        let mut out = Observed::default();
+        let session = port
+            .request(&req, &[], &mut |item| out.take(item))
+            .expect("request");
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        let answer = out.json(400);
+        assert_eq!(answer["error"]["details"][0]["reason"], reason);
+    }
+}
+
+#[test]
+fn grpc_extended_card_without_capability_is_unimplemented() {
+    use busbar_plugin_test::PlaneOut;
+    let host = harness();
+    let port = host
+        .open_plane("extended-card-grpc", CANONICAL)
+        .expect("open");
+    let req = request(
+        ROOT_RPC,
+        "POST",
+        "/lf.a2a.v1.A2AService/GetExtendedAgentCard",
+    );
+    let mut status = None;
+    let mut ends = 0;
+    let mut take = |item| match item {
+        PlaneOut::Respond { status } => assert_eq!(status, 200),
+        PlaneOut::Header("grpc-status", value) => status = Some(value.to_vec()),
+        PlaneOut::Header(_, _) | PlaneOut::Trailers => {}
+        PlaneOut::End => ends += 1,
+        _ => panic!("an unsupported card must not forward or mutate"),
+    };
+    let session = port
+        .request(&req, &[0, 0, 0, 0, 0], &mut take)
+        .expect("request");
+    port.end(session, &mut take).expect("end");
+    assert_eq!(status.as_deref(), Some(&b"12"[..]));
+    assert_eq!(ends, 1);
+}

@@ -100,6 +100,13 @@ fn a_request_without_a_string_method_is_invalid_and_echoes_its_id() {
     }
 }
 
+#[test]
+fn an_envelope_has_only_one_request_id() {
+    let body = br#"{"jsonrpc":"2.0","id":7,"id":7,"method":"ListTasks","params":{}}"#;
+    let error = parse_rpc(body).expect_err("repeated request id");
+    assert_eq!(error.code, -32600);
+}
+
 /// Routing requires a JSON-RPC 2.0 envelope before the plane interprets the operation or task.
 #[test]
 fn a_request_without_the_jsonrpc_version_is_invalid() {

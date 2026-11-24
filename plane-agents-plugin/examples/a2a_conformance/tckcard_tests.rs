@@ -14,6 +14,22 @@ struct Peer {
 
 impl Peer {
     fn start(discovery_status: u16, discovery: Value, reply_status: u16, reply: Value) -> Self {
+        Self::with_legacy(
+            discovery_status,
+            discovery,
+            reply_status,
+            reply.clone(),
+            reply,
+        )
+    }
+
+    fn with_legacy(
+        discovery_status: u16,
+        discovery: Value,
+        reply_status: u16,
+        reply: Value,
+        legacy: Value,
+    ) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
         let port = listener.local_addr().expect("address").port();
         listener.set_nonblocking(true).expect("nonblocking");
@@ -60,7 +76,12 @@ impl Peer {
                         Some("GetExtendedAgentCard" | "agent/getAuthenticatedExtendedCard")
                     ));
                     calls += 1;
-                    (reply_status, reply.to_string())
+                    let response = if request["method"] == "agent/getAuthenticatedExtendedCard" {
+                        &legacy
+                    } else {
+                        &reply
+                    };
+                    (reply_status, response.to_string())
                 };
                 write!(stream, "HTTP/1.1 {status} Test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).expect("reply");
             }
@@ -91,10 +112,11 @@ impl Drop for Peer {
 #[test]
 fn absent_extended_capability_requires_the_explicit_refusal_in_both_spellings() {
     for capabilities in [json!({}), json!({"extendedAgentCard": false})] {
-        let peer = Peer::start(
+        let peer = Peer::with_legacy(
             200,
             json!({"capabilities": capabilities}),
             400,
+            json!({"jsonrpc":"2.0", "id":"xcard", "error":{"code":-32004}}),
             json!({"jsonrpc":"2.0", "id":"xcard", "error":{"code":-32007}}),
         );
         let result = read_the_extended_card(peer.port, "caller", &[]);
@@ -107,6 +129,7 @@ fn absent_extended_capability_requires_the_explicit_refusal_in_both_spellings() 
 #[test]
 fn absent_capability_does_not_excuse_arbitrary_errors_or_success() {
     for (status, reply) in [
+        (400, json!({"error":{"code":-32007}})),
         (500, json!({"error":{"code":-32603}})),
         (200, json!({"result":{}})),
         (200, json!({"error":{"code":-32007}})),
@@ -168,4 +191,32 @@ fn discovery_transport_failure_is_reported() {
     });
     assert!(read_the_extended_card(port, "caller", &[]).is_err());
     peer.join().expect("peer thread");
+}
+
+#[test]
+fn legacy_absent_card_keeps_its_not_configured_error() {
+    let peer = Peer::start(
+        200,
+        json!({"capabilities":{"extendedAgentCard":false}}),
+        400,
+        json!({"error":{"code":-32004}}),
+    );
+    assert!(read_the_extended_card(peer.port, "caller", &[]).is_err());
+    assert_eq!(peer.finish(), 2);
+}
+
+#[test]
+fn declared_but_missing_card_is_distinct_from_unsupported() {
+    for (code, expected) in [(-32007, true), (-32004, false)] {
+        let peer = Peer::start(
+            200,
+            json!({"capabilities":{"extendedAgentCard":true}}),
+            400,
+            json!({"error":{"code":code}}),
+        );
+        assert_eq!(
+            read_the_extended_card(peer.port, "caller", &[]).is_ok(),
+            expected
+        );
+    }
 }

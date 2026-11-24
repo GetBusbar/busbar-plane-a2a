@@ -191,6 +191,7 @@ struct Seen {
     msgs: Vec<Vec<u8>>,
     ends: usize,
     stores: Vec<(u32, Vec<u8>, Vec<u8>)>,
+    task_ttls: Vec<u64>,
     usage: Vec<(String, u64)>,
     attempts: Vec<(u32, String)>,
     audits: Vec<(u32, String, String)>,
@@ -252,8 +253,16 @@ impl Seen {
             PlaneOut::Msg { bytes, .. } => self.msgs.push(bytes.to_vec()),
             PlaneOut::End => self.ends += 1,
             PlaneOut::Store {
-                flags, key, value, ..
-            } => self.stores.push((flags, key.to_vec(), value.to_vec())),
+                flags,
+                ttl_s,
+                key,
+                value,
+            } => {
+                if flags == plane::LK_CALLER && key.starts_with(b"task/") {
+                    self.task_ttls.push(ttl_s);
+                }
+                self.stores.push((flags, key.to_vec(), value.to_vec()));
+            }
             PlaneOut::Usage { class, amount, .. } => self.usage.push((class.to_owned(), amount)),
             PlaneOut::Attempt {
                 verdict, reason, ..
@@ -977,6 +986,270 @@ fn translated_http_refusals_keep_the_grpc_status_classification() {
             assert_eq!(seen.statuses, [200]);
             assert_eq!(seen.ends, 1);
             host.assert_needs_declared("legs-grpc-policy");
+        }
+    }
+}
+
+#[test]
+fn local_rest_lists_use_the_same_version_selection_as_relayed_calls() {
+    for (path, query, header, state) in [
+        (
+            "/a2a/agents/vendor/tasks",
+            "a2a-version=1.0",
+            None,
+            "TASK_STATE_WORKING",
+        ),
+        (
+            "/a2a/agents/vendor/tasks",
+            "",
+            Some("1.0"),
+            "TASK_STATE_WORKING",
+        ),
+        ("/a2a/agents/vendor/v1/tasks", "", Some("1.0"), "working"),
+        ("/a2a/agents/vendor/tasks", "", None, "working"),
+    ] {
+        let host = harness();
+        let port = state_records::with_records(
+            host.open_plane("local-list-version", CANONICAL)
+                .expect("open"),
+        );
+        let headers: Vec<_> = header
+            .into_iter()
+            .map(|v| pair("a2a-version", v.as_bytes()))
+            .collect();
+        let mut req = request(AGENT_REST, "GET", path);
+        req.query = query;
+        req.headers = &headers;
+        let mut seen = Seen::default();
+        let mut session = port
+            .request(&req, b"", &mut |item| seen.take(item))
+            .expect("request");
+        crate::state_piece!(
+            port,
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_ENTITLE,
+            granted().as_bytes(),
+            &mut |item| seen.take(item)
+        )
+        .expect("grant");
+        crate::state_piece!(
+            port,
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_LOOKUP,
+            task_hit("t1", "vendor\nworking\nfar-t1").as_bytes(),
+            &mut |item| seen.take(item)
+        )
+        .expect("list");
+        assert_eq!(
+            seen.json()["tasks"][0]["status"]["state"],
+            state,
+            "{path}?{query}"
+        );
+        assert!(seen.forwards.is_empty());
+        assert_eq!(seen.ends, 1);
+        port.end(session, &mut |item| seen.take(item)).expect("end");
+    }
+}
+
+#[test]
+fn grpc_stream_end_failures_finalize_creates_on_every_caller_binding() {
+    for route in [AGENT_RPC, AGENT_REST, GRPC] {
+        for creates in [true, false] {
+            for state in [2u8, 3] {
+                // working, completed
+                for ending in ["nonzero", "missing", "truncated"] {
+                    let host = harness();
+                    let port = state_records::with_records(
+                        host.open_plane("grpc-end-state", CANONICAL).expect("open"),
+                    );
+                    let headers = [pair("a2a-version", b"1.0")];
+                    let method = if creates {
+                        "SendStreamingMessage"
+                    } else {
+                        "SubscribeToTask"
+                    };
+                    let path = match route {
+                        AGENT_RPC => "/a2a/agents/vendor".to_owned(),
+                        AGENT_REST if creates => "/a2a/agents/vendor/message:stream".to_owned(),
+                        AGENT_REST => "/a2a/agents/vendor/tasks/t1:subscribe".to_owned(),
+                        _ => format!("/lf.a2a.v1.A2AService/{method}"),
+                    };
+                    let mut req = request(route, "POST", &path);
+                    req.headers = &headers;
+                    let body = match route {
+                        AGENT_RPC if creates => SEND_V10_RPC.to_vec(),
+                        AGENT_RPC => br#"{"jsonrpc":"2.0","id":7,"method":"SubscribeToTask","params":{"id":"t1"}}"#.to_vec(),
+                        AGENT_REST if creates => SEND_V10_PARAMS.to_vec(),
+                        AGENT_REST => Vec::new(),
+                        _ if creates => {
+                            let mut message = field(1, b"m1");
+                            message.extend([0x20, 1]); // ROLE_USER
+                            message.extend(field(5, &field(1, b"hello")));
+                            framed(&field(2, &message))
+                        }
+                        _ => framed(&field(2, b"t1")),
+                    };
+                    let body = if route == AGENT_RPC && creates {
+                        String::from_utf8(body)
+                            .expect("JSON")
+                            .replace("SendMessage", "SendStreamingMessage")
+                            .into_bytes()
+                    } else {
+                        body
+                    };
+                    let held = (!creates).then_some(("t1", "vendor\nworking\nfar-t1"));
+                    let (mut session, mut seen) = called!(port, req, &body, held, CARD_GRPC_V10);
+                    let mut task = field(1, b"far-t1");
+                    task.extend(field(2, b"ctx-1"));
+                    task.extend(field(3, &[0x08, state]));
+                    let event = framed(&field(1, &task));
+                    let trailers = grpc_trailers(if ending == "truncated" { "0" } else { "13" });
+                    let mut pieces = vec![(plane::P_BODY, event.as_slice())];
+                    if ending == "truncated" {
+                        pieces.push((plane::P_BODY, &[0, 0, 0][..]));
+                    }
+                    if ending != "missing" {
+                        pieces.push((plane::P_TRAILERS, trailers.as_bytes()));
+                    }
+                    answer!(
+                        port,
+                        session,
+                        seen,
+                        &head(200, &[("content-type", "application/grpc")]),
+                        &pieces
+                    );
+                    assert_eq!(
+                        seen.ends, 1,
+                        "one terminal response: {route}/{creates}/{state}/{ending}"
+                    );
+                    let records: Vec<_> = seen
+                        .stores
+                        .iter()
+                        .filter(|(flags, _, _)| *flags == plane::LK_CALLER)
+                        .collect();
+                    let expected: &[&str] = match (creates, state) {
+                        (true, 2) => &["working", "failed"],
+                        (_, 3) => &["completed"],
+                        _ => &[],
+                    };
+                    let states: Vec<_> = records
+                        .iter()
+                        .map(|(_, _, value)| {
+                            std::str::from_utf8(value)
+                                .expect("record")
+                                .split('\n')
+                                .nth(1)
+                                .expect("state")
+                                .split('\u{1f}')
+                                .next()
+                                .unwrap()
+                        })
+                        .collect();
+                    assert_eq!(states, expected, "{route}/{creates}/{state}/{ending}");
+                    let expected_ttls: &[u64] = match (creates, state) {
+                        (true, 2) => &[0, 300],
+                        (_, 3) => &[300],
+                        _ => &[],
+                    };
+                    assert_eq!(seen.task_ttls, expected_ttls);
+                    let chains: Vec<_> = seen
+                        .stores
+                        .iter()
+                        .filter(|(flags, _, _)| *flags == plane::LK_CALLER | plane::LK_CHAIN)
+                        .collect();
+                    assert_eq!(chains.len(), expected.len());
+                    for ((_, _, value), expected) in chains.iter().zip(expected) {
+                        let mut rest = value.as_slice();
+                        let mut fields = Vec::new();
+                        while !rest.is_empty() {
+                            let len =
+                                u32::from_be_bytes(rest[..4].try_into().expect("length")) as usize;
+                            fields.push(std::str::from_utf8(&rest[4..4 + len]).expect("field"));
+                            rest = &rest[4 + len..];
+                        }
+                        assert_eq!(fields.len(), 5);
+                        assert_eq!(fields[4], *expected, "chain state");
+                    }
+                    if route == GRPC {
+                        assert!(seen
+                            .trailers
+                            .iter()
+                            .any(|(k, v)| k == "grpc-status" && v != b"0"));
+                    } else {
+                        let events = seen.events();
+                        assert_eq!(events.len(), 2);
+                        assert!(events[1].get("error").is_some());
+                    }
+                    port.end(session, &mut |item| seen.take(item)).expect("end");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn locally_held_tasks_and_push_lists_use_the_rest_query_version() {
+    for modern in [false, true] {
+        for push in [false, true] {
+            let host = harness();
+            let port = state_records::with_records(
+                host.open_plane("local-held-version", CANONICAL)
+                    .expect("open"),
+            );
+            let path = if push {
+                "/a2a/agents/vendor/tasks/t1/pushNotificationConfigs"
+            } else {
+                "/a2a/agents/vendor/tasks/t1"
+            };
+            let mut req = request(AGENT_REST, "GET", path);
+            req.query = if modern { "a2a-version=1.0" } else { "" };
+            let mut seen = Seen::default();
+            let mut session = port
+                .request(&req, b"", &mut |item| seen.take(item))
+                .expect("request");
+            let held = if push {
+                "vendor\nworking\nfar-t1"
+            } else {
+                "vendor\nrejected\n"
+            };
+            crate::state_piece!(
+                port,
+                &mut session,
+                plane::FROM_CORE,
+                0,
+                plane::P_LOOKUP,
+                task_hit("t1", held).as_bytes(),
+                &mut |item| seen.take(item)
+            )
+            .expect("lookup");
+            let value = seen.json();
+            if push {
+                assert_eq!(
+                    value,
+                    if modern {
+                        serde_json::json!({"configs": []})
+                    } else {
+                        serde_json::json!([])
+                    }
+                );
+            } else {
+                assert_eq!(
+                    value["status"]["state"],
+                    if modern {
+                        "TASK_STATE_REJECTED"
+                    } else {
+                        "rejected"
+                    }
+                );
+                assert_eq!(value.get("kind").is_none(), modern);
+            }
+            assert!(seen.forwards.is_empty());
+            assert_eq!(seen.ends, 1);
+            port.end(session, &mut |item| seen.take(item)).expect("end");
         }
     }
 }

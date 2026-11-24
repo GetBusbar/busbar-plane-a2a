@@ -624,3 +624,180 @@ fn grpc_payload_limit_excludes_the_five_framing_bytes() {
     let value: serde_json::Value = serde_json::from_slice(&data).expect("JSON");
     assert_eq!(value["result"]["task"]["id"], "t");
 }
+
+#[test]
+fn translated_legacy_rest_responses_use_the_rest_payload_envelope() {
+    // 0.3 REST §§7.1/7.2 wrap payloads; 0.3 JSON-RPC keeps the bare tagged result.
+    let task = br#"{"jsonrpc":"2.0","id":1,"result":{"kind":"task","id":"t","status":{"state":"completed"}}}"#;
+    let message = br#"{"jsonrpc":"2.0","id":1,"result":{"kind":"message","messageId":"m","role":"agent","parts":[{"kind":"text","text":"hello"}]}}"#;
+    for (body, member) in [(task.as_slice(), "task"), (message.as_slice(), "message")] {
+        let (_, rest) = whole(Op::Send, JSONRPC_V03, REST_V03, 200, body);
+        let (_, rpc) = whole(Op::Send, JSONRPC_V03, JSONRPC_V03, 200, body);
+        assert_eq!(rest[member], rpc["result"]);
+        assert_eq!(rest.as_object().expect("REST envelope").len(), 1);
+        let (_, modern) = whole(Op::Send, JSONRPC_V03, REST_V10, 200, body);
+        assert!(modern[member].is_object());
+        assert!(modern[member].get("kind").is_none());
+    }
+    for op in [Op::GetTask, Op::CancelTask] {
+        let (_, rest) = whole(op, JSONRPC_V03, REST_V03, 200, task);
+        assert_eq!(rest["id"], "t");
+        assert!(rest.get("task").is_none());
+    }
+    for (tag, member, payload) in [
+        (
+            "task",
+            "task",
+            serde_json::json!({"id":"t","status":{"state":"working"}}),
+        ),
+        (
+            "message",
+            "message",
+            serde_json::json!({"messageId":"m","role":"agent","parts":[]}),
+        ),
+        (
+            "status-update",
+            "statusUpdate",
+            serde_json::json!({"taskId":"t","status":{"state":"completed"},"final":true}),
+        ),
+        (
+            "artifact-update",
+            "artifactUpdate",
+            serde_json::json!({"taskId":"t","artifact":{"artifactId":"a","parts":[]}}),
+        ),
+    ] {
+        let mut payload = payload;
+        payload["kind"] = tag.into();
+        let event = format!(
+            "data: {}\n\n",
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":payload})
+        );
+        for op in [Op::Stream, Op::Subscribe] {
+            let mut answer = Answer::new(op, JSONRPC_V03, REST_V03, Some("7"));
+            assert!(answer.head(200, Some("text/event-stream"), &[]));
+            let mut events = Vec::new();
+            answer.body(event.as_bytes(), &mut events);
+            assert_eq!(events.len(), 1);
+            let data = text(&events[0])
+                .strip_prefix("data: ")
+                .expect("SSE data")
+                .trim();
+            let shown: serde_json::Value = serde_json::from_str(data).expect("event JSON");
+            assert_eq!(shown[member], payload);
+            assert_eq!(shown.as_object().expect("REST event envelope").len(), 1);
+        }
+    }
+}
+
+#[test]
+fn translated_sse_discards_unterminated_eof_payload() {
+    let mut answer = Answer::new(Op::Stream, REST_V03, JSONRPC_V10, Some("7"));
+    assert!(answer.head(200, Some("text/event-stream"), &[]));
+    let mut events = Vec::new();
+    answer.body(
+        b"data: {\"kind\":\"task\",\"id\":\"t\",\"status\":{\"state\":\"completed\"}}\n",
+        &mut events,
+    );
+    assert!(events.is_empty());
+    let End::Events(events) = answer.end() else {
+        panic!("stream");
+    };
+    assert!(events.is_empty());
+}
+
+#[test]
+fn grpc_error_info_refines_only_consistent_a2a_statuses() {
+    use base64::prelude::{Engine as _, BASE64_STANDARD, BASE64_STANDARD_NO_PAD};
+    use busbar_plugin_abi::records::{Reply, Writer};
+    fn field(tag: u8, bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag << 3 | 2];
+        let mut len = bytes.len();
+        while len >= 128 {
+            out.push((len as u8 & 127) | 128);
+            len >>= 7;
+        }
+        out.push(len as u8);
+        out.extend_from_slice(bytes);
+        out
+    }
+    let encoded = |status: u8, ty: &str, domain: &str, reason: &str| {
+        let mut info = field(1, reason.as_bytes());
+        info.extend(field(2, domain.as_bytes()));
+        let mut any = field(1, ty.as_bytes());
+        any.extend(field(2, &info));
+        let mut rich = vec![8, status];
+        rich.extend(field(3, &any));
+        rich
+    };
+    let ty = proto::ERROR_INFO_TYPE;
+    let domain = proto::ERROR_INFO_DOMAIN;
+    for (status, reason, expected, fallback) in [
+        (3, "CONTENT_TYPE_NOT_SUPPORTED", -32005, -32602),
+        (9, "EXTENDED_AGENT_CARD_NOT_CONFIGURED", -32007, -32002),
+        (9, "EXTENSION_SUPPORT_REQUIRED", -32008, -32002),
+        (12, "VERSION_NOT_SUPPORTED", -32009, -32004),
+        (13, "INVALID_AGENT_RESPONSE", -32006, -32603),
+    ] {
+        let rich = encoded(status, ty, domain, reason);
+        let cases = [
+            (rich.clone(), expected, false),
+            (BASE64_STANDARD.encode(&rich).into_bytes(), expected, false),
+            (
+                BASE64_STANDARD_NO_PAD.encode(&rich).into_bytes(),
+                expected,
+                false,
+            ),
+            (
+                encoded(status, "other.Type", domain, reason),
+                fallback,
+                false,
+            ),
+            (encoded(status, ty, "other.domain", reason), fallback, false),
+            (
+                encoded(status, ty, domain, "UNKNOWN_REASON"),
+                fallback,
+                false,
+            ),
+            (encoded(status + 1, ty, domain, reason), fallback, false),
+            (
+                encoded(status, ty, domain, "TASK_NOT_FOUND"),
+                fallback,
+                false,
+            ),
+            (b"invalid!".to_vec(), fallback, false),
+            (rich.clone(), fallback, true),
+        ];
+        for (details, expected, duplicate) in cases {
+            for in_head in [true, false] {
+                let mut trailers = Reply::new();
+                trailers
+                    .put_pair(generic::PAIR, "grpc-status", status.to_string().as_bytes())
+                    .unwrap();
+                trailers
+                    .put_pair(generic::PAIR, "grpc-message", b"agent%20refusal")
+                    .unwrap();
+                trailers
+                    .put_pair(generic::PAIR, "grpc-status-details-bin", &details)
+                    .unwrap();
+                if duplicate {
+                    trailers
+                        .put_pair(generic::PAIR, "grpc-status-details-bin", &details)
+                        .unwrap();
+                }
+                let mut answer = Answer::new(Op::Send, GRPC_V10, JSONRPC_V10, Some("7"));
+                if in_head {
+                    answer.head(200, Some("application/grpc"), trailers.as_bytes());
+                } else {
+                    answer.head(200, Some("application/grpc"), &[]);
+                    answer.trailers(trailers.as_bytes());
+                }
+                let End::Whole { body, .. } = answer.end() else {
+                    panic!("whole")
+                };
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"]["code"], expected, "{reason}, head={in_head}");
+                assert_eq!(body["error"]["message"], "agent refusal");
+            }
+        }
+    }
+}
