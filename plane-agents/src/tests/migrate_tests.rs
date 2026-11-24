@@ -147,3 +147,61 @@ fn protocol_version_and_egress_scopes_are_refused_in_format_2() {
         assert!(refused_current.text().contains(key), "{key}");
     }
 }
+
+/// The registration's agents as the plane serves them, from one agent `x` with `fields`.
+fn agents_of(
+    fields: Value,
+) -> Result<std::collections::BTreeMap<String, crate::Agent>, busbar_plugin_abi::fail::Fail> {
+    let bag = json!({"format": 2, "agents": {"x": fields}});
+    let s = settle(&serde_json::to_vec(&bag).unwrap()).expect("the bag settles");
+    crate::registrations(&s.agents)
+}
+
+/// AG-UI on the A2A plane: the protocol word core lends (`a2a`, `ag-ui`) is the agent's, and absent means `a2a`.
+#[test]
+fn an_ag_ui_agent_loads_with_its_protocol() {
+    use crate::migrate::Protocol;
+    for pin in ["cert_spki", "mtls"] {
+        let agents =
+            agents_of(json!({"pin": pin, "protocol": "ag-ui"})).expect("an ag-ui agent loads");
+        assert_eq!(agents["x"].protocol, Protocol::AgUi, "{pin}");
+    }
+    for fields in [
+        json!({"pin": "cert_spki"}),
+        json!({"pin": "cert_spki", "protocol": "a2a"}),
+        json!({"pin": "jws_issuer_key", "protocol": "a2a"}),
+        json!({"pin": "unpinned"}),
+    ] {
+        let agents = agents_of(fields.clone()).expect("an a2a agent loads");
+        assert_eq!(agents["x"].protocol, Protocol::A2a, "{fields}");
+    }
+}
+
+/// An ag-ui agent has no card, so nothing a card proves can pin it: `jws_issuer_key` (it signs a card that does
+/// not exist) and `unpinned` refuse the config, naming the agent and the pins that hold.
+#[test]
+fn an_ag_ui_agent_must_pin_its_connection() {
+    for pin in ["unpinned", "jws_issuer_key"] {
+        let f = agents_of(json!({"pin": pin, "protocol": "ag-ui"})).expect_err(pin);
+        assert_eq!(f.code(), refused::R_CONFIG, "{pin}");
+        assert!(f.text().contains("agents.x"), "{pin}: {}", f.text());
+        assert!(
+            f.text().contains("cert_spki or mtls"),
+            "{pin}: {}",
+            f.text()
+        );
+    }
+}
+
+#[test]
+fn an_unknown_protocol_word_is_refused() {
+    for word in ["anthropic", "A2A", "ag_ui", ""] {
+        let f = agents_of(json!({"pin": "cert_spki", "protocol": word})).expect_err(word);
+        assert_eq!(f.code(), refused::R_CONFIG, "{word}");
+        assert!(
+            f.text().contains("agents.x.protocol"),
+            "{word}: {}",
+            f.text()
+        );
+    }
+}
