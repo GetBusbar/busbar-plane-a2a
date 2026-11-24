@@ -1,7 +1,7 @@
 {
   "id": "subscribe",
   "op": "SubscribeToTask",
-  "about": "SubscribeToTask of a working task the caller holds: the agent streams working, one artifact `hi back`, completed. A2A 1.0 sections 3.1.6, 9.4, 10.7, 11.7; A2A 0.3.0 section 7.9 (tasks/resubscribe). The caller names the task by Busbar's id, `{task}` (PLUGIN-NEEDS XD-5 row `before`); the agent receives far-task-1. A refusal of SubscribeToTask is Busbar's own (docs/a2a.md), never relayed.",
+  "about": "SubscribeToTask uses the Busbar task id captured from a checked SendMessage prerequisite on the same key; the upstream receives far-task-1.",
   "caller": {
     "jsonrpc-v03": {
       "error": {
@@ -29,7 +29,15 @@
           "pointer": "/error/data/0/domain",
           "value": "a2a-protocol.org"
         }
-      }
+      },
+      "before": [
+        {
+          "case": "working",
+          "capture": {
+            "task": "/body/result/id"
+          }
+        }
+      ]
     },
     "jsonrpc-v10": {
       "error": {
@@ -60,7 +68,15 @@
           "pointer": "/error/data/0/domain",
           "value": "a2a-protocol.org"
         }
-      }
+      },
+      "before": [
+        {
+          "case": "working",
+          "capture": {
+            "task": "/body/result/task/id"
+          }
+        }
+      ]
     },
     "http_json-v03": {
       "error": {
@@ -71,16 +87,24 @@
         "path": "/a2a/agents/{upstream}/v1/tasks/{task}:subscribe",
         "content_type": "text/event-stream",
         "framing": "sse",
-        "content": "/artifactUpdate/artifact/parts/0/text",
+        "content": "/artifact/parts/0/text",
         "end": {
-          "pointer": "/statusUpdate/final",
+          "pointer": "/final",
           "value": true
         },
         "failed": {
           "pointer": "/error/details/0/domain",
           "value": "a2a-protocol.org"
         }
-      }
+      },
+      "before": [
+        {
+          "case": "working",
+          "capture": {
+            "task": "/body/id"
+          }
+        }
+      ]
     },
     "http_json-v10": {
       "error": {
@@ -103,7 +127,15 @@
           "pointer": "/error/details/0/domain",
           "value": "a2a-protocol.org"
         }
-      }
+      },
+      "before": [
+        {
+          "case": "working",
+          "capture": {
+            "task": "/body/task/id"
+          }
+        }
+      ]
     },
     "grpc-v10": {
       "transport": "grpc",
@@ -113,7 +145,9 @@
           "a2a-version": "1.0"
         },
         "messages": [
-          "EgN0LTE="
+          {
+            "id": "{task}"
+          }
         ],
         "content_type": "application/grpc",
         "framing": "grpc",
@@ -125,7 +159,15 @@
         "failed": {
           "cut": true
         }
-      }
+      },
+      "before": [
+        {
+          "case": "working",
+          "capture": {
+            "task": "/body/task/id"
+          }
+        }
+      ]
     },
     "grpc-v03": {
       "transport": "grpc",
@@ -139,7 +181,9 @@
           "a2a-version": "0.3"
         },
         "messages": [
-          "EgN0LTE="
+          {
+            "id": "{task}"
+          }
         ]
       }
     }
@@ -221,8 +265,8 @@
                 "jsonrpc": "2.0",
                 "id": 1,
                 "result": {
-                  "statusUpdate": {
-                    "taskId": "far-task-1",
+                  "task": {
+                    "id": "far-task-1",
                     "contextId": "ctx-1",
                     "status": {
                       "state": "TASK_STATE_WORKING"
@@ -281,51 +325,45 @@
           "events": [
             {
               "data": {
-                "statusUpdate": {
-                  "kind": "status-update",
-                  "taskId": "far-task-1",
-                  "contextId": "ctx-1",
-                  "status": {
-                    "state": "working"
-                  },
-                  "final": false
+                "kind": "status-update",
+                "taskId": "far-task-1",
+                "contextId": "ctx-1",
+                "status": {
+                  "state": "working"
+                },
+                "final": false
+              }
+            },
+            {
+              "data": {
+                "kind": "artifact-update",
+                "taskId": "far-task-1",
+                "contextId": "ctx-1",
+                "artifact": {
+                  "artifactId": "a-1",
+                  "parts": [
+                    {
+                      "kind": "text",
+                      "text": "hi back"
+                    }
+                  ]
                 }
               }
             },
             {
               "data": {
-                "artifactUpdate": {
-                  "kind": "artifact-update",
-                  "taskId": "far-task-1",
-                  "contextId": "ctx-1",
-                  "artifact": {
-                    "artifactId": "a-1",
-                    "parts": [
-                      {
-                        "kind": "text",
-                        "text": "hi back"
-                      }
-                    ]
-                  }
-                }
-              }
-            },
-            {
-              "data": {
-                "statusUpdate": {
-                  "kind": "status-update",
-                  "taskId": "far-task-1",
-                  "contextId": "ctx-1",
-                  "status": {
-                    "state": "completed"
-                  },
-                  "final": true
-                }
+                "kind": "status-update",
+                "taskId": "far-task-1",
+                "contextId": "ctx-1",
+                "status": {
+                  "state": "completed"
+                },
+                "final": true
               }
             }
           ]
         },
-        "content": "/artifactUpdate/artifact/parts/0/text"
+        "content": "/artifact/parts/0/text"
       }
     },
     "http_json-v10": {
@@ -338,8 +376,8 @@
           "events": [
             {
               "data": {
-                "statusUpdate": {
-                  "taskId": "far-task-1",
+                "task": {
+                  "id": "far-task-1",
                   "contextId": "ctx-1",
                   "status": {
                     "state": "TASK_STATE_WORKING"
@@ -390,8 +428,8 @@
           "events": [
             {
               "data": {
-                "statusUpdate": {
-                  "taskId": "far-task-1",
+                "task": {
+                  "id": "far-task-1",
                   "contextId": "ctx-1",
                   "status": {
                     "state": "TASK_STATE_WORKING"
@@ -495,12 +533,14 @@
         "jsonrpc-v10": "/body/params/id",
         "http_json-v03": "@route",
         "http_json-v10": "@route",
-        "grpc-v10": "/messages/0"
+        "grpc-v10": "/body/id"
       },
       "value": {
-        "http_json-v03": "{task}",
-        "http_json-v10": "{task}",
-        "grpc-v10": "EgN0LTE="
+        "jsonrpc-v03": "far-task-1",
+        "jsonrpc-v10": "far-task-1",
+        "http_json-v03": "far-task-1",
+        "http_json-v10": "far-task-1",
+        "grpc-v10": "far-task-1"
       }
     }
   ],
@@ -514,15 +554,19 @@
     },
     "jsonrpc-v10": {
       "a2a.request_bytes": 80,
-      "a2a.response_bytes": 451
+      "a2a.response_bytes": 439
     },
     "http_json-v03": {
       "a2a.request_bytes": 0,
-      "a2a.response_bytes": 439
+      "a2a.response_bytes": 386
     },
     "http_json-v10": {
       "a2a.request_bytes": 0,
-      "a2a.response_bytes": 349
+      "a2a.response_bytes": 337
+    },
+    "grpc-v10": {
+      "a2a.request_bytes": 17,
+      "a2a.response_bytes": 104
     }
   }
 }

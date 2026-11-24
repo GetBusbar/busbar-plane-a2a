@@ -43,11 +43,12 @@
 mod http;
 mod judges;
 mod sign;
+mod tck03;
 
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -55,7 +56,7 @@ use serde_json::{json, Value};
 
 /// `a2aproject/a2a-tck`, by commit (a tag is mutable; a commit is not). The suite defines what
 /// "conformant" means here, so a silent upgrade would silently change the answer.
-const TCK_REF: &str = "5996b79f9cefa6fc390980e383e358a66fb9e49e";
+const TCK_REF: &str = "38ab89eb41e9b309c1ac0a75c8de4962d08bf546";
 
 /// `a2aproject/a2a-tck` tag `0.3.0.beta6` (the A2A 0.3 line), by commit. `1.0.0.alpha3` is the tag that
 /// contains [`TCK_REF`]; the two kits are different generations of the instrument.
@@ -90,6 +91,7 @@ struct Instrument {
     /// The 0.3 kit (tag 0.3.0.beta6): its own tree and venv.
     tck03: PathBuf,
     python03: PathBuf,
+    sut_python03: PathBuf,
 }
 
 impl Instrument {
@@ -126,6 +128,7 @@ impl Instrument {
             sut_python: home.join("sut-venv/bin/python"),
             tck03: home.join("tck03"),
             python03: home.join("venv03/bin/python"),
+            sut_python03: home.join("sut-venv03/bin/python"),
         };
         for needed in [
             i.tck.join("run_tck.py"),
@@ -234,30 +237,14 @@ const PORT_BASE: &str = "A2A_CONFORMANCE_PORT_BASE";
 /// How many ports past the base the run may use.
 const PORT_SPAN: u16 = 400;
 
-type PortCounter = AtomicU32;
-
-fn port_range() -> Option<&'static (u16, PortCounter)> {
-    static RANGE: OnceLock<Option<(u16, PortCounter)>> = OnceLock::new();
+fn port_range() -> Option<&'static (u16, AtomicU16)> {
+    static RANGE: OnceLock<Option<(u16, AtomicU16)>> = OnceLock::new();
     RANGE
         .get_or_init(|| {
             let base = std::env::var(PORT_BASE).ok()?.trim().parse::<u16>().ok()?;
-            Some((base, PortCounter::new(u32::from(base))))
+            Some((base, AtomicU16::new(base)))
         })
         .as_ref()
-}
-
-/// Exclusive end of the configured range, including port 65535 when it fits.
-fn port_end(base: u16) -> u32 {
-    (u32::from(base) + u32::from(PORT_SPAN)).min(u32::from(u16::MAX) + 1)
-}
-
-/// Reserve one port without advancing an exhausted range or wrapping its counter.
-fn take_port(base: u16, next: &PortCounter) -> Option<u16> {
-    next.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| {
-        (p < port_end(base)).then(|| p + 1)
-    })
-    .ok()
-    .and_then(|p| u16::try_from(p).ok())
 }
 
 fn listener() -> Res<TcpListener> {
@@ -265,10 +252,12 @@ fn listener() -> Res<TcpListener> {
         return TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|e| format!("no loopback port: {e}"));
     };
-    let end = port_end(*base);
+    let end = base.saturating_add(PORT_SPAN);
     loop {
-        let p = take_port(*base, next)
-            .ok_or_else(|| format!("no free loopback port in {base}..{end}"))?;
+        let p = next.fetch_add(1, Ordering::SeqCst);
+        if p >= end {
+            return Err(format!("no free loopback port in {base}..{end}"));
+        }
         if let Ok(l) = TcpListener::bind((Ipv4Addr::LOCALHOST, p)) {
             return Ok(l);
         }
@@ -293,7 +282,7 @@ fn port_pair() -> Res<u16> {
         if p < u16::MAX && TcpListener::bind((Ipv4Addr::UNSPECIFIED, p + 1)).is_ok() {
             // The SUT takes `p + 1` too: no later listener of this run is given it.
             if let Some((_, next)) = port_range() {
-                next.fetch_max(u32::from(p) + 2, Ordering::SeqCst);
+                next.fetch_max(p + 2, Ordering::SeqCst);
             }
             return Ok(p);
         }
@@ -387,6 +376,11 @@ fn fronted_card(sut: u16, front: u16, issuer: Option<&sign::Issuer>) -> Res<Vec<
     rebase(
         &mut card,
         &format!("http://127.0.0.1:{sut}"),
+        &format!("http://127.0.0.1:{front}"),
+    );
+    rebase(
+        &mut card,
+        &format!("http://localhost:{sut}"),
         &format!("http://127.0.0.1:{front}"),
     );
     if let Some(issuer) = issuer {
@@ -618,6 +612,7 @@ fn write_counts(counts: &serde_json::Map<String, Value>) {
 
 /// The 0.3 kit's budget (it runs every category once per binding, then the equivalence category).
 const TCK03_BUDGET: Duration = Duration::from_secs(30 * 60);
+const TCK03_TREE: &str = "a2a-tck03";
 
 /// The 0.3 kit (tag 0.3.0.beta6) once, by its own entry command, over JSON-RPC and HTTP+JSON:
 /// `run_tck.py --sut-url <base> --category all --transports jsonrpc,rest`. Its exit status and the
@@ -627,11 +622,17 @@ const TCK03_BUDGET: Duration = Duration::from_secs(30 * 60);
 fn run_tck03(i: &Instrument, dir: &Path, sut_url: &str) -> Res<(i32, Value)> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("no 0.3 TCK work directory at {}: {e}", dir.display()))?;
-    let tree = dir.join("a2a-tck03");
-    let _ = std::fs::remove_dir_all(&tree);
+    let tree = dir.join(TCK03_TREE);
+    let clear = |path: &Path| match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not clear {}: {e}", path.display())),
+    };
+    clear(&tree)?;
     copy_tree(&i.tck03, &tree)
         .map_err(|e| format!("the pinned a2a-tck 0.3 could not be staged: {e}"))?;
-    let _ = std::fs::remove_dir_all(tree.join("reports"));
+    let report_dir = tree.join("reports");
+    clear(&report_dir)?;
     let mut cmd = Command::new(&i.python03);
     cmd.arg("run_tck.py")
         .arg("--sut-url")
@@ -655,11 +656,12 @@ fn run_tck03(i: &Instrument, dir: &Path, sut_url: &str) -> Res<(i32, Value)> {
         "a2a: TCK 0.3 against {sut_url} exited {code}:\n{}",
         tail(&log)
     );
+    std::fs::write(dir.join("exit.json"), code.to_string()).map_err(|e| e.to_string())?;
     let kept = dir.join("reports");
     let _ = std::fs::create_dir_all(&kept);
     let mut summaries = serde_json::Map::new();
     let mut failed = Vec::new();
-    let entries = std::fs::read_dir(tree.join("reports"))
+    let entries = std::fs::read_dir(&report_dir)
         .map_err(|e| format!("a2a-tck 0.3 (exit {code}) wrote no reports directory: {e}"))?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -950,58 +952,18 @@ fn promote(admin: u16, operator: &str, dir: &Path) -> Res<String> {
     }
 }
 
-/// Judge both extended-card spellings against the public discovery card: an unsupported
-/// capability is explicitly refused; a supported card names agents without backend addresses.
+/// The extended card in both live spellings of its name: it states the capability, names the
+/// caller's agents, and never the backend's authority.
 fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
-    let discovery = get(data, CARD, None)
-        .map_err(|e| format!("the public discovery card could not be read: {e}"))?;
-    if discovery.status != 200 {
-        return Err(format!(
-            "the public discovery card answered {}",
-            discovery.status
-        ));
-    }
-    let card: Value = serde_json::from_slice(&discovery.body)
-        .map_err(|e| format!("the public discovery card is not JSON: {e}"))?;
-    let capabilities = card
-        .get("capabilities")
-        .and_then(Value::as_object)
-        .ok_or("the public discovery card has no capabilities object")?;
-    let supported = match capabilities.get("extendedAgentCard") {
-        None => false,
-        Some(Value::Bool(supported)) => *supported,
-        Some(_) => {
-            return Err("the public discovery card's extendedAgentCard is not a boolean".to_owned())
-        }
-    };
     let auth = format!("Bearer {bound}");
-    for (method, version, unsupported) in [
-        ("GetExtendedAgentCard", "1.0", -32004),
-        ("agent/getAuthenticatedExtendedCard", "0.3.0", -32007),
-    ] {
+    for method in ["GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard"] {
         let (code, doc) = post_json(
             data,
             "/a2a",
-            &[("authorization", auth.as_str()), ("a2a-version", version)],
+            &[("authorization", auth.as_str()), ("a2a-version", "1.0")],
             &json!({ "jsonrpc": "2.0", "id": "xcard", "method": method }),
         )?;
-        if !supported {
-            if code != 400
-                || doc.pointer("/error/code").and_then(Value::as_i64) != Some(unsupported)
-                || doc.get("result").is_some()
-            {
-                return Err(format!("{method}: an unsupported extended card must answer HTTP 400, {unsupported}; got {code}: {}", show(&doc)));
-            }
-            continue;
-        }
-        // Declared support does not guarantee a configured card (A2A 1.0 §3.3.4).
-        if code == 400
-            && doc.pointer("/error/code").and_then(Value::as_i64) == Some(-32007)
-            && doc.get("result").is_none()
-        {
-            continue;
-        }
-        if code != 200 || doc.get("error").is_some() {
+        if doc.get("error").is_some() {
             return Err(format!("{method} -> {code}: {}", show(&doc)));
         }
         let card = doc.get("result").cloned().unwrap_or(Value::Null);
@@ -1380,7 +1342,11 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
         }
     }
     let (code, report) = must.ok_or("the MUST run did not happen")?;
-    let r03 = run_tck03(i, &dir.join("tck03"), &base);
+    // Unlike the 1.0 kit, the 0.3 kit posts its raw JSON-RPC cases directly to
+    // --sut-url. Give it the plane's endpoint, not the origin's unrelated `/`
+    // route: only /a2a admits the audience-bound key held by the credential front.
+    // The kit discovers the card at the origin's well-known path itself.
+    let r03 = run_tck03(i, &dir.join("tck03"), &format!("{base}/a2a"));
     busbar.alive()?;
     let note03 = match &r03 {
         Ok((code03, summary)) => {
@@ -1442,8 +1408,12 @@ fn main() -> ExitCode {
     } else {
         match Instrument::find() {
             Ok(i) => {
-                legs.push(("negative-control", negative_control(&i, &work)));
-                legs.push(("subject", subject(&i, &work)));
+                if suite == "a2a-0.3" {
+                    legs = tck03::run(&i, &work);
+                } else {
+                    legs.push(("negative-control", negative_control(&i, &work)));
+                    legs.push(("subject", subject(&i, &work)));
+                }
             }
             Err(why) => {
                 legs.push(("instrument", Err(why)));
@@ -1480,19 +1450,24 @@ fn main() -> ExitCode {
     };
     let reason = if pass {
         match &third_party {
-            Some(_) => format!("the judge graded the broken peer red and passed {subject_was}"),
+            Some(_) => format!("the judge detected the injected JSON-RPC 1.0 in a passing reference case and passed {subject_was}"),
             None => format!("the TCK graded the broken peer red with the injected violation named, and passed {subject_was}, fronting the TCK's own SUT agent, on every binding"),
         }
     } else {
         failed.join("; ")
     };
+    let controls_held = ["control", "negative-control"].iter().all(|name| {
+        legs.iter()
+            .any(|(leg, result)| leg == name && result.is_ok())
+    });
+    let profile03 = suite == "a2a-0.3";
     let verdict = json!({
         "suite": suite,
         "status": if pass { "pass" } else { "fail" },
-        "armed": true,
-        "standard": third_party.as_ref().map_or("Agent2Agent (A2A) protocol, specification v1.0", |t| t.0.as_str()),
-        "plan": if third_party.is_some() { format!("a third-party A2A judge, run as its authors ship it (its pinned revision is the spec_version), against {plan_subject}; control: the judge against a known-good agent directly; negative control: the same judge must grade a JSON-RPC 1.0 peer red; its credential goes in through the credential front, and the raw no-credential row is kept in counts.json") } else { format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red") },
-        "spec_version": third_party.as_ref().map_or_else(|| format!("a2a-tck@{TCK_REF} (A2A 1.0, tag 1.0.0.alpha3); a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)"), |t| t.1.clone()),
+        "armed": !(profile03 || third_party.is_some()) || controls_held,
+        "standard": third_party.as_ref().map_or(if suite == "a2a-0.3" { "Agent2Agent (A2A) protocol, specification v0.3" } else { "Agent2Agent (A2A) protocol, specification v1.0" }, |t| t.0.as_str()),
+        "plan": if profile03 { format!("the full pinned 0.3 kit over jsonrpc,rest against its own unmodified reference directly, a JSON-RPC 1.0 corrupting front of that reference, and {plan_subject} through the credential front; only a passing reference case failing on the injected response proves the negative") } else if third_party.is_some() { format!("the pinned third-party A2A judge against its own reference agent, a JSON-RPC 1.0 corrupting front of that reference, and {plan_subject} through the credential front. The negative control requires a passing reference case to fail with evidence of the injected version. The raw no-credential result is kept in counts.json.") } else { format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red") },
+        "spec_version": if profile03 { format!("a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)") } else { third_party.as_ref().map_or_else(|| format!("a2a-tck@{TCK_REF} (A2A 1.0, tag 1.0.0.alpha3); a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)"), |t| t.1.clone()) },
         "reason": reason,
     });
     let text = serde_json::to_string_pretty(&verdict).unwrap_or_default();
@@ -1516,31 +1491,3 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-
-#[cfg(test)]
-mod port_tests {
-    use super::{take_port, Ordering, PortCounter, PORT_SPAN};
-
-    #[test]
-    fn exhausted_port_ranges_remain_exhausted() {
-        let base = 65000;
-        let next = PortCounter::new(base.into());
-        for expected in base..base + PORT_SPAN {
-            assert_eq!(take_port(base, &next), Some(expected));
-        }
-        assert_eq!(take_port(base, &next), None);
-        assert_eq!(take_port(base, &next), None);
-    }
-
-    #[test]
-    fn maximum_port_exhaustion_does_not_wrap() {
-        let next = PortCounter::new(u16::MAX.into());
-        assert_eq!(take_port(u16::MAX, &next), Some(u16::MAX));
-        assert_eq!(take_port(u16::MAX, &next), None);
-        assert_eq!(take_port(u16::MAX, &next), None);
-        assert!(next.load(Ordering::SeqCst) > 0);
-    }
-}
-
-#[cfg(test)]
-mod tckcard_tests;

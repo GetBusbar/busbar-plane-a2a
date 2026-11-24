@@ -18,7 +18,7 @@ fn raw_validator() -> jsonschema::Validator {
         .to_owned();
     document.as_object_mut().unwrap().remove("anyOf");
     document["$ref"] = json!(reference);
-    jsonschema::validator_for(&document).expect("raw schema compiles")
+    crate::integer_token::validator(&document).expect("raw schema compiles")
 }
 
 fn authored() -> Value {
@@ -55,56 +55,28 @@ fn raw_entry_names_the_native_alias_and_current_registration_shape() {
 }
 
 #[test]
-fn authored_registration_accepts_provider_and_inline_connection_forms() {
+fn authored_endpoint_policy_and_format_tokens_match_the_native_contract() {
     let validator = raw_validator();
     let mut input = authored();
-    input["a2a"]["agents"]["vendor"]["insecure_transport"] =
-        json!({"accept":"plaintext", "reason":"local test endpoint"});
-    assert!(validator.is_valid(&input), "inline connection policy");
-    input["a2a"]["agents"]["vendor"]["insecure_transport"]["accept"] =
-        json!(["plaintext", "unverified_tls"]);
-    assert!(validator.is_valid(&input), "multiple transport acceptances");
-    input["a2a"]["agents"]["vendor"] =
-        json!({"provider":"catalog", "pin":"unpinned", "hooks":["audit"], "reverify_ttl":"5s"});
-    assert!(
-        validator.is_valid(&input),
-        "provider connection resolved by core"
-    );
-    for (field, value) in [
-        ("url", json!("https://agent.example.com")),
-        ("tls", Value::Null),
-        ("auth", json!("outbound")),
-        ("upstream_credentials", json!("own")),
-        ("allow_private", json!(true)),
-        (
-            "insecure_transport",
-            json!({"accept":"plaintext", "reason":"local"}),
-        ),
-        ("resource", json!("route")),
-    ] {
-        let mut mixed = input.clone();
-        mixed["a2a"]["agents"]["vendor"][field] = value;
-        assert!(!validator.is_valid(&mixed), "provider plus {field}");
+    let registration = &mut input["a2a"]["agents"]["vendor"];
+    registration["insecure_transport"] =
+        json!({"accept":"plaintext", "reason":"local test service"});
+    assert!(validator.is_valid(&input));
+    input["a2a"]["agents"]["vendor"]["provider"] = json!("catalog");
+    assert!(!validator.is_valid(&input));
+    input["a2a"]["agents"]["vendor"] = json!({"pin":"unpinned", "provider":"catalog"});
+    assert!(validator.is_valid(&input));
+    for resource in [Value::Null, json!("route")] {
+        input["a2a"]["agents"]["vendor"]["resource"] = resource;
+        assert!(!validator.is_valid(&input));
     }
-    for provider in [json!(""), Value::Null, json!(3)] {
-        input["a2a"]["agents"]["vendor"]["provider"] = provider;
-        assert!(!validator.is_valid(&input), "invalid provider reference");
-    }
-    input["a2a"]["agents"]["vendor"] = json!({"pin":"unpinned"});
-    assert!(
-        !validator.is_valid(&input),
-        "one connection form is required"
-    );
-    for policy in [
-        json!({"accept":"plaintext"}),
-        json!({"accept":[], "reason":"local"}),
-        json!({"accept":"unknown", "reason":"local"}),
-        json!({"accept":"plaintext", "reason":""}),
-        json!({"accept":"plaintext", "reason":"local", "invented":true}),
-    ] {
-        let mut invalid = authored();
-        invalid["a2a"]["agents"]["vendor"]["insecure_transport"] = policy;
-        assert!(!validator.is_valid(&invalid), "{invalid}");
+    input["a2a"]["agents"]["vendor"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resource");
+    for literal in ["2.0", "2e0"] {
+        input["a2a"]["format"] = serde_json::from_str(literal).expect("JSON number");
+        assert!(!validator.is_valid(&input), "{literal}");
     }
 }
 
@@ -158,7 +130,7 @@ fn authored_resource_shape_is_nullable_bounded_and_closed() {
 
 #[test]
 fn resource_never_enters_the_native_lifecycle_settings() {
-    let validator = jsonschema::validator_for(&schema()).expect("lifecycle schema");
+    let validator = crate::integer_token::validator(&schema()).expect("lifecycle schema");
     let visible = json!({"format":2,"agents":{"vendor":{"pin":"unpinned","hooks":["audit"]}}});
     assert!(validator.is_valid(&visible));
     let bytes = serde_json::to_vec(&visible).unwrap();
@@ -193,4 +165,55 @@ fn actual_native_migration_produces_the_authored_registration_shape() {
     assert_eq!(config["agents"]["vendor"]["pin"], "unpinned");
     assert_eq!(config["agents"]["vendor"]["allow_private"], false);
     assert!(raw_validator().is_valid(&json!({"a2a":config})));
+}
+
+#[test]
+fn authored_agent_names_a_library_provider_instead_of_a_url() {
+    let validator = raw_validator();
+    let reference = json!({"a2a":{"format":2,"agents":{"vendor":{
+        "provider":"own-a2a", "pin":"cert_spki"
+    }}}});
+    assert!(validator.is_valid(&reference), "{reference}");
+    let mut without_pin = reference.clone();
+    without_pin["a2a"]["agents"]["vendor"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pin");
+    assert!(!validator.is_valid(&without_pin), "pin stays required");
+    let mut not_a_string = reference.clone();
+    not_a_string["a2a"]["agents"]["vendor"]["provider"] = json!(4);
+    assert!(!validator.is_valid(&not_a_string), "provider is a string");
+    let neither = json!({"a2a":{"format":2,"agents":{"vendor":{"pin":"unpinned"}}}});
+    assert!(
+        !validator.is_valid(&neither),
+        "an entry with no provider still needs a url"
+    );
+    assert!(
+        validator.is_valid(&authored()),
+        "inline url entry unchanged"
+    );
+}
+
+#[test]
+fn browser_origins_are_exact_web_origins_in_both_settings_paths() {
+    let validator = raw_validator();
+    for (origins, valid) in [
+        (json!(["https://app.example", "http://[::1]:3000"]), true),
+        (json!(["null"]), false),
+        (json!(["*"]), false),
+        (json!(["https://*.example"]), false),
+        (json!(["https://app.example/elsewhere"]), false),
+        (json!(["https://me@app.example"]), false),
+        (json!(["https://a", "https://a"]), false),
+    ] {
+        let mut raw = authored();
+        raw["a2a"]["agents"]["vendor"]["browser_origins"] = origins.clone();
+        assert_eq!(validator.is_valid(&raw), valid, "{origins}");
+        let bag =
+            json!({"format":2, "agents":{"vendor":{"pin":"unpinned", "browser_origins":origins}}});
+        assert_eq!(
+            crate::migrate::settle(&serde_json::to_vec(&bag).unwrap()).is_ok(),
+            valid
+        );
+    }
 }

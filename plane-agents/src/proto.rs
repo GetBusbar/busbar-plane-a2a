@@ -5,70 +5,21 @@
 //! HTTP+JSON), which agent and task it names, and what an A2A error looks like on the wire. No host, no records.
 
 use serde::Serialize;
-use sonic_rs::{JsonValueTrait, Value};
-
-use crate::json;
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Object, Value};
 
 /// The `@type` of the detail entry an A2A error carries: `google.rpc.ErrorInfo`.
 pub(crate) const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 /// The `ErrorInfo.domain` every A2A error is reported under.
 pub(crate) const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
 
-/// The JSON-RPC code of a refusal (a core decision, or the plane's own refusal at an HTTP status): JSON-RPC's
-/// implementation-defined server error.
-pub(crate) const CODE_REFUSED: i64 = -32000;
+pub(crate) use crate::ir::{Op, RpcFail, CODE_REFUSED};
 
-/// One A2A operation, spelling-independent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum Op {
-    #[default]
-    Send,
-    Stream,
-    GetTask,
-    ListTasks,
-    CancelTask,
-    Subscribe,
-    PushSet,
-    PushGet,
-    PushList,
-    PushDelete,
-    ExtendedCard,
-    /// The public card (not a protocol method: a GET of the discovery path).
-    Card,
-}
-
-impl Op {
-    /// The operation names one existing task (its record says which agent holds it).
-    pub(crate) const fn needs_task(self) -> bool {
-        matches!(
-            self,
-            Op::GetTask
-                | Op::CancelTask
-                | Op::Subscribe
-                | Op::PushSet
-                | Op::PushGet
-                | Op::PushList
-                | Op::PushDelete
-        )
-    }
-
-    /// A push-notification config verb (its task may be named `taskId`, beside the config's own `id`).
-    pub(crate) const fn is_push_config(self) -> bool {
-        matches!(
-            self,
-            Op::PushSet | Op::PushGet | Op::PushList | Op::PushDelete
-        )
-    }
-
-    /// The answer is a stream of events.
-    pub(crate) const fn streams(self) -> bool {
-        matches!(self, Op::Stream | Op::Subscribe)
-    }
-
-    /// The response may create a task whose id the plane records (Send, Stream).
-    pub(crate) const fn creates_task(self) -> bool {
-        matches!(self, Op::Send | Op::Stream)
-    }
+/// The complete major component of a dotted numeric A2A version.
+pub(crate) fn version_major(version: &[u8]) -> Option<&[u8]> {
+    let mut parts = version.trim_ascii().split(|&b| b == b'.');
+    let major = parts.next()?;
+    let numeric = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    (numeric(major) && parts.all(numeric)).then_some(major)
 }
 
 /// Which wire the request came in on.
@@ -90,201 +41,72 @@ pub(crate) struct Parsed {
     pub rpc_id: Option<Value>,
 }
 
-/// A refusal in A2A's own vocabulary: JSON-RPC code, `ErrorInfo.reason`, HTTP status, text.
-#[derive(Debug, Clone)]
-pub(crate) struct RpcFail {
-    pub code: i64,
-    pub reason: &'static str,
-    pub message: String,
-    pub http: u16,
-    pub id: Option<Value>,
-}
-
-impl RpcFail {
-    fn new(code: i64, reason: &'static str, http: u16, message: impl Into<String>) -> Self {
-        RpcFail {
-            code,
-            reason,
-            message: message.into(),
-            http,
-            id: None,
-        }
-    }
-    pub(crate) fn with_id(mut self, id: Option<Value>) -> Self {
-        self.id = id;
-        self
-    }
-    pub(crate) fn parse_error(detail: &str) -> Self {
-        Self::new(
-            -32700,
-            "PARSE_ERROR",
-            400,
-            format!("the request is not valid JSON: {detail}"),
-        )
-    }
-    /// A request body [`json::parse`] did not read: a parse error, naming the nesting bound when that is why.
-    pub(crate) fn unread(why: &json::Unread) -> Self {
-        match why {
-            json::Unread::TooDeep => Self::new(
-                -32700,
-                "PARSE_ERROR",
-                400,
-                format!(
-                    "the request nests JSON deeper than {} levels",
-                    json::MAX_JSON_DEPTH
-                ),
-            ),
-            json::Unread::Invalid(e) => Self::parse_error(&e.to_string()),
-        }
-    }
-    pub(crate) fn invalid_request(detail: &str) -> Self {
-        Self::new(-32600, "INVALID_REQUEST", 400, detail)
-    }
-    pub(crate) fn method_not_found(method: &str) -> Self {
-        Self::new(
-            -32601,
-            "METHOD_NOT_FOUND",
-            404,
-            format!("no such method: {method}"),
-        )
-    }
-    pub(crate) fn invalid_params(detail: &str) -> Self {
-        Self::new(-32602, "INVALID_PARAMS", 400, detail)
-    }
-    pub(crate) fn task_not_found(task: &str) -> Self {
-        Self::new(
-            -32001,
-            "TASK_NOT_FOUND",
-            404,
-            format!("task not found: {task}"),
-        )
-    }
-    /// ContentTypeNotSupported: the request's `content-type` names a media type that is not JSON.
-    pub(crate) fn content_type_not_supported(media: &str) -> Self {
-        Self::new(
-            -32005,
-            "CONTENT_TYPE_NOT_SUPPORTED",
-            415,
-            format!("the request body must be application/json, not {media}"),
-        )
-    }
-    /// PushNotificationNotSupported: busbar holds and relays no push notification config.
-    pub(crate) fn push_not_supported(detail: &str) -> Self {
-        Self::new(-32003, "PUSH_NOTIFICATION_NOT_SUPPORTED", 400, detail)
-    }
-    /// VersionNotSupported (A2A 1.0 section 5.4: -32009, UNIMPLEMENTED, 400): the call names an A2A version the
-    /// binding it came on does not serve.
-    pub(crate) fn version_not_supported(detail: &str) -> Self {
-        Self::new(-32009, "VERSION_NOT_SUPPORTED", 400, detail)
-    }
-    /// UnsupportedOperation: the requested optional operation is not supported.
-    pub(crate) fn unsupported_operation(detail: &str) -> Self {
-        Self::new(-32004, "UNSUPPORTED_OPERATION", 400, detail)
-    }
-    /// ExtendedAgentCardNotConfigured: support is declared but no extended card is configured.
-    /// Also the legacy 0.3 refusal when no authenticated extended card is configured.
-    pub(crate) fn extended_card_not_configured(detail: &str) -> Self {
-        Self::new(-32007, "EXTENDED_AGENT_CARD_NOT_CONFIGURED", 400, detail)
-    }
-    /// A core refusal rendered in this plane's dialect (status core chose, text core wrote). JSON-RPC states it
-    /// as the one implementation-defined server error [`CODE_REFUSED`] (A2A reserves -32001..-32009 for its own
-    /// errors, none of them a refusal); the reason and, on gRPC, the status follow the HTTP status, never the
-    /// REFUSAL's code (DES-a2a-rq C4).
-    pub(crate) fn refused(status: u16, text: &str) -> Self {
-        let reason = match status {
-            401 => "UNAUTHENTICATED",
-            403 => "PERMISSION_DENIED",
-            404 => "NOT_FOUND",
-            429 => "RESOURCE_EXHAUSTED",
-            400..=499 => "INVALID_REQUEST",
-            503 => "UNAVAILABLE",
-            _ => "INTERNAL",
-        };
-        Self::new(CODE_REFUSED, reason, status, text)
-    }
-}
-
-/// Read Major.Minor and an optional numeric patch, which does not affect negotiation.
-pub(crate) fn version_parts(named: &[u8]) -> Option<(&[u8], &[u8])> {
-    let mut parts = named.split(|b| *b == b'.');
-    let major = parts.next()?;
-    let minor = parts.next()?;
-    let numeric = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
-    if !numeric(major) || !numeric(minor) {
-        return None;
-    }
-    if parts.next().is_some_and(|patch| !numeric(patch)) || parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor))
-}
-
-/// `method` (either spelling) to its operation.
-pub(crate) fn op_of(method: &str) -> Option<Op> {
-    Some(match method {
-        "message/send" | "SendMessage" => Op::Send,
-        "message/stream" | "SendStreamingMessage" => Op::Stream,
-        "tasks/get" | "GetTask" => Op::GetTask,
-        "tasks/list" | "ListTasks" => Op::ListTasks,
-        "tasks/cancel" | "CancelTask" => Op::CancelTask,
-        "tasks/resubscribe" | "SubscribeToTask" => Op::Subscribe,
-        "tasks/pushNotificationConfig/set" | "CreateTaskPushNotificationConfig" => Op::PushSet,
-        "tasks/pushNotificationConfig/get" | "GetTaskPushNotificationConfig" => Op::PushGet,
-        "tasks/pushNotificationConfig/list"
-        | "ListTaskPushNotificationConfigs"
-        | "ListTaskPushNotificationConfig" => Op::PushList,
-        "tasks/pushNotificationConfig/delete" | "DeleteTaskPushNotificationConfig" => {
-            Op::PushDelete
-        }
-        "agent/getAuthenticatedExtendedCard" | "GetExtendedAgentCard" => Op::ExtendedCard,
-        _ => return None,
-    })
-}
+pub(crate) use crate::dialect::operation as op_of;
 
 /// The task a resource name (`tasks/<id>` or `tasks/<id>/pushNotificationConfigs/<c>`) names.
-fn task_of_name(name: &str) -> Option<&str> {
+pub(crate) fn task_of_name(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("tasks/")?;
     let id = rest.split('/').next().unwrap_or("");
     (!id.is_empty()).then_some(id)
 }
 
-/// The task a message continues (`message.taskId`).
-pub(crate) fn message_task(root: &Value) -> Option<String> {
-    root.get("message")?
-        .get("taskId")?
-        .as_str()
-        .map(str::to_owned)
+/// A task reference in request params. A string `id` takes precedence over a resource `name`.
+pub(crate) fn task_reference(params: &Value) -> Option<&str> {
+    params.get("id").and_then(|v| v.as_str()).or_else(|| {
+        params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .and_then(task_of_name)
+    })
 }
 
-/// Check only the protocol containers and direct task selector read by a submission.
-/// Parts, metadata, extensions and arbitrary nested data are never traversed or normalized.
-pub(crate) fn message_fields(root: &Value) -> Result<(), RpcFail> {
-    if !json::unique_fields(root, &["message"])
-        || root
-            .get("message")
-            .is_some_and(|message| !json::unique_fields(message, &["taskId"]))
-    {
-        return Err(RpcFail::invalid_params(
-            "the request repeats a message task selector",
-        ));
+/// The task a send or stream continues. All protocol containers must agree on the task or its
+/// absence. Only the canonical direct `message.taskId` names a task.
+pub(crate) fn message_task(root: &Value, rpc: bool) -> Result<Option<&str>, &'static str> {
+    if rpc {
+        agreed_message_task(json::members(root, "params").map(message_params_task))
+    } else {
+        message_params_task(root)
     }
-    Ok(())
 }
 
-/// Understand one JSON-RPC request, `root` being its body as read ([`json::parse`]).
+fn message_params_task(params: &Value) -> Result<Option<&str>, &'static str> {
+    agreed_message_task(json::members(params, "message").map(message_selector))
+}
+
+fn message_selector(message: &Value) -> Result<Option<&str>, &'static str> {
+    let tasks = message
+        .as_object()
+        .into_iter()
+        .flat_map(Object::iter)
+        .filter_map(|(key, value)| match key {
+            "taskId" => Some(Ok(value.as_str())),
+            "task_id" => Some(Err("use message.taskId to select a task")),
+            _ => None,
+        });
+    agreed_message_task(tasks)
+}
+
+fn agreed_message_task<'a>(
+    mut tasks: impl Iterator<Item = Result<Option<&'a str>, &'static str>>,
+) -> Result<Option<&'a str>, &'static str> {
+    let task = tasks.next().transpose()?.flatten();
+    for candidate in tasks {
+        if candidate? != task {
+            return Err("the message task selectors disagree");
+        }
+    }
+    Ok(task)
+}
+
+/// Understand one JSON-RPC request, `root` being its body as read ([`crate::json::parse`]).
 ///
 /// # Errors
-/// -32600 for an invalid envelope, -32601 for an unknown method, -32602 for non-object parameters or a task
-/// verb with no task. Errors echo a valid request id; an invalid id is answered with null.
+/// -32600 for a body that is not a JSON-RPC 2.0 request, -32601 for an unknown method, -32602 for a task verb
+/// with no task or an ambiguous message task selector. Errors echo a valid request `id`.
 pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
     if !root.is_object() {
         return Err(RpcFail::invalid_request("a JSON-RPC request is one object"));
-    }
-    if !json::unique_fields(root, &["jsonrpc", "id", "method", "params"]) {
-        // An ambiguous envelope has no request id safe to echo.
-        return Err(RpcFail::invalid_request(
-            "the request repeats a JSON-RPC envelope member",
-        ));
     }
     let id = root.get("id");
     if id.is_some_and(|id| id.as_str().is_none() && !id.is_number() && !id.is_null()) {
@@ -292,40 +114,23 @@ pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
             "the request id must be a string, number, or null",
         ));
     }
-    if root.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
-        return Err(
-            RpcFail::invalid_request("the jsonrpc version must be 2.0").with_id(id.cloned())
-        );
+    let mut methods = json::members(root, "method");
+    let method = methods.next();
+    if methods.next().is_some() {
+        let id = id.filter(|_| json::members(root, "id").nth(1).is_none());
+        return Err(RpcFail::invalid_request("the request repeats method").with_id(id.cloned()));
     }
     let id = id.cloned();
-    let Some(method) = root.get("method").and_then(|m| m.as_str()) else {
+    if root.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Err(RpcFail::invalid_request("the jsonrpc version must be 2.0").with_id(id));
+    }
+    let Some(method) = method.and_then(|method| method.as_str()) else {
         return Err(RpcFail::invalid_request("the request names no method").with_id(id));
     };
     let Some(op) = op_of(method) else {
         return Err(RpcFail::method_not_found(method).with_id(id));
     };
     let params = root.get("params");
-    // A2A's named parameters are an object, including on the internal gRPC envelope. Absent params remain
-    // valid for parameterless methods and notifications; task verbs still require their task below.
-    if params.is_some_and(|params| !params.is_object()) {
-        return Err(RpcFail::invalid_params("params must be an object").with_id(id));
-    }
-    if let Some(params) = params {
-        if op.creates_task() {
-            message_fields(params).map_err(|fail| fail.with_id(id.clone()))?;
-        } else if op.needs_task() {
-            let selectors: &[&str] = if op.is_push_config() {
-                &["id", "name", "taskId"]
-            } else {
-                &["id", "name"]
-            };
-            if !json::unique_fields(params, selectors) {
-                return Err(
-                    RpcFail::invalid_params("the request repeats a task selector").with_id(id),
-                );
-            }
-        }
-    }
     // A push-config verb names its task as `taskId` (v1.0, and v0.3's `set`), where `id` is the config's own id;
     // v0.3's `get`/`list`/`delete` name it as `id`. Every other task verb names it as `id` or a resource name.
     // A present `taskId` is the only answer: an empty one names no task (never the config's `id`).
@@ -334,16 +139,14 @@ pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
             let task_id = p.get("taskId").filter(|_| op.is_push_config());
             let task = match task_id {
                 Some(v) => v.as_str().filter(|s| !s.is_empty()),
-                None => p.get("id").and_then(|v| v.as_str()).or_else(|| {
-                    p.get("name")
-                        .and_then(|v| v.as_str())
-                        .and_then(task_of_name)
-                }),
+                None => task_reference(p),
             };
             task.map(str::to_owned)
         })
     } else if op.creates_task() {
-        params.and_then(message_task)
+        message_task(root, true)
+            .map_err(|detail| RpcFail::invalid_params(detail).with_id(id.clone()))?
+            .map(str::to_owned)
     } else {
         None
     };
@@ -360,15 +163,7 @@ pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
     })
 }
 
-/// The prefix A2A 0.3.0's HTTP+JSON binding puts before every route (A2A 0.3.0 section 3.2: `/v1/message:send`,
-/// `/v1/tasks/{id}`, `/v1/card`); A2A 1.0's routes have none.
-pub(crate) const REST_V03_PREFIX: &str = "/v1";
-
-/// `rest` (the path after the mount and agent) is spelled on A2A 0.3.0's HTTP+JSON routes: under `/v1/`.
-pub(crate) fn rest_v03(rest: &str) -> bool {
-    rest.strip_prefix(REST_V03_PREFIX)
-        .is_some_and(|after| after.starts_with('/'))
-}
+pub(crate) use crate::dialect::{rest_v03, REST_V03_PREFIX};
 
 /// Parse one HTTP+JSON request: `rest` is the path after the mount (and agent), without its query. A2A 0.3.0's
 /// spelling of each route (under [`REST_V03_PREFIX`], its authenticated card at `/v1/card`) is the same operation.
@@ -481,19 +276,6 @@ pub(crate) fn locate(path: &str) -> Located<'_> {
 /// same (a foreign task and an absent one, `AUTH-SCOPE-003`) would differ on the wire in member order alone.
 /// A struct serializes its fields in declaration order, every time.
 pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_error_body(&mut out, binding, id, fail);
-    out
-}
-
-/// Append the error in its binding's wire format, retaining the caller's framing on serialization failure.
-pub(crate) fn write_error_body(
-    out: &mut Vec<u8>,
-    binding: Binding,
-    id: Option<&Value>,
-    fail: &RpcFail,
-) {
-    let start = out.len();
     let detail = [ErrorInfo {
         kind: ERROR_INFO_TYPE,
         reason: fail.reason,
@@ -503,35 +285,31 @@ pub(crate) fn write_error_body(
     let rendered = match binding {
         Binding::JsonRpc => {
             let null = Value::default();
-            sonic_rs::to_writer(
-                &mut *out,
-                &RpcErrorBody {
-                    jsonrpc: "2.0",
-                    id: id.unwrap_or(&null),
-                    error: RpcError {
-                        code: fail.code,
-                        message,
-                        data: detail,
-                    },
-                },
-            )
-        }
-        Binding::Grpc => return,
-        Binding::Rest => sonic_rs::to_writer(
-            &mut *out,
-            &RestErrorBody {
-                error: RestError {
-                    code: fail.http,
-                    status: status_word(fail.http),
+            sonic_rs::to_vec(&RpcErrorBody {
+                jsonrpc: "2.0",
+                id: id.unwrap_or(&null),
+                error: RpcError {
+                    code: fail.code,
                     message,
-                    details: detail,
+                    data: detail,
                 },
+            })
+        }
+        Binding::Grpc => return Vec::new(),
+        Binding::Rest => sonic_rs::to_vec(&RestErrorBody {
+            error: RestError {
+                code: fail.http,
+                status: match fail.reason {
+                    // TaskNotCancelable (A2A v1.0 section 5.4).
+                    "TASK_NOT_CANCELABLE" => "FAILED_PRECONDITION",
+                    _ => status_word(fail.http),
+                },
+                message,
+                details: detail,
             },
-        ),
+        }),
     };
-    if rendered.is_err() {
-        out.truncate(start);
-    }
+    rendered.unwrap_or_default()
 }
 
 /// The `google.rpc.ErrorInfo` detail entry an A2A error carries.

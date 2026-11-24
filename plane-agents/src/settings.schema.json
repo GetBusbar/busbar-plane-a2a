@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "x-busbar-settings-profile": "integer-token-v1",
   "title": "A2A lifecycle settings and declared raw user configuration",
   "description": "The document root validates lifecycle settings after core consumes dial policy and resource labels from /agents/*. Unstamped older shapes are judged by the native migration parser. The raw entry point describes the canonical a2a deployment section; its format-2 pin is a mechanism string. Migration returns dial facts inside registration CONFIG, never an UPSTREAM fragment.",
   "anyOf": [
@@ -7,7 +8,7 @@
       "type": "object",
       "required": ["format"],
       "properties": {
-        "format": { "const": 2 },
+        "format": { "type": "integer", "const": 2, "x-busbar-integer-token": "unsigned" },
         "public_url": { "type": ["string", "null"] },
         "hooks": { "type": "array", "items": { "type": "string" } },
         "push": {
@@ -29,7 +30,7 @@
     {
       "type": "object",
       "required": ["format"],
-      "properties": { "format": { "type": "integer", "minimum": 3 } }
+      "properties": { "format": { "type": "integer", "minimum": 3, "x-busbar-integer-token": "unsigned" } }
     },
     {
       "type": "object",
@@ -39,6 +40,7 @@
   "$defs": {
     "agent_fields": {
       "properties": {
+        "browser_origins": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^https?://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9._-]+)(:[0-9]+)?$" }, "description": "Exact web origins allowed on this agent's browser lines. An empty list admits only requests without Origin." },
         "pin": { "enum": ["jws_issuer_key", "cert_spki", "mtls", "unpinned"] },
         "reverify_ttl": { "type": "string", "pattern": "^[0-9]+[smhd]?$" },
         "recovery_backoff": { "type": "string", "pattern": "^[0-9]+[smhd]?$" },
@@ -71,8 +73,8 @@
         { "required": ["insecure_transport"] }, { "required": ["resource"] }
       ] } },
       "properties": {
-        "provider": { "type": "string", "minLength": 1, "description": "Name of a providers: library entry that owns the connection. A reference states no inline connection fields." },
-        "url": { "type": "string", "description": "Required when no provider is named. Core-owned network endpoint; canonical host admission validates URL syntax and transport policy." },
+        "provider": { "type": "string", "minLength": 1, "description": "Name of a providers: library entry that owns the connection (url, tls, auth). A reference states no url." },
+        "url": { "type": "string", "description": "Core-owned network endpoint; canonical host admission validates URL syntax and transport policy. Required only when no provider is named." },
         "tls": {
           "type": ["object", "null"],
           "properties": {
@@ -108,7 +110,7 @@
       "type": "object",
       "required": ["format"],
       "properties": {
-        "format": { "const": 2 },
+        "format": { "type": "integer", "const": 2, "x-busbar-integer-token": "unsigned" },
         "hooks": { "type": "array", "items": { "type": "string" } },
         "push": {
           "type": "object",

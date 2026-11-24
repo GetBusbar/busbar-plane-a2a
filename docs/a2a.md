@@ -1,10 +1,10 @@
-# A2A
+# Agents over A2A
 
 Busbar fronts your A2A agents and delegates to the ones you register, over all three of the specification's bindings — JSON-RPC, HTTP+JSON and gRPC. A caller authenticates against Busbar with an audience-bound token, sees only the agents its key grants it, submits work that becomes a durable task, and gets a task id back. The key, its grants, its budget, hooks and the audit trail apply to an agent task as they do to a model request.
 
 This page is the operator's reference: what a deployment gets by turning it on, the configuration grammar and its refusals, how identity is established, the three bindings and their routes, the task lifecycle, push-notification delivery, what a tripped agent returns, and what the plane emits.
 
-The A2A plane is not code in this repository. It is the plane plugin built from GetBusbar/busbar-plane-a2a, which the host links and which can also be dropped in as a signed plugin. The plane maps the protocol; Busbar's core authenticates, routes, stores, meters and delivers.
+The agents plane is not code in this repository. It is the plane plugin built from GetBusbar/busbar-plane-a2a, which the host links and which can also be dropped in as a signed plugin. The plane maps the protocol; Busbar's core authenticates, routes, stores, meters and delivers.
 
 Cross-references: [MCP](/docs/mcp/) (the sibling plane, one vocabulary) · [Circuit breaker](/docs/circuit-breaker/) · [Configuration](/docs/configuration/) · [Observability](/docs/observability/) · [Hooks](/docs/hooks/).
 
@@ -14,7 +14,7 @@ Cross-references: [MCP](/docs/mcp/) (the sibling plane, one vocabulary) · [Circ
 
 The `agents:` section registers external A2A agents. Registering one turns on **two** directions, and they are gated separately.
 
-**The receiving side** — Busbar *fronts* those agents. It serves its own agent card, rewritten discovery cards for registered agents, and the A2A operation surface on three bindings. A caller talks to Busbar; Busbar relays to the registered backend.
+**The receiving side** — Busbar *fronts* those agents. It serves its own agent card and the A2A operation surface on three bindings. A caller talks to Busbar; Busbar relays to the registered backend.
 
 **The delegating side** — Busbar reaches each registered agent as a client, at that agent's own `url`, over the binding its verified card declares (see [Reaching an agent over the binding its card declares](#reaching-an-agent-over-the-binding-its-card-declares)), presenting busbar's own credential for it where one is configured.
 
@@ -32,89 +32,62 @@ Busbar's own push callback has one further condition: Busbar registers its callb
 
 ---
 
-## Configuration
+## Connecting a billing agent
 
-### Legacy registration input and migration
-
-The following unstamped 1.5 input is converted to format 2 on load; its pin objects are migration input, not canonical format-2 grammar. Split client identity references require the operator to combine the certificate chain and private key PEM into one secret before migration. For current inline and provider registrations, see [Registering an agent](#registering-an-agent).
-
-`agents:` is a sibling of `tools:` and the model plane's `pools:`: a map whose keys are registrations, with the same two words reserved at the section level on every plane.
-
-| Reserved section key | Type | Combine rule |
-|---|---|---|
-| `agents.hooks` | list of bare hook names | **ADDITIVE** — union with each agent's own `hooks:`, deduped by name |
-| `agents.upstream_credentials` | `own` (`passthrough` refused) | **OVERRIDE** — an entry's own value replaces it |
-| `agents.push` | `{ca: <PEM>}` | the operator CA every push delivery of this instance trusts **instead of** the public roots (see Push notifications) |
-
-Naming an agent `hooks` or `upstream_credentials` is refused by the shared section parser; `push` is reserved the same way.
-
-#### `agents.<name>` — one registered agent
-
-`deny_unknown_fields`: a typo'd key fails boot rather than silently un-pinning an agent.
-
-| Key | Type | Required | Default | Notes |
-|---|---|---|---|---|
-| `url` | string | **yes** | — | The agent's A2A endpoint. `http://` or `https://`, with a host and **no userinfo** (a `user@` or `user:password@` is refused without being repeated; the credential belongs under `upstream_credential:`). Never client-visible: callers reach it through Busbar. |
-| `pin` | object | **yes** | — | The out-of-band trust root. Required even when it is `unpinned`. A kernel-owned trust key: the kernel parses and judges it before the plane sees the section. |
-| `pin.mechanism` | `jws_issuer_key` \| `cert_spki` \| `mtls` \| `unpinned` | **yes** | — | The first three are authenticity roots; `unpinned` is not. Under `cert_spki` and `mtls` the pinned key is the far end's key, which the connector holds every connection to the agent to. `cert_spki`/`mtls` are checked on top of public-root chain validation; this build has no per-agent private root. |
-| `pin.key` | string | required for the three rooted mechanisms; refused for `unpinned` | — | JWS verification key, or a certificate SPKI hash. |
-| `pin.fingerprint` | string | no | absent | A canonical card fingerprint you already have. It is intent, not an approval: the registration still serves nothing until an operator runs `approve`. Absent is the normal first registration: capture the fingerprint at `connect` and approve it. |
-| `client_identity` | object | **required** when `pin.mechanism: mtls`; optional otherwise; **refused** on an `http://` URL | absent | The certificate Busbar PRESENTS to this endpoint. |
-| `client_identity.cert` | `SecretRef` | yes (within the block) | — | PEM chain, leaf first. |
-| `client_identity.key` | `SecretRef` | yes (within the block) | — | PEM private key (PKCS#8, PKCS#1 or SEC1). **There is deliberately no way to write PEM bytes here** — an inlined private key is a private key in every config dump, every `--validate` output and every admin GET. |
-| `reverify_ttl` | `<n><s\|m\|h\|d>` | no | `5s` | The longest a verification may be reused on the delegation path before the card is re-fetched and re-verified. `0` = strict-live; a larger value is an explicit security downgrade. A kernel-owned trust key. See [Tool and agent trust](/docs/tool-and-agent-trust/). |
-| `recovery_backoff` | `<n><s\|m\|h\|d>` | no | `15m` | How long after a DRIFT a clean answer is disbelieved. The only half of the cadence that is ever held. A kernel-owned trust key. |
-| `protocol_version` | string | no | absent | **Accepted and read by nothing.** The key is kept so an older config still parses; the plane pins nothing on it, and fetches the card at both well-known paths, canonical first, whatever version it names. |
-| `allow_private` | bool | no | `false` | Lets this agent's own private, loopback or link-local host be reached. It is judged for this registration alone and widens nothing else; a cloud-metadata address stays refused whatever is written. |
-| `upstream_credentials` | `own` | no; **`passthrough` refused** | | |
-| `upstream_credential` | object | no | absent | Busbar's own credential for this agent. See below. Absent ⇒ the agent is dialled with no credential. |
-| `egress_scopes` | list of strings | no | `[]` | **Refused when non-empty during migration** because no request is judged against this list. An empty list migrates; canonical registrations do not accept this key. What gates a hop is the caller key's own `agent:<id>` grant for the agent it reaches. |
-| `hooks` | list of bare names | no | `[]` | Adds to `agents.hooks:`. |
-
-**`upstream_credential`**, `deny_unknown_fields`, three fields and no more:
-
-| Field | Type | Required | Default | Notes |
-|---|---|---|---|---|
-| `secret` | `SecretRef` | **yes** | — | A reference, never the secret, never the caller's. |
-| `placement` | `bearer` \| `{ header: <name> }` | no | `bearer` | `bearer` sends `Authorization: Bearer <secret>`; `header:` sends the named header carrying the secret verbatim, which is several vendors' `APIKey` scheme. It is an enum precisely so a secret cannot be placed in a query string, which lands in every access log on the path. |
-| `lease_ttl_ms` | u64 milliseconds | **yes** | — | Must be > 0: a lease that expires at the instant it is minted is a credential that can never be presented. |
-
-The credential is **busbar's own**, never the caller's, and the plane never holds it: minting and presenting a lease is the host's. The plane's Statement lists `settings.*.upstream_credential.secret`, `settings.*.client_identity.cert` and `settings.*.client_identity.key` as the section's secret references, so `--validate` and boot resolve each one. A hop the host refuses because the agent's credential could not be leased is refused and logged as `BUSBAR-busbar-plane-agents-7013`. The host-side cause is logged beside it: `BUSBAR-8026` while a renewal fails (the held credential is still presented until its lease ends) and `BUSBAR-8027` when the lease ends unrenewed or the source confirms the credential revoked (not found or permission denied twice, one second apart). The door's public card fetch carries no credential.
+With an enabled `providers.billing` entry declaring `protocol: a2a` and the billing service URL, this format-2 fragment registers that service by name. The example uses discovery without a pin. For a production partner, configure its verified identity pin and approve the card before delegating.
 
 ```yaml
-public_url: https://gateway.example.com     # REQUIRED for the receiving side
-
 agents:
-  hooks: [pii-guard]                        # fires for every fronted agent
-
-  planner:
-    url: https://planner.vendor.example/a2a
-    pin: { mechanism: jws_issuer_key, key: "MCowBQYDK2Vw…" }
-    reverify_ttl: 5s
-    recovery_backoff: 15m
-    upstream_credential:
-      secret: { env: PLANNER_API_KEY }
-      placement: { header: X-API-Key }
-      lease_ttl_ms: 30000
-    hooks: [planner-audit]
+  format: 2
+  agents:
+    billing-help:
+      provider: billing
+      pin: unpinned
 ```
 
-#### Registering an agent
+A caller needs a grant for the agent. The agents plane maps A2A message parts through its own intermediate representation when translating supported bindings.
 
-Canonical registrations live under `a2a.agents` in a format-2 bag. An inline registration supplies `url`:
+### Caller dialects: A2A and AG-UI
+
+The agents plane serves two caller dialects: `a2a` and `ag-ui`. AG-UI is a served dialect beside A2A, not an unserved protocol. A browser run in the AG-UI dialect is decoded into the same typed agents representation as an A2A message, so grants and gates apply identically.
+
+An inline registration that states no protocol is an A2A agent: `a2a` is the default dialect. A named registration takes the `protocol` of its provider, so a `providers:` entry declaring `protocol: ag-ui` registers an AG-UI agent and one declaring `protocol: a2a` registers an A2A agent.
+
+## Configuration
+
+### Canonical format-2 registration
+
+The plane declares the host configuration section `agents`. Put the format number, instance hooks, optional push trust, and the inner `agents` registration map in this section. The plugin’s standalone authored schema uses the alias `a2a` for the same bag. Configure `public_url` on the host. Core resolves outbound connection fields before loading the plane.
 
 ```yaml
-a2a:
+public_url: https://gateway.example.com
+agents:
   format: 2
+  hooks: [pii-guard]
   agents:
     planner:
       url: https://planner.vendor.example/a2a
-      pin: unpinned
+      pin: cert_spki
+      tls:
+        pin_spki: ["sha256:…"]  # supply the actual certificate public-key pin
+      auth: planner-outbound
       reverify_ttl: 5s
+      recovery_backoff: 15m
       hooks: [planner-audit]
 ```
 
-`unpinned` has no authenticity root and cannot be approved. Use a rooted pin and configure its host-owned trust material before serving a fronted agent.
+| Registration field | Meaning |
+|---|---|
+| `pin` | Required mechanism string. Supported values are `cert_spki`, `mtls`, `jws_issuer_key` and `unpinned`. For a signing root, the host trust book holds the approved key. |
+| `url` or `provider` | Supply the inline endpoint URL or the name of a connection in the host’s provider library. |
+| `tls` | Inline TLS settings. `tls.client_identity` is a single secret reference whose value contains the certificate chain and private key together. For example, `{module: file, settings: {path: /run/secrets/client.pem}}`. |
+| `auth`, `upstream_credentials` | Core owns the outbound credential binding and mode. A named `auth` instance can supply the registration’s credential. |
+| `allow_private`, `insecure_transport`, `resource` | Optional inline host connection policy. Core validates the endpoint, the transport acceptance and its reason, and the resource label. |
+| `reverify_ttl`, `recovery_backoff`, `hooks` | Trust cadence and hooks for this registration. |
+
+Unstamped 1.5 registrations used a `pin` object and `upstream_credential`. During migration, a split `client_identity.cert` and `client_identity.key` requires the operator to combine the PEM material in a single secret and update the reference.
+
+#### Registering an agent
 
 A registration states where the agent is in one of two forms. Both are judged by core's one connection resolver, and the plane's own bag holds the same thing either way: this plane's keys, never a url, `auth` or `tls`.
 
@@ -127,76 +100,46 @@ providers:
     url: https://planner.vendor.example/a2a
     auth: planner-outbound
 
-a2a:
+agents:
   format: 2
   agents:
     planner:
-      provider: planner-a2a                # the connection comes from the entry
-      pin: jws_issuer_key                  # the signing root belongs to the host trust book
+      provider: planner-a2a
+      pin: jws_issuer_key
       reverify_ttl: 5s
       hooks: [planner-audit]
 ```
 
-The inline form writes the connection keys in the registration. A registration naming `provider:` may not combine it with `url`, `tls`, `auth`, `upstream_credentials`, `allow_private`, `insecure_transport` or `resource`; configure the connection on the provider entry.
+The inline form writes the same connection keys in the registration, as the canonical format-2 example shows. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
 
 `pin`, the cadence (`reverify_ttl`, `recovery_backoff`) and `hooks` stay on the registration: they say what this deployment trusts and when it looks again, not how to reach the agent. `url`, `tls`, `auth`, `upstream_credentials`, `allow_private` and `insecure_transport` are the connection's, whichever form carries them.
 
-### Boot refusals: the `agents:` section
+### Registration validation
 
-`validate_agent` is called both when the section is read from the config file and from the host's admin write path, so the API refuses exactly what the file refuses. The pin and the two cadence durations are kernel-owned trust keys and are judged by the kernel before the section reaches the validator.
+Core checks the endpoint and TLS configuration, resolves outbound credentials and validates provider references before the plane opens. An authored format-2 registration requires a supported pin mechanism string. A provider reference cannot be combined with inline connection fields. Unknown registration fields such as `protocol_version` or `egress_scopes` are refused. The plane accepts only its declared settings after core resolves the connection.
 
-| Refusal | Condition | Judged by |
-|---|---|---|
-| `url:` must name the agent's A2A endpoint | empty | `validate_agent` |
-| `url:` must be an http:// or https:// endpoint | any other scheme, checked at boot rather than at the first delegation | `validate_agent` |
-| `url:` carries a userinfo | `user@` or `user:password@` in the authority | `validate_agent` |
-| rooted `pin.mechanism` with no `pin.key`; `unpinned` carrying `pin.key`; an unparseable `reverify_ttl:` / `recovery_backoff:` | | the kernel (trust keys) |
-| `pin.mechanism: mtls` with no `client_identity:` | a client with nothing to present is refused at the handshake with `CertificateRequired`, not at the pin | `validate_agent` |
-| `client_identity:` on an `http://` URL | plaintext has no handshake to present a certificate in | `validate_agent` |
-| **`upstream_credentials: passthrough`** | per entry, and at the section level | `validate_agent`; the kernel for the section key |
-| `upstream_credential.lease_ttl_ms: 0` | | `validate_agent` |
-| `upstream_credential.placement.header:` empty | | `validate_agent` |
-| `egress_scopes:` is non-empty | the list is not enforced, so migration refuses it; canonical registrations refuse the key | the plane settings parser (`migrate.rs`) |
-| a dotted `hooks:` reference | the kernel sees every section; the plane's validator sees only its own | the kernel |
-
-**The `passthrough` refusal is the one to understand.** `passthrough` means "forward the CALLER's credential upstream". On the delegation plane that would hand a third-party vendor a working Busbar credential belonging to somebody else — the caller's key authenticated them *to Busbar* and authorised them against *Busbar's* scopes, and it means nothing anywhere else. **Busbar delegates as itself.** The word stays reserved on every plane so the vocabulary is learned once; the value is refused loudly.
 
 ### Auth is core's, as on every plane
 
-The plane carries no auth policy of its own. A caller is admitted by the same `auth.chain`, role bindings and budgets as on every other plane: with a credentialed chain, an audience on a Busbar-minted token plus that key's `agent` grants; with `auth: { chain: [anonymous] }`, the principal `anonymous`, narrowed by `role_bindings.anonymous` exactly as on the LLM plane (each role names a scope, here `allowed_agents`; admin scopes and verbs are refused) and billed to that binding. An empty `auth.chain` is refused for every plane alike.
+The plane carries no auth policy of its own. A caller is admitted by the same `auth.chain`, role bindings and budgets as on every other plane: with a credentialed chain, an audience on a Busbar-minted token plus that key's `agent` grants; with `auth: { chain: [anonymous] }`, the principal `anonymous`, narrowed by `role_bindings.anonymous` exactly as on the models plane (each role names a scope, here `allowed_agents`; admin scopes and verbs are refused) and billed to that binding. An empty `auth.chain` is refused for every plane alike.
 
 **Anonymous tasks are reached by their id alone.** The anonymous principal is one subject every credential-less caller shares, so its task records are never keyed by it: the plane states the task id to core as the session's handle, and core derives the caller scope from that id alone. A task one anonymous caller created is reached only by presenting its id; a foreign or guessed id finds no record (`TaskNotFound`), and nothing lists tasks across anonymous callers (an anonymous `ListTasks` is empty). The id is Busbar's own, 16 bytes of the host's randomness (see [Task ids](#task-ids)), never the agent's, so its unguessability does not depend on which ids the agent issues, and the agent's own id for the task never reaches the caller.
 
-### Failover pools: `agents.pools`
+### Upstream selection
 
-A pool under the `agents:` section's reserved `pools` sub-key is an A2A failover pool; the top-level `pools:` map belongs to the model plane, and which plane a pool is on is where you wrote it. It tells Busbar that two registrations are **the same agent registered twice**. The host hands the section its own pools, each pool's members in declared order, the first the primary.
-
-It is **opt-in, and declaring no A2A pool is exactly today's behaviour**.
-
-```yaml
-agents:
-  planner-eu: { url: https://eu.agents.example, pin: { mechanism: unpinned } }
-  planner-us: { url: https://us.agents.example, pin: { mechanism: unpinned } }
-  pools:
-    planner:
-      members: [planner-eu, planner-us]
-```
-
-**Interchangeability is checked, not asserted.** A fresh submission the walk places on a member whose approved card fingerprint is not the pool primary's is refused rather than relayed, logged as `BUSBAR-busbar-plane-agents-7003`. You are asserting only *"these names are the same deployment"*.
-
-Reroute never means Busbar found somewhere else to send a task on its own: there is no discovery, and no member you did not write down. It also applies to **fresh submissions only**: a request naming an existing task — or resuming an interrupted one under its `contextId` — goes to the member that holds it.
+Core owns pool configuration. The A2A plane binds each relayed request to one registered agent and declines any upstream candidate with a different name. See [Resolving an agent](#resolving-an-agent-at-the-plane-endpoint).
 
 ---
 
 ## The three bindings, and what is mounted
 
-The A2A specification models three bindings as three interfaces of **one** agent, and Busbar mounts them that way. The plane declares three dialects, in order, with JSON-RPC first.
+The A2A specification models three bindings as three interfaces of **one** agent, and Busbar mounts them that way. The plane declares `a2a` as its upstream protocol and selects the binding for each agent from its verified card.
 
 | Route | Method | Auth | What it is |
 |---|---|---|---|
 | `/.well-known/oauth-protected-resource/a2a` | GET | **none** | RFC 9728 metadata. |
 | `/.well-known/agent-card.json` | GET | **none** | Busbar's own agent card. |
-| `/a2a` and `/a2a/` | POST | chain | The JSON-RPC binding, plane-scoped: the agent is resolved from the caller's catalogue. |
+| `/a2a` and `/a2a/` | POST | chain | The root JSON-RPC endpoint. See [Resolving an agent](#resolving-an-agent-at-the-plane-endpoint). |
 | `/a2a/agents/{agent_id}` | GET | chain | One fronted agent's rewritten card. |
 | `/a2a/agents/{agent_id}/.well-known/agent-card.json` | GET | chain | The same card at the protocol's well-known path under the agent's endpoint. |
 | `/a2a/agents/{agent_id}` (and `/a2a/agents/{agent_id}/`) | POST | chain | The JSON-RPC binding, addressed to one agent. |
@@ -204,7 +147,7 @@ The A2A specification models three bindings as three interfaces of **one** agent
 | `/a2a/push` | POST | **none** (own token) | Busbar's own push-notification callback. See [Push notifications](#push-notifications). |
 | `/lf.a2a.v1.A2AService/{method}` | POST | chain | The gRPC binding. |
 
-The push callback is a public route on the data listener, declared among the plane's admin routes and served to an agent that holds no Busbar key. `/a2a/` with a trailing slash is a second claim rather than a redirect, and each configured agent's `/a2a/agents/<id>/` spelling is claimed exactly, because an A2A client joins relative calls to the card's `url` and arrives there.
+The plane declares the push callback as a public data route. The backend authenticates with its per-task callback token. The route table has one root JSON-RPC pattern and one parameterized agent JSON-RPC pattern. Both endpoints accept a trailing slash on POST.
 
 The gRPC binding is served at the path the vendored `a2a.proto`'s package and service name dictate and **cannot** be served under `/a2a`: a gRPC client is given an authority, never a path prefix. That path is claimed for the plane explicitly, so the gRPC leg's tokens are audience-checked too. The line is a transcoding: the call's protobuf request is composed into the v1.0 JSON-RPC request it is, served exactly as the JSON-RPC line serves its own, and the answer transcoded back.
 
@@ -226,15 +169,15 @@ Both dialects are accepted. The method spelling decides the dialect: v0.3's are 
 | `DeleteTaskPushNotificationConfig` | `tasks/pushNotificationConfig/delete` | `DELETE /tasks/{id}/pushNotificationConfigs/{config_id}` |
 | `GetExtendedAgentCard` | `agent/getAuthenticatedExtendedCard` | `GET /extendedAgentCard` |
 
-`ListTasks`, the four push-config verbs, and the refusals of `SubscribeToTask` are answered by Busbar itself from its own task records; every other method is relayed.
+Busbar answers `ListTasks` and the four push-config verbs from its own records. Busbar also answers `GetExtendedAgentCard` and its legacy equivalent with a local protocol error. It relays sends and task operations when they require an agent, with local replies such as a refusal to subscribe to a terminal task or a read of a finished task that never reached the agent.
 
 ### `ListTasks`
 
-An agent's own task list names every caller's tasks under the agent's own ids, and a task id is the whole capability to read or cancel a task, so Busbar never relays `ListTasks`: the agent is never asked and nothing is dialled. Busbar checks the caller's `agent:<id>` grant first (the plane's one scope kind, the same grant every call to the agent asks), and the call is admitted and metered as a call Busbar answers itself: nothing is sent to the agent, so no `a2a.request_bytes` or `a2a.response_bytes` are billed for it. A caller without the grant gets the usual `403`. Busbar then answers from the task records it keeps in the caller's own scope: one record for each task the caller created through Busbar, naming the agent that holds it. Only tasks on the agent the request names are listed. Another caller's tasks, and the agent's own ids for any task, are never in the answer. The parameters are judged after the grant, so a caller without it reads the `403` whatever it asked.
+Busbar answers `ListTasks` locally. After resolving the agent and confirming it is registered, Busbar checks the caller's `agent:<id>` grant. If the grant is missing, JSON-RPC and HTTP+JSON return HTTP `403`. gRPC returns HTTP `200` with `PERMISSION_DENIED` (`grpc-status: 7`) in the trailers. Busbar denies the request before returning any filter error or reading task records. Busbar lists only the tasks in the caller's scope that belong to the resolved agent, under Busbar's task ids. The call uses no upstream request or response bytes.
 
-- **What each task carries.** Each task is `{id, contextId, status: {state, timestamp}}`, the id Busbar's own (see [Task ids](#task-ids)). The state is the last one Busbar saw, spelled as the request's protocol version spells it: `TASK_STATE_WORKING` on a v1.0 request (the gRPC line, a request naming an `a2a-version` of 1.x, or the JSON-RPC method spelled `ListTasks`), `working` on a v0.3 one. When Busbar has seen none it is `TASK_STATE_UNSPECIFIED` (v0.3: `unknown`). `contextId` is the task's context as the agent named it (Busbar's id where the agent used its own task id), and `status.timestamp` is when Busbar last saw the state move (RFC 3339, UTC); either is omitted for a task whose record predates them. The answer has no history, status message or artifacts: Busbar keeps none, and `GetTask` returns the full task. A record from an earlier build that holds no agent's id for its task is not listed, since nothing can be done with that task (`GetTask` reads it as `TaskNotFound`).
-- **Paging.** Tasks are sorted by status timestamp, most recently moved first (A2A 3.1.4), the id breaking a tie; a task with no recorded time sorts last. `pageSize` is 1 to 100 (default 50); any other value is refused with `INVALID_PARAMS` (-32602). `nextPageToken` resumes after the last task of the page, and is empty on the last page; the token is opaque, names only a place in the caller's own list, and grants nothing. A `pageToken` Busbar did not issue is refused with `INVALID_PARAMS`. On the HTTP+JSON line the parameters are the query of `GET /tasks`; on JSON-RPC and gRPC they are the request's `params`.
-- **`totalSize`** is the number of matching tasks when that page was read. A terminal task's record expires 300 seconds after Busbar saw it end, so the count can fall between pages.
+- **What each task carries.** Each task is `{id, contextId, status: {state, timestamp}}`, the id Busbar's own (see [Task ids](#task-ids)). The binding rules below determine the protocol version used to represent the last state Busbar saw. For example, a working task uses `TASK_STATE_WORKING` in v1.0 and `working` in v0.3. When Busbar has seen no state, the response uses `TASK_STATE_UNSPECIFIED` in v1.0 and `unknown` in v0.3. `contextId` is the task's context as the agent named it (Busbar's id where the agent used its own task id), and `status.timestamp` is when Busbar last saw the state move (RFC 3339, UTC); either is omitted for a task whose record predates them. The answer has no history, status message or artifacts: Busbar keeps none, and a relayed `GetTask` returns the full task. The list omits unreadable records and records without an agent task id. Both count toward the caller's task bound.
+- **Paging.** Tasks are sorted by status timestamp, most recently moved first (A2A 3.1.4), the id breaking a tie; a task with no recorded time sorts last. `pageSize` is 1 to 100 (default 50); any other value is refused with `INVALID_PARAMS` (-32602). `nextPageToken` resumes after the last task of the page, and is empty on the last page; the token is opaque, names only a place in the caller's own list, and grants nothing. A malformed or unsupported cursor is refused with `INVALID_PARAMS`. The cursor is stateless and its contents do not authenticate who created it. On the HTTP+JSON line the parameters are the query of `GET /tasks`; on JSON-RPC and gRPC they are the request's `params`.
+- **`totalSize`** is the number of matching tasks when that page was read. The count can fall between pages as terminal task records expire or are evicted under the [retention limit](#retention).
 - **The bound.** If more than 256 tasks are held for this caller **across all agents**, the list is refused with `UNSUPPORTED_OPERATION` (-32004). Busbar refuses rather than answer with a truncated list. The count spans all agents because a task record's key does not name the agent.
 - **Filters.** `status` is applied, in either version's spelling; `TASK_STATE_UNSPECIFIED` filters nothing, and a word that names no state is refused with `INVALID_PARAMS`. `historyLength` is satisfied, since no history is returned (one that is not a non-negative integer is refused as malformed). `contextId` keeps only the caller's tasks of that context (an empty one filters nothing; another caller's task is never listed whatever its context). `statusTimestampAfter` (RFC 3339; on the HTTP+JSON line percent-encode `:` and `+`) keeps only tasks whose status moved strictly after it, and a task with no recorded time is not kept; a value that is not a timestamp is refused with `INVALID_PARAMS`. `includeArtifacts` must be a boolean, and is met either way: Busbar keeps no artifacts, so no task of the list carries an `artifacts` member (`GetTask` relays them). A filter is never silently ignored.
 - **Anonymous callers.** An anonymous caller's task records are keyed by each task's id, never by a caller (see [Auth is core's](#auth-is-cores-as-on-every-plane)). A list names no task, so it has no caller scope: an anonymous caller's list is empty, and it is never the agent's list.
@@ -242,7 +185,9 @@ An agent's own task list names every caller's tasks under the agent's own ids, a
 
 This list is not the agent's own list: see [the 1.6.0 upgrade notes](/docs/migration-1.6/#requests-and-callers).
 
-On the HTTP lines a request that names no protocol version is a 0.3 request (A2A 1.0 §3.6.2: an empty `A2A-Version` is 0.3), and a request on A2A 0.3.0's HTTP+JSON routes (`/v1/message:send`, `/v1/tasks/{id}`, ..., §3.2) is a 0.3 request whatever it names. On the JSON-RPC line the method's spelling decides. On the gRPC line a request is a 1.0 request: Busbar serves `lf.a2a.v1`, A2A 1.0's service, only. A2A 0.3.0 did publish a gRPC binding of its own (package `a2a.v1`, other messages); Busbar does not translate it, and a gRPC call that names an `a2a-version` other than 1.x is refused `VersionNotSupported` (`-32009`, gRPC `UNIMPLEMENTED`, "A2A version 0.3 is not served on the gRPC binding"), audited `agent.call` rejected, with nothing asked of core or dialled. A gRPC call that names no version is a 1.0 call. The version metadata key is `a2a-version`.
+For JSON-RPC, the method spelling determines the version regardless of the `A2A-Version` header. `ListTasks` selects 1.0 and `tasks/list` selects 0.3. For HTTP+JSON, the legacy `/v1/` route prefix after the mount or agent path always selects 0.3. On other HTTP+JSON routes, such as `GET /a2a/tasks`, the `A2A-Version` header takes precedence over the `a2a-version` query parameter. A missing or blank effective version and a 0.x version select 0.3, while a 1.x version selects 1.0.
+
+On the gRPC line a request is a 1.0 request: Busbar serves `lf.a2a.v1`, A2A 1.0's service, only. A2A 0.3.0 did publish a gRPC binding of its own (package `a2a.v1`, other messages); Busbar does not translate it, and a gRPC call that names an `a2a-version` other than 1.x is refused `VersionNotSupported` (`-32009`, gRPC `UNIMPLEMENTED`, "A2A version 0.3 is not served on the gRPC binding"), audited `agent.call` rejected, with nothing asked of core or dialled. A gRPC call that names no version is a 1.0 call. The version metadata key is `a2a-version`.
 
 ### Reaching an agent over the binding its card declares
 
@@ -256,17 +201,13 @@ Busbar dials a registered agent at its configured `url`, always, and **speaks to
 
 What is mapped, both ways, is the A2A data model the two versions share: the request's params, the message (A2A 0.3 `kind`-tagged parts with `user`/`agent` roles, A2A 1.0 one-of parts with `ROLE_USER`/`ROLE_AGENT`), the task, its status and state (`working` and `TASK_STATE_WORKING` are one state), artifacts, the two update events (0.3's `final` is stated where an agent left it out), `blocking` and `returnImmediately`, and the A2A errors of §5.4, by code, `ErrorInfo.reason` or gRPC status. A member the target version does not carry is not sent. On HTTP+JSON the task is named in the route, as each version spells it; on gRPC the call is the `lf.a2a.v1` protobuf message over core's gRPC carrier, so a gRPC-only agent needs the `grpc` transport installed. A call carries the `A2A-Version` of the leg it is sent on. Task ids are Busbar's on the caller's side and the agent's on the agent's side, exactly as on the caller's own leg ([Task ids](#task-ids)), and `a2a.request_bytes` and `a2a.response_bytes` are what the agent was sent and answered on its own leg.
 
-### Response staging limits
-
-Busbar retains at most **16 MiB per response unit** while translating an agent's answer or rewriting task ids. A unit is a whole unary JSON body, one SSE event including its framing, or one gRPC protobuf payload (the five framing bytes are additional). Complete stream events are drained before more input is staged, so the limit is independent of upstream piece boundaries and does not cap the stream's total bytes. A unit that exceeds the bound ends the answer with `InvalidAgentResponse`; further pieces are ignored. Translation may expand a unit's output. Core's plugin output and transport limits apply separately and can reject output below this staging ceiling.
-
 ### What Busbar publishes
 
-Busbar's own card advertises every binding the plane serves at its mount — `JSONRPC`, `HTTP+JSON`, `GRPC` — and the gRPC entry's address is the authority of `public_url`. A *fronted agent's* rewritten card advertises **`JSONRPC` only**, because the only thing mounted at `/a2a/agents/{id}` is the JSON-RPC endpoint: an interface entry busbar cannot serve there is dropped, and a card that offers no binding busbar serves there is refused. The rewrite sweeps every URL whose host is the backend's and refuses a card that still names the backend authority afterwards, so the backend endpoint is never published.
+Busbar's own card advertises every binding the plane serves at its mount — `JSONRPC`, `HTTP+JSON`, `GRPC` — and the gRPC entry's address is the authority of `public_url`. A *fronted agent's* rewritten card advertises **`JSONRPC` only**. The gateway also mounts agent-scoped HTTP+JSON operations under `/a2a/agents/{id}/{*rest}`. The card rewrite keeps only JSON-RPC interfaces and refuses cards that offer none. The rewrite collects the hosts of every declared endpoint, including bare gRPC authorities. It rewrites URLs on those hosts and refuses a card that still names one in a member name or text. The exact published gateway URL may appear in prose even when the backend shares the gateway host. Fronted cards omit both versions’ extended-card capability because the gateway declines extended-card requests for fronted agents.
 
 ### A gRPC-specific limit, stated
 
-The gRPC binding is a typed parse, so a proto field the SDK's conversions do not carry is a field dropped on this binding only.
+The gRPC binding transcodes requests and responses through the A2A Protobuf types. Decoding binary Protobuf and projecting data between bindings can drop fields the target data model does not carry. When Busbar parses JSON into a Protobuf message, the stricter ProtoJSON parser can reject unknown fields. A request that fails this conversion on the agent's gRPC leg is refused as `InvalidParams`. An answer that fails this conversion on the caller's gRPC leg returns `INTERNAL`.
 
 ---
 
@@ -274,19 +215,17 @@ The gRPC binding is a typed parse, so a proto field the SDK's conversions do not
 
 ### The audience
 
-The A2A plane's RFC 8707 resource indicator is **`<public_url>/a2a`**, derived rather than configured separately, so the audience a caller reads off the card and the one Busbar checks cannot be edited apart. The metadata document is at `<public_url>/.well-known/oauth-protected-resource/a2a` (`agents_snapshot_spec`). Both `/a2a` and `/lf.a2a.v1.A2AService` are claimed for the plane, so the gRPC leg's tokens are audience-checked too. An opaque bearer — one with no readable claims — is refused, for the reason given in [the MCP guide](/docs/mcp/#what-busbar-issues-and-what-it-does-not).
-
-For translated unary sends, the 1.0 default of waiting is written explicitly as 0.3 `blocking: true`. A 0.3 HTTP+JSON request follows its proto default of non-blocking, translated as `returnImmediately: true` in 1.0 and `blocking: false` on the 0.3 JSON-RPC binding. Omitted 0.3 JSON-RPC `blocking` has no default in its schema and is left unspecified. Explicit flags are inverted between versions.
+The agents plane's RFC 8707 resource indicator is **`<public_url>/a2a`**, derived rather than configured separately, so the audience a caller reads off the card and the one Busbar checks cannot be edited apart. The metadata document is at `<public_url>/.well-known/oauth-protected-resource/a2a` (`agents_snapshot_spec`). Both `/a2a` and `/lf.a2a.v1.A2AService` are claimed for the plane, so the gRPC leg's tokens are audience-checked too. An opaque bearer — one with no readable claims — is refused, for the reason given in [the MCP guide](/docs/mcp/#what-busbar-issues-and-what-it-does-not).
 
 ### The scheme Busbar advertises
 
-Each rewritten fronted-agent card advertises **`busbarA2aInbound`**, a `Bearer` scheme on the `authorization` header, in that card's protocol-version shape. The backend's own security schemes and requirements are replaced. The public gateway card is served without authentication and advertises no security scheme; it names no fronted agents. See [card.rs](../plane-agents/src/card.rs) and [fronted.rs](../plane-agents/src/fronted.rs).
+A fronted card advertises exactly one security scheme, **`busbarA2aInbound`**, on the `authorization` header with RFC 7235 scheme `Bearer`. Cards with a 1.0 `supportedInterfaces` list use `httpAuthSecurityScheme` and `securityRequirements`. Legacy 0.3 cards use `type: "http"`, `scheme: "Bearer"` and `security`. The rewrite replaces the backend’s schemes and requirements, and each skill inherits the gateway requirement. The credential kind an inbound caller presents is `a2a_inbound`.
 
 ### What Busbar signs, and what it does not
 
-**Rewritten fronted-agent cards are signed after the rewrite**, over the published document. The vendor's own `signatures` member is **dropped**: a signature over a document Busbar has changed would not verify. The public gateway card is built at open and served unsigned, including when the host has a signing key ([card.rs](../plane-agents/src/card.rs), `own`; [session.rs](../plane-agents/src/session.rs), the `CARD_ROOT` request branch).
+**Busbar's own public card is unsigned.** For a fronted agent, Busbar drops the vendor's `signatures` member during the rewrite and asks the host to sign the rewritten document with a detached JWS.
 
-The plane holds no signing key: it reaches the host's signing service, under the domain `a2a/agent-card-signing/v1`, with a `kid` prefixed `busbar-a2a-card-`, and the JWS header names `EdDSA`. A rewritten fronted-agent card is served unsigned when the host reports **no** signing key; a key that will not sign refuses that card. This signing behavior does not apply to the unsigned public gateway card.
+The host sets the JWS algorithm and key id. The plane serves the rewritten card unsigned when the host returns `R_UNSUPPORTED`. The host uses that status when no signer is configured or when the configured signer reports that it is unavailable. Other signing refusals, or a successful signing reply missing either JWS component, yield HTTP `503`.
 
 **There is no message-level signing of outbound requests.** The only other signature Busbar makes on this plane is the per-task push-callback token, which authenticates a backend calling *in*.
 
@@ -313,15 +252,17 @@ allowed_scopes:
 
 **The public card** at `/.well-known/agent-card.json` is unauthenticated and therefore carries **no enumeration of fronted agents** — it cannot ask who is asking.
 
-Fronted cards also publish extended-card support as false (1.0 `capabilities.extendedAgentCard`, 0.3 `supportsAuthenticatedExtendedCard`); other backend capability data is preserved. The public card declares `extendedAgentCard: false`. A2A 1.0 extended-card requests return `UnsupportedOperation` (`-32004`, HTTP 400, gRPC `UNIMPLEMENTED`), as required by §3.3.4. The legacy 0.3 method and `/v1/card` route retain `AuthenticatedExtendedCardNotConfigured` (`-32007`, HTTP 400). In 1.0, `ExtendedAgentCardNotConfigured` remains distinct: it describes an agent that advertises support but has no extended card configured.
+**The extended card** is disabled. The gateway answers the A2A 1.0 operation locally with `UnsupportedOperation` and the legacy 0.3 operation with `ExtendedAgentCardNotConfigured`.
 
 ### Resolving an agent at the plane endpoint
 
-A `POST /a2a` names no agent, so Busbar resolves one from **this caller's grants**: exactly one reachable entry is dispatched to; several are refused, naming them, telling the caller to address `/a2a/agents/{id}`.
+Busbar takes the agent from `/a2a/agents/{id}` first, then from the `agent` query parameter. If both are omitted and exactly one agent is configured, Busbar uses that agent. A fresh submission or `ListTasks` without a selected agent returns `InvalidParams` and asks the caller to use the agent path or `?agent=<id>`. Once it has a registered agent, Busbar checks the caller's `agent:<id>` grant. A send carrying only a `contextId` follows the fresh submission rules.
+
+A request naming a task looks up the task in the caller's scope. The record supplies the agent, and any agent selected from the path, query or sole registration must agree with it. An absent record or agent mismatch returns `TaskNotFound`. Operations that need an upstream hop are subject to core's grant check for the held agent. Local task replies use the caller-scoped record.
 
 ### The error vocabulary
 
-Every refusal on this plane is a JSON-RPC error whose HTTP status is the one A2A §5.4 binds to it, rather than `200`. `data` is a ProtoJSON **array** carrying a `google.rpc.ErrorInfo` with `domain: "a2a-protocol.org"` and the specification's `reason` token for the A2A-specific codes. On the gRPC line the error ends the call with a status and the `ErrorInfo` in its details.
+The table lists JSON-RPC error codes and their HTTP statuses. JSON-RPC places protocol details in `error.data`. HTTP+JSON uses a `google.rpc.Status` envelope with the HTTP code in `error.code`, a canonical status name in `error.status`, and details in `error.details`. A2A-specific details identify `a2a-protocol.org` and the protocol reason. gRPC returns its canonical status and structured details in trailers.
 
 | Error | Code | HTTP | `reason` |
 |---|---|---|---|
@@ -340,7 +281,7 @@ Every refusal on this plane is a JSON-RPC error whose HTTP status is the one A2A
 | `Internal` | `-32603` | 500 | — |
 | `Parse` | `-32700` | 400 | — |
 
-`TaskNotFound` is Busbar's own word for a task this caller does not hold: every local verb, and every relayed request addressed to a task (a task verb, or a message whose `taskId` names one), answers `404`, `-32001`, "no task with that id is open for this caller", and relays nothing. Another caller's task, a retired one and one that never existed read alike, so the refusal is no existence oracle. A `CancelTask` of a task Busbar holds as terminal answers `409`, `-32002`, from Busbar's own row. Busbar's own refusals of work it will not do for you are rendered as `UnsupportedOperation` with the reason in the message.
+A miss on a named-task lookup yields `TaskNotFound` before the request can be relayed. The status is HTTP `404` for JSON-RPC and HTTP+JSON, with code `-32001` for JSON-RPC, and `NOT_FOUND` (5) for gRPC. The message is `task not found: <id>`. Another caller's task, a retired task, a task that never existed and an unreadable task record all yield the same refusal. A `CancelTask` of a task Busbar holds as terminal answers `409`, `-32002`, from Busbar's own row. Busbar's own refusals of work it will not do for you are rendered as `UnsupportedOperation` with the reason in the message.
 
 ---
 
@@ -364,38 +305,31 @@ A repeated `completed` is refused because it is the shape of a duplicate deliver
 
 ### Task ids
 
-A fresh task's id is Busbar's own: **16 bytes from the host's random service, written as 22 characters of unpadded base64url** (RFC 4648 section 5). It names nothing: not the agent the caller addressed, not the pool member the walk placed it on, and not the agent's own id for the task, which never reaches a caller. A host whose randomness fails refuses the request `503` ("the task could not be recorded"); no other id is ever made up. No new id is minted when the request names a task the caller holds (in its `params`, or its message's `taskId`), or when its `contextId` names one of the caller's interrupted tasks on that agent — the newest such task moves back to `working` instead.
+A fresh task's id is Busbar's own: **16 bytes from the host's random service, written as 22 characters of unpadded base64url** (RFC 4648 section 5). The id is opaque. A host whose randomness fails refuses the request `503` ("the task could not be recorded"). To continue an existing task with a send or stream, put the public task id returned by Busbar in `message.taskId`. A send or stream carrying a `contextId` without a `taskId` mints a fresh task id when accepted.
 
-The agent's answer leaves under Busbar's identity: the far end's own task id is read first, then every task-id slot of the answer (the task's id, each `taskId`, its status message and its history) is written as Busbar's id, and a `contextId` equal to the far end's task id becomes Busbar's id too. A `referenceTaskIds` entry naming this task is translated; any other reference is dropped, in both directions, so neither side's ids cross. A JSON answer is held back until whole, a stream is rewritten one event at a time, and the JSON-RPC envelope's `id`, error objects and part content are left as the agent wrote them. A later request naming Busbar's id is sent on with the far end's id spliced in, every other byte as the caller wrote it.
+The agent's answer leaves under Busbar's identity: the far end's own task id is read from the task, update or standalone message. References to that task in the status message and history are written as Busbar's id, and an unmapped task reference in a nested message is omitted. A `contextId` equal to the far end's task id becomes Busbar's id too. A `referenceTaskIds` entry naming this task is translated; any other reference is dropped, in both directions, so neither side's ids cross. A JSON answer is held back until whole, a stream is rewritten one event at a time, and the JSON-RPC envelope's `id`, error objects and part content are left as the agent wrote them. A later request naming Busbar's id is sent on with the far end's id spliced in, every other byte as the caller wrote it.
 
 The map from Busbar's task id to the far end's is **kept in the task's own record, in the caller's scope** (the agent that holds the task, the last state seen, the agent's id for it), so it survives a restart and the plane holds no map in memory. Every lookup goes through the caller's own scoped read, so an id only translates for a task that caller holds.
 
-### Durability and on-demand integrity checks
+### Durability and chain verification
 
-Tasks are caller-scoped host records: a `task/<id>` record holds the last state and the agent's task id, and `task_event/<id>` is a separate hash chain. Each request reads its own task record. Every write of a task first claims the next sequence of its chain, so concurrent writers cannot interleave. Push configurations and webhook credentials are held in this plane instance's memory and do not survive a restart.
+The host keeps a caller-scoped task record and its event chain. A named request reads the task on demand from the caller’s scope. If the returned task record cannot be decoded, the lookup is handled as a miss and the caller receives `TaskNotFound`. Push registrations live in the plane instance’s memory.
 
-A fresh task is submitted and its dispatch recorded before the hop; a task that cannot be recorded refuses the request `503`, `-32603`, "the task could not be recorded". Concurrent state observations use a conditional record commit; only accepted observations are appended to the task's event chain ([session.rs](../plane-agents/src/session.rs), `flush_states` and `state_committed`).
+The administrative health read asks the host to verify event chains for up to 256 tasks held by the caller. Its response lists the first unverified entry for each affected task in `chain_breaks`, lists tasks with no usable chain state in `unread`, and sets `truncated` if the task list exceeded the bound. A reported break leaves the task record intact.
 
-Opening the plane does **not** scan or verify stored tasks. Integrity checking is an explicit operator request: `GET /api/v1/admin/health`, the plane's declared `health` operation. It lists at most 256 task records in the requesting subject's caller scope, then pages their chains through core's verified chain reader. Its report names `chain_breaks` and `unread`, and `truncated` indicates that the listing reached its bound. A break never deletes a task. A report for one subject does not establish integrity for other callers' records ([health.rs](../plane-agents/src/health.rs); [admin_openapi.json](../plane-agents/src/admin_openapi.json)).
-
-The old startup-restore diagnostics `2030`, `7024` and `7025` remain catalogue identifiers; do not rely on them as automatic restart integrity checks. Read the health report explicitly.
+`break_at_tail` is true when the last entry at the observed chain head is the first entry the host could not verify. That entry may be missing or invalid. The host reports the break position without identifying its cause. The deprecated `missing_tail` field remains an alias for `break_at_tail`.
 
 ### Retention
 
-A task observed in a terminal state is written with a **300-second host record TTL**; active task records use TTL zero (no expiry). These are task-record settings, not a promise that the event chain or a push configuration shares the same storage lifetime ([task.rs](../plane-agents/src/task.rs), `ttl_for`; [session.rs](../plane-agents/src/session.rs), `flush_states`).
+The plane writes a terminal task record with a **300-second TTL** and the `LK_RETAIN` flag. Core enforces the plane's `D_RETAIN_MAX` of **4096** retained task records per instance across caller scopes. A retained write that exceeds the limit evicts the oldest retained records first. An expired or evicted task record is unavailable to lookups.
 
-The retention contract remains:
-
-- at most **4096** terminal tasks are kept; past that the oldest go first, whatever their age;
-- **an active task — working or interrupted — is never touched**, however long it has been idle. Live tasks are bounded at admission by the kernel instead.
-
-There is no 32-task submission sweep in this implementation. Completion bookkeeping runs when a terminal state is recorded ([session.rs](../plane-agents/src/session.rs), `keep_finished`).
+Live task records have no TTL and stay outside this limit. Event chains use separate durable records, and push registrations live in memory.
 
 ---
 
 ## Push notifications
 
-A caller registers a push-notification config with the push-config verbs (`tasks/pushNotificationConfig/set` and `CreateTaskPushNotificationConfig`, `POST /tasks/{id}/pushNotificationConfigs`, and the gRPC method) on a task Busbar holds as live, that the caller created, and whose agent has named it; it expects a callback when its task moves. Busbar holds exactly **one config per task**: a second set replaces the first, and its token. A config set inline on a message (`configuration.pushNotificationConfig`) is not taken: the message is refused with `PushNotificationNotSupported`, never relayed, and the caller sets the config once the task exists.
+A caller registers a push-notification config with the push-config verbs (`tasks/pushNotificationConfig/set` and `CreateTaskPushNotificationConfig`, `POST /tasks/{id}/pushNotificationConfigs`, and the gRPC method) on a task Busbar holds as live, that the caller created, and whose agent has named it; it expects a callback when its task moves. Busbar holds **one config per task**. A second set for the same task replaces the config and token while keeping the last state the instance observed for that registration. A config set inline on a message (`configuration.pushNotificationConfig`) is not taken: the message is refused with `PushNotificationNotSupported`, never relayed, and the caller sets the config once the task exists.
 
 **What Busbar holds.** The config — the callback URL, the A2A version it was registered under (which decides the notification's shape), and, if the caller gave one, its `authentication` credential — is held in the instance's memory for the task's agent, from the set until the task ends or the config is deleted. A read verb answers `id` and `url` only and never echoes the credential. Because it is memory, **a restart or a reload forgets every config and refuses every earlier token**, and another replica holds its own: the caller sets the config again. The credential type has no `Display` and a redacted `Debug`; it reaches no log line, error text, record or agent, only the delivery's `Authorization` header.
 
@@ -409,25 +343,32 @@ A config's `authentication` must name a `scheme` (an HTTP authentication scheme 
 - a host that resolves to no addresses — "nothing was checked, so nothing is allowed";
 - an internal or metadata address.
 
-**Busbar's own callback at the agent.** Busbar does not hand the caller's URL or credential to the backend. When a set is taken, Busbar registers its own callback with the agent, `<public_url>/a2a/push`, under config id `busbar-<agent's task id>`, with `authentication: {scheme: Bearer, credentials: <token>}` (v0.3: `schemes: [Bearer]`), on the binding and version the agent's verified card declares (the caller's own when the card declares it), once the trust book serves the agent's card. The registration is best effort, never changes the caller's answer, and bills nothing. With a mounted HTTP `public_url`, Busbar's card says `pushNotifications: false` and every push-config verb returns `PushNotificationNotSupported` before task lookup or config storage. No config is held; configure an HTTPS `public_url` to serve these operations ([session.rs](../plane-agents/src/session.rs), `push_unsupported`). A delete forgets the config and its token, so the agent's registration is inert; get and list are answered from Busbar's registration and never reach the agent.
+**Busbar's own callback at the agent.** Busbar does not hand the caller's URL or credential to the backend. When a set is taken, Busbar registers its own callback with the agent, `<public_url>/a2a/push`, under config id `busbar-<agent's task id>`, with `authentication: {scheme: Bearer, credentials: <token>}` (v0.3: `schemes: [Bearer]`), on the binding and version the agent's verified card declares (the caller's own when the card declares it), once the trust book serves the agent's card. The registration is best effort, never changes the caller's answer, and bills nothing. With a mounted HTTP `public_url`, the card declares `pushNotifications: false` and every push-config operation returns `PushNotificationNotSupported` before lookup or storage. A delete forgets the config and its token, so the agent's registration is inert; get and list are answered from Busbar's registration and never reach the agent.
 
-**The callback token.** The token is `<agent's task id>.<64 lower-case hex>`: the first 32 bytes of the host signing service's signature over the domain `busbar-a2a-push-token\0` followed by Busbar's task id, which never leaves Busbar. The plane never holds the key: the host signs once, at the set, and the plane keeps the token's signature bytes for the task's life and compares a presented token against them in constant time, so a wrong token costs no host call. At most **4096** configs are held per instance; past that a set is refused (`503`) until a task ends.
+**The callback token** has the form `<agent's task id>.<64 lower-case hex>`. The hex encodes the first 32 bytes of the host signing service's signature. The signing input is `busbar-a2a-push-token/v1\0`, followed by Busbar's task id and a fresh 32-byte nonce from the host's random service. The agent receives its own task id and the signature fragment. The plane stores the signature bytes of the current registration and compares a presented token against them in constant time. If the random or signing service fails, the set returns `503` and the existing registration remains active. At most **4096** configs are held per instance. At capacity, a set for a task without a held config returns `503` until a slot is available.
+
+Once a caller-scoped lookup succeeds, a set reserves the agent task through the end of Busbar's callback registration with the agent. While the task is reserved, another set or delete for that task returns `503` and can be retried when the set finishes. Get and list continue to read the held config. A terminal state also prevents a pending set from installing a config after the task ends.
+
+If the same agent assigns the same task id to two Busbar tasks, this instance accepts a config for only one of them. The other task's set returns `503` before Busbar contacts the agent. It can retry after any pending set finishes and the held config, if any, is deleted or its task reaches a terminal state.
 
 **Busbar's callback endpoint** (`POST /a2a/push`) takes no Busbar key. The backend presents the token as `Authorization: Bearer <token>`. In order, each step a refusal that costs nothing further:
 
 | Condition | Answer |
 |---|---|
-| no token, a token this instance did not mint (another task's, a forged signature), or a task that has ended or was deleted | `401` |
+| missing token, malformed token, or token that fails to match a held registration | `401` |
 | the task's push-volume budget is spent: more than **60** pushes in its fixed **60-second** window | `429`, `Retry-After: 60` |
+| the instance already tracks **4096** active task windows and this task needs a new one | `503`, `Retry-After: 60` |
 | body over **64 KiB** | `413` |
 | body not JSON | `400` |
 | otherwise | `202` with an empty body |
 
+Each instance measures the task's window with its monotonic clock. Replacing or deleting the config preserves the count until that window expires.
+
 Every `401` carries the one sentence "this endpoint is addressed by the push token busbar registered with the agent", so existence is never revealed. Refusals are `{"error":{"message":…}}`, not a JSON-RPC error body.
 
-**The token's lifetime is the task's.** It is a capability for one task, not a one-time nonce: a backend reports `working`, then `input-required`, then `completed` with the same token. The report that moves the task to a terminal state is the last one it authorises: the token is forgotten once that report is taken, and it is also forgotten whenever the task ends any other way (a relayed answer, a cancel) or the config is deleted. An active task's token is never retired for idling.
+**The token lasts for the current registration.** A backend can report `working`, then `input-required`, then `completed` with the same token. A replacement config rotates the token. Busbar also forgets the token when the task reaches a terminal state or the config is deleted. An idle task keeps its token while its registration is active.
 
-**What a push moves.** The reported state goes through the transition rule: a terminal state is left by nothing, a state is not re-entered, and nothing goes back to `submitted`. A push that reports no state this build can read, the state the task already holds, a move the rule refuses, or a task other than the token's is `202` and moves nothing, so the backend does not retry-loop. **Nothing from the pushed body reaches the caller's webhook**: the onward delivery is composed from Busbar's own task id and the state.
+**What a push moves.** The reported state goes through the transition rule: a terminal state is left by nothing, a state is not re-entered, and nothing goes back to `submitted`. A push that reports no state this build can read, the state the task already holds, a move the rule refuses, or a task other than the token's is `202` and moves nothing, so the backend does not retry-loop. **Nothing from the pushed body reaches the caller's webhook**: the onward delivery is composed from Busbar's own task id and the state. A v0.3 notification uses the caller-visible context from registration. A replacement uses the task record's context when present, or keeps the context already held. If neither supplies a context, the notification uses the caller's task id.
 
 **The onward delivery** is shaped by the version the config was registered under, always with Busbar's ids:
 
@@ -449,47 +390,43 @@ That is v1.0: a `StreamResponse` with the task under `"task"` and the ProtoJSON 
 
 The circuit breaker runs on every plane, and a registered A2A agent is a cell on the same breaker a model lane sits on. See [Circuit breaker](/docs/circuit-breaker/) for the state machine.
 
-**These cells refuse on a trip and nothing less.** The plane declares `bench_below_trip_threshold: false` (its `declares.json` in GetBusbar/busbar-plane-a2a): one transient failure below the trip threshold never benches an agent's cell. An upstream's own `Retry-After` is still honoured. A failover pool's `breaker:` block, where its `agents.pools` entry states one, is read for an A2A pool exactly as for any other; otherwise the built-in defaults apply.
+Core's breaker policy controls whether a transient failure below the trip threshold starts a cooldown and whether to honour an upstream's `Retry-After`. The A2A plane classifies upstream attempts and reports numeric `Retry-After` delays for rate-limit and overload responses.
 
 A tripped agent answers **HTTP `503`** with a `Retry-After` and a JSON-RPC error. **A fresh submission the open breaker refused before the socket is opened and ended `rejected`, not `failed`**, and the refusal names its task id as a `google.rpc.ResourceInfo` in `error.data` (`resourceType: "a2a.busbar/task"`, `about_task`). The task id rides there rather than as a `taskId` member of the error object, because JSON-RPC 2.0 §5 admits only `code`, `message` and `data`. `failed` means *we tried and it broke*; `rejected` means *we did not accept this work*, which is what a breaker refusing to start a call has done. The calling agent decides whether and when to retry.
 
 **An addressed task is different.** A verb naming an existing task does not end it: that task exists at exactly one backend, and the row keeps its last-known state.
 
-For a member of an `agents.pools` failover pool, a fresh submission is placed by the pool's walk, so a tripped member is not by itself what produces a `rejected` task.
-
 ---
 
 ## Observability
 
-The plane declares the byte usage classes `a2a.request_bytes` and `a2a.response_bytes`; it does not declare custom push-drop counters ([lib.rs](../plane-agents/src/lib.rs), `Describe`). The names `busbar_a2a_push_notifications_dropped_total` and `busbar_a2a_push_outcomes_unfiled_total` are not emitted by this implementation and must not be used as evidence that no delivery was dropped.
+The host counts requests in its shared plane request metric families. The A2A plane declares no push-specific metric families. See [Observability](/docs/observability/) for request metrics and [Push notifications](#push-notifications) for the audit records of push delivery outcomes.
 
-Requests use the host's shared plane request metrics. For push delivery, inspect core's `plane_push_delivered`, `plane_push_refused`, `plane_push_failed` and `plane_push_expired` audit outcomes described under [Push notifications](#push-notifications). The plane queues delivery with a `PUSH` intent; it maintains no notification queue or owed-outcome metric book of its own ([push.rs](../plane-agents/src/push.rs), `Onward::put`).
+For incoming send and stream submissions, the plane reports `submitted_messages_total` and `submitted_parts_total` once on ingress. Each entry in the message’s parts array counts once, including a data part that contains its own JSON arrays. Request projections carry the numeric facts `message_count` and `part_count`. A hook rewrite updates those facts. Billing continues to use the existing usage classes.
 
-**Diagnostics.** The plane declares nineteen catalogue codes (its own `docs/diagnostics.json` holds each code's meaning and action):
+**Diagnostics.** The plane emits three of its nineteen declared codes. Retired codes are reserved for interpreting older logs. The catalogue entries are in `docs/diagnostics.json`.
 
 | Code | Slug |
 |---|---|
-| `BUSBAR-busbar-plane-agents-2030` | `a2a-task-chain-verify-failed` |
-| `BUSBAR-busbar-plane-agents-7003` | `a2a-pool-not-interchangeable` |
-| `BUSBAR-busbar-plane-agents-7013` | `a2a-outbound-cred-unleased` |
-| `BUSBAR-busbar-plane-agents-7018` | `a2a-relayed-stream-refused` |
-| `BUSBAR-busbar-plane-agents-7020` | `a2a-relayed-outcome-unrecorded` |
-| `BUSBAR-busbar-plane-agents-7021` | `a2a-relayed-submission-failed` |
-| `BUSBAR-busbar-plane-agents-7023` | `a2a-failure-unrecorded` |
-| `BUSBAR-busbar-plane-agents-7024` | `a2a-task-rows-unreadable` |
-| `BUSBAR-busbar-plane-agents-7025` | `a2a-task-state-unread` |
-| `BUSBAR-busbar-plane-agents-7031` | `a2a-split-record-unread` |
-| `BUSBAR-busbar-plane-agents-7032` | `a2a-split-record-stray-parts` |
-| `BUSBAR-busbar-plane-agents-7040` | `a2a-backend-task-id-unheld` |
-| `BUSBAR-busbar-plane-agents-7041` | `a2a-relay-endpoint-refused` |
-| `BUSBAR-busbar-plane-agents-7042` | `a2a-trust-sighting-unrecorded` |
-| `BUSBAR-busbar-plane-agents-7044` | `a2a-card-record-unread` |
+| `BUSBAR-busbar-plane-agents-2030` (retired) | `a2a-task-chain-verify-failed` |
+| `BUSBAR-busbar-plane-agents-7003` (retired) | `a2a-pool-not-interchangeable` |
+| `BUSBAR-busbar-plane-agents-7013` (retired) | `a2a-outbound-cred-unleased` |
+| `BUSBAR-busbar-plane-agents-7018` (retired) | `a2a-relayed-stream-refused` |
+| `BUSBAR-busbar-plane-agents-7020` (retired) | `a2a-relayed-outcome-unrecorded` |
+| `BUSBAR-busbar-plane-agents-7021` (retired) | `a2a-relayed-submission-failed` |
+| `BUSBAR-busbar-plane-agents-7023` (retired) | `a2a-failure-unrecorded` |
+| `BUSBAR-busbar-plane-agents-7024` (retired) | `a2a-task-rows-unreadable` |
+| `BUSBAR-busbar-plane-agents-7025` (retired) | `a2a-task-state-unread` |
+| `BUSBAR-busbar-plane-agents-7031` (retired) | `a2a-split-record-unread` |
+| `BUSBAR-busbar-plane-agents-7032` (retired) | `a2a-split-record-stray-parts` |
+| `BUSBAR-busbar-plane-agents-7040` (retired) | `a2a-backend-task-id-unheld` |
+| `BUSBAR-busbar-plane-agents-7041` (retired) | `a2a-relay-endpoint-refused` |
+| `BUSBAR-busbar-plane-agents-7042` (retired) | `a2a-trust-sighting-unrecorded` |
+| `BUSBAR-busbar-plane-agents-7044` (retired) | `a2a-card-record-unread` |
 | `BUSBAR-busbar-plane-agents-7045` | `a2a-hook-rewrite-not-applied` |
 | `BUSBAR-busbar-plane-agents-7046` | `a2a-hook-rewrite-unreadable` |
 | `BUSBAR-busbar-plane-agents-7050` | `a2a-push-check-unavailable` |
-| `BUSBAR-busbar-plane-agents-7104` | `plane-sse-frame-not-utf8` |
-
-Codes the plane no longer raises stay reserved in its catalogue and are never reissued to another meaning.
+| `BUSBAR-busbar-plane-agents-7104` (retired) | `plane-sse-frame-not-utf8` |
 
 ---
 
@@ -497,13 +434,13 @@ Codes the plane no longer raises stay reserved in its catalogue and are never re
 
 **Every admitted unit leaves an audit row**, action `agent.call`, resource `agent:<agent_id>`: `applied` when the unit was served (its hop left the plane, or the plane answered it), rejected when it was refused after its admission — a gate, a budget, a breaker, a hop that never left.
 
-**Billing.** The plane reports units and never a price: a hop's moved bytes, and a fee unit, `per_request`, reported `1` once the unit is served, so a unit refused before that has its fee refunded. Verbs Busbar answers itself (`ListTasks`, the push-config verbs) are metered against the agent they named. The task store records no charge: a charge, an audit row, a breaker verdict and an outbound credential are the kernel's.
+**Billing.** The plane declares and reports two usage classes. `a2a.request_bytes` counts bytes sent to an agent, and `a2a.response_bytes` counts bytes received from it. The kernel prices usage and records charges. Busbar returns the extended-card refusal before admitting an agent call. The kernel also manages audit records, breaker verdicts and outbound credentials.
 
 **Hooks** attach as `agents.hooks:` ∪ `agents.<agent>.hooks:`. The plane's tail declares its hooks gated. Busbar runs an agent's rewrites first, then its gates, so a gate screens what would be sent to the agent, never the caller's original: the projected `{tool, arguments}` (the method as the target, `params` as the arguments), and the message parts for a gate granted `prompt`. A veto is answered at the hook's own status. A hook that fails, or a rewrite the plane cannot apply to the message, follows that hook's `on_error`: `reject` refuses the call, any other lets it go on unchanged. A `prompt: rw` hook that names no `on_error` gets `reject`.
 
-**The per-task provenance chain** is one hash chain per task, kept and verified by the host. Each event carries `ts`, `kind`, `context_id`, `principal`, `agent_id` and `state`, each length-prefixed so no byte can cross a field boundary unseen; the host frames the previous hash, the chain's scope and the sequence ahead of them. `request_id` is not chained. Event kinds include `task.submitted`, `task.delegated`, `task.artifact`, the state moves, and the three push kinds above. The claim is **tamper-evidence, not tamper-prevention**: the caller-scoped health read reports breaks while keeping task rows.
+**The per-task provenance chain** is one hash chain per task, kept and verified by the host. Each event carries `ts`, `kind`, `context_id`, `principal`, `agent_id` and `state`, each length-prefixed so no byte can cross a field boundary unseen; the host frames the previous hash, the chain's scope and the sequence ahead of them. `request_id` is not chained. Event kinds include `task.submitted`, `task.delegated`, `task.artifact`, the state moves, and the three push kinds above. The caller-scoped health read reports breaks while keeping the task rows.
 
-**Egress is gated by the caller's grant.** A hop reaches an agent only when the caller's key holds the `agent:<id>` grant for that agent; Busbar does not spend its own credential on behalf of a caller that is not itself authorised for the backend agent. `egress_scopes:` is refused in canonical registrations; a non-empty legacy list is refused during migration.
+**Egress is gated by the caller's grant.** A hop reaches an agent only when the caller's key holds the `agent:<id>` grant for that agent; Busbar does not spend its own credential on behalf of a caller that is not itself authorised for the backend agent. `egress_scopes:` is refused, not read.
 
 ---
 
@@ -511,10 +448,8 @@ Codes the plane no longer raises stay reserved in its catalogue and are never re
 
 | Operation | What it does |
 |---|---|
-| `POST /api/v1/admin/agents/{name}/connect` | Fetches and verifies the registered agent's card and records its sighting. It approves nothing. Returns `agent`, `fingerprint`, `state`, `pin_mechanism`, `approvable`, `failure` and a `card` summary (`name`, `version`, `protocolVersion`, `url`). A verification failure is a `200` with `state: error` and a reason in `failure`. |
-| `POST /api/v1/admin/agents/{name}/approve` | Core's trust operation accepts `{"fingerprint":"…"}` for the sighting reported by `connect`. It compares the reviewed fingerprint with the current trust-book sighting, without fetching the card again. A stale fingerprint returns `409 reviewed_digest_stale`. |
-
-These operations are served at the absolute admin paths above. `connect` deliberately does not approve: adopting a sighting is a separate operator act. `unpinned` cannot be approved.
+| `POST /api/v1/admin/agents/{name}/connect` | The plane fetches and verifies the card and reports what was sighted. The report carries `agent`, `state`, `pin_mechanism`, `fingerprint`, `approvable`, `failure` and a `card` summary with `name`, `version`, `protocolVersion` and `url`. A failed verification reports `state: error`. |
+| `POST /api/v1/admin/agents/{name}/approve` | Core accepts `{"fingerprint":"…"}` for the current sighting and records the approval in the trust book. A changed fingerprint gives `409 reviewed_digest_stale`. A registration with `pin: unpinned` has no approvable root. |
 
 ---
 
@@ -524,4 +459,21 @@ Busbar's A2A claims are checked by the official A2A TCK (the publisher's own con
 
 The subject is booted on loopback rather than against a deployed URL, with a signing key generated by `busbar --generate-signing-key` and one audience-correct token: Busbar's A2A mount refuses any credential whose audience is not exactly `<public_url>/a2a`, and an opaque API key is refused outright, so there is no "just use an API key" path.
 
-**Stated gaps, worth knowing before you read a number:** the delegating direction is exercised only as far as the suite drives it, and a *fronted agent's* card advertises `JSONRPC` only, because `/a2a/agents/{id}` mounts a JSON-RPC endpoint and nothing else.
+The suite covers delegation through the cases it drives. For fronted-agent card discovery and mounted bindings, see [What Busbar publishes](#what-busbar-publishes).
+
+### Browser callers addressing an A2A agent
+
+A browser can address a named agent on either of these POST routes.
+
+| Caller | Path |
+|---|---|
+| AG-UI | `/a2a/ag-ui/{agent_id}` |
+| Vercel AI SDK useChat | `/a2a/ui-message-stream/{agent_id}` |
+
+Set `browser_origins` on the agent registration to list exact origins, for example
+`browser_origins: ["https://app.example"]`. An omitted or empty list admits only requests
+without an Origin header. An unlisted origin, including localhost, or multiple Origin headers
+gets HTTP 403. Core still authenticates the caller. The plane checks the caller's
+`agent:<agent_id>` grant and answers HTTP 400 naming `a2a` for a browser run addressed to
+an A2A backend. An agent registered with `protocol: ag-ui` is the AG-UI dialect's own backend;
+see "Caller dialects: A2A and AG-UI".

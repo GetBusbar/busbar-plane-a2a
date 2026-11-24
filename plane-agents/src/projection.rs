@@ -113,25 +113,22 @@ pub(crate) fn bodyless(binding: Binding, body: &[u8]) -> bool {
 /// `None` when a name repeats (`id` included): the params would be ambiguous, so the request is not projected
 /// and a rewrite of it is REFUSED R_INVALID.
 pub(crate) fn path_params(task: &str, query: &str) -> Option<Params<'static>> {
-    let mut names = BTreeSet::new();
+    let mut names = BTreeSet::from(["id".to_owned()]);
     let mut text = String::from("{\"id\":");
     text.push_str(&sonic_rs::to_string(task).ok()?);
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = decoded(name)?;
-        if name == "id" {
-            return None;
-        }
         text.push(',');
-        text.push_str(&sonic_rs::to_string(&name).ok()?);
+        text.push_str(&sonic_rs::to_string(name.as_str()).ok()?);
         if !names.insert(name) {
             return None;
         }
-        text.push(':');
         let value = decoded(value)?;
+        text.push(':');
         match value.parse::<i64>() {
             Ok(number) => text.push_str(&number.to_string()),
-            Err(_) => text.push_str(&sonic_rs::to_string(&value).ok()?),
+            Err(_) => text.push_str(&sonic_rs::to_string(value.as_str()).ok()?),
         }
     }
     text.push('}');
@@ -139,11 +136,8 @@ pub(crate) fn path_params(task: &str, query: &str) -> Option<Params<'static>> {
 }
 
 /// `text` with its `%XX` escapes decoded; `None` when an escape is malformed or the result is not UTF-8.
-fn decoded(text: &str) -> Option<Cow<'_, str>> {
+fn decoded(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
-    if !bytes.contains(&b'%') {
-        return Some(Cow::Borrowed(text));
-    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while let Some(&b) = bytes.get(at) {
@@ -156,7 +150,7 @@ fn decoded(text: &str) -> Option<Cow<'_, str>> {
             at += 1;
         }
     }
-    String::from_utf8(out).ok().map(Cow::Owned)
+    String::from_utf8(out).ok()
 }
 
 /// The same params: the same members with equal values, in any order.
@@ -229,83 +223,66 @@ pub(crate) enum Unfit {
 /// the hook wrote it) or a JSON string that parses to one. A turn with no content and no role is read as the
 /// content itself.
 pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
-    let count = json::parse(conversation)
-        .map_err(|_| Unfit::Unreadable)?
+    let reply = json::parse(conversation).map_err(|_| Unfit::Unreadable)?;
+    let messages = reply
         .get("messages")
         .and_then(|m| m.as_array())
-        .ok_or(Unfit::Unreadable)?
-        .len();
-    let messages = sonic_rs::get(conversation, ["messages"]).map_err(|_| Unfit::Unreadable)?;
-    let mut params: Option<Params<'static>> = None;
-    let mut seen = 0usize;
-    for message in sonic_rs::to_array_iter(messages.as_raw_str()) {
-        let message = message.map_err(|_| Unfit::Unreadable)?;
-        seen += 1;
-        let raw = message.as_raw_str();
-        let tree = json::parse(raw.as_bytes()).map_err(|_| Unfit::Unreadable)?;
-        let content;
-        let candidate = match tree.get("content") {
-            Some(_) => {
-                content = sonic_rs::get(raw, ["content"]).map_err(|_| Unfit::Unreadable)?;
-                content.as_raw_str()
-            }
-            None if tree.get("role").is_none() => raw,
-            None => continue,
-        };
-        // Only the final turn supplies params. Earlier turns still undergo the same structural checks.
-        if seen == count {
-            params = match json::parse(candidate.as_bytes()) {
-                Ok(value) if value.is_object() => Some(Params(Cow::Owned(candidate.to_owned()))),
-                Ok(value) => value
-                    .as_str()
-                    .and_then(Params::from_text)
-                    .map(Params::owned),
-                Err(_) => None,
-            };
-        }
-    }
-    if seen != count {
-        return Err(Unfit::Unreadable);
-    }
-    params.ok_or(Unfit::NoParams)
+        .ok_or(Unfit::Unreadable)?;
+    let index = messages.len().checked_sub(1).ok_or(Unfit::NoParams)?;
+    let last = &messages[index];
+    let array_text = sonic_rs::get(conversation, ["messages"]).map_err(|_| Unfit::Unreadable)?;
+    let last_text =
+        sonic_rs::get(array_text.as_raw_str(), [index]).map_err(|_| Unfit::Unreadable)?;
+    let content;
+    let candidate = if last.get("content").is_some() {
+        content =
+            sonic_rs::get(last_text.as_raw_str(), ["content"]).map_err(|_| Unfit::Unreadable)?;
+        content.as_raw_str()
+    } else if last.get("role").is_none() {
+        last_text.as_raw_str()
+    } else {
+        return Err(Unfit::NoParams);
+    };
+    Params::from_text(candidate)
+        .map(Params::owned)
+        .or_else(|| {
+            sonic_rs::from_str::<String>(candidate)
+                .ok()
+                .and_then(|text| Params::from_text(&text).map(Params::owned))
+        })
+        .ok_or(Unfit::NoParams)
 }
 
 /// `body` with its params replaced by `params`, every other member (and its order) as the caller wrote it; `None`
 /// when `body` carries no params object to replace.
 pub(crate) fn with_params(binding: Binding, body: &[u8], params: &Params<'_>) -> Option<Vec<u8>> {
-    let root = json::parse(body).ok()?;
-    if !root.is_object() {
-        return None;
-    }
-    if binding == Binding::Rest {
-        drop(root);
-        std::str::from_utf8(body).ok()?;
-        return Some(params.text().as_bytes().to_vec());
-    }
-    let (span, prefix) = match root.get("params") {
-        Some(original) if original.is_object() => (params_span(body)?, b"".as_slice()),
-        Some(_) => return None,
-        None => {
-            // Missing params are an implicit object. Insert them as the envelope's last member.
-            let close = body.iter().rposition(|&b| b == b'}')?;
-            let empty = body[..close]
-                .iter()
-                .rev()
-                .find(|b| !b.is_ascii_whitespace())
-                == Some(&b'{');
-            let prefix = if empty {
-                b"\"params\":".as_slice()
-            } else {
-                b",\"params\":".as_slice()
-            };
-            (close..close, prefix)
+    params_in(binding, body, &json::parse(body).ok()?)?;
+    match binding {
+        Binding::JsonRpc | Binding::Grpc => {
+            let mut out = Vec::with_capacity(body.len() + params.text().len());
+            match params_span(body) {
+                Some(span) => {
+                    out.extend_from_slice(&body[..span.start]);
+                    out.extend_from_slice(params.text().as_bytes());
+                    out.extend_from_slice(&body[span.end..]);
+                }
+                None => {
+                    // No `params` member (read as `{}`): it is added as the object's last member.
+                    let close = body.iter().rposition(|&b| b == b'}')?;
+                    let head = &body[..close];
+                    let empty = head.iter().rev().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+                    out.extend_from_slice(head);
+                    out.extend_from_slice(if empty {
+                        b"\"params\":"
+                    } else {
+                        b",\"params\":"
+                    });
+                    out.extend_from_slice(params.text().as_bytes());
+                    out.extend_from_slice(&body[close..]);
+                }
+            }
+            Some(out)
         }
-    };
-    drop(root);
-    let mut out = Vec::with_capacity(body.len() - span.len() + prefix.len() + params.text().len());
-    out.extend_from_slice(&body[..span.start]);
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(params.text().as_bytes());
-    out.extend_from_slice(&body[span.end..]);
-    Some(out)
+        Binding::Rest => Some(params.text().as_bytes().to_vec()),
+    }
 }

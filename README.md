@@ -22,10 +22,9 @@ scope (`STORE`) and finds it for `tasks/get`, `tasks/cancel`, a message continui
 set (`LOOKUP`), encodes one upstream request per attempt, says what each attempt's answer was (`ATTEMPT`),
 relays the answer, and reports request and response bytes (`USAGE`).
 
-Busbar serves its public discovery card when configured with a public URL. It verifies and rewrites fronted
-agent cards to Busbar's addresses and asks the host to sign those cards. The gateway's public card declares
-`extendedAgentCard: false`. A2A 1.0 extended-card requests return `UnsupportedOperation`; legacy 0.3 requests retain `AuthenticatedExtendedCardNotConfigured`. Operators can fetch and verify a registered agent's card with `connect`.
-A push callback a client sets
+Busbar serves its public discovery card when configured with a public URL. For a fronted agent it verifies the
+upstream card, rewrites the endpoint and authentication fields, and asks the host to sign the published card.
+Operators can fetch and verify a registered agent's card with the `connect` operation. A push callback a client sets
 (the set verb, or an inline `configuration.pushNotificationConfig`) is never forwarded, so the caller's URL and
 credential never reach the agent: core judges the URL (`JUDGE`, OPEN_WEB, resolve and refuse private), anything
 but `https` is refused by scheme, and a refused verdict is answered in its own words. An allowed set is held for
@@ -37,11 +36,14 @@ answered by busbar. An inline config on a message is not taken (PushNotification
 ## Settings
 
 ```yaml
-agents:
-  vendor:
-    url: https://agent.example.com/a2a      # converted into agents.vendor.url (core-owned)
-    pin: { mechanism: cert_spki, key: "sha256:..." }
-    upstream_credential: { secret: { env: VENDOR_KEY }, placement: bearer, lease_ttl_ms: 5000 }
+a2a:
+  format: 2
+  agents:
+    vendor:
+      url: https://agent.example.com/a2a      # core-owned
+      pin: cert_spki                    # the bare mechanism word
+      tls: { pin_spki: ["sha256:..."] }       # the pinned key is the connection's, not the agent's
+      auth: { bearer: { secret: { env: VENDOR_KEY } } }
 ```
 
 Canonical format 2 keeps registrations under `agents`. This image declares `/agents/*` to core.
@@ -65,18 +67,19 @@ a2a:
 The raw schema entry point is `#/$defs/user_configuration`; its `a2a` property is the native
 settings bag, with registrations at `/agents/*` relative to that bag. `resource` is optional,
 nullable core policy metadata, limited by canonical host validation to 128 UTF-8 bytes without
-control characters. It does not reach the lifecycle parser. The older example above requires
-unstamped migration; its pin object is not the canonical format-2 pin string.
+control characters. It does not reach the lifecycle parser. The first example is canonical: `pin` is the
+bare mechanism word and an SPKI pin is the connection's `tls.pin_spki`. Older input, where `pin` is an
+object, is converted on open.
 
 `open` converts older input and always returns normalized CONFIG. Converted dial facts stay inside the
 registration; no UPSTREAM fragment is emitted. TRUST_APPROVAL fragments for signing roots are unchanged.
 A client identity is one secret reference containing the certificate chain and private key PEM;
 separate certificate/key references refuse conversion with bundle guidance. Newer formats refuse R_VERSION.
 
-## Errors
-
-The numbers this plugin may raise are declared in `describe` and documented in `docs/diagnostics.json`.
+Canonical TLS identity example: `tls: {client_identity: {module: file, settings: {path: /run/secrets/client.pem}}}`. The referenced file contains both certificate chain and private key PEM. Split-identity migration refusal leaves the authored source unchanged; combine the PEM material under operator custody and update the reference before retrying.
 
 Per-agent client-identity probing remains pending.
 
-Canonical TLS identity example: `tls: {client_identity: {module: file, settings: {path: /run/secrets/client.pem}}}`. The referenced file contains both certificate chain and private key PEM. Split-identity migration refusal leaves the authored source unchanged; combine the PEM material under operator custody and update the reference before retrying.
+## Errors
+
+The numbers this plugin may raise are declared in `describe` and documented in `docs/diagnostics.json`.

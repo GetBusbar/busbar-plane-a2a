@@ -4,7 +4,9 @@
 //! The protocol layer: which operation a request is (both spellings, both bindings), which task and agent it
 //! names, and what an A2A error looks like on the wire. Pure functions, no host.
 
-use crate::proto::{error_body, locate, parse_rest, Binding, Op, Parsed, RpcFail};
+use sonic_rs::JsonValueTrait;
+
+use crate::proto::{error_body, locate, message_task, parse_rest, Binding, Op, Parsed, RpcFail};
 
 /// One JSON-RPC request body, read and understood as `request` does.
 fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
@@ -14,7 +16,8 @@ fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
 
 /// The id a create's answer is recorded under.
 fn task_id_of(body: &[u8]) -> Option<String> {
-    crate::task::heard(body, &[]).id
+    let (seen, loose) = crate::task::heard(body, &[]);
+    seen.id.or(loose)
 }
 
 fn rpc(method: &str, params: &str) -> Vec<u8> {
@@ -63,6 +66,75 @@ fn both_spellings_of_a_method_are_one_operation() {
     }
     let list = parse_rpc(&rpc("ListTasks", "{}")).expect("ListTasks");
     assert_eq!(list.op, Op::ListTasks);
+}
+
+#[test]
+fn a_json_rpc_request_declares_its_method_once() {
+    let valid = parse_rpc(&rpc("ListTasks", r#"{"metadata":{"method":"label"}}"#))
+        .expect("the method inside params is application data");
+    assert_eq!(valid.op, Op::ListTasks);
+
+    for (body, id) in [
+        (
+            br#"{"jsonrpc":"2.0","id":"sample","method":"ListTasks","metho\u0064":"ListTasks"}"#.as_slice(),
+            Some("sample"),
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":"sample","id":"other","method":"ListTasks","method":"ListTasks"}"#,
+            None,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":{},"method":"ListTasks","method":"ListTasks"}"#,
+            None,
+        ),
+    ] {
+        let fail = parse_rpc(body).expect_err("a repeated method cannot select an operation");
+        assert_eq!(fail.reason, "INVALID_REQUEST");
+        assert_eq!(fail.id.as_ref().and_then(|value| value.as_str()), id);
+        if id.is_none() {
+            assert!(fail.id.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_submission_uses_only_the_canonical_direct_message_selector() {
+    let params = r#"{"message":{"taskId":"draft","metadata":{"task_id":"label"},"parts":[{"data":{"task_id":3}}]}}"#;
+    for method in [
+        "message/send",
+        "SendMessage",
+        "message/stream",
+        "SendStreamingMessage",
+    ] {
+        let parsed = parse_rpc(&rpc(method, params)).expect("canonical task selector");
+        assert_eq!(parsed.task.as_deref(), Some("draft"));
+        let fail = parse_rpc(&rpc(method, r#"{"message":{"task_id":null}}"#))
+            .expect_err("a direct noncanonical member is invalid");
+        assert_eq!(fail.reason, "INVALID_PARAMS");
+        assert_eq!(fail.id.as_ref().and_then(|value| value.as_u64()), Some(7));
+    }
+
+    let rest = crate::json::parse(params.as_bytes()).expect("REST params");
+    assert_eq!(message_task(&rest, false), Ok(Some("draft")));
+    let rest = crate::json::parse(br#"{"message":{"taskId":"draft","task\u005fid":null}}"#)
+        .expect("REST params");
+    assert!(message_task(&rest, false).is_err());
+}
+
+#[test]
+fn repeated_submission_containers_agree_on_the_task() {
+    let same = br#"{"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"taskId":"draft","taskId":"draft"},"message":{"taskId":"draft"}},"params":{"message":{"taskId":"draft"}}}"#;
+    let parsed = parse_rpc(same).expect("the canonical selectors agree");
+    assert_eq!(parsed.task.as_deref(), Some("draft"));
+
+    for body in [
+        br#"{"jsonrpc":"2.0","method":"SendMessage","params":{"message":{},"message":{"task_id":null}}}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","method":"SendMessage","params":{"message":{}},"params":{"message":{"task_id":null}}}"#,
+        br#"{"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"taskId":"draft"}},"params":{"message":{}}}"#,
+    ] {
+        let fail = parse_rpc(body).expect_err("all occurrences participate in selector admission");
+        assert_eq!(fail.reason, "INVALID_PARAMS");
+    }
 }
 
 #[test]
@@ -125,7 +197,17 @@ fn a_protocol_error_carries_its_error_info_detail() {
     let rest = error_body(Binding::Rest, None, &f);
     let r: serde_json::Value = serde_json::from_slice(&rest).expect("json");
     assert_eq!(r["error"]["code"], 404);
+    assert_eq!(r["error"]["status"], "NOT_FOUND");
     assert_eq!(r["error"]["details"][0]["reason"], "TASK_NOT_FOUND");
+}
+
+#[test]
+fn a_generic_rest_conflict_keeps_its_existing_status_word() {
+    let fail = RpcFail::refused(409, "conflict");
+    let rest = error_body(Binding::Rest, None, &fail);
+    let body: serde_json::Value = serde_json::from_slice(&rest).expect("json");
+    assert_eq!(body["error"]["code"], 409);
+    assert_eq!(body["error"]["status"], "INTERNAL");
 }
 
 #[test]

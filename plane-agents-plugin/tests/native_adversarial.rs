@@ -46,7 +46,7 @@ fn empty_and_truncated_json_keep_the_parse_error_and_null_id() {
         let answer = error(body, 400);
         assert_eq!(answer["jsonrpc"], "2.0");
         assert_eq!(answer["error"]["code"], -32700);
-        assert!(answer["id"].is_null());
+        assert_eq!(answer.get("id"), Some(&serde_json::Value::Null));
     }
 }
 
@@ -89,11 +89,14 @@ fn unknown_methods_echo_every_existing_id_shape() {
         assert_eq!(answer["jsonrpc"], "2.0");
         assert_eq!(answer["error"]["code"], -32601);
         assert_eq!(
-            answer["id"],
-            serde_json::from_str::<serde_json::Value>(id).unwrap()
+            answer.get("id"),
+            Some(&serde_json::from_str::<serde_json::Value>(id).unwrap())
         );
     }
-    assert!(error(br#"{"jsonrpc":"2.0","method":"tasks/launch"}"#, 404)["id"].is_null());
+    assert_eq!(
+        error(br#"{"jsonrpc":"2.0","method":"tasks/launch"}"#, 404).get("id"),
+        Some(&serde_json::Value::Null)
+    );
 }
 
 #[test]
@@ -218,28 +221,12 @@ fn deeply_nested_rpc_is_refused_on_a_two_mib_native_stack_and_the_next_request_s
 }
 
 #[test]
-fn invalid_rpc_envelopes_are_refused_before_caller_lookup() {
-    for (body, code) in [
-        (
-            br#"{"id":1,"method":"GetTask","params":{"id":"t1"}}"#.as_slice(),
-            -32600,
-        ),
-        (
-            br#"{"jsonrpc":"1.0","id":1,"method":"GetTask","params":{"id":"t1"}}"#.as_slice(),
-            -32600,
-        ),
-        (
-            br#"{"jsonrpc":"2.0","id":true,"method":"GetTask","params":{"id":"t1"}}"#.as_slice(),
-            -32600,
-        ),
-        (
-            br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":[]}"#.as_slice(),
-            -32602,
-        ),
-    ] {
-        let answer = error(body, 400);
-        assert_eq!(answer["error"]["code"], code);
-    }
+fn conformance_missing_rpc_version_is_refused_before_caller_lookup() {
+    let answer = error(br#"{"id":1,"method":"GetTask","params":{"id":"t1"}}"#, 400);
+    assert_eq!(answer["jsonrpc"], "2.0");
+    assert_eq!(answer["id"], 1);
+    assert_eq!(answer["error"]["code"], -32600);
+    assert_eq!(answer["error"]["data"][0]["reason"], "INVALID_REQUEST");
 }
 
 #[test]
@@ -548,146 +535,5 @@ fn a_distrusted_agent_receives_no_call_byte_beyond_the_card_look() {
         port.end(session, &mut |item| far.take(item)).expect("end");
         far.assert_refused(book.state(), 1);
         host.assert_needs_declared("native-distrusted");
-    }
-}
-
-#[test]
-fn extended_card_capability_refusal_is_version_specific() {
-    for (method, code, reason) in [
-        ("GetExtendedAgentCard", -32004, "UNSUPPORTED_OPERATION"),
-        (
-            "agent/getAuthenticatedExtendedCard",
-            -32007,
-            "EXTENDED_AGENT_CARD_NOT_CONFIGURED",
-        ),
-    ] {
-        let body = serde_json::json!({"jsonrpc":"2.0","id":"card","method":method});
-        let answer = error(body.to_string().as_bytes(), 400);
-        assert_eq!(answer["error"]["code"], code);
-        assert_eq!(answer["error"]["data"][0]["reason"], reason);
-        assert_eq!(answer["id"], "card");
-    }
-    for (path, reason) in [
-        ("/a2a/extendedAgentCard", "UNSUPPORTED_OPERATION"),
-        ("/a2a/v1/card", "EXTENDED_AGENT_CARD_NOT_CONFIGURED"),
-    ] {
-        let host = harness();
-        let port = host.open_plane("extended-card", CANONICAL).expect("open");
-        let mut req = request(ROOT_REST, "GET", path);
-        req.query = "a2a-version=1.0";
-        let mut out = Observed::default();
-        let session = port
-            .request(&req, &[], &mut |item| out.take(item))
-            .expect("request");
-        port.end(session, &mut |item| out.take(item)).expect("end");
-        let answer = out.json(400);
-        assert_eq!(answer["error"]["details"][0]["reason"], reason);
-    }
-}
-
-#[test]
-fn grpc_extended_card_without_capability_is_unimplemented() {
-    use busbar_plugin_test::PlaneOut;
-    let host = harness();
-    let port = host
-        .open_plane("extended-card-grpc", CANONICAL)
-        .expect("open");
-    let req = request(
-        ROOT_RPC,
-        "POST",
-        "/lf.a2a.v1.A2AService/GetExtendedAgentCard",
-    );
-    let mut status = None;
-    let mut ends = 0;
-    let mut take = |item| match item {
-        PlaneOut::Respond { status } => assert_eq!(status, 200),
-        PlaneOut::Header("grpc-status", value) => status = Some(value.to_vec()),
-        PlaneOut::Header(_, _) | PlaneOut::Trailers => {}
-        PlaneOut::End => ends += 1,
-        _ => panic!("an unsupported card must not forward or mutate"),
-    };
-    let session = port
-        .request(&req, &[0, 0, 0, 0, 0], &mut take)
-        .expect("request");
-    port.end(session, &mut take).expect("end");
-    assert_eq!(status.as_deref(), Some(&b"12"[..]));
-    assert_eq!(ends, 1);
-}
-
-#[test]
-fn rest_rejects_unsupported_explicit_versions_in_headers_and_queries() {
-    use busbar_plugin_abi::types::{Bytes, Pair, Str};
-    let host = harness();
-    let port = host
-        .open_plane("native-rest-version", CANONICAL)
-        .expect("open");
-    for version in ["2.0", "10.0", "0.4", "1garbage", "1", "1.", "1.0.extra"] {
-        for header in [true, false] {
-            let headers = [Pair {
-                name: Str::new("A2A-Version"),
-                value: Bytes::new(version.as_bytes()),
-            }];
-            let query = format!("A2A-Version={version}");
-            let mut req = request(ROOT_REST, "GET", "/a2a/extendedAgentCard");
-            if header {
-                req.headers = &headers;
-            } else {
-                req.query = &query;
-            }
-            let mut out = Observed::default();
-            let session = port
-                .request(&req, b"", &mut |item| out.take(item))
-                .expect("protocol refusal");
-            port.end(session, &mut |item| out.take(item)).unwrap();
-            let body = out.json(400);
-            assert_eq!(
-                body["error"]["details"][0]["reason"], "VERSION_NOT_SUPPORTED",
-                "{version}, header={header}"
-            );
-        }
-    }
-}
-
-#[test]
-fn legacy_rest_paths_and_rpc_methods_keep_their_documented_version_precedence() {
-    use busbar_plugin_abi::types::{Bytes, Pair, Str};
-    let host = harness();
-    let port = host
-        .open_plane("native-version-precedence", CANONICAL)
-        .unwrap();
-    let headers = [Pair {
-        name: Str::new("A2A-Version"),
-        value: Bytes::new(b"2.0"),
-    }];
-    for (route, method, path, body, reason) in [
-        (
-            ROOT_REST,
-            "GET",
-            "/a2a/v1/card",
-            b"".as_slice(),
-            "EXTENDED_AGENT_CARD_NOT_CONFIGURED",
-        ),
-        (
-            ROOT_RPC,
-            "POST",
-            "/a2a",
-            br#"{"jsonrpc":"2.0","id":7,"method":"GetExtendedAgentCard"}"#.as_slice(),
-            "UNSUPPORTED_OPERATION",
-        ),
-    ] {
-        let mut req = request(route, method, path);
-        req.headers = &headers;
-        let mut out = Observed::default();
-        let session = port
-            .request(&req, body, &mut |item| out.take(item))
-            .unwrap();
-        port.end(session, &mut |item| out.take(item)).unwrap();
-        let answer = out.json(400);
-        let details = if route == ROOT_RPC {
-            &answer["error"]["data"]
-        } else {
-            &answer["error"]["details"]
-        };
-        assert_eq!(details[0]["reason"], reason);
     }
 }

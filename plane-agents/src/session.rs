@@ -25,20 +25,22 @@
 //!    `rewrite`, which replaces the params the agent is sent.
 //! 3. `upstream` encodes exchange 0 for core's chosen attempt; `piece(FROM_UPSTREAM)` classifies the agent's
 //!    answer (`ATTEMPT`), relays it, records the task it names (`STORE`: ttl 0 while active, the terminal TTL
-//!    once ended) with one `STORE(LK_CHAIN)` event per state seen, and reports the bytes (`USAGE`).
+//!    once ended) with one `STORE(LK_CHAIN)` event per accepted state transition, and reports the bytes (`USAGE`).
 //! 4. `render` states a core refusal in A2A's error shape; `end` has nothing left to say.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::sync::Arc;
 
 use busbar_plugin_abi::fail::{fact, refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
+use busbar_plugin_abi::host::{CryptoErr, Host, HostExt};
 use busbar_plugin_abi::plane::{
     self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, SightRec,
     StoreRec, Target, TrustAns, TrustRec, UpNew,
 };
-use busbar_plugin_abi::records::{tag as generic, FactRec, Out, Records, Reply, U32Rec, Writer};
+use busbar_plugin_abi::records::{
+    commit as record_commit, tag as generic, FactRec, Out, RecPredRec, RecPutRec, Records, Reply,
+    Writer,
+};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
 use sonic_rs::{JsonValueTrait, Value};
@@ -46,9 +48,11 @@ use sonic_rs::{JsonValueTrait, Value};
 use crate::attempt::{classify, Verdict};
 use crate::card_verify::{self, Asked};
 use crate::connect::{self, Connect};
+use crate::dialect::BrowserLine;
 use crate::fronted::{self, Signature};
 use crate::grpc;
 use crate::health::{self, Health};
+use crate::ir::ContentFacts;
 use crate::json::{self, Unread};
 use crate::leg::{self, Leg, Reach};
 use crate::list;
@@ -57,16 +61,15 @@ use crate::projection::{self, Projection, Unfit};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
 use crate::task;
-use crate::wire;
+use crate::wire::{self, commit, upstream_head};
 use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
-
-/// The most finished task records retained by an instance.
-const FINISHED_MAX: usize = 4096;
 
 /// `a2a-hook-rewrite-not-applied`: a hook's rewrite yields no params this request can carry.
 const ERR_REWRITE_NOT_APPLIED: u16 = 7045;
 /// `a2a-hook-rewrite-unreadable`: a hook's rewrite is not a conversation's messages list.
 const ERR_REWRITE_UNREADABLE: u16 = 7046;
+const TASK_REWRITE_REFUSAL: &str = "the request could not be rewritten for the agent";
+const ERR_PUSH_MINT: u16 = 7050;
 /// The `check` words of the delegation path's trust intents: the gate before any FORWARD, the card's signature
 /// on a look, and the book's word on the card a look just sighted.
 const CHECK_GATE: u32 = 1;
@@ -123,7 +126,9 @@ enum Stage {
 /// One A2A request in flight (the session type of IF 6.5).
 #[derive(Debug, Default)]
 pub struct Call {
+    browser_line: Option<BrowserLine>,
     binding: Binding,
+    screen_output: bool,
     op: Op,
     task: Option<String>,
     /// The JSON-RPC `id`, as JSON text.
@@ -134,8 +139,12 @@ pub struct Call {
     http_method: &'static str,
     /// REST path after the mount plus its query; empty for JSON-RPC.
     tail: String,
-    /// What the agent is sent: the request's body, a gRPC call's composed to JSON-RPC.
+    /// The caller's request body, composed to JSON-RPC for gRPC. Hooks read and replace this form.
     body: Vec<u8>,
+    /// The accepted copy with task ids rewritten, when different from the caller's body.
+    upstream_body: Option<Vec<u8>>,
+    #[cfg(test)]
+    test_rewrite_limit: Option<usize>,
     version: Option<Vec<u8>>,
     extensions: Option<Vec<u8>>,
     /// The push callback the request sets, read by the plane; judged by core and never relayed.
@@ -144,26 +153,29 @@ pub struct Call {
     /// The attempt in progress was classified RETRY or HARD: no client record may follow it.
     failed: bool,
     responded: bool,
-    /// Task and usage bookkeeping has been emitted for this response.
-    finalized: bool,
-    /// A streamed answer's head (status, content type), held until its first bytes are relayed: the caller's
+    /// A held answer's head (status, content type), emitted with the first event or whole body. The caller's
     /// answer is committed to a stream at the first event, so a hop that fails before it is still a failed
     /// attempt (docs/a2a.md "Delegating work").
     held_head: Option<(u16, String)>,
     /// The call itself went out to the agent (not only a look at its card).
     dialled: bool,
-    /// The agent's answer was cut after the caller's answer began: the stream is ended, nothing more is relayed.
+    /// A broken or oversized response was ended. Ignore further upstream pieces.
     cut: bool,
     /// A fresh task's record and its id fact were stated.
     recorded: bool,
-    /// The id of a task this exchange just stored finished: the plane keeps at most [`FINISHED_MAX`] such
-    /// records, so [`A2a::keep_finished`] takes it into the ledger once the piece is handled.
-    ended_now: Option<String>,
-    /// The state the caller's record held for the task this request names (None = none recorded, or a create).
+    /// The latest task state observed while rewriting the answer for the caller.
+    delivered_state: Option<&'static str>,
+    /// The last accepted state of this call's task, initially read from its record for an existing task.
     held_state: Option<&'static str>,
-    state_writes: StateWrites,
-    /// The context id the caller's record held for that task.
-    held_context: Option<Arc<str>>,
+    /// Wall-clock time of the last recorded state transition, when available.
+    held_at: Option<u64>,
+    /// The context id last recorded for that task.
+    held_context: Option<String>,
+    /// Exact key and value of the last active, contextless row, for a conditional update.
+    context_basis: Option<Vec<u8>>,
+    /// One proposed context, adopted only when core confirms the write.
+    pending_context: Option<String>,
+    context_check: u32,
     /// The task's id on each side (docs/a2a.md "Task ids"): busbar's minted for a create, or the one the caller
     /// named with the agent's from its record. Set, the agent's answer is held back until whole and leaves under
     /// busbar's id.
@@ -172,8 +184,6 @@ pub struct Call {
     withheld: Vec<u8>,
     /// How much of `withheld` was searched without finding an event's end.
     withheld_searched: usize,
-    /// Whether this attempt's SSE prefix has been decided.
-    sse_started: bool,
     /// The `health` read in progress.
     health: Option<Health>,
     /// The `connect` in progress.
@@ -198,13 +208,11 @@ pub struct Call {
     /// A push-config set's id and credential, read with the request (never relayed).
     push_set: Option<push::SetCfg>,
     /// The config id a push-config get or delete names.
-    push_named: Option<String>,
-    /// Watches locally observed terminal state while the caller-scoped lookup is outstanding.
+    push_named: Option<Result<String, RpcFail>>,
+    /// Watches for terminal state while the caller-scoped lookup is outstanding.
     push_lookup: Option<push::Lookup>,
-    /// Owns the backend task slot while a push set is prepared and mirrored.
+    /// The remote task reserved by a push-config set until its mirror finishes.
     push_reservation: Option<push::Reservation>,
-    /// The push-config verb is spelled in A2A v1.0 (the request's `v1`): it is answered (and mirrored) in v1.0's shapes.
-    push_v1: bool,
     /// Busbar's own callback registration for the agent (the mirror of a set): while it is held, the call to the
     /// agent is this and nothing the caller sent, and the caller's answer is its config whatever the agent says.
     mirror: Option<Vec<u8>>,
@@ -233,15 +241,9 @@ impl Call {
             .and_then(|s| sonic_rs::from_str(s).ok())
     }
 
-    /// The leg the caller spoke: its binding at its version (busbar's own callback registration at the version
-    /// the caller's set was spelled in).
+    /// The leg the caller spoke: its binding at its version.
     fn caller_leg(&self) -> Leg {
-        let v1 = match self.binding {
-            Binding::Grpc => true,
-            _ if self.mirror.is_some() => self.push_v1,
-            _ => self.v1,
-        };
-        Leg::new(self.binding, v1)
+        Leg::new(self.binding, self.binding == Binding::Grpc || self.v1)
     }
 
     /// The leg the call is held in, and its answer relayed from: the caller's own, but a gRPC call, which is held
@@ -251,6 +253,38 @@ impl Call {
             Binding::Grpc => Leg::new(Binding::JsonRpc, true),
             _ => self.caller_leg(),
         }
+    }
+
+    fn named_task(&self) -> Option<(&str, &str)> {
+        let ids = self.ids.as_ref()?;
+        Some((ids.ours.as_str(), ids.far.as_deref()?))
+    }
+
+    fn prepare_body(
+        &self,
+        body: &[u8],
+        read: Option<&Result<Value, Unread>>,
+    ) -> Result<Option<Vec<u8>>, task::RequestRewriteError> {
+        let named = self.named_task();
+        if self.mirror.is_some() || (named.is_none() && !self.op.creates_task()) || body.is_empty()
+        {
+            return Ok(None);
+        }
+        let parsed;
+        let read = match read {
+            Some(read) => read,
+            None => {
+                parsed = json::parse(body);
+                &parsed
+            }
+        };
+        let Ok(root) = read else {
+            return Ok(None);
+        };
+        let limit = body.len().max(leg::HELD_MAX);
+        #[cfg(test)]
+        let limit = self.test_rewrite_limit.unwrap_or(limit);
+        task::to_agent(self.op, self.binding != Binding::Rest, root, named, limit)
     }
 
     /// The leg the agent is reached over, as its card declared it in `word` ([`leg::declared`]). A call that cannot
@@ -271,6 +305,7 @@ impl Call {
                         &self.body,
                         &self.tail,
                         self.rpc_id.as_deref(),
+                        None,
                     )?;
                 }
                 self.far = Some(leg);
@@ -296,12 +331,77 @@ impl Call {
         drop(self.push_reservation.take());
         self.stage = Stage::Answered;
         self.responded = true;
+        if self.screen_output {
+            state_error(out, fail)?;
+        }
+        if self.browser_line.is_some() {
+            return wire::respond(
+                out,
+                fail.http,
+                "application/json",
+                &BrowserLine::error(fail),
+            );
+        }
         if self.binding == Binding::Grpc {
             return grpc::refuse(out, fail);
         }
         let id = fail.id.clone().or_else(|| self.rpc_id_value());
         let body = proto::error_body(self.binding, id.as_ref(), fail);
         wire::respond(out, fail.http, "application/json", &body)
+    }
+}
+
+fn entitle_agent(call: &mut Call, out: &mut impl Writer) -> Result<(), Fail> {
+    let agent = call.agent.as_deref().ok_or_else(Fail::unsupported)?;
+    out.put_pod_tail(
+        tag::ENTITLE,
+        &EntitleRec { check: 1, _r: 0 },
+        grant(agent).as_bytes(),
+    )?;
+    call.stage = Stage::Entitling;
+    Ok(())
+}
+
+impl A2a {
+    fn browser_request(
+        &self,
+        req: &PlaneReq<'_>,
+        line: BrowserLine,
+        out: &mut impl Writer,
+    ) -> Result<Call, Fail> {
+        let mut call = Call {
+            browser_line: Some(line),
+            ..Call::default()
+        };
+        let registered = line
+            .agent(req.path.get())
+            .and_then(|name| self.agents.get_key_value(name));
+        let Some((name, agent)) = registered else {
+            call.refuse(out, &RpcFail::refused(404, "no such agent"))?;
+            return Ok(call);
+        };
+        let mut origins = req
+            .headers
+            .get()
+            .iter()
+            .filter(|pair| pair.name.get().eq_ignore_ascii_case("origin"))
+            .map(|pair| pair.value.get());
+        if let Some(origin) = origins.next() {
+            if origins.next().is_some()
+                || !std::str::from_utf8(origin).is_ok_and(|value| {
+                    crate::dialect::origin_admitted(value, &agent.browser_origins)
+                })
+            {
+                call.refuse(
+                    out,
+                    &RpcFail::refused(403, "origin is not allowed for this agent"),
+                )?;
+                return Ok(call);
+            }
+        }
+        call.agent = Some(name.clone());
+        entitle_agent(&mut call, out)?;
+        Ok(call)
     }
 }
 
@@ -332,6 +432,10 @@ struct Look {
     probe: bool,
     status: u16,
     card: Vec<u8>,
+    /// Interfaces from this fetch, published only after trust succeeds.
+    legs: u64,
+    /// Only discovery keeps the parsed card for rewriting after the trust verdict.
+    for_rewrite: Option<Value>,
     /// The card ran past [`connect::CARD_MAX`].
     over: bool,
     step: Step,
@@ -344,6 +448,8 @@ impl Look {
             probe: false,
             status: 0,
             card: Vec::new(),
+            legs: 0,
+            for_rewrite: None,
             over: false,
             step: Step::Fetching,
         }
@@ -364,6 +470,8 @@ impl Look {
     fn restart(&mut self) {
         self.status = 0;
         self.card.clear();
+        self.legs = 0;
+        self.for_rewrite = None;
         self.over = false;
     }
 
@@ -376,22 +484,20 @@ impl Look {
         self.card.extend_from_slice(&bytes[..bytes.len().min(room)]);
     }
 
-    /// Why the card held is no card to verify; `None` when it is one.
-    fn unread(&self) -> Option<Cow<'static, str>> {
+    /// Read the complete successful response within the card and JSON depth bounds.
+    fn read(&self) -> Result<Value, Cow<'static, str>> {
         if !(200..300).contains(&self.status) {
-            return Some(Cow::Owned(format!(
+            return Err(Cow::Owned(format!(
                 "the agent answered its card with {}",
                 self.status
             )));
         }
         if self.over {
-            return Some(Cow::Borrowed(
+            return Err(Cow::Borrowed(
                 "the agent's card is larger than a card may be",
             ));
         }
-        crate::json::parse(&self.card)
-            .is_err()
-            .then_some(Cow::Borrowed(card_verify::NOT_JSON))
+        crate::json::parse(&self.card).map_err(|_| Cow::Borrowed(card_verify::NOT_JSON))
     }
 }
 
@@ -403,36 +509,29 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         .find_map(|(k, v)| (k == name).then(|| v.to_owned()))
 }
 
-/// Unversioned HTTP+JSON defaults to 0.3; an explicit unsupported version never falls back.
-fn rest_version(version: Option<&[u8]>) -> Result<bool, RpcFail> {
-    let named = version.unwrap_or_default().trim_ascii();
+/// The dialect of an unversioned HTTP+JSON route. The header takes precedence over the query.
+fn rest_version(header: Option<&[u8]>, query: &str) -> Result<bool, RpcFail> {
+    let named = header
+        .map(Cow::Borrowed)
+        .or_else(|| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(key, _)| list::unquery(key).eq_ignore_ascii_case("a2a-version"))
+                .map(|(_, value)| Cow::Owned(list::unquery(value).into_bytes()))
+        })
+        .unwrap_or_default();
+    let named = named.trim_ascii();
     if named.is_empty() {
         return Ok(false);
     }
-    match proto::version_parts(named) {
-        Some((b"1", _)) => Ok(true),
-        Some((b"0", b"3")) => Ok(false),
+    match proto::version_major(named) {
+        Some(b"0") => Ok(false),
+        Some(b"1") => Ok(true),
         _ => Err(RpcFail::version_not_supported(
             "the A2A version named is not served on the HTTP+JSON binding",
         )),
     }
-}
-
-/// The refusal of a gRPC call that names an A2A version other than 1.x in `a2a-version` (docs/a2a.md "The three
-/// bindings"): the line serves `lf.a2a.v1`, A2A 1.0, only. A call that names none is a 1.0 call.
-fn grpc_version(version: Option<&[u8]>) -> Option<RpcFail> {
-    let named = version?.trim_ascii();
-    if named.is_empty() || proto::version_parts(named).is_some_and(|(major, _)| major == b"1") {
-        return None;
-    }
-    // The version is the caller's own text: it is repeated only when it is a short `major.minor`.
-    let shown = std::str::from_utf8(named)
-        .ok()
-        .filter(|v| v.len() <= 16 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
-    Some(RpcFail::version_not_supported(&match shown {
-        Some(v) => format!("A2A version {v} is not served on the gRPC binding"),
-        None => "the A2A version named is not served on the gRPC binding".to_owned(),
-    }))
 }
 
 /// The query of a REST tail (`<path>?<query>`); empty when it has none.
@@ -465,57 +564,28 @@ fn verb(method: &str) -> Option<&'static str> {
         .find(|verb| method.eq_ignore_ascii_case(verb))
 }
 
-/// A header value an upstream sent, lent from the head it came in.
-type Sent<'a> = Option<Cow<'a, str>>;
-
-/// The head an upstream answered with: status, content type and `retry-after`.
-fn upstream_head(bytes: &[u8]) -> Option<(u16, Sent<'_>, Sent<'_>)> {
-    let mut status = None;
-    let mut content_type = None;
-    let mut retry_after = None;
-    for rec in Records::new(bytes).flatten() {
-        match rec.tag {
-            generic::H_STATUS => {
-                status = rec
-                    .pod::<U32Rec>()
-                    .ok()
-                    .and_then(|r| u16::try_from(r.value).ok());
-            }
-            generic::PAIR => {
-                if let Ok((name, value)) = rec.pair() {
-                    if name.eq_ignore_ascii_case("content-type") {
-                        content_type = Some(String::from_utf8_lossy(value));
-                    } else if name.eq_ignore_ascii_case("retry-after") {
-                        retry_after = Some(String::from_utf8_lossy(value));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    status.map(|s| (s, content_type, retry_after))
-}
-
-impl Plane for A2a {
-    type Session = Call;
-
-    fn request(
+impl A2a {
+    fn read_request<W: Writer>(
         &self,
         h: &Host,
         req: &PlaneReq<'_>,
         body: Bytes<'_>,
-        out: &mut Out<'_>,
+        out: &mut W,
     ) -> Result<Call, Fail> {
         if req.route == route::PUSH_IN {
             return self.push_in(h, req, body.get(), out);
+        }
+        if let Some(line) = BrowserLine::at(req.route) {
+            return self.browser_request(req, line, out);
         }
         let path = req.path.get();
         let loc = proto::locate(path);
         let query = req.query.get();
         let body = body.get();
-        let is_grpc = grpc::method(path).is_some();
+        let grpc_method = grpc::method(path);
         let mut call = Call {
             binding: binding_of(req.route, req.method.get(), path),
+            screen_output: req.flags & plane::RQ_OUTPUT != 0,
             op: Op::Card,
             agent: loc
                 .agent
@@ -610,8 +680,8 @@ impl Plane for A2a {
 
         // The gRPC line is A2A 1.0's `lf.a2a.v1` service: a call naming another version (A2A 0.3.0's gRPC binding
         // is its own `a2a.v1` service) is refused VersionNotSupported, never translated, with nothing asked of core.
-        if is_grpc {
-            if let Some(fail) = grpc_version(call.version.as_deref()) {
+        if let Some(method) = grpc_method {
+            if let Some(fail) = crate::dialect::grpc_version(call.version.as_deref()) {
                 call.refuse(out, &fail)?;
                 wire::audit(
                     out,
@@ -621,10 +691,14 @@ impl Plane for A2a {
                 )?;
                 return Ok(call);
             }
+            if proto::op_of(method) == Some(Op::ListTasks) {
+                self.list_grpc(&mut call, body, out)?;
+                return Ok(call);
+            }
         }
 
-        // A gRPC call is composed to the JSON-RPC request it states; any other body is JSON as it came.
-        let composed = match is_grpc.then(|| grpc::compose(path, body)) {
+        // Other gRPC calls are composed to the JSON-RPC request they state. JSON bodies are read as they came.
+        let composed = match grpc_method.map(|_| grpc::compose(path, body)) {
             Some(Err(fail)) => {
                 call.refuse(out, &fail)?;
                 return Ok(call);
@@ -654,17 +728,23 @@ impl Plane for A2a {
                 };
                 parsed.and_then(|mut p| {
                     if p.op.creates_task() {
-                        if let Ok(root) = read() {
-                            proto::message_fields(root)?;
-                            p.task = proto::message_task(root);
+                        let root = read();
+                        if let Some(line) = root.as_ref().ok().and_then(BrowserLine::submission) {
+                            return Err(line.incompatible(crate::UPSTREAM_DIALECT));
                         }
+                        p.task = rest_message_task(root)
+                            .map_err(RpcFail::invalid_params)?
+                            .map(str::to_owned);
                     }
                     Ok(p)
                 })
             }
             (Binding::Rest, _) => Err(RpcFail::method_not_found(path)),
             (Binding::JsonRpc | Binding::Grpc, _) => match read() {
-                Ok(root) => proto::parse_rpc(root),
+                Ok(root) => proto::parse_rpc(root).map_err(|fail| {
+                    BrowserLine::submission(root)
+                        .map_or(fail, |line| line.incompatible(crate::UPSTREAM_DIALECT))
+                }),
                 Err(why) => Err(RpcFail::unread(why)),
             },
         };
@@ -690,22 +770,13 @@ impl Plane for A2a {
                 .and_then(|m| m.as_str())
                 .is_some_and(|m| !m.contains('/')),
             Binding::Rest if proto::rest_v03(loc.rest) => false,
-            Binding::Rest => {
-                let version = call.version.as_deref().or_else(|| {
-                    query
-                        .split('&')
-                        .filter_map(|pair| pair.split_once('='))
-                        .find(|(k, _)| k.eq_ignore_ascii_case("a2a-version"))
-                        .map(|(_, v)| v.as_bytes())
-                });
-                match rest_version(version) {
-                    Ok(v1) => v1,
-                    Err(fail) => {
-                        call.refuse(out, &fail)?;
-                        return Ok(call);
-                    }
+            Binding::Rest => match rest_version(call.version.as_deref(), query) {
+                Ok(v1) => v1,
+                Err(fail) => {
+                    call.refuse(out, &fail)?;
+                    return Ok(call);
                 }
-            }
+            },
         };
         if call.binding == Binding::Rest && !loc.rest.is_empty() {
             loc.rest.clone_into(&mut call.tail);
@@ -718,14 +789,7 @@ impl Plane for A2a {
         // A fronted agent's card, where core bound a `public_url` to rewrite it to, is asked for like a call.
         let fronted_card =
             call.op == Op::Card && req.route != route::CARD_ROOT && self.card.is_some();
-        if let Some(fail) = answered_here(call.op).filter(|_| !fronted_card) {
-            // 1.0 distinguishes an absent capability from declared-but-unconfigured support.
-            // The legacy 0.3 operation retains its not-configured refusal.
-            let fail = if call.op == Op::ExtendedCard && call.caller_leg().v1 {
-                RpcFail::unsupported_operation("this gateway does not support extended agent cards")
-            } else {
-                fail
-            };
+        if let Some(fail) = answered_here(call.op, call.v1).filter(|_| !fronted_card) {
             call.refuse(out, &fail)?;
             return Ok(call);
         }
@@ -739,16 +803,7 @@ impl Plane for A2a {
                     Err(why) => Err(RpcFail::unread(why)),
                 },
             };
-            match parsed {
-                Ok(query) => {
-                    call.list = list::Query {
-                        v1: call.v1,
-                        ..query
-                    }
-                }
-                Err(fail) => call.list_refused = Some(fail),
-            }
-            self.list_entitle(&mut call, out)?;
+            self.list_entitle(&mut call, parsed, out)?;
             return Ok(call);
         }
         // A card that says `pushNotifications: false` answers every push-config verb PushNotificationNotSupported
@@ -772,9 +827,7 @@ impl Plane for A2a {
             }
         }
         if call.op.is_push_config() {
-            // A push-config verb is answered by busbar in the version it is spelled in; a set's id and
-            // credential are read now (its body is never kept), a get's or delete's config id from its params.
-            call.push_v1 = call.v1;
+            // Read a set's id and credential (its body is never kept), or a get's or delete's config id.
             if call.op == Op::PushSet {
                 match push::set_fields(call.binding, read()) {
                     Ok(set) => call.push_set = Some(set),
@@ -784,8 +837,14 @@ impl Plane for A2a {
                     }
                 }
             } else {
-                call.push_named =
-                    push::named_config(call.binding, read().as_ref().ok(), &call.tail);
+                call.push_named = push::named_config(
+                    call.op,
+                    call.v1,
+                    call.binding,
+                    read().as_ref().ok(),
+                    &call.tail,
+                    call.task.as_deref(),
+                );
             }
         }
 
@@ -794,16 +853,7 @@ impl Plane for A2a {
         if let Some(task) = &call.task {
             // An existing task: only the caller's own record says which agent holds it. Its id is the
             // anonymous caller's caller reference (HANDLE): a foreign or guessed id finds no record.
-            call.push_lookup = (call.op == Op::PushSet).then(|| self.push_lookups.begin(task));
-            handle(out, task)?;
-            out.put_pod_tail(
-                tag::LOOKUP,
-                &LookupRec {
-                    flags: plane::LK_CALLER,
-                    limit: 1,
-                },
-                task::record_key(task).as_bytes(),
-            )?;
+            call.push_lookup = self.lookup_task(call.op, task, out)?;
             call.stage = Stage::Looking;
         } else {
             let Some(agent) = &call.agent else {
@@ -828,18 +878,97 @@ impl Plane for A2a {
                     }
                 }
             }
-            out.put_pod_tail(
-                tag::ENTITLE,
-                &EntitleRec { check: 1, _r: 0 },
-                grant(agent).as_bytes(),
-            )?;
-            call.stage = Stage::Entitling;
+            entitle_agent(&mut call, out)?;
         }
         project(req.flags, &call, text, read, out)?;
         // What the agent is sent. A request that sets a push callback is never forwarded: its body is not kept.
         if call.callback.is_none() {
             call.body = composed.unwrap_or_else(|| body.to_vec());
         }
+        Ok(call)
+    }
+
+    fn read_piece<W: Writer>(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        from: u32,
+        exchange: u32,
+        flags: u32,
+        bytes: Bytes<'_>,
+        out: &mut W,
+    ) -> Result<(), Fail> {
+        let bytes = bytes.get();
+        let sha256 = |card: &[u8]| connect::sha256(h, card);
+        match from {
+            // Exchange 0 of a look is the agent's card, never the call.
+            plane::FROM_UPSTREAM
+                if exchange == 0 && s.look.as_ref().is_some_and(Look::fetching) =>
+            {
+                self.look_upstream(s, flags, bytes, out, &sha256)
+            }
+            plane::FROM_UPSTREAM => {
+                let cut = s.cut;
+                let was_terminal = s.held_state.is_some_and(task::is_terminal);
+                from_upstream(h, s, flags, bytes, out)?;
+                let became_terminal = !was_terminal && s.held_state.is_some_and(task::is_terminal);
+                if !cut && (s.cut || flags & plane::P_END != 0 || became_terminal) {
+                    self.push_observe(s);
+                }
+                Ok(())
+            }
+            plane::FROM_CORE => {
+                if flags & plane::P_EXHAUSTED != 0 {
+                    if s.responded {
+                        return Ok(());
+                    }
+                    if unaccepted(s, bytes) {
+                        return reject(h, s, bytes, out);
+                    }
+                    // A retryable partial call body still counts if the walk has no next attempt.
+                    if s.failed && s.dialled && s.mirror.is_none() && s.received_bytes > 0 {
+                        report_usage(s, out)?;
+                    }
+                }
+                if s.stage == Stage::Minting
+                    && flags & plane::P_SIGNED != 0
+                    && flags & plane::P_EXHAUSTED == 0
+                {
+                    return self.push_signed(s, bytes, out, |stage| {
+                        h.log_error(busbar_plugin_abi::host::level::WARN, ERR_PUSH_MINT, stage)
+                    });
+                }
+                self.core_answer(s, flags, bytes, out, &sha256, || {
+                    h.random().inspect_err(|_| {
+                        h.log_error(
+                            busbar_plugin_abi::host::level::WARN,
+                            ERR_PUSH_MINT,
+                            "push token randomness unavailable",
+                        )
+                    })
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Plane for A2a {
+    type Session = Call;
+
+    fn request(
+        &self,
+        h: &Host,
+        req: &PlaneReq<'_>,
+        body: Bytes<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<Call, Fail> {
+        if req.flags & plane::RQ_OUTPUT == 0 {
+            return self.read_request(h, req, body, out);
+        }
+        let mut records = Reply::new();
+        let call = self.read_request(h, req, body, &mut records)?;
+        finish_output(out, &records, None)?;
         Ok(call)
     }
 
@@ -850,9 +979,6 @@ impl Plane for A2a {
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        s.failed = false;
-        s.held_head = None;
-        s.answer = None;
         if s.agent.as_deref() != Some(target.upstream.get()) {
             // Not the agent this request names: core's walk moves on without dialling.
             let declined = Verdict {
@@ -861,6 +987,17 @@ impl Plane for A2a {
                 retry_after_s: 0,
             };
             return wire::attempt(out, declined, "not the agent this request names");
+        }
+        if !s.responded {
+            // Start this attempt with an empty response while keeping the call's identity and usage.
+            s.failed = false;
+            s.held_head = None;
+            s.answer = None;
+            s.withheld.clear();
+            s.withheld_searched = 0;
+            s.grpc_pending.clear();
+            s.grpc_searched = 0;
+            s.delivered_state = None;
         }
         exchange_zero(s, target.base_path.get(), out)
     }
@@ -875,27 +1012,13 @@ impl Plane for A2a {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let bytes = bytes.get();
-        let sha256 = |card: &[u8]| connect::sha256(h, card);
-        match from {
-            // Exchange 0 of a look is the agent's card, never the call.
-            plane::FROM_UPSTREAM
-                if exchange == 0 && s.look.as_ref().is_some_and(Look::fetching) =>
-            {
-                self.look_upstream(s, flags, bytes, out, &sha256)
-            }
-            plane::FROM_UPSTREAM => {
-                from_upstream(h, s, flags, bytes, out)?;
-                flush_states(s, out)?;
-                Ok(())
-            }
-            plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
-                reject(h, s, bytes, out)?;
-                flush_states(s, out)
-            }
-            plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
-            _ => Ok(()),
+        if !s.screen_output {
+            return self.read_piece(h, s, from, exchange, flags, bytes, out);
         }
+        let mut records = Reply::new();
+        self.read_piece(h, s, from, exchange, flags, bytes, &mut records)?;
+        let facts = s.answer.as_mut().and_then(leg::Answer::take_output);
+        finish_output(out, &records, facts)
     }
 
     /// Core's sighting probe (TGT_SIGHT: the trust book says this agent is due): the same look as a call's, on
@@ -939,68 +1062,7 @@ impl Plane for A2a {
         conversation: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        if s.stage != Stage::Forwarded {
-            return Err(not_applied("this request holds no submission to rewrite"));
-        }
-        let params = projection::rewritten(conversation.get()).map_err(|unfit| match unfit {
-            Unfit::Unreadable => Fail::refused_because(
-                refused::R_INVALID,
-                "the rewrite is not a conversation's messages list",
-            )
-            .with_error(ERR_REWRITE_UNREADABLE),
-            Unfit::NoParams => not_applied("the rewrite's messages yield no params object"),
-        })?;
-        if projection::bodyless(s.binding, &s.body) {
-            // Its params are its path and query, which a rewrite does not re-encode: unchanged is a no-op.
-            let held = s
-                .task
-                .as_deref()
-                .and_then(|task| projection::path_params(task, query_of(&s.tail)));
-            return match held {
-                Some(held) if projection::same_params(&held, &params) => {
-                    put_facts(held.chars(), s.op.streams(), out)
-                }
-                _ => Err(not_applied(
-                    "a request without a body takes its params from its path, which a rewrite does not change",
-                )),
-            };
-        }
-        let Some(body) = projection::with_params(s.binding, &s.body, &params) else {
-            return Err(not_applied("this request carries no params to rewrite"));
-        };
-        // The rewritten request, read once for the three things it must not change.
-        let read = json::parse(&body);
-        let moved = match s.binding {
-            Binding::JsonRpc | Binding::Grpc => match read.as_ref().ok().map(proto::parse_rpc) {
-                Some(Ok(parsed)) if parsed.op == s.op => parsed.task != s.task,
-                _ => return Err(not_applied("a rewrite keeps the method a request names")),
-            },
-            Binding::Rest => {
-                if s.op.creates_task() {
-                    if let Ok(root) = &read {
-                        proto::message_fields(root).map_err(|_| {
-                            not_applied("a rewrite does not repeat a message task selector")
-                        })?;
-                    }
-                }
-                s.op.creates_task() && read.as_ref().ok().and_then(proto::message_task) != s.task
-            }
-        };
-        if moved {
-            return Err(not_applied(
-                "a rewrite does not change the task a request names",
-            ));
-        }
-        if push::callback(s.op, s.binding, || &read).is_some() {
-            return Err(not_applied("a rewrite does not set a push callback"));
-        }
-        let chars =
-            projection::params(s.binding, &body, None, "", || &read).map(|held| held.chars());
-        s.body = body;
-        match chars {
-            Some(chars) => put_facts(chars, s.op.streams(), out),
-            None => Ok(()),
-        }
+        rewrite_submission(s, conversation.get(), out)
     }
 
     fn render(
@@ -1016,6 +1078,9 @@ impl Plane for A2a {
         }
         let (status, text) = refusal_of(arg.get());
         let fail = RpcFail::refused(status, &text);
+        if BrowserLine::at(req.route).is_some() {
+            return wire::respond(out, status, "application/json", &BrowserLine::error(&fail));
+        }
         if grpc::method(req.path.get()).is_some() {
             return grpc::refuse(out, &fail);
         }
@@ -1025,18 +1090,147 @@ impl Plane for A2a {
     }
 }
 
+/// Couple the semantic delta to the records that actually leave this native call. A head,
+/// an intent or a partial event has no output. A local response without a content reader
+/// explicitly marks its content unread. An empty END has no hidden content.
+fn finish_output<W: Writer>(
+    out: &mut W,
+    records: &Reply,
+    facts: Option<leg::Output>,
+) -> Result<(), Fail> {
+    let mut facts = facts.unwrap_or_default();
+    let mut payload = false;
+    let mut ended = false;
+    for rec in Records::new(records.as_bytes()) {
+        let rec = rec?;
+        match rec.tag {
+            tag::OUTPUT => facts.bytes.extend_from_slice(rec.body),
+            tag::OUTPUT_UNREAD => facts.unread = true,
+            _ => {
+                payload |= matches!(rec.tag, tag::BODY | tag::MSG);
+                ended |= rec.tag == tag::END;
+                out.put(rec.tag, rec.body)?;
+            }
+        }
+    }
+    if !(payload || ended) {
+        return Ok(());
+    }
+    if facts.bytes.is_empty() {
+        let fallback = if payload || facts.unread {
+            crate::output::Answer::Unread
+        } else {
+            crate::output::Answer::End
+        };
+        return state_output(out, &fallback);
+    }
+    out.put(tag::OUTPUT, &facts.bytes)?;
+    if facts.unread {
+        out.put(tag::OUTPUT_UNREAD, &[])?;
+    }
+    Ok(())
+}
+
+fn state_output<W: Writer>(out: &mut W, answer: &crate::output::Answer<'_>) -> Result<(), Fail> {
+    let mut bytes = Vec::new();
+    answer.write(&mut bytes).map_err(|_| Fail::unsupported())?;
+    out.put(tag::OUTPUT, &bytes)?;
+    if answer.unread() {
+        out.put(tag::OUTPUT_UNREAD, &[])?;
+    }
+    Ok(())
+}
+
+fn state_error<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+    state_output(
+        out,
+        &crate::output::Answer::Error {
+            code: fail.code,
+            message: &fail.message,
+        },
+    )
+}
+
+fn rewrite_submission<W: Writer>(
+    s: &mut Call,
+    conversation: &[u8],
+    out: &mut W,
+) -> Result<(), Fail> {
+    if s.stage != Stage::Forwarded {
+        return Err(not_applied("this request holds no submission to rewrite"));
+    }
+    let params = projection::rewritten(conversation).map_err(|unfit| match unfit {
+        Unfit::Unreadable => Fail::refused_because(
+            refused::R_INVALID,
+            "the rewrite is not a conversation's messages list",
+        )
+        .with_error(ERR_REWRITE_UNREADABLE),
+        Unfit::NoParams => not_applied("the rewrite's messages yield no params object"),
+    })?;
+    if projection::bodyless(s.binding, &s.body) {
+        // Its params are its path and query, which a rewrite does not re-encode: unchanged is a no-op.
+        let held = s
+            .task
+            .as_deref()
+            .and_then(|task| projection::path_params(task, query_of(&s.tail)));
+        return match held {
+            Some(held) if projection::same_params(&held, &params) => {
+                put_facts(held.chars(), s.op.streams(), ContentFacts::default(), out)
+            }
+            _ => Err(not_applied(
+                "a request without a body takes its params from its path, which a rewrite does not change",
+            )),
+        };
+    }
+    let Some(body) = projection::with_params(s.binding, &s.body, &params) else {
+        return Err(not_applied("this request carries no params to rewrite"));
+    };
+    // The rewritten request, read once for the three things it must not change.
+    let read = json::parse(&body);
+    let moved = match s.binding {
+        Binding::JsonRpc | Binding::Grpc => match read.as_ref().ok().map(proto::parse_rpc) {
+            Some(Ok(parsed)) if parsed.op == s.op => parsed.task != s.task,
+            Some(Err(_)) if s.op.creates_task() => return Err(not_applied(TASK_REWRITE_REFUSAL)),
+            _ => return Err(not_applied("a rewrite keeps the method a request names")),
+        },
+        Binding::Rest if s.op.creates_task() => {
+            rest_message_task(&read).map_err(not_applied)? != s.task.as_deref()
+        }
+        Binding::Rest => false,
+    };
+    if moved {
+        return Err(not_applied(
+            "a rewrite does not change the task a request names",
+        ));
+    }
+    if push::callback(s.op, s.binding, || &read).is_some() {
+        return Err(not_applied("a rewrite does not set a push callback"));
+    }
+    let upstream_body = s
+        .prepare_body(&body, Some(&read))
+        .map_err(|_| not_applied(TASK_REWRITE_REFUSAL))?;
+    let content = submission(s.binding, s.op, || &read);
+    if let Some(chars) =
+        projection::params(s.binding, &body, None, "", || &read).map(|held| held.chars())
+    {
+        put_facts(chars, s.op.streams(), content, out)?;
+    }
+    s.body = body;
+    s.upstream_body = upstream_body;
+    Ok(())
+}
+
+fn rest_message_task(read: &Result<Value, Unread>) -> Result<Option<&str>, &'static str> {
+    match read {
+        Ok(root) => proto::message_task(root, false),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Exchange 0 for the agent at `base`: a `connect`'s card fetch, a look's card fetch (afresh on each attempt), or
 /// the call itself.
 fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
-    // Core may retry before any response was committed. An incomplete unit belongs only
-    // to the previous attempt; task identity, request bytes and cumulative usage survive.
-    s.withheld.clear();
-    s.withheld_searched = 0;
-    s.sse_started = false;
-    s.grpc_pending.clear();
-    s.grpc_searched = 0;
-    if let Some(connect) = s.connect.as_mut() {
-        connect.restart();
+    if let Some(connect) = &mut s.connect {
         return connect.encode(base, out);
     }
     if let Some(look) = s.look.as_mut().filter(|look| look.fetching()) {
@@ -1109,10 +1303,7 @@ fn encode_call<W: Writer>(
     s.dialled = true;
     s.answer = None;
     // A task the caller names by busbar's id reaches the agent under the agent's own id (docs/a2a.md "Task ids").
-    let named = s
-        .ids
-        .as_ref()
-        .and_then(|ids| Some((ids.ours.as_str(), ids.far.as_deref()?)));
+    let named = s.named_task();
     if let (Some(to), Some((far_task, at, token)), true) =
         (s.far, s.mirror_of.as_ref(), s.mirror.is_some())
     {
@@ -1120,13 +1311,19 @@ fn encode_call<W: Writer>(
         let sent = leg::mirror(to, far_task, at, token)?;
         return put_outbound(out, base, &sent, to, opening, "application/json", None);
     }
+    let body = s.upstream_body.as_deref().unwrap_or(s.body.as_slice());
     if let (Some(to), None) = (s.far, &s.mirror) {
         let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
         let tail = tail.as_deref().unwrap_or(s.tail.as_str());
-        let spliced = named
-            .and_then(|(ours, far)| task::to_agent(s.binding != Binding::Rest, &s.body, ours, far));
-        let body = spliced.as_deref().unwrap_or(s.body.as_slice());
-        let sent = match leg::request(s.op, s.relay(), to, body, tail, s.rpc_id.as_deref()) {
+        let sent = match leg::request(
+            s.op,
+            s.relay(),
+            to,
+            body,
+            tail,
+            s.rpc_id.as_deref(),
+            named.map(|(_, far)| far),
+        ) {
             Ok(sent) => sent,
             Err(fail) => {
                 // Only a hook's rewrite can make the call one the leg cannot hold (it was checked when the leg
@@ -1155,14 +1352,20 @@ fn encode_call<W: Writer>(
             s.extensions.as_deref(),
         )?;
         s.sent_bytes = s.sent_bytes.saturating_add(sent.body.len() as u64);
-        s.answer = Some(leg::Answer::new(
-            s.op,
-            to,
-            s.caller_leg(),
-            s.rpc_id.as_deref(),
-        ));
+        let mut answer = leg::Answer::new(s.op, to, s.caller_leg(), s.rpc_id.as_deref());
+        if s.screen_output {
+            answer.screen_output();
+        }
+        s.answer = Some(answer);
+
         return Ok(());
     }
+    // Plain HTTP fallback from gRPC is a composed 1.0 JSON-RPC call, including when gRPC omitted its version.
+    let wire_version = if s.binding == Binding::Grpc {
+        Some(Leg::new(Binding::JsonRpc, true).version())
+    } else {
+        s.version.as_deref()
+    };
     if let Some(mirror) = &s.mirror {
         // Busbar's own callback registration, never the caller's request: the set verb's path (the agent's task
         // id in it) on HTTP+JSON, the agent's endpoint on JSON-RPC. No usage is reported for it.
@@ -1188,7 +1391,7 @@ fn encode_call<W: Writer>(
         }
         out.put_pair(generic::PAIR, "accept", b"application/json")?;
         out.put_pair(generic::PAIR, "content-type", b"application/json")?;
-        if let Some(version) = &s.version {
+        if let Some(version) = wire_version {
             out.put_pair(generic::PAIR, "a2a-version", version)?;
         }
         out.put(tag::UP_BODY, mirror)?;
@@ -1216,9 +1419,6 @@ fn encode_call<W: Writer>(
             )?;
         }
     }
-    let spliced = named
-        .and_then(|(ours, far)| task::to_agent(s.binding != Binding::Rest, &s.body, ours, far));
-    let body = spliced.as_deref().unwrap_or(s.body.as_slice());
     let accept = if s.op.streams() {
         "text/event-stream"
     } else {
@@ -1228,7 +1428,7 @@ fn encode_call<W: Writer>(
     if !body.is_empty() {
         out.put_pair(generic::PAIR, "content-type", b"application/json")?;
     }
-    if let Some(version) = &s.version {
+    if let Some(version) = wire_version {
         out.put_pair(generic::PAIR, "a2a-version", version)?;
     }
     if let Some(extensions) = &s.extensions {
@@ -1237,6 +1437,11 @@ fn encode_call<W: Writer>(
     out.put(tag::UP_BODY, body)?;
     let sent = body.len() as u64;
     s.sent_bytes = s.sent_bytes.saturating_add(sent);
+    if s.screen_output {
+        let mut answer = leg::Answer::new(s.op, s.relay(), s.caller_leg(), s.rpc_id.as_deref());
+        answer.screen_output();
+        s.answer = Some(answer);
+    }
     Ok(())
 }
 
@@ -1253,23 +1458,48 @@ fn project<'r, W: Writer>(
     flags: u32,
     s: &Call,
     body: &[u8],
-    read: impl FnOnce() -> &'r Result<Value, Unread>,
+    read: impl Fn() -> &'r Result<Value, Unread>,
     out: &mut W,
 ) -> Result<(), Fail> {
-    if flags & plane::RQ_PROJECT == 0 || s.callback.is_some() {
+    if s.callback.is_some() {
+        return Ok(());
+    }
+    let content = submission(s.binding, s.op, &read);
+    content.observe(out)?;
+    if flags & plane::RQ_PROJECT == 0 {
         return Ok(());
     }
     let params = projection::params(s.binding, body, s.task.as_deref(), query_of(&s.tail), read);
     let Some(p) = params.and_then(|params| projection::project(&params, s.op)) else {
         return Ok(());
     };
-    put_facts(p.total_chars, p.stream, out)?;
+    put_facts(p.total_chars, p.stream, content, out)?;
     out.put(generic::CONVERSATION, &p.conversation)?;
     Ok(())
 }
 
+fn submission<'a>(
+    binding: Binding,
+    op: Op,
+    read: impl FnOnce() -> &'a Result<Value, Unread>,
+) -> ContentFacts {
+    if !op.creates_task() {
+        return ContentFacts::default();
+    }
+    let params = read().as_ref().ok().and_then(|root| match binding {
+        Binding::Rest => Some(root),
+        Binding::JsonRpc | Binding::Grpc => root.get("params"),
+    });
+    ContentFacts::submission(op, params)
+}
+
 /// The PJ_* size facts of a request whose params are `total_chars` long as JSON text.
-fn put_facts<W: Writer>(total_chars: u64, stream: bool, out: &mut W) -> Result<(), Fail> {
+fn put_facts<W: Writer>(
+    total_chars: u64,
+    stream: bool,
+    content: ContentFacts,
+    out: &mut W,
+) -> Result<(), Fail> {
     out.put_fact(fact::PJ_TOTAL_CHARS, total_chars)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, Projection::MESSAGES)?;
     out.put_fact(fact::PJ_TOOL_COUNT, Projection::TOOLS)?;
@@ -1277,7 +1507,7 @@ fn put_facts<W: Writer>(total_chars: u64, stream: bool, out: &mut W) -> Result<(
     out.put_fact(fact::PJ_STREAM, u64::from(stream))?;
     // The params as JSON text, read back whole by `projection::rewritten`: the conversation is lossless.
     out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
-    Ok(())
+    content.project(out)
 }
 
 /// A rewrite that does not fit this request: REFUSED R_INVALID, and core keeps the original.
@@ -1296,6 +1526,29 @@ fn refusal_of(bytes: &[u8]) -> (u16, String) {
         }
     }
     (503, "the request could not be served".to_owned())
+}
+
+/// After core has released an HTTP window, it reports an output refusal as P_ERROR.
+fn stream_failure(s: &Call, bytes: &[u8]) -> RpcFail {
+    if let Some((head, text)) = Records::new(bytes)
+        .flatten()
+        .find(|rec| rec.tag == tag::REFUSAL)
+        .and_then(|rec| rec.pod_tail::<RefusalRec>().ok())
+    {
+        let status = u16::try_from(head.status).unwrap_or(503).clamp(400, 599);
+        let text = String::from_utf8_lossy(text);
+        if s.screen_output
+            && s.op.streams()
+            && matches!(
+                head.code,
+                refused::R_POLICY | busbar_plugin_abi::fail::failed::F_UNAVAILABLE
+            )
+        {
+            return RpcFail::unsupported_operation(status, text);
+        }
+        return RpcFail::refused(status, &text);
+    }
+    RpcFail::refused(503, "the request could not be served")
 }
 
 /// Core's walk gave up on a fresh submission before any request reached the agent: the plane never sent the call
@@ -1334,20 +1587,25 @@ fn unaccepted(s: &Call, bytes: &[u8]) -> bool {
 /// [`proto::CODE_REFUSED`], naming busbar's task as a `google.rpc.ResourceInfo` in the error's details. The task
 /// ends `rejected`, not `failed`: its record (no agent's id: nothing reached the agent) is kept for the terminal
 /// TTL like any finished task, its chain says so, and its id is stated, so the caller has a task to read.
-fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+fn reject<W: Writer>(h: &Host, s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
     const REJECTED: &str = "rejected";
     let (status, text) = refusal_of(bytes);
     let fail = RpcFail::refused(status, &text);
-    let (Some(_agent), Some(id)) = (s.agent.clone(), s.ids.as_ref().map(|ids| ids.ours.clone()))
+    let (Some(agent), Some(id)) = (s.agent.clone(), s.ids.as_ref().map(|ids| ids.ours.clone()))
     else {
         return s.refuse(out, &fail);
     };
     handle(out, &id)?;
-    s.state_writes.pending.push(StateObservation {
-        at: h.now_s(),
-        state: Some(REJECTED),
-        context: Some(Arc::from(id.as_str())),
-    });
+    let (key_len, record) =
+        task::record_stamped(&id, &agent, Some(REJECTED), "", Some(h.now_s()), Some(&id));
+    store(
+        out,
+        task::record_flags(Some(REJECTED)),
+        key_len,
+        task::ttl_for(Some(REJECTED)),
+        &record,
+    )?;
+    chain(h, out, &id, None, REJECTED, "", &agent)?;
     out.put_fact_text(plane::F_TASK_ID, &id)?;
     s.recorded = true;
     s.held_state = Some(REJECTED);
@@ -1413,26 +1671,18 @@ fn answer_unreached<W: Writer>(s: &mut Call, state: &str, out: &mut W) -> Result
 }
 
 /// The agent's answer, piece by piece (IF 8.6 attempt rule).
-fn from_upstream(
+fn from_upstream<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
     if s.connect.is_some() {
         return connect_piece(h, s, flags, bytes, out);
     }
     if s.mirror.is_some() {
-        // Busbar's own registration with the agent: best effort, billed nothing, and whatever the agent answers
-        // (or if the exchange fails) the caller is answered its config. Nothing the agent says is relayed.
-        if !s.responded && flags & (plane::P_HEAD | plane::P_ERROR) != 0 {
-            set_answer(s, out)?;
-        }
-        if flags & (plane::P_END | plane::P_ERROR) != 0 {
-            drop(s.push_reservation.take());
-        }
-        return Ok(());
+        return mirror_piece(s, flags, out);
     }
     if s.answer.is_some() {
         return translated(h, s, flags, bytes, out);
@@ -1444,14 +1694,14 @@ fn from_upstream(
 /// answer on the caller's own leg is ([`relayed`]): a head the attempt rule fails is the attempt's, as ever; a
 /// stream's events are relayed as each arrives; a whole answer once it has ended. What is billed is what the agent
 /// answered.
-fn translated(
+fn translated<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
-    if s.finalized {
+    if s.failed || s.grpc_ended || s.cut {
         return Ok(());
     }
     if flags & plane::P_HEAD != 0 {
@@ -1471,15 +1721,21 @@ fn translated(
             .as_mut()
             .is_some_and(|answer| answer.head(status, content_type.as_deref(), bytes));
         if streams {
-            head_ok(s, 200, "text/event-stream", out)?;
+            if s.far.is_none() && s.binding != Binding::Grpc {
+                head_ok(
+                    s,
+                    status,
+                    content_type.as_deref().unwrap_or("text/event-stream"),
+                    out,
+                )?;
+            } else {
+                head_ok(s, 200, "text/event-stream", out)?;
+            }
         }
         return Ok(());
     }
     if flags & plane::P_ERROR != 0 {
         return relayed(h, s, flags, bytes, out);
-    }
-    if s.failed || s.grpc_ended || s.cut {
-        return Ok(());
     }
     if flags & plane::P_TRAILERS != 0 {
         if let Some(answer) = s.answer.as_mut() {
@@ -1488,23 +1744,14 @@ fn translated(
     }
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
         s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
-        // Bound temporary rendered events independently of the host's piece size.
-        for prefix in bytes.chunks(64 * 1024) {
-            let mut events = Vec::new();
-            if let Some(answer) = s.answer.as_mut() {
-                answer.body(prefix, &mut events);
-            }
-            for event in &events {
-                relayed(h, s, plane::P_BODY, event, out)?;
-                if s.grpc_ended || s.cut {
-                    return Ok(());
-                }
-            }
-            if s.answer.as_ref().is_some_and(leg::Answer::stopped) {
-                s.cut = true;
-                out.put(tag::END, &[])?;
-                let ended = s.op.creates_task().then_some("failed");
-                return finalize(h.now_s(), s, out, task::Seen::default(), ended);
+        let mut events = Vec::new();
+        if let Some(answer) = s.answer.as_mut() {
+            answer.body(bytes, &mut events);
+        }
+        for event in &events {
+            relayed(h, s, plane::P_BODY, event, out)?;
+            if s.grpc_ended {
+                return Ok(());
             }
         }
     }
@@ -1514,25 +1761,35 @@ fn translated(
         };
         match end {
             leg::End::GrpcFailure(fail) => {
-                if !s.responded && s.binding == Binding::Grpc {
+                if !s.responded && s.held_head.is_none() {
                     head_ok(s, 200, "application/grpc", out)?;
                 }
-                // A failed gRPC ending is a failed submission on every caller binding.
-                // The shared cut path emits the caller's error once, records failure only
-                // for creates, and preserves any terminal task state already observed.
-                return cut_with_failure(h.now_s(), s, &fail, out);
+                commit(&mut s.held_head, &mut s.responded, out)?;
+                grpc::trailers(out, &fail)?;
+                out.put(tag::END, &[])?;
+                s.grpc_ended = true;
+                return report_usage(s, out);
             }
             leg::End::Events(events) => {
                 for event in &events {
                     relayed(h, s, plane::P_BODY, event, out)?;
                 }
             }
+            leg::End::RpcError { status, body } => {
+                // A JSON-RPC refusal can finish the HTTP exchange before any event stream opens.
+                head_ok(s, status, "application/json", out)?;
+                commit(&mut s.held_head, &mut s.responded, out)?;
+                out.put(tag::BODY, &body)?;
+            }
             leg::End::Whole {
                 status,
                 content_type,
                 body,
             } => {
-                if s.op.streams() && (200..300).contains(&status) {
+                if s.op.streams()
+                    && (200..300).contains(&status)
+                    && (s.binding == Binding::Grpc || s.far.is_some())
+                {
                     // A stream verb the agent answered whole: one event, the stream's only.
                     let mut event = Vec::with_capacity(body.len() + 8);
                     event.extend_from_slice(b"data: ");
@@ -1541,7 +1798,7 @@ fn translated(
                     head_ok(s, 200, "text/event-stream", out)?;
                     relayed(h, s, plane::P_BODY, &event, out)?;
                 } else {
-                    head_ok(s, status, content_type, out)?;
+                    head_ok(s, status, &content_type, out)?;
                     relayed(h, s, plane::P_BODY, &body, out)?;
                 }
             }
@@ -1551,43 +1808,35 @@ fn translated(
     Ok(())
 }
 
-/// The answer's head is the caller's: a gRPC caller's response begins now; any other is held to a stream's first
-/// event, and a whole answer's goes out at once.
+/// Hold a stream's head to its first event. Also hold an HTTP task answer's head while
+/// its whole body is staged for rewriting, so a failure can still replace an incomplete reply.
 fn head_ok<W: Writer>(
     s: &mut Call,
     status: u16,
     content_type: &str,
     out: &mut W,
 ) -> Result<(), Fail> {
-    if s.binding == Binding::Grpc {
-        s.responded = true;
-        out.put_pod(
-            tag::RESPOND,
-            &plane::Respond {
-                status: u32::from(status),
-                flags: 0,
-            },
-        )?;
-        out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
-        return Ok(());
-    }
+    let content_type = if s.binding == Binding::Grpc {
+        "application/grpc"
+    } else {
+        content_type
+    };
     s.held_head = Some((status, content_type.to_owned()));
-    if !s.op.streams() {
-        // Only a stream is held to its first event; any other answer's head is the caller's now.
+    if !s.op.streams() && (s.binding == Binding::Grpc || s.ids.is_none()) {
         commit(&mut s.held_head, &mut s.responded, out)?;
     }
     Ok(())
 }
 
 /// The agent's answer as it is relayed to the caller, piece by piece, in the caller's own leg.
-fn relayed(
+fn relayed<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
-    if s.finalized {
+    if s.failed || s.grpc_ended || s.cut {
         return Ok(());
     }
     if flags & plane::P_HEAD != 0 {
@@ -1611,7 +1860,28 @@ fn relayed(
         let content_type = content_type.as_deref().unwrap_or("application/json");
         return head_ok(s, status, content_type, out);
     }
-    if flags & plane::P_ERROR != 0 && !s.responded {
+    if flags & plane::P_ERROR != 0 {
+        if s.responded {
+            if s.grpc_ended {
+                return Ok(());
+            }
+            let fail = stream_failure(s, bytes);
+            return end_broken(h, s, &fail, out);
+        }
+        // The peer may already have acted on a unary SendMessage. A lost response
+        // after acceptance must not dispatch the same submission a second time.
+        if s.op == Op::Send
+            && (s
+                .held_head
+                .as_ref()
+                .is_some_and(|(status, _)| (200..300).contains(status))
+                || s.answer.as_ref().is_some_and(leg::Answer::accepted))
+        {
+            let fail = grpc::invalid_answer(
+                "the agent accepted the message but its reply was interrupted",
+            );
+            return end_broken(h, s, &fail, out);
+        }
         s.failed = true;
         s.held_head = None;
         let v = Verdict {
@@ -1621,61 +1891,51 @@ fn relayed(
         };
         return wire::attempt(out, v, "the exchange with the agent failed");
     }
-    if flags & plane::P_ERROR != 0 && !s.grpc_ended {
-        return cut(h.now_s(), s, bytes, out);
-    }
-    if s.failed || s.grpc_ended || s.cut {
-        return Ok(());
-    }
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
-        if s.answer.is_none() {
+        // Translated answers are billed on their incoming wire in translated().
+        let limit = if s.answer.is_none() {
             s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
-        }
-        let limit = if s.answer.is_some() {
-            usize::MAX
-        } else {
             leg::HELD_MAX
+        } else {
+            // A bounded input message may expand when rendered on the relay leg.
+            usize::MAX
         };
-        if !relay_body(h.now_s(), s, bytes, limit, out)? {
-            return oversized(h.now_s(), s, out);
+        if !relay_body(h, s, bytes, limit, out)? {
+            let fail = grpc::invalid_answer("the agent answered more than busbar reads");
+            return end_broken(h, s, &fail, out);
         }
-    }
-    if s.grpc_ended {
-        return cut(h.now_s(), s, &[], out);
+        if s.grpc_ended {
+            return report_usage(s, out);
+        }
     }
     if flags & plane::P_END != 0 {
         let mut seen = task::Seen::default();
-        if s.binding == Binding::Grpc && !s.grpc_ended {
+        if s.binding == Binding::Grpc {
+            commit(&mut s.held_head, &mut s.responded, out)?;
             if !s.op.streams() {
-                let fresh_mapping = s.ids.as_ref().is_some_and(|ids| ids.far.is_none());
-                let named = s
-                    .ids
-                    .as_mut()
-                    .and_then(|ids| task::to_caller_seen(&s.grpc_pending, ids));
-                let answer = named
-                    .as_ref()
-                    .map_or(s.grpc_pending.as_slice(), |(body, _)| body.as_slice());
-                match grpc::answer(s.op, answer) {
-                    Ok(message) => {
+                match grpc_unary(s) {
+                    Ok((message, observation)) => {
                         grpc_message(out, &message)?;
-                        seen = named.map_or_else(task::Seen::default, |(_, seen)| seen);
+                        seen = observation;
                     }
                     Err(fail) => {
-                        if fresh_mapping {
-                            if let Some(ids) = s.ids.as_mut() {
-                                ids.far = None;
-                            }
+                        if s.screen_output {
+                            state_error(out, &fail)?;
                         }
                         grpc::trailers(out, &fail)?;
                         out.put(tag::END, &[])?;
                         s.grpc_ended = true;
+                        return report_usage(s, out);
                     }
                 }
-            } else {
-                grpc_events_at_end(h.now_s(), s, out, true)?;
-                // SSE discards an event without a terminating blank line at EOF.
-                s.grpc_pending.clear();
-                s.grpc_searched = 0;
+            } else if !s.grpc_pending.is_empty() {
+                let fail = RpcFail::refused(500, "the agent ended an incomplete event");
+                if s.screen_output {
+                    state_error(out, &fail)?;
+                }
+                grpc::trailers(out, &fail)?;
+                out.put(tag::END, &[])?;
+                s.grpc_ended = true;
             }
             if !s.grpc_ended {
                 out.put(tag::TRAILERS, &[])?;
@@ -1684,23 +1944,23 @@ fn relayed(
         }
         if !s.grpc_ended {
             commit(&mut s.held_head, &mut s.responded, out)?;
-            let withheld_seen = relay_withheld(h.now_s(), s, out)?;
-            if s.binding != Binding::Grpc {
-                seen = withheld_seen;
-            }
+            relay_withheld(h, s, out, &mut seen)?;
             out.put(tag::END, &[])?;
+            s.grpc_ended = s.binding == Binding::Grpc;
         }
 
-        let ended = (s.grpc_ended && s.op.creates_task()).then_some("failed");
-        finalize(h.now_s(), s, out, seen, ended)?;
+        report_usage(s, out)?;
+        if !s.op.streams() {
+            s.delivered_state = seen.state;
+            record_task(h, s, out, seen, None)?;
+        }
     }
     Ok(())
 }
 
-/// Drain complete events between bounded staging prefixes. False means the retained
-/// incomplete event (or unary body) exceeds the limit, regardless of host piece boundaries.
+/// Relay complete events as space fills. False means one unit exceeds the wire limit.
 fn relay_body<W: Writer>(
-    now_s: u64,
+    h: &Host,
     s: &mut Call,
     mut bytes: &[u8],
     limit: usize,
@@ -1712,27 +1972,6 @@ fn relay_body<W: Writer>(
         return Ok(true);
     }
     while !bytes.is_empty() {
-        // Resolve a full buffer's trailing CR using the next byte before rejecting
-        // a unit that is already complete at the exact limit.
-        let pending = if s.binding == Binding::Grpc {
-            &s.grpc_pending
-        } else {
-            &s.withheld
-        };
-        if s.op.streams()
-            && pending.len() == limit
-            && pending.last() == Some(&b'\r')
-            && bytes.first() != Some(&b'\n')
-        {
-            if s.binding == Binding::Grpc {
-                grpc_events_at_end(now_s, s, out, true)?;
-                if s.grpc_ended {
-                    break;
-                }
-            } else {
-                relay_events_at_end(now_s, s, out, true)?;
-            }
-        }
         let pending = if s.binding == Binding::Grpc {
             &mut s.grpc_pending
         } else {
@@ -1742,29 +1981,43 @@ fn relay_body<W: Writer>(
             return Ok(false);
         };
         bytes = rest;
-        if s.op.streams() && sse_start(pending, &mut s.sse_started) {
+        if s.op.streams() {
             if s.binding == Binding::Grpc {
-                grpc_events(now_s, s, out)?;
+                grpc_events(h, s, out)?;
                 if s.grpc_ended {
                     break;
                 }
             } else {
-                relay_events(now_s, s, out)?;
+                relay_events(h, s, out)?;
             }
         }
     }
     Ok(true)
 }
 
-/// Stop an oversized response through the terminal bookkeeping path.
-fn oversized<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<(), Fail> {
-    let fail = grpc::invalid_answer("the agent answered more than busbar reads");
-    if !s.responded {
-        s.held_head = None;
-        s.refuse(out, &fail)?;
-        s.grpc_ended = true; // refuse already emitted the terminal response
+/// Render a unary gRPC reply and keep the metadata only when its protobuf message is valid.
+fn grpc_unary(s: &mut Call) -> Result<(Vec<u8>, task::Seen), RpcFail> {
+    let mut seen = task::Seen::default();
+    let mut ids = s.ids.as_mut();
+    let fresh_mapping = ids.as_ref().is_some_and(|ids| ids.far.is_none());
+    let renamed = ids
+        .as_deref_mut()
+        .and_then(|ids| task::to_caller(&s.grpc_pending, ids, Some(&mut seen)));
+    let answer = renamed.as_deref().unwrap_or(&s.grpc_pending);
+    match grpc::answer(s.op, answer) {
+        Ok(message) => Ok((message, seen)),
+        Err(error) => {
+            if let Some(ids) = ids.filter(|_| fresh_mapping) {
+                ids.far = None;
+            }
+            Err(error)
+        }
     }
-    cut_with_failure(now_s, s, &fail, out)
+}
+
+fn report_usage<W: Writer>(s: &Call, out: &mut W) -> Result<(), Fail> {
+    wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
+    wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)
 }
 
 /// The operations whose answer names a task the plane keeps a record of: a create (or a message continuing a
@@ -1777,22 +2030,19 @@ const fn tracks(op: Op) -> bool {
 }
 
 /// WBS P r12 (d): what the relayed answer said about its task. A fresh task's record names its agent; the record
-/// keeps the last state seen, with ttl 0 while the task is active and the terminal TTL once it has ended; each
-/// state seen that the record did not hold is one entry of the task's event chain. A stream's task is recorded
+/// keeps the last accepted state, with ttl 0 while the task is active and the terminal TTL once it has ended.
+/// Each accepted transition is one entry of the task's event chain. A stream's task is recorded
 /// at the first event that names it (the caller holds its id from then on, so a restart finds it) and again at
 /// each later state; `ended` is the state the plane ends the task in whatever the agent said (`failed`, a hop
 /// that broke after the caller's answer began).
 fn record_task<W: Writer>(
-    now_s: u64,
+    h: &Host,
     s: &mut Call,
     out: &mut W,
     seen: task::Seen,
     ended: Option<&'static str>,
 ) -> Result<(), Fail> {
-    if s.state_writes.abandoned {
-        return Ok(());
-    }
-    let (true, Some(_agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
+    let (true, Some(agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
         return Ok(());
     };
     // The task is busbar's id: a create's minted one once its answer named the agent's (which the caller was
@@ -1801,366 +2051,108 @@ fn record_task<W: Writer>(
     let (id, Some(far)) = (ids.ours.as_str(), ids.far.as_deref()) else {
         return Ok(());
     };
-    // A task the agent already ended keeps the agent's word; any other ends as `ended` says.
-    if s.held_state.is_some_and(task::is_terminal) {
-        return Ok(());
-    }
-    let agent_said = seen.state.or(s.held_state);
-    let seen_state = match ended {
-        Some(_) if agent_said.is_some_and(task::is_terminal) => agent_said,
-        Some(end) => Some(end),
-        None => seen.state,
-    };
     let fresh = s.op.creates_task() && s.task.is_none() && !s.recorded;
-    // The task id is the anonymous caller's caller reference (HANDLE): its records are made under it,
-    // and reached only by presenting it. Nothing for a verified caller.
-    handle(out, id)?;
-    let moved = seen_state.filter(|state| Some(*state) != s.held_state);
-    let state = seen_state.or(s.held_state);
-    // The task's context as the caller reads it: the agent's (busbar's id where it is the agent's task id), else
-    // the one the record held.
-    // Every observation keeps its exact context, but unchanged contexts share one allocation
-    // through the pending batch and any CAS rebase. Compare explicit repeats before copying too.
-    let context = match seen
+    // The transition rules also preserve a terminal state already recorded before a cut.
+    let moved = ended
+        .or(seen.state)
+        .filter(|state| task::moves(s.held_state, state));
+    let state = moved.or(s.held_state);
+    let seen_context = seen
         .context
         .as_deref()
-        .map(|c| if c == far { id } else { c })
-    {
-        Some(context) if s.held_context.as_deref() != Some(context) => Some(Arc::from(context)),
-        _ => s.held_context.clone(),
-    };
-    if fresh || moved.is_some() {
-        s.state_writes.pending.push(StateObservation {
-            at: now_s,
-            state,
-            context: context.clone(),
-        });
+        .filter(|context| !context.is_empty() && seen.id.as_deref() == Some(far))
+        .map(|context| if context == far { id } else { context });
+    if !fresh && moved.is_none() {
+        if let (Some(context), Some(previous)) = (seen_context, s.context_basis.as_deref()) {
+            let (key_len, record) =
+                task::record_stamped(id, agent, state, far, s.held_at, Some(context));
+            handle(out, id)?;
+            let check = s.context_check.wrapping_add(1);
+            commit_context(out, check, key_len, previous, &record)?;
+            s.context_check = check;
+            s.pending_context = Some(context.to_owned());
+            s.context_basis = None;
+        } else if !s.op.streams() {
+            handle(out, id)?;
+        }
+        return Ok(());
     }
+    handle(out, id)?;
+    let context = s.held_context.as_deref().or(seen_context);
+    let at = Some(h.now_s());
+    let (key_len, record) = task::record_stamped(id, agent, state, far, at, context);
+    store(
+        out,
+        task::record_flags(state),
+        key_len,
+        task::ttl_for(state),
+        &record,
+    )?;
+    s.context_basis =
+        (context.is_none() && !state.is_some_and(task::is_terminal)).then_some(record);
+    // An acknowledgement for an earlier row must not change the new state snapshot.
+    s.pending_context = None;
+    s.held_at = at;
     if fresh {
         out.put_fact_text(plane::F_TASK_ID, id)?;
     }
+    if let Some(moved) = moved {
+        // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
+        // that is the agent's task id is busbar's, as the caller read it.
+        let context = if s.op.streams() {
+            context
+        } else {
+            seen_context
+        }
+        .unwrap_or_default();
+        chain(h, out, id, s.held_state, moved, context, agent)?;
+    }
     s.held_state = state;
-    s.held_context = context;
+    if s.held_context.is_none() {
+        s.held_context = seen_context.map(str::to_owned);
+    }
     s.recorded |= fresh;
     Ok(())
 }
 
-/// The observations from one upstream piece form one conditional update. Core resolves it before
-/// delivering the next piece, including when this piece already ended the client response.
-#[derive(Debug, Default)]
-struct StateWrites {
-    expected: Option<Vec<u8>>,
-    pending: Vec<StateObservation>,
-    proposed: Option<Vec<u8>>,
-    reread: bool,
-    conflicts: u8,
-    abandoned: bool,
-}
-
-#[derive(Debug)]
-struct StateObservation {
-    at: u64,
-    state: Option<&'static str>,
-    context: Option<Arc<str>>,
-}
-
-const CHECK_TASK_STATE: u32 = 5;
-
-fn flush_states<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
-    use busbar_plugin_abi::records::{commit as cas, RecPredRec, RecPutRec};
-    let Some(last) = s.state_writes.pending.last() else {
-        return Ok(());
-    };
-    if s.state_writes.proposed.is_some() || s.state_writes.reread {
-        return Err(Fail::unsupported());
-    }
-    let ids = s.ids.as_ref().ok_or_else(Fail::unsupported)?;
-    let agent = s.agent.as_deref().ok_or_else(Fail::unsupported)?;
-    let (key_len, record) = task::record_stamped(
-        &ids.ours,
-        agent,
-        last.state,
-        ids.far.as_deref().unwrap_or_default(),
-        Some((last.at, last.context.as_deref().unwrap_or_default())),
-    );
-    handle(out, &ids.ours)?;
-    let mut pred = record[..key_len].to_vec();
-    if let Some(expected) = &s.state_writes.expected {
-        pred.extend_from_slice(expected);
-    }
-    let mut nested = Reply::new();
-    nested.put_pod_tail(
+/// Attach the first context only if core still holds the exact active row this call observed.
+fn commit_context<W: Writer>(
+    out: &mut W,
+    check: u32,
+    key_len: usize,
+    previous: &[u8],
+    record: &[u8],
+) -> Result<(), Fail> {
+    let key_len = u32::try_from(key_len).map_err(|_| Fail::unsupported())?;
+    let mut ops = Reply::new();
+    ops.put_pod_tail(
         generic::REC_PRED,
         &RecPredRec {
-            flags: cas::REC_CALLER
-                | if s.state_writes.expected.is_some() {
-                    cas::PRED_EQUALS
-                } else {
-                    cas::PRED_ABSENT
-                },
-            key_len: u32::try_from(key_len).map_err(|_| Fail::unsupported())?,
+            flags: record_commit::PRED_EQUALS | record_commit::REC_CALLER,
+            key_len,
         },
-        &pred,
+        previous,
     )?;
-    nested.put_pod_tail(
+    ops.put_pod_tail(
         generic::REC_PUT,
         &RecPutRec {
-            flags: cas::REC_CALLER,
-            key_len: u32::try_from(key_len).map_err(|_| Fail::unsupported())?,
-            ttl_s: task::ttl_for(last.state),
+            flags: record_commit::REC_CALLER,
+            key_len,
+            ttl_s: 0,
         },
-        &record,
+        record,
     )?;
     out.put_pod_tail(
         tag::COMMIT,
-        &plane::CommitRec {
-            check: CHECK_TASK_STATE,
-            _r: 0,
-        },
-        nested.as_bytes(),
+        &plane::CommitRec { check, _r: 0 },
+        ops.as_bytes(),
     )?;
-    s.state_writes.proposed = Some(record[key_len..].to_vec());
     Ok(())
 }
 
-/// Only accepted observations enter the chain. These metadata records remain legal after END;
-/// no response is produced by either CAS callback.
-fn state_committed<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<bool, Fail> {
-    use busbar_plugin_abi::records::commit as cas;
-    let Some(answer) = Records::new(bytes)
-        .flatten()
-        .filter(|r| r.tag == tag::COMMITTED)
-        .filter_map(|r| r.pod::<plane::CommittedRec>().ok())
-        .find(|r| r.check == CHECK_TASK_STATE)
-    else {
-        return Ok(false);
-    };
-    let proposed = s
-        .state_writes
-        .proposed
-        .take()
-        .ok_or_else(Fail::unsupported)?;
-    let ids = s.ids.as_ref().ok_or_else(Fail::unsupported)?;
-    match answer.outcome {
-        cas::APPLIED => {
-            handle(out, &ids.ours)?;
-            let mut from = s
-                .state_writes
-                .expected
-                .as_deref()
-                .and_then(task::held)
-                .and_then(|h| h.state);
-            for observed in &s.state_writes.pending {
-                if let Some(state) = observed.state.filter(|state| Some(*state) != from) {
-                    let mut entry = task::chain_key(&ids.ours).into_bytes();
-                    let key_len = entry.len();
-                    entry.extend_from_slice(&task::event_entry(
-                        observed.at,
-                        task::event_kind(from, state),
-                        observed.context.as_deref().unwrap_or_default(),
-                        s.agent.as_deref().unwrap_or_default(),
-                        state,
-                    ));
-                    store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)?;
-                    from = Some(state);
-                }
-            }
-            if let Some(last) = s.state_writes.pending.last() {
-                s.held_state = last.state;
-                s.held_context = last.context.clone();
-                if last.state.is_some_and(task::is_terminal) {
-                    s.ended_now = Some(ids.ours.clone());
-                }
-            }
-            s.state_writes.expected = Some(proposed);
-            s.state_writes.pending.clear();
-            s.state_writes.conflicts = 0;
-            Ok(true)
-        }
-        cas::CONFLICT => {
-            // A fresh id collision is not permission to mutate the record that already owns it.
-            if s.state_writes.expected.is_none() || s.state_writes.conflicts >= 24 {
-                return Err(Fail::refused_because(
-                    refused::R_INVALID,
-                    "the task state could not be committed",
-                ));
-            }
-            s.state_writes.conflicts += 1;
-            s.state_writes.reread = true;
-            handle(out, &ids.ours)?;
-            out.put_pod_tail(
-                tag::LOOKUP,
-                &LookupRec {
-                    flags: plane::LK_CALLER,
-                    limit: 1,
-                },
-                task::record_key(&ids.ours).as_bytes(),
-            )?;
-            Ok(false)
-        }
-        _ => Err(Fail::refused_because(
-            refused::R_INVALID,
-            "the task state could not be committed",
-        )),
-    }
-}
-
-fn state_reread<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
-    s.state_writes.reread = false;
-    let ids = s.ids.as_ref().ok_or_else(Fail::unsupported)?;
-    let key = task::record_key(&ids.ours);
-    let value = Records::new(bytes)
-        .flatten()
-        .filter(|r| r.tag == tag::LOOKUP_HIT)
-        .filter_map(|r| r.pod_tail::<LookupHit>().ok())
-        .find_map(|(head, tail)| {
-            let n = usize::try_from(head.key_len).ok()?;
-            (head.lookup == 0 && tail.get(..n)? == key.as_bytes())
-                .then(|| tail.get(n..))
-                .flatten()
-        });
-    let held = value.and_then(task::held);
-    let Some(held) =
-        held.filter(|h| Some(h.agent) == s.agent.as_deref() && h.far == ids.far.as_deref())
-    else {
-        // Expiry/deletion is not an invitation to recreate a task from an old call.
-        s.state_writes.pending.clear();
-        s.state_writes.expected = None;
-        s.state_writes.abandoned = true;
-        return Ok(());
-    };
-    s.held_state = held.state;
-    s.held_context = held.context.map(|context| Arc::from(context.as_ref()));
-    s.state_writes.expected = value.map(<[u8]>::to_vec);
-    if s.held_state.is_some_and(task::is_terminal) {
-        s.state_writes.pending.clear();
-        return Ok(());
-    }
-    // Rebase the observed sequence on the actual record, dropping repeated states. The queue
-    // already stops at its first terminal observation, so the final mutation cannot reopen it.
-    let mut state = s.held_state;
-    s.state_writes.pending.retain(|observation| {
-        if observation.state == state {
-            return false;
-        }
-        state = observation.state;
-        true
-    });
-    flush_states(s, out)
-}
-
-/// The held head of a streamed answer, written as the caller's once the stream's first bytes are relayed (or it
-/// ends): from then on the caller's answer is committed to the stream.
-fn commit<W: Writer>(
-    held: &mut Option<(u16, String)>,
-    responded: &mut bool,
-    out: &mut W,
-) -> Result<(), Fail> {
-    let Some((status, content_type)) = held.take() else {
-        return Ok(());
-    };
-    *responded = true;
-    out.put_pod(
-        tag::RESPOND,
-        &plane::Respond {
-            status: u32::from(status),
-            flags: 0,
-        },
-    )?;
-    out.put_pair(generic::PAIR, "content-type", content_type.as_bytes())?;
-    Ok(())
-}
-
-/// The agent's answer broke after the caller's answer began (core's `P_ERROR`: the hop failed mid-answer, or core
-/// cut it at the plane's stream ceiling, [`task::STREAM_CEILING_S`]). What was held of an unfinished event is
-/// dropped; a stream ends with one event stating the failure in the binding's error shape; the answer ends; and a
-/// submission's task ends `failed` rather than being left in its last state (docs/a2a.md "Delegating work").
-fn finalize<W: Writer>(
-    now_s: u64,
-    s: &mut Call,
-    out: &mut W,
-    seen: task::Seen,
-    ended: Option<&'static str>,
-) -> Result<(), Fail> {
-    if s.finalized {
-        return Ok(());
-    }
-    wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
-    wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
-    record_task(now_s, s, out, seen, ended)?;
-    s.finalized = true;
-    Ok(())
-}
-
-fn cut<W: Writer>(now_s: u64, s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
-    let (status, text) = refusal_of(bytes);
-    cut_with_failure(now_s, s, &RpcFail::refused(status, &text), out)
-}
-
-fn cut_with_failure<W: Writer>(
-    now_s: u64,
-    s: &mut Call,
-    fail: &RpcFail,
-    out: &mut W,
-) -> Result<(), Fail> {
-    if s.finalized {
-        return Ok(());
-    }
-    s.cut = true;
-    s.withheld.clear();
-    s.withheld_searched = 0;
-    s.grpc_pending.clear();
-    s.grpc_searched = 0;
-    if !s.grpc_ended {
-        commit(&mut s.held_head, &mut s.responded, out)?;
-        if s.binding == Binding::Grpc {
-            grpc::trailers(out, fail)?;
-            s.grpc_ended = true;
-        } else if s.op.streams() {
-            let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), fail);
-            out.put_parts(tag::BODY, &[b"data: ", &body, b"\n\n"])?;
-        }
-        out.put(tag::END, &[])?;
-    }
-    let ended = s.op.creates_task().then_some("failed");
-    finalize(now_s, s, out, task::Seen::default(), ended)
-}
-
-/// Relay every whole event of the agent's stream held so far, each under busbar's task id
-/// ([`task::event_to_caller_seen`]); what follows them waits for more, and is searched for its end only from where the
-/// last search stopped.
-fn relay_events<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<(), Fail> {
-    relay_events_at_end(now_s, s, out, false)
-}
-
-fn relay_events_at_end<W: Writer>(
-    now_s: u64,
-    s: &mut Call,
-    out: &mut W,
-    complete_cr: bool,
-) -> Result<(), Fail> {
-    // Keep the buffer outside Call while observing each event so its writes can update the session.
-    let mut held = std::mem::take(&mut s.withheld);
-    let mut done = 0;
-    for event in complete_events_at_end(&held, s.withheld_searched, complete_cr) {
-        let Some(ids) = s.ids.as_mut() else {
-            break;
-        };
-        let (body, seen) = task::event_to_caller_seen(event, ids);
-        commit(&mut s.held_head, &mut s.responded, out)?;
-        out.put(tag::BODY, &body)?;
-        record_event(now_s, s, out, seen)?;
-        done += event.len();
-    }
-    held.drain(..done);
-    s.withheld_searched = held.len();
-    s.withheld = held;
-    Ok(())
-}
-
-/// Persist metadata only after the corresponding event was emitted, and only for the selected task.
+/// Record one delivered event's evidence, still under the agent's id. Only this call's selected task can move.
 fn record_event<W: Writer>(
-    now_s: u64,
+    h: &Host,
     s: &mut Call,
     out: &mut W,
     seen: task::Seen,
@@ -2171,42 +2163,120 @@ fn record_event<W: Writer>(
     if seen.id.as_deref().is_some_and(|id| id != far) {
         return Ok(());
     }
-    record_task(now_s, s, out, seen, None)
+    let state = seen.state;
+    record_task(h, s, out, seen, None)?;
+    if state.is_some() && state == s.held_state {
+        s.delivered_state = state;
+    }
+    Ok(())
 }
 
-/// Finish a whole answer or the stream's final event, using all of the JSON for task metadata.
-fn relay_withheld<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<task::Seen, Fail> {
-    if s.withheld.is_empty() {
-        return Ok(task::Seen::default());
+/// One entry of task `id`'s event chain: it moved `from` (None = first sight) to `state`.
+fn chain<W: Writer>(
+    h: &Host,
+    out: &mut W,
+    id: &str,
+    from: Option<&str>,
+    state: &str,
+    context: &str,
+    agent: &str,
+) -> Result<(), Fail> {
+    let mut entry = task::chain_key(id).into_bytes();
+    let key_len = entry.len();
+    entry.extend_from_slice(&task::event_entry(
+        h.now_s(),
+        task::event_kind(from, state),
+        context,
+        agent,
+        state,
+    ));
+    store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)
+}
+
+/// Finish a broken response with a refusal before commitment, or an error on the existing
+/// stream after commitment. Discard unfinished data and close an active submission's task.
+fn end_broken<W: Writer>(h: &Host, s: &mut Call, fail: &RpcFail, out: &mut W) -> Result<(), Fail> {
+    s.cut = true;
+    s.withheld = Vec::new();
+    s.withheld_searched = 0;
+    s.grpc_pending = Vec::new();
+    s.grpc_searched = 0;
+    s.held_head = None;
+    if !s.responded {
+        s.answer = None;
+        s.refuse(out, fail)?;
+        return report_usage(s, out);
     }
-    if s.op.streams() && crate::json::parse(&s.withheld).is_err() {
-        let held = std::mem::take(&mut s.withheld);
-        s.withheld_searched = 0;
-        for event in complete_events_at_end(&held, 0, true) {
-            let Some(ids) = s.ids.as_mut() else {
-                break;
-            };
-            let (body, seen) = task::event_to_caller_seen(event, ids);
-            out.put(tag::BODY, &body)?;
-            record_event(now_s, s, out, seen)?;
-        }
-        return Ok(task::Seen::default());
+    if s.screen_output {
+        state_error(out, fail)?;
+    }
+    if s.binding == Binding::Grpc {
+        grpc::trailers(out, fail)?;
+        s.grpc_ended = true;
+    } else if s.op.streams() {
+        let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), fail);
+        let mut event = Vec::with_capacity(body.len() + 8);
+        event.extend_from_slice(b"data: ");
+        event.extend_from_slice(&body);
+        event.extend_from_slice(b"\n\n");
+        out.put(tag::BODY, &event)?;
+    }
+    out.put(tag::END, &[])?;
+    report_usage(s, out)?;
+    let ended = s.op.creates_task().then_some("failed");
+    record_task(h, s, out, task::Seen::default(), ended)
+}
+
+/// Relay every whole event of the agent's stream held so far, each under busbar's task id
+/// ([`task::event_to_caller`]); what follows them waits for more, and is searched for its end only from where the
+/// last search stopped.
+fn relay_events<W: Writer>(h: &Host, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    let mut done = 0;
+    let mut searched = s.withheld_searched;
+    while let Some(len) = event_len(&s.withheld[done..], searched) {
+        let Some(ids) = s.ids.as_mut() else {
+            break;
+        };
+        commit(&mut s.held_head, &mut s.responded, out)?;
+        let mut seen = task::Seen::default();
+        let event = task::event_to_caller(&s.withheld[done..done + len], ids, Some(&mut seen));
+        out.put(tag::BODY, &event)?;
+        record_event(h, s, out, seen)?;
+        done += len;
+        searched = 0;
+    }
+    s.withheld.drain(..done);
+    s.withheld_searched = s.withheld.len();
+    Ok(())
+}
+
+/// At the answer's end, what was held back of it, under busbar's task id: a whole JSON answer, or a stream's last
+/// event that no blank line ended.
+fn relay_withheld<W: Writer>(
+    h: &Host,
+    s: &mut Call,
+    out: &mut W,
+    seen: &mut task::Seen,
+) -> Result<(), Fail> {
+    if s.withheld.is_empty() {
+        return Ok(());
     }
     let held = std::mem::take(&mut s.withheld);
     s.withheld_searched = 0;
-    let (body, seen) = match s.ids.as_mut() {
-        Some(ids) => match task::to_caller_seen(&held, ids) {
-            Some((body, seen)) => (Cow::Owned(body), seen),
-            None if s.op.streams() => task::event_to_caller_seen(&held, ids),
-            None => (Cow::Borrowed(held.as_slice()), task::Seen::default()),
+    let streams = s.op.streams();
+    let relayed = match s.ids.as_mut() {
+        Some(ids) => match task::to_caller(&held, ids, Some(seen)) {
+            Some(json) => json,
+            None if streams => task::event_to_caller(&held, ids, Some(seen)),
+            None => held,
         },
-        None => (Cow::Borrowed(held.as_slice()), task::Seen::default()),
+        None => held,
     };
-    out.put(tag::BODY, &body)?;
-    if s.op.streams() {
-        record_event(now_s, s, out, seen.clone())?;
+    out.put(tag::BODY, &relayed)?;
+    if streams {
+        record_event(h, s, out, std::mem::take(seen))?;
     }
-    Ok(seen)
+    Ok(())
 }
 
 /// HANDLE: the task id this session acts on, the anonymous caller's caller reference (core keys its
@@ -2240,36 +2310,28 @@ fn store<W: Writer>(
 }
 
 impl A2a {
-    /// A task this exchange just stored finished joins the ledger of the finished tasks this instance keeps; past
-    /// [`FINISHED_MAX`] the oldest record is deleted (a STORE of its key with no value), whatever its age.
-    fn keep_finished<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
-        let Some(id) = s.ended_now.take() else {
-            return Ok(());
-        };
-        let oldest = {
-            let mut ledger = self
-                .finished
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ledger.push_back(id);
-            if ledger.len() > FINISHED_MAX {
-                ledger.pop_front()
-            } else {
-                None
-            }
-        };
-        if let Some(old) = oldest {
-            handle(out, &old)?;
-            let key = task::record_key(&old);
-            store(out, plane::LK_CALLER, key.len(), 0, key.as_bytes())?;
-        }
-        Ok(())
+    fn lookup_task<W: Writer>(
+        &self,
+        op: Op,
+        task: &str,
+        out: &mut W,
+    ) -> Result<Option<push::Lookup>, Fail> {
+        let lookup = (op == Op::PushSet).then(|| self.push_lookups.begin(task));
+        handle(out, task)?;
+        out.put_pod_tail(
+            tag::LOOKUP,
+            &LookupRec {
+                flags: plane::LK_CALLER,
+                limit: 1,
+            },
+            task::record_key(task).as_bytes(),
+        )?;
+        Ok(lookup)
     }
-}
 
-impl A2a {
     /// Core's answers: lookup hits, entitlement answers, the trust book's word, or its refusal after the walk gave
-    /// up. `sha256` hashes a card a verified signature lets be sighted.
+    /// up. `sha256` hashes a card a verified signature lets be sighted. `push_nonce` supplies entropy for an
+    /// admitted push registration that needs a token.
     fn core_answer<W: Writer>(
         &self,
         s: &mut Call,
@@ -2277,48 +2339,52 @@ impl A2a {
         bytes: &[u8],
         out: &mut W,
         sha256: Sha256<'_>,
+        push_nonce: impl FnOnce() -> Result<[u8; push::NONCE_LEN], CryptoErr>,
     ) -> Result<(), Fail> {
-        if flags & plane::P_COMMITTED != 0 {
-            if state_committed(s, bytes, out)? {
-                self.keep_finished(s, out)?;
-                self.push_observe(s);
-            }
-            return Ok(());
-        }
-        if s.state_writes.reread && flags & plane::P_LOOKUP != 0 {
-            state_reread(s, bytes, out)?;
-            if !s.state_writes.abandoned {
-                self.push_observe(s);
-            }
-            return Ok(());
-        }
         if flags & plane::P_EXHAUSTED != 0 {
             if s.mirror.is_some() {
                 // Busbar's own registration with the agent is best effort: the caller's set stands.
-                drop(s.push_reservation.take());
-                return set_answer(s, out);
+                return finish_set(s, out);
             }
             let (status, text) = refusal_of(bytes);
             let fail = RpcFail::refused(status, &text);
             return s.refuse(out, &fail);
         }
-        let mut hit: Option<task::Held<'_>> = None;
+        let mut hit: Option<task::Held> = None;
         let mut granted: Option<bool> = None;
         for rec in Records::new(bytes).flatten() {
             match rec.tag {
                 tag::LOOKUP_HIT => {
                     if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
-                        // `<agent>\n<state>\n<agent's task id>` (`task::record_stamped`).
+                        // `<agent>\n<state>\n<agent's task id>` (`task::record`).
                         let held = usize::try_from(head.key_len)
                             .ok()
                             .and_then(|n| tail.get(n..))
                             .and_then(task::held);
-                        if held.is_some() {
-                            if s.stage == Stage::Looking {
-                                s.state_writes.expected =
-                                    tail.get(head.key_len as usize..).map(<[u8]>::to_vec);
+                        if let Some(held) = held {
+                            // A conditional put must compare the original bytes, including legacy state spellings.
+                            s.context_basis = (s.stage == Stage::Looking
+                                && held.context.is_none()
+                                && !held.state.is_some_and(task::is_terminal)
+                                && s.task.as_deref().is_some_and(|id| {
+                                    tail.get(..head.key_len as usize)
+                                        == Some(task::record_key(id).as_bytes())
+                                }))
+                            .then(|| tail.to_vec());
+                            s.held_state = held.state;
+                            s.held_at = held.at;
+                            s.held_context.clone_from(&held.context);
+                            hit = Some(held);
+                        }
+                    }
+                }
+                tag::COMMITTED if flags & plane::P_COMMITTED != 0 => {
+                    if let Ok(answer) = rec.pod::<plane::CommittedRec>() {
+                        if answer.check == s.context_check {
+                            let proposed = s.pending_context.take();
+                            if answer.outcome == record_commit::APPLIED && proposed.is_some() {
+                                s.held_context = proposed;
                             }
-                            hit = held;
                         }
                     }
                 }
@@ -2330,51 +2396,51 @@ impl A2a {
                 _ => {}
             }
         }
-        if let Some(held) = &mut hit {
-            s.held_state = held.state;
-            s.held_context = held
-                .context
-                .take()
-                .map(|context| Arc::from(context.as_ref()));
-            if let Some(state) = held.state.filter(|state| task::is_terminal(state)) {
-                if let Some(agent) = self.agents.get(held.agent) {
-                    if let (Some(far), Some(ours)) = (held.far, s.task.as_deref()) {
-                        agent.pushes.observe(&self.push_lookups, far, ours, state);
-                    } else if let Some(ours) = s.task.as_deref() {
-                        self.push_lookups.retire(ours);
-                    }
-                }
-            }
-        }
         match s.stage {
-            // A record that names no agent's id holds a task nothing may be sent to the agent about: only a
-            // request that is never relayed (one setting a push callback) is admitted on it.
+            // Without an agent task id, answer only operations that can be handled locally.
             Stage::Looking if flags & plane::P_LOOKUP != 0 => match hit {
-                // A finished task that never reached an agent is read from the caller's own record.
-                Some(task::Held {
-                    agent,
-                    state: Some(state),
-                    far: None,
-                    ..
-                }) if s.op == Op::GetTask
-                    && task::is_terminal(state)
-                    && self.agents.contains_key(agent)
-                    && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
-                {
-                    s.agent = Some(agent.to_owned());
-                    answer_unreached(s, state, out)
-                }
                 Some(held)
-                    if self.agents.contains_key(held.agent)
+                    if self.agents.contains_key(&held.agent)
                         && s.agent.as_deref().is_none_or(|hint| hint == held.agent)
-                        && (held.far.is_some() || s.callback.is_some()) =>
+                        && (held.far.is_some()
+                            || (s.v1
+                                && s.op == Op::Subscribe
+                                && held.state.is_some_and(task::is_terminal))
+                            || s.callback.is_some()
+                            || (matches!(s.op, Op::GetTask | Op::CancelTask)
+                                && held.state.is_some_and(task::is_terminal))) =>
                 {
+                    let unreached = held.far.is_none();
                     s.ids = s
                         .task
-                        .as_deref()
+                        .clone()
                         .zip(held.far)
-                        .map(|(ours, far)| task::Ids::held(ours.to_owned(), far.to_owned()));
-                    s.agent = Some(held.agent.to_owned());
+                        .map(|(ours, far)| task::Ids::held(ours, far));
+                    s.agent = Some(held.agent);
+                    if let Some(state) = s.held_state.filter(|state| task::is_terminal(state)) {
+                        if let Some((agent, ours, far)) = self.push_task(s) {
+                            agent.pushes.observe(&self.push_lookups, &far, &ours, state);
+                        } else if let Some(ours) = &s.task {
+                            self.push_lookups.retire(ours);
+                        }
+                        match s.op {
+                            Op::CancelTask => {
+                                return s.refuse(out, &RpcFail::task_not_cancelable())
+                            }
+                            Op::Subscribe if s.v1 => {
+                                return s.refuse(
+                                    out,
+                                    &RpcFail::unsupported_operation(
+                                        400,
+                                        "a terminal task cannot be subscribed to",
+                                    ),
+                                )
+                            }
+                            Op::GetTask if unreached => return answer_unreached(s, state, out),
+                            Op::PushSet => return s.refuse(out, &push::task_ended()),
+                            _ => {}
+                        }
+                    }
                     if s.op.is_push_config() {
                         return self.push_held(s, out);
                     }
@@ -2390,6 +2456,9 @@ impl A2a {
                     return list_granted(s, granted == Some(true), out);
                 }
                 if granted == Some(true) {
+                    if let Some(line) = s.browser_line {
+                        return s.refuse(out, &line.incompatible(crate::UPSTREAM_DIALECT));
+                    }
                     return admit(s, out);
                 }
                 let agent = s.agent.as_deref().unwrap_or_default();
@@ -2461,7 +2530,7 @@ impl A2a {
             Stage::Judging if flags & plane::P_JUDGED != 0 => {
                 let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
                 if s.op == Op::PushSet {
-                    return self.push_judged(s, verdict, out);
+                    return self.push_judged(s, verdict, out, push_nonce);
                 }
                 // A config set inline on a message is refused whatever the verdict: it is never taken.
                 let fail = s
@@ -2469,9 +2538,6 @@ impl A2a {
                     .as_ref()
                     .map_or_else(push::not_served, |callback| callback.answer(verdict));
                 s.refuse(out, &fail)
-            }
-            Stage::Minting if flags & plane::P_SIGNED != 0 => {
-                self.push_minted(s, push::mac_in(bytes), out)
             }
             Stage::Signing if flags & plane::P_SIGNED != 0 => card_signed(s, bytes, out),
             Stage::Delivering if flags & plane::P_JUDGED != 0 => {
@@ -2498,13 +2564,14 @@ impl A2a {
 /// answered in `request` and [`A2a::serve_card`]). `ListTasks` is answered by busbar too, but never refused outright: the caller's
 /// grant is asked first, and the list is built from the caller's own task records ([`A2a::list_entitle`]); the
 /// push-config verbs are answered by busbar once the caller's own task record is found ([`A2a::push_held`]).
-fn answered_here(op: Op) -> Option<RpcFail> {
+fn answered_here(op: Op, v1: bool) -> Option<RpcFail> {
     match op {
         Op::Card => Some(RpcFail::refused(
             404,
             "no agent card is served here: busbar does not relay an agent's own card, which names the agent's \
              addresses rather than this gateway's",
         )),
+        Op::ExtendedCard if v1 => Some(RpcFail::unsupported_operation(400, "this gateway does not support an extended agent card")),
         Op::ExtendedCard => Some(RpcFail::extended_card_not_configured(
             "no extended agent card is served here: busbar does not relay an agent's own card",
         )),
@@ -2513,10 +2580,30 @@ fn answered_here(op: Op) -> Option<RpcFail> {
 }
 
 impl A2a {
+    fn list_grpc<W: Writer>(&self, s: &mut Call, body: &[u8], out: &mut W) -> Result<(), Fail> {
+        // Framing and protobuf decode are transport checks. Filter errors follow the grant.
+        let request = match grpc::list_request(body) {
+            Ok(request) => request,
+            Err(fail) => return s.refuse(out, &fail),
+        };
+        s.op = Op::ListTasks;
+        s.v1 = true;
+        self.list_entitle(s, grpc::list_query(&request), out)
+    }
+
     /// A `ListTasks` (docs/a2a.md "ListTasks"): the agent it names must be one this plane registers, and the
     /// caller's grant for it is asked first, by the same ENTITLE every verb asks. No upstream is selected and
     /// nothing is dialled, now or later.
-    fn list_entitle<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    fn list_entitle<W: Writer>(
+        &self,
+        s: &mut Call,
+        query: Result<list::Query, RpcFail>,
+        out: &mut W,
+    ) -> Result<(), Fail> {
+        match query {
+            Ok(query) => s.list = query,
+            Err(fail) => s.list_refused = Some(fail),
+        }
         let Some(agent) = s.agent.as_deref() else {
             let fail = RpcFail::invalid_params("name the agent: /a2a/agents/{agent} (or ?agent=)");
             return refuse_list(s, out, &fail);
@@ -2563,6 +2650,11 @@ fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
         return refuse_list(s, out, &list::over_bound());
     }
     let page = list::page(&s.list, tasks);
+    let body = match s.binding {
+        Binding::Rest => list::render(&page, s.v1, None)?,
+        Binding::JsonRpc => list::render(&page, s.v1, Some(&s.rpc_id_value().unwrap_or_default()))?,
+        Binding::Grpc => list::message(&page),
+    };
     wire::audit(
         out,
         plane::AUDIT_APPLIED,
@@ -2572,11 +2664,8 @@ fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
     s.stage = Stage::Answered;
     s.responded = true;
     if s.binding != Binding::Grpc {
-        let rpc_id = (s.binding == Binding::JsonRpc).then(|| s.rpc_id_value().unwrap_or_default());
-        let body = list::render(&page, s.list.v1, rpc_id.as_ref());
         return wire::respond(out, 200, "application/json", &body);
     }
-    let message = list::message(page);
     out.put_pod(
         tag::RESPOND,
         &plane::Respond {
@@ -2585,7 +2674,7 @@ fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
         },
     )?;
     out.put_pair(generic::PAIR, "content-type", b"application/grpc")?;
-    grpc_message(out, &message)?;
+    grpc_message(out, &body)?;
     out.put(tag::TRAILERS, &[])?;
     out.put_pair(generic::PAIR, "grpc-status", b"0")?;
     out.put(tag::END, &[])?;
@@ -2607,12 +2696,12 @@ impl A2a {
     /// `POST /a2a/push`, busbar's own callback endpoint (docs/a2a.md "Busbar's callback endpoint"): public, the
     /// agent presenting the per-task token. A refusal costs nothing further; a push that moves its task asks core
     /// to judge the caller's callback again before the delivery is queued ([`push::inbound`]).
-    fn push_in(
+    fn push_in<W: Writer>(
         &self,
         h: &Host,
         req: &PlaneReq<'_>,
         body: &[u8],
-        out: &mut Out<'_>,
+        out: &mut W,
     ) -> Result<Call, Fail> {
         let authorization = req
             .headers
@@ -2622,11 +2711,20 @@ impl A2a {
             .map(|pair| pair.value.get());
         let mut call = Call {
             binding: Binding::Rest,
+            screen_output: req.flags & plane::RQ_OUTPUT != 0,
             responded: true,
             ..Call::default()
         };
         let books = self.agents.values().map(|agent| &agent.pushes);
-        match push::inbound(books, &self.push_lookups, authorization, body, h.now_s()) {
+        match push::inbound(
+            books,
+            &self.push_lookups,
+            &self.push_budgets,
+            authorization,
+            body,
+            h.mono_ns(),
+            h.now_s(),
+        ) {
             push::Inbound::Refused {
                 status,
                 text,
@@ -2661,35 +2759,49 @@ impl A2a {
         self.agents.values().map(|agent| agent.pushes.len()).sum()
     }
 
+    /// Count and install under one instance-wide lock. Deletions may free space while this runs.
+    fn hold_push(&self, reservation: &push::Reservation, reg: push::Reg) -> Result<(), RpcFail> {
+        let _installs = self
+            .push_installs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reservation.hold(reg, self.pushes_held() >= push::HELD_MAX)
+    }
+
     /// A push-config verb on the caller's own task (its record found). A set on a task that has ended is refused;
     /// a live one has its callback judged by core next ([`admit`]). Get, list and delete are answered from busbar's
     /// registration for the task, never relayed, and never repeat the caller's credential.
     fn push_held<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        let task = self.push_task(s);
         if s.op == Op::PushSet {
-            if s.held_state.is_some_and(task::is_terminal) {
-                let fail = RpcFail::invalid_params(
-                    "the task has ended: no push notification can follow it",
-                );
-                return s.refuse(out, &fail);
-            }
-            let Some(lookup) = s.push_lookup.take() else {
-                return Err(Fail::unsupported());
-            };
-            if let Some((agent, _, far)) = self.push_task(s) {
-                match agent.pushes.reserve(&far, &lookup) {
-                    Ok(reservation) => s.push_reservation = Some(reservation),
+            let lookup = s.push_lookup.take().ok_or_else(Fail::unsupported)?;
+            let reservation = match task {
+                Some((agent, _, far)) => match agent.pushes.reserve(&far, &lookup) {
+                    Ok(reservation) => Some(reservation),
                     Err(fail) => return s.refuse(out, &fail),
-                }
+                },
+                None => None,
+            };
+            admit(s, out)?;
+            if s.stage == Stage::Judging {
+                s.push_reservation = reservation;
             }
-            return admit(s, out);
+            return Ok(());
         }
-        let Some((agent, ours, far)) = self.push_task(s) else {
+        let Some((agent, ours, far)) = task else {
             let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
             return s.refuse(out, &fail);
         };
-        let view = agent.pushes.view(&far, &ours);
-        let named = s.push_named.clone();
-        let found = view.filter(|view| named.as_deref().is_none_or(|id| id == view.id));
+        let named = match s.push_named.take().transpose() {
+            Ok(named) => named,
+            Err(fail) => return s.refuse(out, &fail),
+        };
+        let found = || {
+            agent
+                .pushes
+                .view(&far, &ours)
+                .filter(|view| named.as_deref().is_none_or(|id| id == view.id))
+        };
         let missing = || {
             RpcFail::invalid_params(&format!(
                 "task {ours} has no push notification config{}",
@@ -2699,9 +2811,9 @@ impl A2a {
                     .unwrap_or_default()
             ))
         };
-        let v1 = s.push_v1;
+        let v1 = s.v1;
         match s.op {
-            Op::PushGet => match &found {
+            Op::PushGet => match found() {
                 Some(view) => push_reply(
                     s,
                     out,
@@ -2710,6 +2822,7 @@ impl A2a {
                 None => s.refuse(out, &missing()),
             },
             Op::PushList => {
+                let found = found();
                 let shown: Vec<push::Shown<'_>> = found
                     .iter()
                     .map(|view| push::Shown::of(v1, &ours, &view.id, &view.url))
@@ -2738,31 +2851,34 @@ impl A2a {
     }
 
     /// Core judged a set's callback. Its scheme is judged first (only `https`, whatever the verdict), then the
-    /// verdict. An allowed one is registered for the task: with a token, signed by the host, when busbar has an
-    /// `https` `public_url` for the agent to call back; else held without one (nothing can be delivered, and the
-    /// card says so).
-    fn push_judged<W: Writer>(&self, s: &mut Call, verdict: u32, out: &mut W) -> Result<(), Fail> {
+    /// verdict. If Busbar has an `https` callback, draw a fresh nonce before signing the token or replacing any
+    /// held config. Without a callback, the registration is held without a token.
+    fn push_judged<W: Writer>(
+        &self,
+        s: &mut Call,
+        verdict: u32,
+        out: &mut W,
+        push_nonce: impl FnOnce() -> Result<[u8; push::NONCE_LEN], CryptoErr>,
+    ) -> Result<(), Fail> {
         if let Some(fail) = s.callback.as_ref().and_then(|cb| cb.refused(verdict)) {
             return s.refuse(out, &fail);
         }
-        let Some((agent, ours, far)) = self.push_task(s) else {
+        let Some((_, ours, _)) = self.push_task(s) else {
             let fail = RpcFail::invalid_params(
                 "the agent has not named this task yet: a push notification config can follow once it has",
             );
             return s.refuse(out, &fail);
         };
-        if agent.pushes.view(&far, &ours).is_none() && self.pushes_held() >= push::HELD_MAX {
-            let fail = RpcFail::refused(
-                503,
-                "this instance holds as many push notification configs as it may (4096); try again once a task \
-                 has ended",
-            );
-            return s.refuse(out, &fail);
-        }
         if self.callback().is_none() {
             return self.push_minted(s, None, out);
         }
-        push::ask_token(out, &ours)?;
+        let Ok(nonce) = push_nonce() else {
+            let fail = RpcFail::refused(503, "the push notification token could not be minted");
+            return s.refuse(out, &fail);
+        };
+        let reservation = s.push_reservation.take();
+        push::ask_token(out, &ours, &nonce)?;
+        s.push_reservation = reservation;
         s.stage = Stage::Minting;
         Ok(())
     }
@@ -2793,23 +2909,30 @@ impl A2a {
         Some((agent, ids.ours.clone(), far))
     }
 
-    /// The host signed the task's token (`mac` its first 32 bytes; None: refused, or no `https` public_url). The
-    /// caller's config is registered; with a token, busbar's own callback is then registered with the agent (the
-    /// mirror) once the trust book serves the agent's card, else the caller is answered now.
+    /// An unusable host signing reply refuses the pending registration and identifies the stage.
+    fn push_signed<W: Writer>(
+        &self,
+        s: &mut Call,
+        bytes: &[u8],
+        out: &mut W,
+        warn: impl FnOnce(&'static str),
+    ) -> Result<(), Fail> {
+        let mac = push::mac_in(bytes);
+        if mac.is_none() {
+            warn("push token signature unavailable");
+        }
+        self.push_minted(s, mac, out)
+    }
+
+    /// The host answered with the task's token (`mac` its first 32 bytes). A live task's config is registered
+    /// after a successful signature, or without a token when there is no gateway callback. With a token, the
+    /// mirror follows once the trust book serves the agent's card.
     fn push_minted<W: Writer>(
         &self,
         s: &mut Call,
         mac: Option<[u8; 32]>,
         out: &mut W,
     ) -> Result<(), Fail> {
-        // A tokenless config is only meaningful when this gateway has no HTTPS callback.
-        // A failed signer must not replace a working registration or acknowledge a new one.
-        if mac.is_none() && self.callback().is_some() {
-            return s.refuse(
-                out,
-                &RpcFail::refused(503, "the push notification token could not be signed"),
-            );
-        }
         let (Some((_, ours, far)), Some(callback), Some(reservation)) = (
             self.push_task(s),
             s.callback.clone(),
@@ -2818,41 +2941,47 @@ impl A2a {
             let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
             return s.refuse(out, &fail);
         };
+        let at = self.callback();
+        if at.is_some() && mac.is_none() {
+            let fail = RpcFail::refused(503, "the push notification token could not be minted");
+            return s.refuse(out, &fail);
+        }
         // A set that named neither an id nor a credential is the default config.
         let named = push::SetCfg::default();
         let set = s.push_set.as_ref().unwrap_or(&named);
-        let reg = push::Reg::new(&ours, mac, set, &callback, s.push_v1, s.held_state);
-        let installed = {
-            let _install = self
-                .push_installs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            reservation.hold(reg, self.pushes_held() >= push::HELD_MAX)
-        };
-        if let Err(fail) = installed {
+        let reg = push::Reg::new(
+            &ours,
+            mac,
+            set,
+            &callback,
+            s.v1,
+            s.held_state,
+            s.held_context.as_deref(),
+        );
+        if let Err(fail) = self.hold_push(&reservation, reg) {
             return s.refuse(out, &fail);
         }
-        let (Some(mac), Some(at)) = (mac, self.callback()) else {
+        let (Some(mac), Some(at)) = (mac, at) else {
             return set_answer(s, out);
         };
         let token = push::token(&far, &mac);
-        s.mirror = Some(push::mirror(
-            s.binding != Binding::Rest,
-            s.push_v1,
-            &far,
-            at,
-            &token,
-        )?);
+        let binding = if s.binding == Binding::Grpc {
+            Binding::JsonRpc
+        } else {
+            s.binding
+        };
+        let mirror = leg::mirror(Leg::new(binding, s.v1), &far, at, &token)?.body;
+        serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
+        s.mirror = Some(mirror);
         // Spelled again on the agent's own leg once its card is read, when that is another ([`encode_call`]).
         s.mirror_of = Some((far, at.to_owned(), token));
         s.push_reservation = Some(reservation);
-        serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
         s.stage = Stage::Trusting;
         Ok(())
     }
 
-    /// A relayed answer about a task ended: its push registration follows the state it saw, and a terminal one
-    /// forgets it (the token dies with the task).
+    /// A relayed answer recorded a terminal state or ended. The registration follows the task's state, and
+    /// a terminal state retires the registration and any pending set.
     fn push_observe(&self, s: &Call) {
         let (true, Some(ids)) = (tracks(s.op), s.ids.as_ref()) else {
             return;
@@ -2863,14 +2992,40 @@ impl A2a {
         ) else {
             return;
         };
-        if self.push_lookups.watching(&ids.ours) || !agent.pushes.is_idle() {
-            if let Some(state) = s.held_state {
-                agent
-                    .pushes
-                    .observe(&self.push_lookups, far, &ids.ours, state);
-            }
+        let state = if s.cut || s.held_state.is_some_and(task::is_terminal) {
+            s.held_state
+        } else if s.op.streams() || self.push_lookups.watching(&ids.ours) || !agent.pushes.is_idle()
+        {
+            s.delivered_state
+        } else {
+            None
+        };
+        if let Some(state) = state {
+            agent
+                .pushes
+                .observe(&self.push_lookups, far, &ids.ours, state);
         }
     }
+}
+
+/// A mirror is best effort and is never relayed. Respond at its head and reserve the task through its end.
+fn mirror_piece<W: Writer>(s: &mut Call, flags: u32, out: &mut W) -> Result<(), Fail> {
+    if flags & (plane::P_END | plane::P_ERROR) != 0 {
+        return finish_set(s, out);
+    }
+    if !s.responded && flags & plane::P_HEAD != 0 {
+        return set_answer(s, out);
+    }
+    Ok(())
+}
+
+/// The mirror ended or was skipped, so another set or a delete may proceed.
+fn finish_set<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    drop(s.push_reservation.take());
+    if s.responded {
+        return Ok(());
+    }
+    set_answer(s, out)
 }
 
 /// A set is answered: the caller's config (its id and url, never its credential), in its version and binding.
@@ -2887,7 +3042,7 @@ fn set_answer<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
         .as_ref()
         .map_or(ours.as_str(), |set| set.id_or(&ours))
         .to_owned();
-    let answer = push::Answer::One(push::Shown::of(s.push_v1, &ours, &id, callback.url()));
+    let answer = push::Answer::One(push::Shown::of(s.v1, &ours, &id, callback.url()));
     push_reply(s, out, &answer)
 }
 
@@ -2928,12 +3083,14 @@ fn push_reply<W: Writer>(s: &mut Call, out: &mut W, answer: &push::Answer<'_>) -
     Ok(())
 }
 
-/// The caller may reach the agent `s` names (its grant, or its record of the task). A request that sets a push
-/// callback is judged by core instead and never relayed, so the caller's URL and credential never reach the agent
-/// (C-A2A-PUSH-URL). Any other call first asks the trust book whether the agent's card serves (TRUST_SERVES, the
-/// card at its last sighting): nothing is forwarded or dialled before its answer.
+/// The caller may reach the agent `s` names (its grant, or its record of the task). A push callback is checked
+/// for HTTPS before core judges it and its URL and credential stay with Busbar (C-A2A-PUSH-URL). Any other call
+/// first asks the trust book whether the agent's card serves (TRUST_SERVES, the card at its last sighting).
 fn admit<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
     if let Some(callback) = &s.callback {
+        if let Some(fail) = callback.scheme_refused() {
+            return s.refuse(out, &fail);
+        }
         push::judge(out, callback)?;
         s.stage = Stage::Judging;
         return Ok(());
@@ -2999,11 +3156,7 @@ fn not_serving<W: Writer>(
 ) -> Result<(), Fail> {
     if s.mirror.is_some() {
         // Busbar's own registration is not sent to an agent that is not serving; the caller's set stands.
-        if let Some(look) = s.look.as_mut() {
-            look.step = Step::Done;
-        }
-        drop(s.push_reservation.take());
-        return set_answer(s, out);
+        return finish_set(s, out);
     }
     let agent = s.agent.clone().unwrap_or_default();
     let mut text = format!("fronted agent `{agent}` is not serving ({state})");
@@ -3034,8 +3187,7 @@ fn unreachable<W: Writer>(s: &mut Call, out: &mut W, fail: &RpcFail) -> Result<(
     }
     if s.mirror.is_some() {
         // Busbar's own registration is best effort: the caller's set stands.
-        drop(s.push_reservation.take());
-        return set_answer(s, out);
+        return finish_set(s, out);
     }
     let agent = s.agent.clone().unwrap_or_default();
     s.refuse(out, fail)?;
@@ -3055,31 +3207,26 @@ fn failed_look<W: Writer>(s: &mut Call, out: &mut W, why: &str) -> Result<(), Fa
 }
 
 impl crate::Agent {
-    /// Copy the interfaces from the same snapshot whose timestamp passes the freshness check.
-    /// Zero, a backwards clock, and an expired or disabled TTL always require a fresh look.
+    /// Interfaces from a verified card still within its TTL at this reading. A clock failure or
+    /// backward step requires another look.
     fn cached_legs(&self, now: u64) -> Option<u64> {
-        let verified = *self
+        let card = self
             .verified
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (self.reverify_ns != 0
-            && now != 0
-            && verified.at_ns != 0
-            && now >= verified.at_ns
-            && now - verified.at_ns < self.reverify_ns)
-            .then_some(verified.legs)
+        let age = now.checked_sub(card.at)?;
+        (card.at != 0 && age < self.reverify_ns).then_some(card.legs)
     }
 
-    /// Publish both fields only when this look has a strictly newer nonzero reading.
-    /// The first successful look wins a clock tie; zero and rollback cannot refresh or
-    /// replace an existing snapshot. Each request still uses its own freshly verified card.
+    /// Record the timestamp and interfaces from the newest look. A zero clock reading, an older
+    /// completion, or a second completion at the same reading leaves the published card intact.
     fn passed(&self, now: u64, legs: u64) {
-        let mut verified = self
+        let mut card = self
             .verified
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if now > verified.at_ns {
-            *verified = crate::VerifiedCard { at_ns: now, legs };
+        if now > card.at {
+            *card = crate::VerifiedCard { at: now, legs };
         }
     }
 }
@@ -3088,22 +3235,33 @@ impl A2a {
     /// The book serves the agent's card: FORWARD pinned to the agent. When the card is due a look, exchange 0 is
     /// the look and the call follows it.
     fn go<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
-        let name = s.agent.as_deref().unwrap_or_default();
-        let Some((name, agent)) = self.agents.get_key_value(name) else {
+        let name = s.agent.clone().unwrap_or_default();
+        let Some(agent) = self.agents.get(&name) else {
             let fail = RpcFail::refused(404, &format!("no such agent: {name}"));
             return s.refuse(out, &fail);
         };
-        // A card read always looks. Every other call either takes one coherent cached
-        // snapshot or reads the interfaces afresh through the look's trust callbacks.
-        match (s.op, agent.cached_legs(s.now_ns)) {
-            (Op::Card, _) | (_, None) => s.look = Some(Look::call(agent.pin)),
-            (_, Some(word)) => {
-                if let Err(fail) = s.take_leg(word) {
-                    return unreachable(s, out, &fail);
-                }
+        // Prepare the upstream body before admitting the call or initiating a card fetch.
+        s.upstream_body = match s.prepare_body(&s.body, None) {
+            Ok(body) => body,
+            Err(_) => {
+                s.refuse(out, &RpcFail::invalid_params(TASK_REWRITE_REFUSAL))?;
+                return wire::audit(out, plane::AUDIT_REJECTED, action_of(s.op), &name);
             }
+        };
+        // A card read always looks: what is served is the card fetched and verified now, never a remembered one.
+        let cached = if s.op == Op::Card {
+            None
+        } else {
+            agent.cached_legs(s.now_ns)
+        };
+        if let Some(legs) = cached {
+            if let Err(fail) = s.take_leg(legs) {
+                return unreachable(s, out, &fail);
+            }
+        } else {
+            s.look = Some(Look::call(agent.pin));
         }
-        wire::forward_as(out, name, s.op.streams(), action_of(s.op))?;
+        wire::forward_as(out, &name, s.op.streams(), action_of(s.op))?;
         s.stage = Stage::Forwarded;
         Ok(())
     }
@@ -3111,12 +3269,12 @@ impl A2a {
     /// Exchange 0 of a look: the agent's card, piece by piece. A head core may retry (the agent is down or
     /// throttling, or refused busbar's credential) is core's to decide, as for any call; a probe states no attempt
     /// and sights nothing.
-    fn look_upstream(
+    fn look_upstream<W: Writer>(
         &self,
         s: &mut Call,
         flags: u32,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut W,
         sha256: Sha256<'_>,
     ) -> Result<(), Fail> {
         let failed = if flags & plane::P_HEAD != 0 {
@@ -3177,26 +3335,28 @@ impl A2a {
         if flags & plane::P_END == 0 {
             return Ok(());
         }
-        let next = match look.unread() {
-            Some(why) => Err(why),
-            None => match look.pin {
-                Mechanism::Unpinned => Err(Cow::Borrowed(UNPINNED)),
-                Mechanism::CertSpki | Mechanism::Mtls => Ok(Some(sha256(&look.card)?)),
-                Mechanism::JwsIssuerKey => {
-                    match card_verify::ask(out, agent, &look.card, CHECK_VERIFY)? {
-                        Asked::Put => {
-                            look.step = Step::Verifying;
-                            Ok(None)
-                        }
-                        Asked::Refused(why) => Err(Cow::Borrowed(why)),
-                    }
-                }
-            },
+        let parsed = match look.read() {
+            Ok(card) => card,
+            Err(why) => return failed_look(s, out, &why),
         };
-        match next {
-            Ok(None) => Ok(()),
-            Ok(Some(digest)) => self.sighted(s, out, &digest),
-            Err(why) => failed_look(s, out, &why),
+        let digest = match look.pin {
+            Mechanism::Unpinned => return failed_look(s, out, UNPINNED),
+            Mechanism::CertSpki | Mechanism::Mtls => Some(sha256(&look.card)?),
+            Mechanism::JwsIssuerKey => {
+                match card_verify::ask(out, agent, &look.card, &parsed, CHECK_VERIFY)? {
+                    Asked::Put => look.step = Step::Verifying,
+                    Asked::Refused(why) => return failed_look(s, out, why),
+                }
+                None
+            }
+        };
+        look.legs = leg::declared(&parsed);
+        if s.op == Op::Card && !look.probe {
+            look.for_rewrite = Some(parsed);
+        }
+        match digest {
+            Some(digest) => self.sighted(s, out, &digest),
+            None => Ok(()),
         }
     }
 
@@ -3208,12 +3368,14 @@ impl A2a {
         let Some(look) = s.look.as_mut() else {
             return Ok(());
         };
+        // The digest was taken over the fetched bytes. Only discovery needs the parsed card now.
+        look.card = Vec::new();
         if look.probe {
             look.step = Step::Done;
             if let Some(registered) = self.agents.get(agent) {
                 // The probe's sighting is this instance's verification: the calls that reuse it go out over the
                 // interfaces this card declares.
-                registered.passed(s.now_ns, leg::declared(&look.card));
+                registered.passed(s.now_ns, look.legs);
             }
             return Ok(());
         }
@@ -3254,7 +3416,7 @@ impl A2a {
                 }
                 // The card the book just served names the leg the call goes out on (docs/a2a.md "Reaching an
                 // agent over the binding its card declares"); it is kept for the calls that reuse this look.
-                let word = s.look.as_ref().map_or(0, |look| leg::declared(&look.card));
+                let word = s.look.as_ref().map_or(0, |look| look.legs);
                 if let Some(agent) = s.agent.as_deref().and_then(|name| self.agents.get(name)) {
                     agent.passed(s.now_ns, word);
                 }
@@ -3299,9 +3461,9 @@ impl A2a {
         let card = match s.look.as_mut() {
             Some(look) => {
                 look.step = Step::Done;
-                std::mem::take(&mut look.card)
+                look.for_rewrite.take()
             }
-            None => Vec::new(),
+            None => None,
         };
         let Some(published) = &self.card else {
             let fail = RpcFail::refused(
@@ -3311,7 +3473,10 @@ impl A2a {
             return s.refuse(out, &fail);
         };
         let at = format!("{}{agent}", published.agents_at);
-        match fronted::rewrite(&card, &at) {
+        match card
+            .ok_or(card_verify::NOT_JSON)
+            .and_then(|card| fronted::rewrite(card, &at))
+        {
             Ok(served) => {
                 fronted::ask_signature(out, &served, CHECK_CARD_SIGN)?;
                 s.served = served;
@@ -3362,12 +3527,12 @@ fn card_signed<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
 
 /// The agent's answer to a `connect` card fetch, piece by piece. Nothing is relayed to the
 /// operator: the card is held, and the verb answers with its report (or the fetch's failure).
-fn connect_piece(
+fn connect_piece<W: Writer>(
     h: &Host,
     s: &mut Call,
     flags: u32,
     bytes: &[u8],
-    out: &mut Out<'_>,
+    out: &mut W,
 ) -> Result<(), Fail> {
     if flags & plane::P_HEAD != 0 {
         let Some((status, _, retry_after)) = upstream_head(bytes) else {
@@ -3450,7 +3615,7 @@ mod grant_kind_tests {
     use busbar_plugin_abi::records::{Records, Reply, Writer};
     use sonic_rs::{JsonValueTrait, Value};
 
-    use super::{grant, unhashed, Call, Stage, CHECK_GATE};
+    use super::{grant, unexpected_push_nonce, unhashed, Call, Stage, CHECK_GATE};
     use crate::json::Unread;
     use crate::proto::{Binding, Op, RpcFail, CODE_REFUSED};
     use crate::route::KIND_AGENT;
@@ -3489,8 +3654,8 @@ mod grant_kind_tests {
             resource_metadata: None,
             converted: None,
             push_ca: None,
-            finished: Default::default(),
             push_lookups: Default::default(),
+            push_budgets: Default::default(),
             push_installs: Default::default(),
         }
     }
@@ -3567,8 +3732,15 @@ mod grant_kind_tests {
         for binding in [Binding::JsonRpc, Binding::Rest] {
             let mut s = entitling(binding);
             let mut out = Reply::new();
-            a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(0), &mut out, &unhashed)
-                .expect("answered");
+            a2a.core_answer(
+                &mut s,
+                plane::P_ENTITLE,
+                &entitled(0),
+                &mut out,
+                &unhashed,
+                unexpected_push_nonce,
+            )
+            .expect("answered");
             assert_eq!(status(&out), Some(403), "{binding:?}");
             assert_eq!(s.stage, Stage::Answered, "{binding:?}");
             assert_eq!(count(&out, tag::TRUST), 0, "{binding:?}");
@@ -3613,8 +3785,15 @@ mod grant_kind_tests {
         let a2a = a2a();
         let mut s = entitling(Binding::JsonRpc);
         let mut out = Reply::new();
-        a2a.core_answer(&mut s, plane::P_ENTITLE, &entitled(1), &mut out, &unhashed)
-            .expect("answered");
+        a2a.core_answer(
+            &mut s,
+            plane::P_ENTITLE,
+            &entitled(1),
+            &mut out,
+            &unhashed,
+            unexpected_push_nonce,
+        )
+        .expect("answered");
         assert_eq!(status(&out), None, "a granted call is not answered here");
         assert_eq!(count(&out, tag::TRUST), 1);
         assert_eq!(count(&out, tag::FORWARD), 0);
@@ -3638,6 +3817,7 @@ mod grant_kind_tests {
             trust.as_bytes(),
             &mut out,
             &unhashed,
+            unexpected_push_nonce,
         )
         .expect("answered");
         assert_eq!(status(&out), None);
@@ -3658,6 +3838,7 @@ mod grant_kind_tests {
             RpcFail::task_not_found("t"),
             RpcFail::push_not_supported("x"),
             RpcFail::extended_card_not_configured("x"),
+            RpcFail::unsupported_operation(400, "x"),
         ];
         let at_status = [401, 403, 404, 429, 503].map(|http| RpcFail::refused(http, "x"));
         for fail in documented.iter().chain(at_status.iter()) {
@@ -3704,6 +3885,12 @@ fn unhashed(_: &[u8]) -> Result<[u8; 32], Fail> {
     Err(Fail::unsupported())
 }
 
+/// Test entropy source for stages that never mint a push token.
+#[cfg(test)]
+fn unexpected_push_nonce() -> Result<[u8; push::NONCE_LEN], CryptoErr> {
+    panic!("this step should not mint a push token")
+}
+
 fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::MSG,
@@ -3716,151 +3903,69 @@ fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
     .map_err(Fail::from)
 }
 
-/// Join an SSE event's data fields with a newline. A single field borrows its bytes from the input.
-pub(crate) fn event_data<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<Cow<'a, [u8]>> {
-    let mut parts = lines.filter_map(|line| {
-        let part = line.strip_prefix(b"data:")?;
-        Some(part.strip_prefix(b" ").unwrap_or(part))
-    });
-    let first = parts.next()?;
-    let Some(second) = parts.next() else {
-        return Some(Cow::Borrowed(first));
-    };
-    let mut joined = Vec::with_capacity(first.len() + second.len() + 1);
-    joined.extend_from_slice(first);
-    for part in std::iter::once(second).chain(parts) {
-        joined.push(b'\n');
-        joined.extend_from_slice(part);
-    }
-    Some(Cow::Owned(joined))
-}
-
-/// Remove one optional UTF-8 BOM at the start of an SSE stream. A possible split
-/// prefix stays staged until decided; later events and opaque payload bytes are untouched.
-pub(crate) fn sse_start(held: &mut Vec<u8>, started: &mut bool) -> bool {
-    const BOM: &[u8] = b"\xef\xbb\xbf";
-    if *started {
-        return true;
-    }
-    if held.len() < BOM.len() && BOM.starts_with(held) {
-        return false;
-    }
-    if held.starts_with(BOM) {
-        held.drain(..BOM.len());
-    }
-    *started = true;
-    true
-}
-
-/// SSE lines, accepting LF, CRLF and bare CR without changing field bytes.
-pub(crate) fn event_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
-    std::iter::from_fn(move || {
-        if bytes.is_empty() {
-            return None;
-        }
-        let end = bytes
-            .iter()
-            .position(|b| matches!(b, b'\r' | b'\n'))
-            .unwrap_or(bytes.len());
-        let line = &bytes[..end];
-        let step = if bytes.get(end..end + 2) == Some(b"\r\n") {
-            2
-        } else {
-            1
-        };
-        bytes = bytes.get(end + step..).unwrap_or_default();
-        Some(line)
-    })
-}
-
-/// Complete SSE frames, scanning new bytes once. A final CR waits for its possible LF.
-#[cfg(test)]
-pub(crate) fn complete_events(bytes: &[u8], searched: usize) -> impl Iterator<Item = &[u8]> {
-    complete_events_at_end(bytes, searched, false)
-}
-
-pub(crate) fn complete_events_at_end(
-    mut bytes: &[u8],
-    mut searched: usize,
-    eof: bool,
-) -> impl Iterator<Item = &[u8]> {
-    std::iter::from_fn(move || {
-        let mut i = searched.saturating_sub(3);
-        // Align the overlap with a whole CRLF token.
-        if i > 0 && bytes.get(i) == Some(&b'\n') && bytes[i - 1] == b'\r' {
-            i -= 1;
-        }
-        let mut previous_end = None;
-        while i < bytes.len() {
-            if !matches!(bytes[i], b'\r' | b'\n') {
-                previous_end = None;
-                i += 1;
-                continue;
+/// End of the first blank SSE line, including its LF or CRLF terminator. Resume just
+/// before the last search stopped so delimiters split across pieces are recognized.
+pub(crate) fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
+    let from = searched.saturating_sub(2);
+    let tail = bytes.get(from..)?;
+    for (i, byte) in tail.iter().enumerate() {
+        if *byte == b'\n' {
+            let rest = &tail[i + 1..];
+            if rest.starts_with(b"\n") {
+                return Some(from + i + 2);
             }
-            if bytes[i] == b'\r' && i + 1 == bytes.len() && !eof {
-                return None;
+            if rest.starts_with(b"\r\n") {
+                return Some(from + i + 3);
             }
-            let end = i + if bytes.get(i..i + 2) == Some(b"\r\n") {
-                2
-            } else {
-                1
-            };
-            if previous_end == Some(i) {
-                let (event, rest) = bytes.split_at(end);
-                bytes = rest;
-                searched = 0;
-                return Some(event);
-            }
-            previous_end = Some(end);
-            i = end;
         }
-        None
-    })
+    }
+    None
 }
 
 /// Relay every whole event the agent's stream holds so far as one gRPC message; what follows them waits for
 /// more, and is searched for its end only from where the last search stopped.
-fn grpc_events<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<(), Fail> {
-    grpc_events_at_end(now_s, s, out, false)
-}
-
-fn grpc_events_at_end<W: Writer>(
-    now_s: u64,
-    s: &mut Call,
-    out: &mut W,
-    eof: bool,
-) -> Result<(), Fail> {
+fn grpc_events<W: Writer>(h: &Host, s: &mut Call, out: &mut W) -> Result<(), Fail> {
     let mut done = 0;
-    let mut pending = std::mem::take(&mut s.grpc_pending);
-    for event in complete_events_at_end(&pending, s.grpc_searched, eof) {
-        done += event.len();
-        let Some(data) = event_data(event_lines(event)) else {
-            continue;
+    let mut searched = s.grpc_searched;
+    while let Some(len) = event_len(&s.grpc_pending[done..], searched) {
+        let text = String::from_utf8_lossy(&s.grpc_pending[done..done + len]);
+        done += len;
+        searched = 0;
+        // The event's data lines, joined by line breaks: one line is lent, not copied.
+        let mut lines = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim_start);
+        let data = match (lines.next(), lines.next()) {
+            (None, _) => continue,
+            (Some(only), None) => Cow::Borrowed(only),
+            (Some(first), Some(second)) => {
+                let mut data = [first, second].join("\n");
+                for line in lines {
+                    data.push('\n');
+                    data.push_str(line);
+                }
+                Cow::Owned(data)
+            }
         };
         if data.is_empty() {
             continue;
         }
+        commit(&mut s.held_head, &mut s.responded, out)?;
         // The event leaves under busbar's task id (docs/a2a.md "Task ids").
-        let fresh_mapping = s.ids.as_ref().is_some_and(|ids| ids.far.is_none());
+        let mut seen = task::Seen::default();
         let named = s
             .ids
             .as_mut()
-            .and_then(|ids| task::to_caller_seen(&data, ids));
-        let answer = named
-            .as_ref()
-            .map_or(data.as_ref(), |(body, _)| body.as_slice());
-        match grpc::answer(s.op, answer) {
+            .and_then(|ids| task::to_caller(data.as_bytes(), ids, Some(&mut seen)));
+        match grpc::answer(s.op, named.as_deref().unwrap_or(data.as_bytes())) {
             Ok(message) => {
                 grpc_message(out, &message)?;
-                if let Some((_, seen)) = named {
-                    record_event(now_s, s, out, seen)?;
-                }
+                record_event(h, s, out, seen)?;
             }
             Err(fail) => {
-                if fresh_mapping {
-                    if let Some(ids) = s.ids.as_mut() {
-                        ids.far = None;
-                    }
+                if s.screen_output {
+                    state_error(out, &fail)?;
                 }
                 grpc::trailers(out, &fail)?;
                 out.put(tag::END, &[])?;
@@ -3869,20 +3974,394 @@ fn grpc_events_at_end<W: Writer>(
             }
         }
     }
-    pending.drain(..done);
-    s.grpc_pending = pending;
-    s.grpc_searched = if s.grpc_ended {
-        0
+    if s.grpc_ended {
+        s.grpc_pending = Vec::new();
     } else {
-        s.grpc_pending.len()
-    };
+        s.grpc_pending.drain(..done);
+    }
+    s.grpc_searched = s.grpc_pending.len();
     Ok(())
+}
+
+#[cfg(test)]
+mod translated_tasks {
+    use super::*;
+
+    #[test]
+    fn an_unversioned_grpc_caller_sets_the_composed_http_calls_version() {
+        let mut call = Call {
+            binding: Binding::Grpc,
+            v1: true,
+            op: Op::GetTask,
+            body: br#"{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"t"}}"#.to_vec(),
+            ..Call::default()
+        };
+        let mut out = Reply::new();
+        call.upstream_body = call.prepare_body(&call.body, None).expect("prepare");
+        encode_call(&mut call, "/agent", &mut out, true).expect("encode");
+        let versions: Vec<_> = Records::new(out.as_bytes())
+            .flatten()
+            .filter(|record| record.tag == generic::PAIR)
+            .filter_map(|record| record.pair().ok())
+            .filter(|(key, _)| key.eq_ignore_ascii_case("a2a-version"))
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(versions, [b"1.0".as_slice()]);
+    }
+
+    #[test]
+    fn outbound_sends_keep_only_the_resolved_task_reference() {
+        for (binding, v1, op, method, tail) in [
+            (Binding::JsonRpc, false, Op::Send, "message/send", ""),
+            (
+                Binding::JsonRpc,
+                true,
+                Op::Stream,
+                "SendStreamingMessage",
+                "",
+            ),
+            (Binding::Rest, false, Op::Stream, "", "/v1/message:stream"),
+            (Binding::Rest, true, Op::Send, "", "/message:send"),
+            (Binding::Grpc, true, Op::Send, "SendMessage", ""),
+        ] {
+            for key in ["referenceTaskIds", "reference_task_ids"] {
+                for held in [false, true] {
+                    let mut message = serde_json::json!({
+                        "messageId": "message-1",
+                        "role": if v1 { "ROLE_USER" } else { "user" },
+                        "parts": [{"text": "hello"}],
+                    });
+                    message[key] = serde_json::json!(["local-task", "another-task"]);
+                    if held {
+                        message["taskId"] = serde_json::json!("local-task");
+                    }
+                    let params = serde_json::json!({"message": message});
+                    let request = if binding == Binding::Rest {
+                        params
+                    } else {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+                        })
+                    };
+                    let original = serde_json::to_vec(&request).expect("JSON");
+                    for to in [
+                        None,
+                        Some(Leg::new(Binding::JsonRpc, false)),
+                        Some(Leg::new(Binding::Rest, true)),
+                        Some(Leg::new(Binding::Grpc, true)),
+                    ] {
+                        let ids = if held {
+                            task::Ids::held("local-task".to_owned(), "agent-task".to_owned())
+                        } else {
+                            task::Ids::fresh("new-task".to_owned())
+                        };
+                        let mut call = Call {
+                            binding,
+                            v1,
+                            op,
+                            tail: tail.to_owned(),
+                            rpc_id: Some("1".to_owned()),
+                            body: original.clone(),
+                            ids: Some(ids),
+                            far: to,
+                            ..Call::default()
+                        };
+                        let mut out = Reply::new();
+                        call.upstream_body = call.prepare_body(&call.body, None).expect("prepare");
+                        encode_call(&mut call, "", &mut out, true).expect("encode");
+                        let field = |tag| {
+                            Records::new(out.as_bytes())
+                                .flatten()
+                                .find(|record| record.tag == tag)
+                                .expect("outbound record")
+                        };
+                        let wire = field(tag::UP_BODY).body;
+                        let to = to.unwrap_or_else(|| call.relay());
+                        let composed;
+                        let outbound = if to.binding == Binding::Grpc {
+                            let path = field(generic::H_PATH).text().expect("path");
+                            composed = grpc::compose(path, wire).expect("gRPC request");
+                            composed.as_slice()
+                        } else {
+                            wire
+                        };
+                        let sent: serde_json::Value =
+                            serde_json::from_slice(outbound).expect("JSON");
+                        let msg = if to.binding == Binding::Rest {
+                            &sent["message"]
+                        } else {
+                            &sent["params"]["message"]
+                        };
+                        let refs = msg.get("referenceTaskIds").or_else(|| msg.get(key));
+                        if held {
+                            assert_eq!(refs, Some(&serde_json::json!(["agent-task"])));
+                            assert_eq!(msg["taskId"], "agent-task");
+                        } else {
+                            assert!(refs.is_none_or(|refs| refs == &serde_json::json!([])));
+                            assert!(msg.get("taskId").is_none());
+                        }
+                        assert_eq!(msg["parts"][0]["text"], "hello");
+                        assert_eq!(call.body, original);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encoding_a_resolved_task_uses_the_entire_agent_id() {
+        for (method, suffix) in [
+            ("GetTask", ""),
+            ("CancelTask", ":cancel"),
+            ("SubscribeToTask", ":subscribe"),
+        ] {
+            for (explicit, ours, far) in [
+                (None, "local-task", "team/task"),
+                (Some("direct-task"), "direct-task", "batch/direct"),
+            ] {
+                let mut request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": method,
+                    "params": {"name": "tasks/local-task/child"}
+                });
+                if let Some(id) = explicit {
+                    request["params"]["id"] = serde_json::json!(id);
+                }
+                let body = serde_json::to_vec(&request).expect("JSON");
+                let parsed = proto::parse_rpc(&json::parse(&body).expect("request")).expect("task");
+                assert_eq!(parsed.task.as_deref(), Some(ours));
+
+                for leg in [
+                    Leg::new(Binding::Rest, true),
+                    Leg::new(Binding::JsonRpc, false),
+                    Leg::new(Binding::Grpc, true),
+                ] {
+                    let mut call = Call {
+                        binding: Binding::JsonRpc,
+                        v1: true,
+                        op: parsed.op,
+                        rpc_id: Some("1".to_owned()),
+                        body: body.clone(),
+                        ids: Some(task::Ids::held(ours.to_owned(), far.to_owned())),
+                        far: Some(leg),
+                        ..Call::default()
+                    };
+                    let mut out = Reply::new();
+                    call.upstream_body = call.prepare_body(&call.body, None).expect("prepare");
+                    encode_call(&mut call, "", &mut out, true).expect("encode");
+                    let field = |tag| {
+                        Records::new(out.as_bytes())
+                            .map(|record| record.expect("record"))
+                            .find(|record| record.tag == tag)
+                            .expect("field")
+                    };
+                    let path = field(generic::H_PATH).text().expect("path");
+                    if leg.binding == Binding::Rest {
+                        let encoded = far.replace('/', "%2F");
+                        assert_eq!(path, format!("/tasks/{encoded}{suffix}"));
+                        continue;
+                    }
+                    let body = field(tag::UP_BODY).body;
+                    let composed;
+                    let body = if leg.binding == Binding::Grpc {
+                        composed = grpc::compose(path, body).expect("gRPC request");
+                        composed.as_slice()
+                    } else {
+                        body
+                    };
+                    let sent: serde_json::Value = serde_json::from_slice(body).expect("JSON");
+                    assert_eq!(sent["params"]["id"], far);
+                    assert!(sent["params"].get("name").is_none());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod grpc_conformance {
     use super::*;
+    use busbar_plugin_abi::host::HostFns;
     use busbar_plugin_abi::records::Reply;
+
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+
+    #[test]
+    fn a_first_context_compares_the_observed_active_row_before_adopting_it() {
+        let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+        let key = "task/public";
+        for (stored, at) in [
+            ("TASK_STATE_WORKING", None),
+            ("working\x1f41\x1f", Some(41)),
+        ] {
+            for (op, outcome) in [
+                (Op::GetTask, record_commit::APPLIED),
+                (Op::Subscribe, record_commit::CONFLICT),
+            ] {
+                let previous = format!("{key}vendor\n{stored}\nfar");
+                let mut call = Call {
+                    op,
+                    stage: Stage::Looking,
+                    task: Some("public".into()),
+                    ..Call::default()
+                };
+                let mut lookup = Reply::new();
+                lookup
+                    .put_pod_tail(
+                        tag::LOOKUP_HIT,
+                        &LookupHit {
+                            lookup: 0,
+                            key_len: key.len() as u32,
+                        },
+                        previous.as_bytes(),
+                    )
+                    .expect("lookup");
+                a2a.core_answer(
+                    &mut call,
+                    plane::P_LOOKUP,
+                    lookup.as_bytes(),
+                    &mut Reply::new(),
+                    &unhashed,
+                    unexpected_push_nonce,
+                )
+                .expect("lookup answer");
+
+                let observation = |id: Option<&str>| task::Seen {
+                    id: id.map(str::to_owned),
+                    context: Some("chat".into()),
+                    state: Some("working"),
+                };
+                let observe = |call: &mut Call, id| {
+                    let mut out = Reply::new();
+                    record_task(&HOST, call, &mut out, observation(id), None).expect("observe");
+                    assert!(
+                        !Records::new(out.as_bytes())
+                            .flatten()
+                            .any(|r| r.tag == tag::STORE),
+                        "no transition or unconditional write"
+                    );
+                    out
+                };
+                for id in [None, Some("another")] {
+                    let out = observe(&mut call, id);
+                    assert!(!Records::new(out.as_bytes())
+                        .flatten()
+                        .any(|r| r.tag == tag::COMMIT));
+                }
+                let out = observe(&mut call, Some("far"));
+                let mut commits = Records::new(out.as_bytes())
+                    .flatten()
+                    .filter(|r| r.tag == tag::COMMIT);
+                let (commit, ops) = commits
+                    .next()
+                    .expect("conditional update")
+                    .pod_tail::<plane::CommitRec>()
+                    .expect("commit header");
+                assert!(commits.next().is_none());
+                let mut ops = Records::new(ops).map(|op| op.expect("commit record"));
+                let pred = ops.next().expect("one predicate");
+                assert_eq!(pred.tag, generic::REC_PRED);
+                let (pred, expected) = pred.pod_tail::<RecPredRec>().expect("predicate");
+                assert_eq!(
+                    pred.flags,
+                    record_commit::PRED_EQUALS | record_commit::REC_CALLER
+                );
+                assert_eq!(pred.key_len as usize, key.len());
+                assert_eq!(
+                    expected,
+                    previous.as_bytes(),
+                    "compare the exact lookup bytes"
+                );
+                let put = ops.next().expect("one put");
+                assert_eq!(put.tag, generic::REC_PUT);
+                let (put, replacement) = put.pod_tail::<RecPutRec>().expect("put");
+                assert_eq!(
+                    (put.flags, put.ttl_s, put.key_len),
+                    (record_commit::REC_CALLER, 0, pred.key_len)
+                );
+                let (target, replacement) = replacement.split_at(put.key_len as usize);
+                assert_eq!(target, key.as_bytes());
+                let held = task::held(replacement).expect("new row");
+                assert_eq!(
+                    (
+                        held.at,
+                        held.state,
+                        held.context.as_deref(),
+                        held.far.as_deref()
+                    ),
+                    (at, Some("working"), Some("chat"), Some("far"))
+                );
+                assert!(ops.next().is_none());
+                assert!(call.held_context.is_none());
+
+                let mut answer = Reply::new();
+                answer
+                    .put_pod(
+                        tag::COMMITTED,
+                        &plane::CommittedRec {
+                            check: commit.check,
+                            outcome,
+                            failed: 0,
+                            status: 0,
+                        },
+                    )
+                    .expect("core answer");
+                a2a.core_answer(
+                    &mut call,
+                    plane::P_COMMITTED,
+                    answer.as_bytes(),
+                    &mut Reply::new(),
+                    &unhashed,
+                    unexpected_push_nonce,
+                )
+                .expect("commit answer");
+                assert_eq!(
+                    call.held_context.as_deref(),
+                    (outcome == record_commit::APPLIED).then_some("chat")
+                );
+                let mut out = Reply::new();
+                record_task(
+                    &HOST,
+                    &mut call,
+                    &mut out,
+                    task::Seen {
+                        context: Some("different".into()),
+                        ..observation(Some("far"))
+                    },
+                    None,
+                )
+                .expect("repeat observation");
+                assert!(!Records::new(out.as_bytes())
+                    .flatten()
+                    .any(|r| matches!(r.tag, tag::COMMIT | tag::STORE)));
+            }
+        }
+    }
+
+    #[test]
+    fn grpc_checks_the_complete_named_major_version() {
+        use crate::dialect::grpc_version;
+        assert!(grpc_version(None).is_none());
+        for version in [b"".as_slice(), b"1.0", b"1.7.2", b" 1.2 "] {
+            assert!(grpc_version(Some(version)).is_none());
+        }
+        for version in [b"10.0".as_slice(), b"0.3", b"1invalid", b"1."] {
+            let error = grpc_version(Some(version)).expect("unsupported version");
+            assert_eq!(error.code, -32009);
+        }
+    }
 
     #[test]
     fn c_plane_trailers_two_messages_then_refusal() {
@@ -3898,7 +4377,7 @@ mod grpc_conformance {
             b"data: {\"error\":{\"code\":-32001,\"message\":\"task missing\"}}\n\n",
         );
         let mut out = Reply::new();
-        grpc_events(0, &mut call, &mut out).expect("stream");
+        grpc_events(&HOST, &mut call, &mut out).expect("stream");
         let records: Vec<_> = Records::new(out.as_bytes())
             .map(|r| r.expect("record"))
             .collect();
@@ -3923,6 +4402,160 @@ mod grpc_conformance {
     }
 
     #[test]
+    fn a_screened_stream_operation_can_receive_a_whole_json_rpc_error() {
+        let raw = br#"{
+  "jsonrpc": "2.0",
+  "id": 7,
+
+  "error": {
+    "code": -32001,
+    "message": "missing",
+    "data": {"vendor": "preserved"}
+  }
+}"#;
+        for v1 in [false, true] {
+            for status in [200, 404] {
+                let leg = Leg::new(Binding::JsonRpc, v1);
+                let mut answer = leg::Answer::new(Op::Stream, leg, leg, Some("7"));
+                answer.screen_output();
+                let mut call = Call {
+                    binding: Binding::JsonRpc,
+                    v1,
+                    op: Op::Stream,
+                    ids: Some(task::Ids::fresh("ours".to_owned())),
+                    answer: Some(answer),
+                    ..Call::default()
+                };
+                let mut head = Reply::new();
+                head.put_pod(generic::H_STATUS, &U32Rec { value: status })
+                    .expect("head status");
+                head.put_pair(generic::PAIR, "content-type", b"application/json")
+                    .expect("head MIME type");
+                let mut out = Reply::new();
+                translated(&HOST, &mut call, plane::P_HEAD, head.as_bytes(), &mut out)
+                    .expect("head");
+                let (first, rest) = raw.split_at(raw.len() / 2);
+                translated(&HOST, &mut call, plane::P_BODY, first, &mut out).expect("body");
+                assert!(!call.responded);
+                translated(&HOST, &mut call, plane::P_BODY, rest, &mut out).expect("body");
+                assert!(!call.responded);
+                translated(&HOST, &mut call, plane::P_END, &[], &mut out).expect("end");
+
+                let records: Vec<_> = Records::new(out.as_bytes())
+                    .map(|record| record.expect("response record"))
+                    .filter(|record| {
+                        matches!(
+                            record.tag,
+                            tag::RESPOND | generic::PAIR | tag::BODY | tag::END
+                        )
+                    })
+                    .collect();
+                let [response, header, body, end] = records.as_slice() else {
+                    panic!("one head, one body and one end");
+                };
+                assert_eq!(response.tag, tag::RESPOND);
+                assert_eq!(
+                    response.pod::<plane::Respond>().expect("status").status,
+                    status
+                );
+                assert_eq!(header.tag, generic::PAIR);
+                assert_eq!(
+                    header.pair().expect("header"),
+                    ("content-type", b"application/json".as_slice())
+                );
+                assert_eq!(body.tag, tag::BODY);
+                assert_eq!(body.body, raw);
+                assert_eq!(end.tag, tag::END);
+                let output = call
+                    .answer
+                    .as_mut()
+                    .and_then(leg::Answer::take_output)
+                    .expect("error projection");
+                assert!(output.unread);
+                let facts: serde_json::Value =
+                    serde_json::from_slice(&output.bytes).expect("error facts");
+                assert_eq!(
+                    facts,
+                    serde_json::json!({"kind": "error", "code": -32001, "message": "missing"})
+                );
+                assert!(call.ids.expect("task ids").far.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn whole_unary_reply_supplies_task_metadata_past_the_former_capture_limit() {
+        let mut call = Call {
+            op: Op::Send,
+            ids: Some(task::Ids::fresh("ours".to_owned())),
+            withheld: format!(
+                r#"{{"padding":"{}","id":"far","contextId":"context","status":{{"state":"completed"}}}}"#,
+                "a".repeat(300 * 1024)
+            ).into_bytes(),
+            ..Call::default()
+        };
+        let mut seen = task::Seen::default();
+        relay_withheld(&HOST, &mut call, &mut Reply::new(), &mut seen).expect("rewrite");
+        assert_eq!(
+            call.ids.as_ref().and_then(|ids| ids.far.as_deref()),
+            Some("far")
+        );
+        assert_eq!(seen.context.as_deref(), Some("context"));
+        assert_eq!(seen.state, Some("completed"));
+    }
+
+    #[test]
+    fn an_unrenderable_unary_grpc_task_does_not_establish_a_remote_mapping() {
+        let mut call = Call {
+            op: Op::GetTask,
+            ids: Some(task::Ids::fresh("ours".to_owned())),
+            grpc_pending: br#"{"jsonrpc":"2.0","id":1,"result":{"id":"far","status":{"state":"TASK_STATE_COMPLETED","timestamp":"invalid"}}}"#.to_vec(),
+            ..Call::default()
+        };
+        assert!(grpc_unary(&mut call).is_err());
+        assert_eq!(call.ids.and_then(|ids| ids.far), None);
+    }
+
+    #[test]
+    fn same_leg_staging_bounds_each_unit_across_pieces() {
+        let event = b"data: {\"result\":{\"task\":{\"id\":\"t\"}}}\n\n";
+        for binding in [Binding::Grpc, Binding::JsonRpc] {
+            let mut call = Call {
+                binding,
+                op: Op::Subscribe,
+                ids: Some(task::Ids::fresh("ours".to_owned())),
+                ..Call::default()
+            };
+            let mut out = Reply::new();
+            let batch = event.repeat(3);
+            let limit = event.len();
+            assert!(
+                relay_body(&HOST, &mut call, &batch[..limit - 1], limit, &mut out)
+                    .expect("partial")
+            );
+            assert!(out.as_bytes().is_empty());
+            assert!(
+                relay_body(&HOST, &mut call, &batch[limit - 1..], limit, &mut out)
+                    .expect("complete")
+            );
+            assert_eq!(Records::new(out.as_bytes()).count(), 3);
+
+            for op in [Op::Subscribe, Op::GetTask] {
+                call.op = op;
+                let mut out = Reply::new();
+                assert!(relay_body(&HOST, &mut call, b"abcd", 4, &mut out).expect("at limit"));
+                assert!(!relay_body(&HOST, &mut call, b"e", 4, &mut out).expect("past limit"));
+                assert!(out.as_bytes().is_empty());
+                assert_eq!(call.grpc_pending.len() + call.withheld.len(), 4);
+                call.withheld.clear();
+                call.withheld_searched = 0;
+                call.grpc_pending.clear();
+                call.grpc_searched = 0;
+            }
+        }
+    }
+
+    #[test]
     fn grpc_stream_preserves_split_event_boundaries() {
         let mut call = Call {
             binding: Binding::Grpc,
@@ -3932,10 +4565,10 @@ mod grpc_conformance {
         let mut out = Reply::new();
         call.grpc_pending
             .extend_from_slice(b"data: {\"result\":{\"task\":{\"id\":\"t\"}}}");
-        grpc_events(0, &mut call, &mut out).expect("partial");
+        grpc_events(&HOST, &mut call, &mut out).expect("partial");
         assert!(out.as_bytes().is_empty());
         call.grpc_pending.extend_from_slice(b"\r\n\r\n");
-        grpc_events(0, &mut call, &mut out).expect("complete");
+        grpc_events(&HOST, &mut call, &mut out).expect("complete");
         assert_eq!(
             Records::new(out.as_bytes())
                 .next()
@@ -3945,238 +4578,176 @@ mod grpc_conformance {
             tag::MSG
         );
     }
-}
 
-#[cfg(test)]
-mod interrupted_bookkeeping {
-    use super::*;
-
-    fn working(binding: Binding) -> Call {
-        Call {
-            binding,
-            op: Op::Stream,
-            agent: Some("planner".into()),
-            ids: Some(task::Ids::held("ours".into(), "far".into())),
-            held_state: Some("working"),
-            state_writes: StateWrites {
-                expected: Some(b"planner\nworking\nfar".to_vec()),
-                ..StateWrites::default()
-            },
-            recorded: true,
-            responded: true,
-            sent_bytes: 17,
-            received_bytes: 23,
-            ..Call::default()
-        }
-    }
-
-    fn assert_finished(call: &mut Call, out: &mut Reply, bodies: usize, trailers: usize) {
-        use busbar_plugin_abi::records::{commit as cas, RecPredRec, RecPutRec};
-        flush_states(call, out).expect("flush task state");
-        let (commit, nested) = Records::new(out.as_bytes())
-            .flatten()
-            .find(|r| r.tag == tag::COMMIT)
-            .expect("conditional task update")
-            .pod_tail::<plane::CommitRec>()
-            .expect("commit header");
-        let (predicate, expected) = Records::new(nested)
-            .flatten()
-            .find(|r| r.tag == generic::REC_PRED)
-            .expect("predicate")
-            .pod_tail::<RecPredRec>()
-            .expect("predicate header");
-        assert_eq!(predicate.flags, cas::REC_CALLER | cas::PRED_EQUALS);
-        assert_eq!(&expected[..predicate.key_len as usize], b"task/ours");
-        assert_eq!(
-            &expected[predicate.key_len as usize..],
-            b"planner\nworking\nfar"
-        );
-        let (put, value) = Records::new(nested)
-            .flatten()
-            .find(|r| r.tag == generic::REC_PUT)
-            .expect("mutation")
-            .pod_tail::<RecPutRec>()
-            .expect("put header");
-        assert_eq!(put.flags, cas::REC_CALLER);
-        assert_eq!(put.ttl_s, task::TERMINAL_TTL_S);
-        assert_eq!(
-            task::held(&value[put.key_len as usize..])
-                .expect("task")
-                .state,
-            Some("failed")
-        );
-        let check = commit.check;
-        let mut response = Reply::new();
-        response
-            .put_pod(
-                tag::COMMITTED,
-                &plane::CommittedRec {
-                    check,
-                    outcome: cas::APPLIED,
-                    failed: 0,
-                    status: 0,
-                },
-            )
-            .expect("host commit answer");
-        assert!(state_committed(call, response.as_bytes(), out).expect("commit callback"));
-        let records: Vec<_> = Records::new(out.as_bytes()).flatten().collect();
-        assert_eq!(records.iter().filter(|r| r.tag == tag::END).count(), 1);
-        assert_eq!(
-            records.iter().filter(|r| r.tag == tag::BODY).count(),
-            bodies
-        );
-        assert_eq!(
-            records.iter().filter(|r| r.tag == tag::TRAILERS).count(),
-            trailers
-        );
-        assert_eq!(records.iter().filter(|r| r.tag == tag::USAGE).count(), 2);
-        let chains: Vec<_> = records
+    #[test]
+    fn sse_line_endings_preserve_event_order_and_caller_ids_across_chunks() {
+        let events = [
+            ("\r\n\r\n", "TASK_STATE_SUBMITTED"),
+            ("\n\n", "TASK_STATE_WORKING"),
+            ("\r\n\n", "TASK_STATE_INPUT_REQUIRED"),
+            ("\n\r\n", "TASK_STATE_COMPLETED"),
+        ];
+        let stream: String = events
             .iter()
-            .filter(|r| r.tag == tag::STORE)
-            .filter_map(|r| r.pod_tail::<StoreRec>().ok())
+            .enumerate()
+            .map(|(index, (end, state))| {
+                format!(
+                    "id: event-{index}\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\r\n\
+                     data: {{\"task\":{{\"id\":\"agent-task\",\"status\":{{\"state\":\"{state}\"}}}}}}}}{end}"
+                )
+            })
             .collect();
-        assert_eq!(
-            chains.len(),
-            1,
-            "accepted transition appends one chain entry"
-        );
-        let (head, tail) = chains[0];
-        assert_eq!(head.flags, plane::LK_CALLER | plane::LK_CHAIN);
-        assert_eq!(&tail[..head.key_len as usize], b"task_event/ours");
-        assert_eq!(
-            &tail[head.key_len as usize..],
-            task::event_entry(42, "task.terminal", "", "planner", "failed")
-        );
-        assert_eq!(call.held_state, Some("failed"));
-    }
-
-    #[test]
-    fn grpc_transport_cut_records_failure_and_usage_once() {
-        let mut call = working(Binding::Grpc);
-        let mut out = Reply::new();
-        cut(42, &mut call, &[], &mut out).expect("cut");
-        cut(43, &mut call, &[], &mut out).expect("duplicate cut");
-        assert_finished(&mut call, &mut out, 0, 1);
-    }
-
-    #[test]
-    fn sse_transport_cut_records_failure_and_usage_once() {
-        let mut call = working(Binding::JsonRpc);
-        let mut out = Reply::new();
-        cut(42, &mut call, &[], &mut out).expect("cut");
-        assert_finished(&mut call, &mut out, 1, 0);
-    }
-
-    #[test]
-    fn grpc_event_error_keeps_existing_trailers_and_end() {
-        let mut call = working(Binding::Grpc);
-        call.grpc_pending
-            .extend_from_slice(b"data: {\"error\":{\"code\":-32001,\"message\":\"missing\"}}\n\n");
-        let mut out = Reply::new();
-        grpc_events(42, &mut call, &mut out).expect("event error");
-        cut(42, &mut call, &[], &mut out).expect("bookkeeping");
-        assert_finished(&mut call, &mut out, 0, 1);
-    }
-}
-
-#[cfg(test)]
-#[path = "tests/retry_errors.rs"]
-mod retry_errors;
-
-#[cfg(test)]
-#[path = "tests/context_storage_tests.rs"]
-mod context_storage_tests;
-
-#[cfg(test)]
-mod initial_sse_bom {
-    use super::*;
-    use busbar_plugin_abi::records::{Records, Reply};
-
-    #[test]
-    fn same_binding_task_rewrite_reads_a_split_bom_and_preserves_part_content() {
-        let bytes = "\u{feff}data: {\"kind\":\"task\",\"id\":\"far\",\"status\":{\"state\":\"working\"},\"artifacts\":[{\"artifactId\":\"a\",\"parts\":[{\"kind\":\"text\",\"text\":\"\u{feff}opaque\"}]}]}\n\n".as_bytes();
-        for binding in [Binding::Rest, Binding::JsonRpc, Binding::Grpc] {
-            for split in 0..=3 {
-                let mut call = Call {
-                    binding,
-                    op: Op::Stream,
-                    ids: Some(task::Ids::fresh("ours".into())),
-                    ..Call::default()
-                };
-                let mut out = Reply::new();
-                // gRPC callers decode a 1.0 JSON-RPC stream; the HTTP callers use the bare 0.3 payload.
-                let grpc_bytes = "\u{feff}data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"far\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n".as_bytes();
-                let bytes = if binding == Binding::Grpc {
-                    grpc_bytes
-                } else {
-                    bytes
-                };
-                assert!(
-                    relay_body(1, &mut call, &bytes[..split], leg::HELD_MAX, &mut out).unwrap()
-                );
-                assert!(
-                    relay_body(1, &mut call, &bytes[split..], leg::HELD_MAX, &mut out).unwrap()
-                );
-                assert_eq!(call.ids.as_ref().unwrap().far.as_deref(), Some("far"));
-                if binding != Binding::Grpc {
-                    let body: Vec<u8> = Records::new(out.as_bytes())
-                        .flatten()
-                        .filter(|rec| rec.tag == tag::BODY)
-                        .flat_map(|rec| rec.body.iter().copied())
-                        .collect();
-                    let text = std::str::from_utf8(&body).unwrap();
-                    assert!(text.contains("\"id\":\"ours\""));
-                    assert!(text.contains("\u{feff}opaque"));
-                }
+        for split in 0..=stream.len() {
+            let mut http = Call {
+                binding: Binding::JsonRpc,
+                op: Op::Stream,
+                ids: Some(task::Ids::fresh("caller-task".to_owned())),
+                ..Call::default()
+            };
+            let mut rpc = Call {
+                binding: Binding::Grpc,
+                op: Op::Stream,
+                ids: http.ids.clone(),
+                ..Call::default()
+            };
+            let mut http_out = Reply::new();
+            let mut rpc_out = Reply::new();
+            let (head, tail) = stream.as_bytes().split_at(split);
+            for chunk in [head, tail] {
+                http.withheld.extend_from_slice(chunk);
+                relay_events(&HOST, &mut http, &mut http_out).expect("relay event");
+                rpc.grpc_pending.extend_from_slice(chunk);
+                grpc_events(&HOST, &mut rpc, &mut rpc_out).expect("translate event");
             }
+            let mut bodies = Records::new(http_out.as_bytes());
+            let mut messages = Records::new(rpc_out.as_bytes());
+            for (index, (_, state)) in events.into_iter().enumerate() {
+                let event = bodies.next().expect("SSE event").expect("body record");
+                assert_eq!(event.tag, tag::BODY, "split at {split}");
+                let event = std::str::from_utf8(event.body).expect("SSE text");
+                let mut lines = event.lines();
+                assert_eq!(
+                    lines.next(),
+                    Some(format!("id: event-{index}").as_str()),
+                    "split at {split}"
+                );
+                let data = lines
+                    .next()
+                    .and_then(|line| line.strip_prefix("data: "))
+                    .expect("SSE data");
+                assert_eq!(lines.next(), Some(""));
+                assert_eq!(lines.next(), None);
+                let data: Value = sonic_rs::from_str(data).expect("JSON-RPC answer");
+                assert_eq!(data["id"].as_u64(), Some(7));
+                assert_eq!(data["result"]["task"]["id"].as_str(), Some("caller-task"));
+                assert_eq!(
+                    data["result"]["task"]["status"]["state"].as_str(),
+                    Some(state)
+                );
+
+                let message = messages
+                    .next()
+                    .expect("gRPC message")
+                    .expect("message record");
+                assert_eq!(message.tag, tag::MSG, "split at {split}");
+                let (_, bytes) = message.pod_tail::<plane::MsgRec>().expect("message bytes");
+                let data = grpc::answer_message(Op::Stream, bytes).expect("decoded gRPC message");
+                assert_eq!(data["task"]["id"].as_str(), Some("caller-task"));
+                assert_eq!(data["task"]["status"]["state"].as_str(), Some(state));
+            }
+            assert!(bodies.next().is_none(), "split at {split}");
+            assert!(messages.next().is_none(), "split at {split}");
+            assert!(http.withheld.is_empty(), "split at {split}");
+            assert!(rpc.grpc_pending.is_empty(), "split at {split}");
         }
     }
 
     #[test]
-    fn direct_sse_passthrough_keeps_all_original_bytes() {
-        let bytes = b"\xef\xbb\xbfdata: opaque\n\n";
+    fn grpc_records_only_events_it_encodes_and_sends() {
         let mut call = Call {
+            binding: Binding::Grpc,
             op: Op::Stream,
-            binding: Binding::Rest,
+            agent: Some("vendor".to_owned()),
+            ids: Some(task::Ids::fresh("ours".to_owned())),
             ..Call::default()
         };
+        call.grpc_pending.extend_from_slice(concat!(
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"far\",\"contextId\":\"far\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"far\",\n",
+            "data: \"status\":{\"state\":\"TASK_STATE_INPUT_REQUIRED\"}}}}\n\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"far\",\"contextId\":42,\"status\":{\"state\":\"TASK_STATE_COMPLETED\"}}}}\n\n",
+        ).as_bytes());
         let mut out = Reply::new();
-        for piece in bytes.chunks(1) {
-            assert!(relay_body(1, &mut call, piece, leg::HELD_MAX, &mut out).unwrap());
-        }
-        let shown: Vec<u8> = Records::new(out.as_bytes())
-            .flatten()
-            .filter(|rec| rec.tag == tag::BODY)
-            .flat_map(|rec| rec.body.iter().copied())
+        grpc_events(&HOST, &mut call, &mut out).expect("stream");
+        let tags: Vec<_> = Records::new(out.as_bytes())
+            .map(|r| r.expect("record").tag)
+            .filter(|tag| matches!(*tag, tag::MSG | tag::STORE | tag::END))
             .collect();
-        assert_eq!(shown, bytes);
+        assert_eq!(
+            tags,
+            [
+                tag::MSG,
+                tag::STORE,
+                tag::STORE,
+                tag::MSG,
+                tag::STORE,
+                tag::STORE,
+                tag::END
+            ]
+        );
+        assert_eq!(call.held_context.as_deref(), Some("ours"));
+        assert_eq!(call.held_state, Some("input-required"));
+        assert_eq!(call.delivered_state, Some("input-required"));
+        assert!(call.grpc_ended);
     }
 }
 
 #[cfg(test)]
-mod requested_version_tests {
+mod submission_tests {
+    use super::*;
+    use busbar_plugin_abi::records::{metric, MetricObs};
+
     #[test]
-    fn grpc_versions_require_a_complete_major_and_minor() {
-        for version in [
-            "10.0",
-            "11.0",
-            "1garbage",
-            "1",
-            "1.",
-            "1..0",
-            "1.0.extra",
-            "2.0",
-            "0.3",
-        ] {
-            let fail = super::grpc_version(Some(version.as_bytes())).expect("unsupported version");
-            assert_eq!(fail.code, -32009, "{version}");
+    fn submitted_parts_are_observed_once_with_or_without_a_hook() {
+        let body = br#"{"message":{"parts":[{"text":"hello"},{"data":{"parts":[1,2]}}]}}"#;
+        let read = json::parse(body);
+        let call = Call {
+            binding: Binding::Rest,
+            op: Op::Send,
+            ..Call::default()
+        };
+        for flags in [0, plane::RQ_PROJECT] {
+            let mut out = Reply::new();
+            project(flags, &call, body, || &read, &mut out).expect("submission");
+            let mut facts = Vec::new();
+            let mut counters = Vec::new();
+            for rec in Records::new(out.as_bytes()) {
+                let rec = rec.expect("valid record");
+                match rec.tag {
+                    generic::FACT => {
+                        let fact = rec.pod::<FactRec>().expect("numeric fact");
+                        if fact.key >= plane::FACT_KEY_FIRST {
+                            facts.push((fact.key, fact.value));
+                        }
+                    }
+                    generic::METRIC => {
+                        let (obs, labels) = rec.pod_tail::<MetricObs>().expect("counter");
+                        assert_eq!(obs.op, metric::MX_ADD);
+                        assert!(labels.is_empty());
+                        counters.push((obs.id, obs.value));
+                    }
+                    tag::USAGE => panic!("submitted content is not a usage class"),
+                    _ => {}
+                }
+            }
+            let messages = plane::FACT_KEY_FIRST;
+            let parts = messages + 1;
+            assert_eq!(counters, [(messages, 1.0), (parts, 2.0)]);
+            if flags == 0 {
+                assert!(facts.is_empty());
+            } else {
+                assert_eq!(facts, [(messages, 1), (parts, 2)]);
+            }
         }
-        for version in ["", "1.0", "1.9", "1.0.7", " 1.2 "] {
-            assert!(
-                super::grpc_version(Some(version.as_bytes())).is_none(),
-                "{version}"
-            );
-        }
-        assert!(super::grpc_version(None).is_none());
     }
 }

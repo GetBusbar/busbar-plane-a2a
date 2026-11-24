@@ -18,6 +18,9 @@
 //! The served bytes are the rewritten card's RFC 8785 canonical JSON ([`card_verify::payload`]): exactly what
 //! busbar signs, so a client verifies the signature over the document it was given.
 
+use std::collections::HashSet;
+use std::net::Ipv6Addr;
+
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::plane::{self, tag, SignRec, SignedRec};
 use busbar_plugin_abi::records::{Records, Writer};
@@ -54,45 +57,35 @@ const REPLACED: [&str; 4] = [
 
 /// The card names no endpoint of its own, so there is no backend address to sweep it of.
 pub(crate) const NO_ENDPOINT: &str = "the agent's card names no endpoint of its own";
+/// A declared gRPC address cannot be identified for redaction.
+pub(crate) const INVALID_GRPC_ENDPOINT: &str =
+    "the agent's card names a gRPC endpoint with no identifiable authority";
+/// The host of an absolute endpoint cannot be identified for redaction.
+const INVALID_ENDPOINT: &str = "the agent's card names an endpoint with no identifiable host";
 /// No interface the card offers is JSON-RPC, the one binding served at a fronted agent's address.
-pub(crate) const NO_BINDING: &str = "the agent's card offers no JSON-RPC interface, the one binding busbar serves at a fronted agent's address";
+pub(crate) const NO_BINDING: &str =
+    "the agent's card offers no JSON-RPC interface, the one binding busbar serves at a fronted agent's address";
 /// A backend host or authority is still in the card after the rewrite.
 pub(crate) const BACKEND_SURVIVES: &str =
     "the agent's backend address still appears in its card after the rewrite";
 
 /// The rewritten card, as served and as signed: its canonical JSON with `at`, the agent's busbar address, in every
 /// endpoint member. `Err` names why the card is not served at all.
-pub(crate) fn rewrite(card: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
-    let mut card = crate::json::parse(card).map_err(|_| card_verify::NOT_JSON)?;
+pub(crate) fn rewrite(mut card: Value, at: &str) -> Result<Vec<u8>, &'static str> {
     if card.get_type() != JsonType::Object {
         return Err(card_verify::NOT_OBJECT);
     }
-    // Explicit protocol versions take precedence over interface fields on mixed cards.
-    let modern = match card.get("protocolVersion").and_then(|v| v.as_str()) {
-        Some(version) if version.trim().starts_with("0.3") => false,
-        Some(version) if version.trim().starts_with("1.") => true,
-        _ => card.get(SUPPORTED).is_some_and(Value::is_array),
-    };
-    let authorities = backends(&card);
-    if authorities.is_empty() {
-        return Err(NO_ENDPOINT);
-    }
-    let hosts: Vec<String> = authorities.iter().map(|a| host(a).to_owned()).collect();
-
-    // v1.0's ordered list decides when the card states one; else v0.3's main endpoint and its further interfaces.
-    let offered = match keep_jsonrpc(&mut card, SUPPORTED, SUPPORTED_BINDING, at) {
-        Some(offered) => offered,
-        None => {
-            let main = card.get(URL).is_some()
-                && card
-                    .get(PREFERRED)
-                    .and_then(|t| t.as_str())
-                    .is_none_or(|t| t.eq_ignore_ascii_case(JSONRPC));
-            let further =
-                keep_jsonrpc(&mut card, ADDITIONAL, ADDITIONAL_BINDING, at).unwrap_or(false);
-            main || further
-        }
-    };
+    let hosts = BackendHosts::from_card(&card)?;
+    let further = keep_jsonrpc(&mut card, ADDITIONAL, ADDITIONAL_BINDING, at).unwrap_or(false);
+    let modern = keep_jsonrpc(&mut card, SUPPORTED, SUPPORTED_BINDING, at);
+    let offered = modern.unwrap_or_else(|| {
+        let main = card.get(URL).is_some()
+            && card
+                .get(PREFERRED)
+                .and_then(|t| t.as_str())
+                .is_none_or(|t| t.eq_ignore_ascii_case(JSONRPC));
+        main || further
+    });
     if !offered {
         return Err(NO_BINDING);
     }
@@ -106,57 +99,44 @@ pub(crate) fn rewrite(card: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
         for member in REPLACED {
             members.remove(&member);
         }
-    }
-    sweep(&mut card, &hosts, at);
-    if let Some(members) = card.as_object_mut() {
-        let mut http = Object::new();
-        http.insert("scheme", "Bearer");
-        http.insert("description", SCHEME_DESCRIPTION);
-        let mut schemes = Object::new();
-        let mut required = Object::new();
-        if modern {
-            schemes.insert(SCHEME, json!({"httpAuthSecurityScheme": http}));
-            required.insert(SCHEME, json!({"list": []}));
-            members.insert("securityRequirements", json!([{"schemes": required}]));
-        } else {
-            http.insert("type", "http");
-            schemes.insert(SCHEME, http);
-            required.insert(SCHEME, json!([]));
-            members.insert("security", json!([required]));
-        }
-        members.insert("securitySchemes", schemes);
-        // Extended-card operations terminate at this gateway, never at the backend.
-        // Normalize both spellings on mixed cards without changing other capabilities.
-        if !modern || members.contains_key(&"supportsAuthenticatedExtendedCard") {
-            members.insert("supportsAuthenticatedExtendedCard", false);
-        }
-        if modern && !members.get(&"capabilities").is_some_and(Value::is_object) {
-            members.insert("capabilities", Object::new());
-        }
-        if let Some(capabilities) = members
-            .get_mut(&"capabilities")
-            .and_then(Value::as_object_mut)
-        {
-            if modern || capabilities.contains_key(&"extendedAgentCard") {
-                capabilities.insert("extendedAgentCard", false);
+        if let Some(skills) = members.get_mut(&"skills").and_then(|v| v.as_array_mut()) {
+            for skill in skills.iter_mut().filter_map(|skill| skill.as_object_mut()) {
+                // Skills inherit the gateway's card-level requirement.
+                skill.retain(|key, _| !matches!(key, "security" | "securityRequirements"));
             }
         }
+        // Neither the 0.3 nor the 1.0 extended-card operation is served for a fronted agent.
+        members.remove(&"supportsAuthenticatedExtendedCard");
+        if let Some(capabilities) = members
+            .get_mut(&"capabilities")
+            .and_then(|v| v.as_object_mut())
+        {
+            capabilities.remove(&"extendedAgentCard");
+        }
+        install_security(members, modern.is_some());
     }
+    redact(&mut card, &hosts, at, AbsoluteUrl::parse(at).as_ref())?;
+    card_verify::payload(&card)
+}
 
-    let text = sonic_rs::to_vec(&card).map_err(|_| card_verify::NOT_JSON)?;
-    let served = card_verify::payload(&text)?;
-    // Busbar's own address is the one place a backend host may legitimately share text (one host, two ports).
-    let shown = String::from_utf8_lossy(&served)
-        .to_ascii_lowercase()
-        .replace(&at.to_ascii_lowercase(), "");
-    if authorities
-        .iter()
-        .chain(hosts.iter())
-        .any(|backend| shown.contains(backend.as_str()))
-    {
-        return Err(BACKEND_SURVIVES);
+/// Install the gateway scheme in the same dialect that determined interface eligibility.
+fn install_security(members: &mut Object, modern: bool) {
+    let mut http = Object::new();
+    http.insert("scheme", "Bearer");
+    http.insert("description", SCHEME_DESCRIPTION);
+    let mut schemes = Object::new();
+    let mut required = Object::new();
+    if modern {
+        schemes.insert(SCHEME, json!({"httpAuthSecurityScheme": http}));
+        required.insert(SCHEME, json!({"list": []}));
+        members.insert("securityRequirements", json!([{"schemes": required}]));
+    } else {
+        http.insert("type", "http");
+        schemes.insert(SCHEME, http);
+        required.insert(SCHEME, json!([]));
+        members.insert("security", json!([required]));
     }
-    Ok(served)
+    members.insert("securitySchemes", schemes);
 }
 
 /// SIGN the rewritten card: a detached JWS by the host's key over exactly the bytes served (core picks the key,
@@ -239,30 +219,6 @@ pub(crate) fn signed(card: &[u8], protected: &str, signature: &str) -> Option<Ve
     Some(out)
 }
 
-/// The authorities (`host[:port]`, lowercase) of the endpoints the card names as its own: v0.3's `url`, and each
-/// `url` of `supportedInterfaces` and `additionalInterfaces`.
-fn backends(card: &Value) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    let mut urls: Vec<&str> = card.get(URL).and_then(|u| u.as_str()).into_iter().collect();
-    for list in [SUPPORTED, ADDITIONAL] {
-        if let Some(entries) = card.get(list).and_then(|l| l.as_array()) {
-            urls.extend(
-                entries
-                    .iter()
-                    .filter_map(|entry| entry.get(URL).and_then(|u| u.as_str())),
-            );
-        }
-    }
-    for url in urls {
-        if let Some(authority) = authority(url) {
-            if !found.contains(&authority) {
-                found.push(authority);
-            }
-        }
-    }
-    found
-}
-
 /// Keep only the JSON-RPC entries of the interface list `list` (each entry's binding named by `binding`) and give
 /// each the address `at`. `None`: the card has no such list; `Some(offered)`: whether a JSON-RPC entry is left.
 fn keep_jsonrpc(card: &mut Value, list: &str, binding: &str, at: &str) -> Option<bool> {
@@ -281,63 +237,264 @@ fn keep_jsonrpc(card: &mut Value, list: &str, binding: &str, at: &str) -> Option
     Some(!entries.is_empty())
 }
 
-/// Every string at every depth that is a URL on one of `hosts` becomes `at`.
-fn sweep(value: &mut Value, hosts: &[String], at: &str) {
+/// Rewrite whole backend URLs and check both string values and member names before signing.
+fn redact(
+    value: &mut Value,
+    hosts: &BackendHosts,
+    at: &str,
+    public: Option<&AbsoluteUrl<'_>>,
+) -> Result<(), &'static str> {
     match value.get_type() {
         JsonType::String => {
-            let backend = value
-                .as_str()
-                .and_then(authority)
-                .is_some_and(|a| hosts.iter().any(|h| h.as_str() == host(&a)));
-            if backend {
-                *value = Value::from(at);
+            if let Some(text) = value.as_str() {
+                if text == at {
+                    return Ok(());
+                }
+                if !text.contains(char::is_whitespace)
+                    && AbsoluteUrl::parse(text)
+                        .is_some_and(|url| hosts.contains_authority(url.authority))
+                {
+                    *value = Value::from(at);
+                } else if hosts.mentioned_in(text, public) {
+                    return Err(BACKEND_SURVIVES);
+                }
             }
         }
         JsonType::Array => {
             if let Some(entries) = value.as_array_mut() {
                 for entry in entries.iter_mut() {
-                    sweep(entry, hosts, at);
+                    redact(entry, hosts, at, public)?;
                 }
             }
         }
         JsonType::Object => {
             if let Some(members) = value.as_object_mut() {
-                for (_, member) in members.iter_mut() {
-                    sweep(member, hosts, at);
+                for (name, member) in members.iter_mut() {
+                    if hosts.mentioned_in(name, public) {
+                        return Err(BACKEND_SURVIVES);
+                    }
+                    redact(member, hosts, at, public)?;
                 }
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
-/// A URL's authority, `host[:port]` lowercased with any userinfo dropped; `None` when `text` is no absolute URL
-/// (`<scheme>://<authority>...`) with a non-empty authority.
-fn authority(text: &str) -> Option<String> {
-    let (scheme, rest) = text.split_once("://")?;
-    let mut chars = scheme.chars();
-    if !chars.next()?.is_ascii_alphabetic()
-        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return None;
-    }
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    (!authority.is_empty()).then(|| authority.to_ascii_lowercase())
+struct AbsoluteUrl<'a> {
+    scheme: &'a str,
+    authority: &'a str,
+    tail: &'a str,
 }
 
-/// The host of an authority, its port dropped (an IPv6 literal keeps its brackets).
-fn host(authority: &str) -> &str {
-    if authority.starts_with('[') {
-        return authority
-            .find(']')
-            .map_or(authority, |end| &authority[..=end]);
+impl<'a> AbsoluteUrl<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        let (scheme, rest) = text.split_once("://")?;
+        if !scheme.as_bytes().first()?.is_ascii_alphabetic()
+            || !scheme
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+        {
+            return None;
+        }
+        let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        (!authority.is_empty()).then_some(Self {
+            scheme,
+            authority,
+            tail,
+        })
     }
-    authority
-        .rsplit_once(':')
-        .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(authority, |(host, _)| host)
+
+    fn same_public_url(&self, public: &Self) -> bool {
+        self.scheme.eq_ignore_ascii_case(public.scheme)
+            && self.authority.eq_ignore_ascii_case(public.authority)
+            && self.tail == public.tail
+    }
+}
+
+/// Keep DNS names (including IPv4) and IPv6 addresses in sets so lookup cost is independent
+/// of the number of interfaces. Ports never limit which URLs a backend host can identify.
+#[derive(Default)]
+struct BackendHosts {
+    names: HashSet<String>,
+    ipv6: HashSet<Ipv6Addr>,
+}
+
+impl BackendHosts {
+    fn from_card(card: &Value) -> Result<Self, &'static str> {
+        let mut hosts = Self::default();
+        hosts.add_endpoint(card, PREFERRED)?;
+        for (list, binding) in [
+            (SUPPORTED, SUPPORTED_BINDING),
+            (ADDITIONAL, ADDITIONAL_BINDING),
+        ] {
+            if let Some(entries) = card.get(list).and_then(|v| v.as_array()) {
+                for entry in entries {
+                    hosts.add_endpoint(entry, binding)?;
+                }
+            }
+        }
+        if hosts.names.is_empty() && hosts.ipv6.is_empty() {
+            return Err(NO_ENDPOINT);
+        }
+        Ok(hosts)
+    }
+
+    fn add_endpoint(&mut self, entry: &Value, binding: &str) -> Result<(), &'static str> {
+        let Some(address) = entry.get(URL).and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let grpc = entry
+            .get(binding)
+            .and_then(|v| v.as_str())
+            .is_some_and(|b| b.eq_ignore_ascii_case("GRPC"));
+        let authority = match AbsoluteUrl::parse(address) {
+            Some(url) => url
+                .authority
+                .rsplit_once('@')
+                .map_or(url.authority, |(_, host)| host),
+            None if grpc && !address.is_empty() => address,
+            None => return Ok(()),
+        };
+        match Host::parse(authority) {
+            Some(Host::Name(name)) => {
+                self.names.insert(name.to_ascii_lowercase());
+            }
+            Some(Host::Ipv6(ip)) => {
+                self.ipv6.insert(ip);
+            }
+            None if grpc => return Err(INVALID_GRPC_ENDPOINT),
+            None => return Err(INVALID_ENDPOINT),
+        }
+        Ok(())
+    }
+
+    fn contains_name(&self, name: &str) -> bool {
+        if name.bytes().any(|c| c.is_ascii_uppercase()) {
+            self.names.contains(&name.to_ascii_lowercase())
+        } else {
+            self.names.contains(name)
+        }
+    }
+
+    fn contains_authority(&self, authority: &str) -> bool {
+        match Host::parse(
+            authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host),
+        ) {
+            Some(Host::Name(name)) => self.contains_name(name),
+            Some(Host::Ipv6(ip)) => self.ipv6.contains(&ip),
+            None => false,
+        }
+    }
+
+    fn mentioned_in(&self, text: &str, public: Option<&AbsoluteUrl<'_>>) -> bool {
+        text.split(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')')
+        })
+        .any(|word| self.mentioned_in_word(word, public))
+    }
+
+    fn mentioned_in_word(&self, word: &str, public: Option<&AbsoluteUrl<'_>>) -> bool {
+        let Some((before, _)) = word.split_once("://") else {
+            return self.mentions_address(word);
+        };
+        // Include a URL after a prose label such as "endpoint=https://...".
+        let start = before.rfind(['=', '[']).map_or(0, |i| i + 1);
+        let (label, candidate) = word.split_at(start);
+        if self.mentions_address(label) {
+            return true;
+        }
+        let candidate = candidate.trim_end_matches(['.', ',', ';']);
+        let candidate = if label.ends_with('[') {
+            candidate.strip_suffix(']').unwrap_or(candidate)
+        } else {
+            candidate
+        };
+        let Some(url) = AbsoluteUrl::parse(candidate) else {
+            return self.mentions_address(candidate);
+        };
+        if public.is_some_and(|p| url.same_public_url(p)) {
+            return false;
+        }
+        if self.mentions_address(url.authority) || self.contains_authority(url.authority) {
+            return true;
+        }
+        // A link in a documentation query can percent-encode the separators before
+        // its host. Inspect that spelling too, while keeping the published URL intact.
+        self.mentions_in_url_tail(url.tail)
+            || (url.tail.contains('%')
+                && self.mentions_in_url_tail(&crate::grpc::unpercent(url.tail.as_bytes())))
+    }
+
+    fn mentions_in_url_tail(&self, tail: &str) -> bool {
+        // A single DNS label like "rpc" in a public URL's path is just a path
+        // component. Check other address-shaped components and the entire query/fragment.
+        let (path, suffix) = tail.split_at(tail.find(['?', '#']).unwrap_or(tail.len()));
+        let mut previous_empty = false;
+        for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
+            let simple_label = !segment.is_empty() && segment.chars().all(label_character);
+            if (!simple_label || previous_empty) && self.mentions_address(segment) {
+                return true;
+            }
+            previous_empty = segment.is_empty();
+        }
+        self.mentions_address(suffix)
+    }
+
+    fn mentions_address(&self, text: &str) -> bool {
+        let names = text.split(|c| !label_character(c) && c != '.');
+        names
+            .filter(|s| !s.is_empty())
+            .any(|s| self.contains_name(s.trim_end_matches('.')))
+            || (!self.ipv6.is_empty()
+                && text
+                    .split(|c: char| !label_character(c) && !matches!(c, ':' | '.'))
+                    .any(|token| {
+                        token.contains(':')
+                            && token
+                                .trim_end_matches('.')
+                                .parse::<Ipv6Addr>()
+                                .is_ok_and(|ip| self.ipv6.contains(&ip))
+                    }))
+    }
+}
+
+fn label_character(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_')
+}
+
+enum Host<'a> {
+    Name(&'a str),
+    Ipv6(Ipv6Addr),
+}
+
+impl<'a> Host<'a> {
+    fn parse(authority: &'a str) -> Option<Self> {
+        let (host, suffix) = if let Some(address) = authority.strip_prefix('[') {
+            let (ip, suffix) = address.split_once(']')?;
+            (Self::Ipv6(ip.parse().ok()?), suffix)
+        } else {
+            let (name, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+            let name = name.strip_suffix('.').unwrap_or(name);
+            if !name.split('.').all(|label| {
+                !label.is_empty()
+                    && label.chars().all(label_character)
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+            }) {
+                return None;
+            }
+            (Self::Name(name), suffix)
+        };
+        if !suffix.is_empty() {
+            let port = suffix.strip_prefix(':')?;
+            if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        Some(host)
+    }
 }

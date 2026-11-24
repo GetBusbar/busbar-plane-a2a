@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE A2A PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_abi`,
-//! IF section 8.6): the agent-to-agent protocol, spelled two ways (v0.3 and v1.0) over its JSON-RPC and HTTP+JSON
-//! bindings.
+//! IF section 8.6): A2A 0.3 and 1.0 over JSON-RPC and HTTP+JSON, and A2A 1.0 over gRPC.
 //!
 //! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
 //! dials a push, owns a socket or keeps state across replicas: core does. The one secret it holds is a caller's
@@ -33,14 +32,20 @@ mod attempt;
 mod card;
 mod card_verify;
 mod connect;
+mod content;
+mod dialect;
+pub use dialect::{RunExchange, RunFrame, RunStream, RunSubmission, StreamError, RUN_PROTOCOL};
 mod fronted;
 mod grpc;
 mod grpc_model;
 mod health;
+mod ir;
 mod json;
 mod leg;
 mod list;
 mod wkt;
+
+mod output;
 
 mod migrate;
 mod projection;
@@ -70,11 +75,17 @@ mod describe_terms;
 #[path = "tests/fronted_tests.rs"]
 mod fronted_tests;
 #[cfg(test)]
+#[path = "../../testing/settings/integer_token.rs"]
+mod integer_token;
+#[cfg(test)]
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
 #[cfg(test)]
 #[path = "tests/no_approve_route.rs"]
 mod no_approve_route;
+#[cfg(test)]
+#[path = "tests/output_boundary.rs"]
+mod output_boundary;
 #[cfg(test)]
 #[path = "tests/projection_tests.rs"]
 mod projection_tests;
@@ -119,6 +130,7 @@ pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 /// claims and the authentication; the plane only names what it takes.
 pub(crate) mod route {
     /// `RouteRec.methods`: the kept encoding of core's route table (the abi names no method bits).
+    use crate::dialect::BrowserLine;
     use crate::route_record::Admission;
 
     pub(crate) const GET: u32 = 1;
@@ -199,6 +211,8 @@ pub(crate) mod route {
     /// Every route's record, by id: the data routes and the admin verbs. Busbar's own card is public
     /// and an admin verb is the operator's: scope none, money none.
     pub(crate) const ADMISSIONS: &[(u32, Admission)] = &[
+        (BrowserLine::RUN_ID, CALL),
+        (BrowserLine::CHAT_ID, CALL),
         (GRPC, CALL),
         (CARD_ROOT, Admission::free()),
         (CARD, CARD_READ),
@@ -218,6 +232,18 @@ pub(crate) mod route {
     /// so `POST` there is the agent's JSON-RPC endpoint and `GET` its card, never a row of `/a2a/{*rest}`. A
     /// pattern matches its `/` spelling too.
     pub(crate) const TABLE: &[(u32, u32, u32, &str)] = &[
+        (
+            BrowserLine::RUN_ID,
+            POST,
+            super::plane::AUTH_PRINCIPAL,
+            BrowserLine::RUN_ROUTE,
+        ),
+        (
+            BrowserLine::CHAT_ID,
+            POST,
+            super::plane::AUTH_PRINCIPAL,
+            BrowserLine::CHAT_ROUTE,
+        ),
         (
             GRPC,
             POST,
@@ -279,27 +305,27 @@ pub(crate) mod route {
 /// `reverify_ttl` when a registration names none (docs/a2a.md: default `5s`), in nanoseconds.
 const REVERIFY_DEFAULT_NS: u64 = 5_000_000_000;
 
+/// The monotonic clock reading and the declared interfaces from one verified card.
+#[derive(Debug, Default)]
+struct VerifiedCard {
+    at: u64,
+    legs: u64,
+}
+
 /// One registration as the plane serves it: what its card must prove, how long one verification of the card is
 /// reused on the delegation path, and when this instance last verified it. Its url, pin key and credential are
 /// core's.
 #[derive(Debug)]
 pub(crate) struct Agent {
+    pub(crate) browser_origins: Vec<String>,
     /// The pin mechanism: what the card must prove before it is sighted.
     pub(crate) pin: migrate::Mechanism,
     /// `reverify_ttl` in nanoseconds; 0 = the card is looked at before every call.
     pub(crate) reverify_ns: u64,
-    /// The interfaces and monotonic reading of one successfully verified card, published together.
-    /// Readers copy one snapshot before deciding whether it is reusable.
-    pub(crate) verified: Mutex<VerifiedCard>,
+    /// Last verified card, published together so later calls reuse the interfaces from that sighting.
+    verified: Mutex<VerifiedCard>,
     /// The push callbacks callers registered for this agent's tasks, in this instance's memory ([`push::Book`]).
     pub(crate) pushes: push::Book,
-}
-
-/// One reusable card verification. Zero time means no reusable verification exists.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct VerifiedCard {
-    pub(crate) at_ns: u64,
-    pub(crate) legs: u64,
 }
 
 impl Agent {
@@ -317,6 +343,7 @@ impl Agent {
             })?,
         };
         Ok(Agent {
+            browser_origins: cfg.browser_origins.clone(),
             pin: cfg.pin,
             reverify_ns,
             verified: Mutex::default(),
@@ -371,6 +398,11 @@ pub(crate) struct Published {
 #[derive(Debug)]
 pub struct A2a {
     pub(crate) agents: BTreeMap<String, Agent>,
+    push_lookups: push::Lookups,
+    /// Authenticated per-task push windows, shared across this instance's agent books.
+    push_budgets: Mutex<push::Budgets>,
+    /// Serializes registration installation across the instance's agent books.
+    push_installs: Mutex<()>,
     /// What busbar publishes at core's `public_url`: its own agent card and, for an `https` one, its push callback;
     /// `None` when core bound no usable `public_url` (the card route then stays 404).
     pub(crate) card: Option<Published>,
@@ -382,12 +414,6 @@ pub struct A2a {
     /// `agents.push.ca` as core bound it (its `$trust` handle): every delivery to a caller's webhook names it
     /// (PUSH_TRUST), so core trusts only that CA for it; None = the public roots.
     pub(crate) push_ca: Option<u32>,
-    /// The ids of the finished tasks this instance holds, oldest first; past 4096 the oldest record is deleted.
-    pub(crate) finished: std::sync::Mutex<std::collections::VecDeque<String>>,
-    /// Only active caller-scoped push lookups; terminal observations invalidate their generations.
-    pub(crate) push_lookups: push::Lookups,
-    /// Serialize config installation and the instance-wide capacity check.
-    pub(crate) push_installs: std::sync::Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -409,6 +435,9 @@ impl Open for A2a {
         });
         Ok(A2a {
             agents: registrations(&s.agents)?,
+            push_lookups: push::Lookups::default(),
+            push_budgets: Mutex::default(),
+            push_installs: Mutex::default(),
             card: s.public_url.as_deref().and_then(|url| {
                 Some(Published {
                     card: card::own(url)?,
@@ -419,9 +448,6 @@ impl Open for A2a {
             resource_metadata: s.public_url.as_deref().and_then(card::protected_resource),
             converted,
             push_ca: s.push_ca,
-            finished: std::sync::Mutex::default(),
-            push_lookups: Default::default(),
-            push_installs: Default::default(),
         })
     }
 
@@ -439,6 +465,17 @@ impl Open for A2a {
 
     /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (an agent's url is core's
     /// `upstreams:` entry and core's connector dials it).
+    fn check_settled(_h: &Host, config: &[u8], w: &mut Out<'_>) -> Result<(), Full> {
+        let converted = migrate::settle(config).map_err(|_| Full)?;
+        if let Some(bag) = converted.config {
+            settled::config(w, &bag)?;
+            for (name, approval) in converted.approvals {
+                settled::core_cfg(w, core_cfg::TRUST_APPROVAL, &name, &approval)?;
+            }
+        }
+        Ok(())
+    }
+
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         registrations(&migrate::settle(config)?.agents).map(|_| ())
     }
@@ -446,22 +483,39 @@ impl Open for A2a {
     /// `D_SESSION_CEILING_S` is [`task::STREAM_CEILING_S`]: core ends a streamed answer that runs past it, and
     /// the plane ends the stream and its task (`session::cut`).
     fn describe(d: &mut Describe<'_>) {
+        content::describe(d);
+        d.formats(busbar_plugin_abi::records::FormatsRec {
+            settings: 2,
+            settings_oldest: 0,
+            data: 0,
+            data_oldest: 0,
+            flags: busbar_plugin_abi::records::FMT_CHECK_SETTLES,
+            _r: 0,
+        });
+
         d.item(
             tag::D_SESSION_CEILING_S,
             &task::STREAM_CEILING_S.to_le_bytes(),
         );
+        // Finished tasks are stored `LK_RETAIN`; core keeps this many and deletes the oldest-written past it.
+        d.item(tag::D_RETAIN_MAX, &task::FINISHED_MAX.to_le_bytes());
         // M_PROBE: core's sighting probe (TGT_SIGHT) of an agent the trust book says is due. No FB_PROBES:
         // the plane runs no health probe.
         d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER | plane::M_PROBE)
+            .facts(plane::FB_TRIP_ONLY)
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url")
             .errors(ERRORS);
         d.upstream_path("/agents/*");
-        // The one upstream dialect word: a `providers:` entry with `protocol: a2a` is this plane's, and an entry
-        // stating no protocol is taken by it (a single-word plane). The three bindings are negotiated from the
+        // The upstream dialect words: a `providers:` entry with `protocol: a2a` or `protocol: ag-ui` is this plane's. The three bindings are negotiated from the
         // agent's card and stay the plane's business; the plane names no auth concept (the entry's `auth` is
         // core's), so no credential presentation row is declared.
         d.item_text(plane::tag::D_DIALECT, UPSTREAM_DIALECT);
+        d.item_text(plane::tag::D_DIALECT, AG_UI_DIALECT);
+        // An inline registration stating no protocol is an A2A agent (the plane declares two words now, so core
+        // would otherwise have to guess). A named registration takes its provider's protocol; core passes the
+        // resolved protocol in the registration's lifecycle settings.
+        d.item_text(plane::tag::D_REGISTRATION_DEFAULT_DIALECT, UPSTREAM_DIALECT);
         // `agents.push.ca`: the operator CA push deliveries are pinned to. Core binds the PEM (`{"$trust": n}`).
         d.trust_path("/push/ca");
         for (id, methods, auth, pattern) in route::TABLE {
@@ -517,6 +571,9 @@ impl Open for A2a {
 
 /// `D_DIALECT`: the one upstream dialect word this plane declares, the `protocol` of a library entry it owns.
 pub(crate) const UPSTREAM_DIALECT: &str = "a2a";
+
+/// `D_DIALECT`: the AG-UI upstream dialect word, the `protocol` of a library entry naming an AG-UI agent.
+pub(crate) const AG_UI_DIALECT: &str = "ag-ui";
 
 // Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
 // plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).

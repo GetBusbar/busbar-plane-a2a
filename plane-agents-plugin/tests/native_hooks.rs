@@ -5,7 +5,7 @@
 //! two planes"): on `RQ_PROJECT` the request answer carries the PJ_* size facts and one CONVERSATION, the method
 //! as the target and `params` (a message's `parts` included) as the arguments; a hook's veto is answered at the
 //! hook's own status; a hook's rewrite replaces the params the agent is sent, or is refused R_INVALID and core
-//! keeps the original (IF 8.6 `rewrite`). The facts' values are `projection_tests`'.
+//! keeps the original (IF 8.6 `rewrite`).
 
 #[macro_use]
 #[path = "support/gate.rs"]
@@ -23,13 +23,15 @@ const AGENT_RPC: u32 = 3;
 const AGENT_REST: u32 = 4;
 
 /// The PJ_* keys a one-turn projection answers.
-const SIZE_FACTS: [u32; 6] = [
+const SIZE_FACTS: [u32; 8] = [
     fact::PJ_TOTAL_CHARS,
     fact::PJ_MESSAGE_COUNT,
     fact::PJ_TOOL_COUNT,
     fact::PJ_SYSTEM_CHARS,
     fact::PJ_STREAM,
     fact::PJ_TEXT_COMPLETE,
+    plane::FACT_KEY_FIRST,
+    plane::FACT_KEY_FIRST + 1,
 ];
 
 /// The params of the submission the tests send, as the caller wrote them (compact, so the projection's text is
@@ -54,12 +56,12 @@ fn conversation_of(params: &str) -> Vec<u8> {
     format!(r#"{{"messages":[{{"role":"user","content":"{quoted}"}}]}}"#).into_bytes()
 }
 
-/// What a request (or rewrite) answer carried: its intents, the projection's fact keys and conversations.
+/// What a request (or rewrite) answer carried: its intents, the projection's facts and conversations.
 #[derive(Default)]
 struct Answer {
     grants: Vec<String>,
     lookups: usize,
-    facts: Vec<u32>,
+    facts: Vec<(u32, String)>,
     conversations: Vec<Vec<u8>>,
     handles: Vec<String>,
 }
@@ -70,7 +72,7 @@ impl Answer {
             PlaneOut::Handle(id) => self.handles.push(id.to_owned()),
             PlaneOut::Entitle { grant, .. } => self.grants.push(grant.to_owned()),
             PlaneOut::Lookup { .. } => self.lookups += 1,
-            PlaneOut::Fact(key, _) => self.facts.push(key),
+            PlaneOut::Fact(key, value) => self.facts.push((key, format!("{value:?}"))),
             PlaneOut::Conversation(bytes) => self.conversations.push(bytes.to_vec()),
             _ => panic!(
                 "a request answer carries its intent and, on RQ_PROJECT, the projection only"
@@ -78,8 +80,15 @@ impl Answer {
         }
     }
 
-    fn sized(&self) {
-        assert_eq!(self.facts, SIZE_FACTS, "the PJ_* size facts, once each");
+    fn sized(&self, params: &str, stream: bool) {
+        // The safe host exposes FactRef through PlaneOut, but does not re-export its variants.
+        let values = [params.chars().count(), 1, 1, 0, usize::from(stream), 1];
+        let expected: Vec<_> = SIZE_FACTS
+            .into_iter()
+            .zip(values)
+            .map(|(key, value)| (key, format!("U({value})")))
+            .collect();
+        assert_eq!(self.facts, expected, "the six numeric projection facts");
     }
 }
 
@@ -198,7 +207,7 @@ fn rq_project_answers_pj_facts_and_one_conversation() {
     let body = rpc_body("SendMessage", PARAMS);
 
     let (session, answer) = forwarded_send!(port, plane::RQ_PROJECT, body.as_bytes());
-    answer.sized();
+    answer.sized(PARAMS, false);
     assert_eq!(answer.conversations, [conversation_of(PARAMS)]);
     port.end(session, &mut |_| {}).expect("end");
 
@@ -214,7 +223,7 @@ fn rq_project_answers_pj_facts_and_one_conversation() {
     // A streamed submission and a task verb are projected on their params as well.
     let stream = rpc_body("SendStreamingMessage", PARAMS);
     let (session, answer) = forwarded_send!(port, plane::RQ_PROJECT, stream.as_bytes());
-    answer.sized();
+    answer.sized(PARAMS, true);
     assert_eq!(answer.conversations, [conversation_of(PARAMS)]);
     port.end(session, &mut |_| {}).expect("end");
 
@@ -227,7 +236,7 @@ fn rq_project_answers_pj_facts_and_one_conversation() {
         get.as_bytes()
     );
     assert_eq!(answer.lookups, 1);
-    answer.sized();
+    answer.sized(r#"{"id":"t1"}"#, false);
     assert_eq!(answer.conversations, [conversation_of(r#"{"id":"t1"}"#)]);
     port.end(session, &mut |_| {}).expect("end");
     host.assert_needs_declared("hooks-project");
@@ -259,7 +268,7 @@ fn a_prompt_granted_gate_screens_message_parts() {
         PARAMS.as_bytes()
     );
     assert_eq!(answer.grants, ["agent:vendor"]);
-    answer.sized();
+    answer.sized(PARAMS, false);
     assert_eq!(answer.conversations, [conversation_of(PARAMS)]);
     port.end(session, &mut |_| {}).expect("end");
     host.assert_needs_declared("hooks-parts");
@@ -371,7 +380,7 @@ fn bodyless_task_reads_project_their_jsonrpc_params() {
             .request(&req, b"", &mut |item| answer.take(item))
             .expect("request");
         assert_eq!(answer.lookups, 1, "{path}");
-        answer.sized();
+        answer.sized(params, path.ends_with(":subscribe"));
         assert_eq!(answer.conversations, [conversation_of(params)], "{path}");
         port.end(session, &mut |_| {}).expect("end");
     }
@@ -407,7 +416,7 @@ fn a_bodyless_rewrite_is_a_noop_when_unchanged_and_r_invalid_when_changed() {
         match refused_with {
             None => {
                 result.expect("an unchanged rewrite is a no-op");
-                facts.sized();
+                facts.sized(r#"{"id":"t1","historyLength":2}"#, false);
             }
             Some(number) => {
                 let Err(PortError::Refused { code, error, .. }) = result else {
@@ -442,7 +451,7 @@ fn rewrite_applies_or_refuses_r_invalid() {
         facts.take(item)
     })
     .expect("the rewrite applies");
-    facts.sized();
+    facts.sized(redacted, false);
     assert!(
         facts.conversations.is_empty(),
         "core holds the hook's conversation itself"
@@ -603,7 +612,7 @@ fn a_hook_rewrite_never_reaches_a_distrusted_agent() {
             facts.take(item)
         })
         .expect("the rewrite applies while the call is forwarded");
-        facts.sized();
+        facts.sized(redacted, false);
         let mut far = FarEnd::default();
         look!(port, session, "/peer", book, far);
         port.end(session, &mut |item| far.take(item)).expect("end");

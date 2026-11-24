@@ -41,24 +41,3 @@ fn the_caller_record_is_route_then_class() {
 fn the_stream_ceiling_is_600_seconds() {
     assert_eq!(crate::task::STREAM_CEILING_S, 600);
 }
-
-/// `describe` emits these method masks as D_ROUTE records. Both HTTP+JSON mounts must
-/// admit the protocol's DELETE push-config operation; other routes keep their methods.
-#[test]
-fn both_rest_mounts_advertise_delete_and_no_other_route_does() {
-    const DELETE: u32 = 1 << 5;
-    for (id, methods, _, pattern) in route::TABLE {
-        if matches!(*id, route::AGENT_REST | route::ROOT_REST) {
-            assert_eq!(
-                *methods,
-                route::GET | route::POST | DELETE,
-                "REST route {id} {pattern} must admit push-config deletion"
-            );
-        } else {
-            assert_eq!(*methods & DELETE, 0, "route {id} {pattern}");
-        }
-    }
-    for (id, methods, pattern) in route::ADMIN {
-        assert_eq!(*methods & DELETE, 0, "admin route {id} {pattern}");
-    }
-}

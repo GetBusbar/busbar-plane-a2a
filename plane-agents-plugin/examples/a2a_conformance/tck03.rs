@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The 0.3 kit's own peer, unchanged, and three independent runs of the same full suite.
+use super::*;
+
+type Reports = Vec<(String, Value)>;
+
+fn reports(dir: &Path) -> Res<Reports> {
+    let mut reports = Vec::new();
+    let report_dir = dir.join(TCK03_TREE).join("reports");
+    // These are the nine files run_all_categories writes for jsonrpc,rest at TCK03_REF.
+    let stems = [
+        "mandatory_jsonrpc",
+        "capabilities_jsonrpc",
+        "quality_jsonrpc",
+        "features_jsonrpc",
+        "mandatory_rest",
+        "capabilities_rest",
+        "quality_rest",
+        "features_rest",
+        "transport-equivalence",
+    ];
+    for stem in stems {
+        let path = report_dir.join(format!("{stem}_results.json"));
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let report: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if !matches!(report["exitcode"].as_i64(), Some(0 | 1)) {
+            return Err(format!("{stem}: pytest did not complete a test run"));
+        }
+        let tests = report
+            .get("tests")
+            .and_then(Value::as_array)
+            .ok_or("missing tests")?;
+        if report["summary"]["total"].as_u64() != Some(tests.len() as u64) {
+            return Err(format!("{stem}: summary does not match the test rows"));
+        }
+        if tests.iter().any(|t| {
+            !matches!(
+                t["outcome"].as_str(),
+                Some("passed" | "xpassed" | "failed" | "error" | "skipped" | "xfailed")
+            )
+        }) {
+            return Err(format!("{stem}: unrecognized test outcome"));
+        }
+        reports.push((stem.to_owned(), report));
+    }
+    Ok(reports)
+}
+
+fn start_reference(i: &Instrument, dir: &Path) -> Res<Proc> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // Upstream hardcodes both its card URL and listener. Refuse a collision; never rewrite it
+    // or mistake an already running peer for this child. CI runs this suite in its own job.
+    let available = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 9999))
+        .map_err(|e| format!("the unmodified 0.3 reference requires port 9999: {e}"))?;
+    let entry = i.tck03.join("python-sut/tck_core_agent/__main__.py");
+    if !entry.is_file() || !i.sut_python03.is_file() {
+        return Err("the 0.3 reference or its pinned Python 3.13 environment is absent".into());
+    }
+    let mut cmd = Command::new(&i.sut_python03);
+    cmd.arg(entry)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .current_dir(dir);
+    drop(available);
+    let mut peer = Proc::spawn(cmd, "the unmodified 0.3 TCK reference", dir.join("sut.log"))?;
+    wait_until(
+        "the 0.3 reference serving its card",
+        120,
+        Some(&mut peer),
+        || status(9999, CARD, None) == 200,
+    )?;
+    Ok(peer)
+}
+
+fn control(i: &Instrument, work: &Path) -> Res<String> {
+    let dir = work.join("control03");
+    let mut peer = start_reference(i, &dir)?;
+    let (exit, _) = run_tck03(i, &dir, "http://localhost:9999/")?;
+    peer.alive()?;
+    let reports = reports(&dir)?;
+    let mut passed = 0;
+    let mut failed = Vec::new();
+    for (stem, report) in &reports {
+        for test in report["tests"].as_array().ok_or("missing tests")? {
+            match test["outcome"].as_str() {
+                Some("passed" | "xpassed") => passed += 1,
+                Some("failed" | "error") => failed.push(format!("{stem}:{}", test["nodeid"])),
+                _ => {}
+            }
+        }
+    }
+    if exit != 0 || passed == 0 || !failed.is_empty() {
+        return Err(format!(
+            "the unmodified 0.3 reference exited {exit}, passed {passed}, failed: {}",
+            failed.join(", ")
+        ));
+    }
+    Ok(format!(
+        "the full 0.3 kit passed its own reference ({passed} passes)"
+    ))
+}
+
+fn negative(i: &Instrument, work: &Path) -> Res<String> {
+    let dir = work.join("negative-control03");
+    let mut peer = start_reference(i, &dir)?;
+    let front = front_backend(9999, None, true)?;
+    let (exit, _) = run_tck03(i, &dir, &format!("http://127.0.0.1:{front}/"))?;
+    peer.alive()?;
+    let positive = reports(&work.join("control03"))?;
+    let negative = reports(&dir)?;
+    let mut attributed = Vec::new();
+    for (stem, report) in &negative {
+        let baseline = positive
+            .iter()
+            .find(|(name, _)| name == stem)
+            .ok_or("no matching control report")?;
+        for test in report["tests"].as_array().ok_or("missing tests")? {
+            let why = test["call"]["longrepr"].as_str().unwrap_or_default();
+            let was_pass = baseline.1["tests"]
+                .as_array()
+                .ok_or("missing control tests")?
+                .iter()
+                .any(|p| {
+                    p["nodeid"] == test["nodeid"]
+                        && matches!(p["outcome"].as_str(), Some("passed" | "xpassed"))
+                });
+            if test["outcome"] == "failed"
+                && was_pass
+                && (why.contains("is_json_rpc_error_response")
+                    || why.contains("is_json_rpc_success_response"))
+                && why.lines().any(|line| {
+                    line.starts_with('E')
+                        && (line.contains("'jsonrpc': '1.0'")
+                            || line.contains("\"jsonrpc\": \"1.0\""))
+                })
+            {
+                attributed.push(format!("{stem}:{}", test["nodeid"]));
+            }
+        }
+    }
+    if exit != 1 || attributed.is_empty() {
+        return Err(format!("the 0.3 negative exited {exit}; no passing reference case failed with the injected JSON-RPC 1.0 response"));
+    }
+    Ok(format!(
+        "the 0.3 kit detected the injected JSON-RPC 1.0: {}",
+        attributed.join(", ")
+    ))
+}
+
+fn binding_passes(reports: &Reports, binding: &str) -> usize {
+    let suffix = format!("_{binding}");
+    reports
+        .iter()
+        .filter(|(stem, _)| stem.ends_with(&suffix))
+        .flat_map(|(_, report)| report["tests"].as_array().into_iter().flatten())
+        .filter(|test| {
+            matches!(test["outcome"].as_str(), Some("passed" | "xpassed"))
+                && test["nodeid"].as_str().is_some_and(|id| !id.is_empty())
+        })
+        .count()
+}
+
+fn subject(i: &Instrument, work: &Path) -> Res<String> {
+    // Preserve the product's registered backend and operator flow. Only the selected kit changes.
+    let Deployed {
+        mut busbar,
+        ports,
+        dir,
+        findings,
+        _backend,
+    } = deploy(&|dir| start_sut(i, dir), work, false)?;
+    let (exit, summary) = run_tck03(
+        i,
+        &dir.join("tck03"),
+        &format!("http://127.0.0.1:{}/a2a", ports.public),
+    )?;
+    busbar.alive()?;
+    let emitted_failure = summary["failed"]
+        .as_array()
+        .is_none_or(|rows| !rows.is_empty());
+    let mut counts = serde_json::Map::new();
+    counts.insert("v0_3".into(), summary);
+    write_counts(&counts);
+    let reports = reports(&dir.join("tck03"))?;
+    let failed = reports.iter().any(|(_, report)| {
+        report["tests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|test| matches!(test["outcome"].as_str(), Some("failed" | "error")))
+    });
+    if exit != 0 || emitted_failure || failed || !findings.is_empty() {
+        return Err(format!(
+            "the 0.3 kit exited {exit}; operator findings: {}",
+            findings.join("; ")
+        ));
+    }
+    let missing: Vec<_> = ["jsonrpc", "rest"]
+        .into_iter()
+        .filter(|binding| binding_passes(&reports, binding) == 0)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "the 0.3 kit recorded no passing subject cases on {}",
+            missing.join(", ")
+        ));
+    }
+    Ok("the full 0.3 kit passed the product".into())
+}
+
+pub(super) fn run(i: &Instrument, work: &Path) -> Vec<(&'static str, Res<String>)> {
+    // A reference failure must not prevent either of the other legs from producing evidence.
+    vec![
+        ("control", control(i, work)),
+        ("negative-control", negative(i, work)),
+        ("subject", subject(i, work)),
+    ]
+}

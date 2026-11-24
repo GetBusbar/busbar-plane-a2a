@@ -9,6 +9,9 @@ license.workspace = true
 publish.workspace = true
 description = "The A2A plane for busbar on the MIN-3 plugin interface: it maps A2A JSON-RPC and HTTP+JSON requests to facts, wants and intents; core routes, authenticates, stores and delivers."
 
+[package.metadata.busbar]
+build-script = "generates prost messages and ProtoJSON serde from the vendored A2A protocol, preserving its null collection semantics"
+
 [lints]
 workspace = true
 
@@ -19,13 +22,15 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-# The ONE busbar crate a plugin names at runtime (IF section 15 rule 1), pinned by git rev to `.busbar-ref`.
+agui-sdk = { workspace = true }
+busbar-contract = { workspace = true } # shared exact-origin admission
 busbar-plugin-abi = { workspace = true }
 # The bag and every wire value (AGREED 223: the plugin parses with its own JSON stack).
 sonic-rs = { workspace = true }
 serde = { workspace = true }
-base64 = { workspace = true }
+serde_json = { workspace = true }
 
+base64 = { workspace = true }
 prost = { workspace = true, features = ["derive"] }
 pbjson = { workspace = true }
 
@@ -35,7 +40,8 @@ pbjson-build = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
+# The ladder goldens drive the linked plugin boundary when this crate is tested on its own.
+busbar-plugin-abi = { workspace = true, features = ["host"] }
 jsonschema = { workspace = true }
-serde_json = { workspace = true }
 # The reference SHA-256 the connect unit tests hash with in place of the host's crypto (tests only).
 ring = { workspace = true }

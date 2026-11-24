@@ -12,7 +12,7 @@
 //! - the plane keeps member names, the pin mechanism word, the two cadence strings and attached hooks.
 //!
 //! The marker is `format`: absent = the 1.5.x shape (flat section, or wrapped in `agents:`); `2` = current (one
-//! read, nothing written); anything newer is refused R_VERSION, text starting NEWER, and nothing is written.
+//! read, the canonical bag returned to core as CONFIG); anything newer is refused R_VERSION, text starting NEWER.
 
 use std::collections::BTreeMap;
 
@@ -30,6 +30,8 @@ const PUBLIC_URL: &str = "public_url";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AgentCfg {
+    #[serde(default)]
+    pub browser_origins: Vec<String>,
     /// The pin mechanism word: `jws_issuer_key`, `cert_spki`, `mtls` or `unpinned`.
     pub pin: Mechanism,
     /// `<n><s|m|h|d>`: the longest a card verification is reused.
@@ -221,6 +223,8 @@ fn check_name(name: &str) -> Result<(), Fail> {
 /// # Errors
 /// R_CONFIG naming the field; R_VERSION (NEWER...) for a `format` above [`FORMAT`], R_VERSION for a marker this
 /// plugin does not know.
+// The SDK ladder requires consecutive from -> from+1 rungs. Format 1 never shipped and
+// is refused here; preserving this gap also preserves current-bag normalization.
 pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     let trimmed = bag.trim_ascii();
     let top: BTreeMap<String, Value> = if trimmed.is_empty() || trimmed == b"null" {
@@ -258,8 +262,25 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
     }
     let current: Current = sonic_rs::from_slice(bag)
         .map_err(|e| config_error(format!("the a2a plane's settings: {e}")))?;
-    for name in current.agents.keys() {
+    for (name, agent) in &current.agents {
         check_name(name)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for origin in &agent.browser_origins {
+            let authority = busbar_contract::net::url_authority(origin);
+            if !matches!(authority.scheme, Some("http" | "https"))
+                || authority.userinfo.is_some()
+                || !authority.tail.is_empty()
+                || authority.host_port.ends_with(':')
+                || !authority
+                    .host_port
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_[]:".contains(&b))
+                || busbar_contract::net::parse_url(origin).is_err()
+                || !seen.insert(origin)
+            {
+                return Err(config_error(format!("agents.{name}.browser_origins must contain distinct, exact HTTP or HTTPS origins")));
+            }
+        }
     }
     debug_assert_eq!(current.format, FORMAT);
     Ok(Settled {
@@ -279,12 +300,15 @@ fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
     let public_url = top
         .remove(PUBLIC_URL)
         .and_then(|v| v.as_str().map(str::to_owned));
-    // The 1.5.x bag is the section itself; a host that wrapped it in `agents:` is read the same way. An agent
-    // named `agents` is told apart by its required `pin` (core lifts `url` off the bag, so `url` cannot tell).
+    // Core may lift `url` out of either shape. A flat entry named `agents` has a pin with a `mechanism`.
+    // In a wrapped section an entry named `pin` has its own nested `pin`.
     let wrapped = top.len() == 1
-        && top
-            .get("agents")
-            .is_some_and(|inner| inner.is_object() && inner.get("pin").is_none());
+        && top.get("agents").is_some_and(|inner| {
+            inner.is_object()
+                && inner
+                    .get("pin")
+                    .is_none_or(|pin| pin.get("mechanism").is_none() && pin.get("pin").is_some())
+        });
     let section: BTreeMap<String, Value> = if wrapped {
         sonic_rs::from_value(&top["agents"])
             .map_err(|e| config_error(format!("agents: the section must be an object: {e}")))?
@@ -408,6 +432,21 @@ fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Fail> {
 
 type Converted = (AgentCfg, Vec<u8>, Option<Vec<u8>>);
 
+// Serialize the frozen approval shape directly: a dynamic JSON object can reorder
+// the root's fields, changing the settled bytes pinned by the migration golden.
+#[derive(serde::Serialize)]
+struct SignedApproval<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<&'a str>,
+    root: ApprovalRoot<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct ApprovalRoot<'a> {
+    mechanism: &'a str,
+    key: &'a str,
+}
+
 /// One 1.5.x registration: the plane's part, core's UpstreamDef and, for a signed root, core's approval.
 fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
     if !old.egress_scopes.is_empty() {
@@ -484,25 +523,16 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
         def.insert("tls".to_owned(), json!(&tls));
     }
     if let Some(credential) = &old.upstream_credential {
-        if matches!(&credential.placement, Placement::Word(word) if word != "bearer") {
-            return Err(config_error(format!(
-                "agents.{name}.upstream_credential.placement must be `bearer` or `{{header: <name>}}`"
-            )));
-        }
-        def.insert("auth".to_owned(), auth(credential));
+        def.insert("auth".to_owned(), auth(name, credential)?);
     }
     let approval = match (mechanism, key) {
-        (Mechanism::JwsIssuerKey, Some(key)) => {
-            let mut a = BTreeMap::new();
-            a.insert(
-                "root".to_owned(),
-                json!({"mechanism": "jws_issuer_key", "key": key}),
-            );
-            if let Some(fp) = &old.pin.fingerprint {
-                a.insert("fingerprint".to_owned(), json!(fp));
-            }
-            Some(to_bytes(&a)?)
-        }
+        (Mechanism::JwsIssuerKey, Some(key)) => Some(to_bytes(&SignedApproval {
+            fingerprint: old.pin.fingerprint.as_deref(),
+            root: ApprovalRoot {
+                mechanism: mechanism.token(),
+                key,
+            },
+        })?),
         _ => old
             .pin
             .fingerprint
@@ -510,6 +540,7 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
             .map(|fp| to_bytes(&json!({"fingerprint": fp})).unwrap_or_default()),
     };
     let agent = AgentCfg {
+        browser_origins: Vec::new(),
         pin: mechanism,
         reverify_ttl: old.reverify_ttl,
         recovery_backoff: old.recovery_backoff,
@@ -519,14 +550,24 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
 }
 
 /// IF 12.18 round 21: `upstreams.<a>.auth` in core's vocabulary; `cache_max_s` = ceil(lease_ttl_ms / 1000).
-fn auth(credential: &OldCredential) -> Value {
+fn auth(name: &str, credential: &OldCredential) -> Result<Value, Fail> {
     let cache = credential.lease_ttl_ms.div_ceil(1000);
-    match &credential.placement {
+    let value = match &credential.placement {
         Placement::Header { header } => {
             json!({"api_key": {"header": header, "secret": &credential.secret}, "cache_max_s": cache})
+        }
+        Placement::Word(word) if word != "bearer" => {
+            return Err(config_error(format!(
+                "agents.{name}.upstream_credential.placement: the string form must be `bearer`"
+            )));
         }
         Placement::Bearer { .. } | Placement::Word(_) | Placement::Absent => {
             json!({"bearer": &credential.secret, "cache_max_s": cache})
         }
-    }
+    };
+    Ok(value)
 }
+
+#[cfg(test)]
+#[path = "tests/ladder_goldens.rs"]
+mod ladder_goldens;

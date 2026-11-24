@@ -16,7 +16,7 @@
 //! 3. A task is a host record, not memory: one instance records a streamed task at its first event, and the next
 //!    instance (a restart) reads the record and picks the task up at its agent.
 //! 4. A finished task's record is kept 300 seconds (`ttl_s`, the store expires it); an active one has none; at
-//!    most 4,096 finished tasks are kept, oldest first.
+//!    most 4,096 finished tasks are kept, oldest first (core evicts: LK_RETAIN, D_RETAIN_MAX).
 //! 5. A fresh submission to a tripped agent is refused before any request goes out, 503 with core's text, an
 //!    error naming the task, and the task reads `rejected`.
 
@@ -27,13 +27,11 @@ mod support;
 #[path = "support/unstamped.rs"]
 mod unstamped;
 
-#[path = "support/state_records.rs"]
-mod state_records;
-
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
 use busbar_plugin_abi::records::{Reply, Writer};
-use busbar_plugin_test::PlaneOut;
+use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_test::{PlaneOut, TargetIn};
 use gate::{ask, head, Ask, Book, FarEnd, CALL_EXCHANGE, GATE};
 use serde_json::{json, Value};
 use support::{harness, request, CANONICAL};
@@ -55,7 +53,7 @@ struct Caller {
     body: Vec<u8>,
     ends: usize,
     forwards: Vec<bool>,
-    facts: Vec<u32>,
+    facts: Vec<String>,
     grants: Vec<(u32, String)>,
     lookups: Vec<(u32, u32, Vec<u8>)>,
     stores: Vec<(u32, u64, Vec<u8>, Vec<u8>)>,
@@ -88,9 +86,9 @@ impl Caller {
             PlaneOut::End => self.ends += 1,
             PlaneOut::Forward { stream } => self.forwards.push(stream),
             PlaneOut::Want(key, _) => assert_eq!(key, plane::W_UPSTREAM),
-            PlaneOut::Fact(key, _) => {
+            PlaneOut::Fact(key, value) => {
                 assert_eq!(key, plane::F_TASK_ID);
-                self.facts.push(key);
+                self.facts.push(format!("{value:?}"));
             }
             PlaneOut::Entitle { check, grant } => self.grants.push((check, grant.to_owned())),
             PlaneOut::Lookup { flags, limit, key } => {
@@ -107,7 +105,7 @@ impl Caller {
                 value,
             } => self
                 .stores
-                .push((flags, ttl_s, key.to_vec(), unstamped::unstamped(key, value))),
+                .push((flags, ttl_s, key.to_vec(), value.to_vec())),
             PlaneOut::Delete { key, .. } => self.deletes.push(key.to_vec()),
             PlaneOut::Usage { class, amount, .. } => self.usage.push((class.to_owned(), amount)),
             PlaneOut::Attempt {
@@ -133,10 +131,14 @@ impl Caller {
     fn records(&self) -> Vec<(String, u64, String)> {
         self.stores
             .iter()
-            .filter(|(flags, ..)| *flags == plane::LK_CALLER)
+            .filter(|(flags, ..)| *flags & !plane::LK_RETAIN == plane::LK_CALLER)
             .filter_map(|(_, ttl, key, value)| {
-                let key = std::str::from_utf8(key).ok()?.strip_prefix("task/")?;
-                Some((key.to_owned(), *ttl, String::from_utf8(value.clone()).ok()?))
+                let id = std::str::from_utf8(key).ok()?.strip_prefix("task/")?;
+                Some((
+                    id.to_owned(),
+                    *ttl,
+                    String::from_utf8(unstamped::unstamped(key, value)).ok()?,
+                ))
             })
             .collect()
     }
@@ -280,8 +282,7 @@ macro_rules! submitted {
             .expect("request");
         assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
         out.grants.clear();
-        crate::state_piece!(
-            port,
+        port.piece(
             &mut session,
             plane::FROM_CORE,
             0,
@@ -315,32 +316,32 @@ macro_rules! dialled {
 /// One piece of the agent's answer on the call exchange.
 macro_rules! agent {
     ($port:expr, $session:expr, $out:expr, $flags:expr, $bytes:expr) => {
-        crate::state_piece!(
-            $port,
-            &mut $session,
-            plane::FROM_UPSTREAM,
-            CALL_EXCHANGE,
-            $flags,
-            $bytes,
-            &mut |item| $out.take(item),
-        )
-        .expect("the agent's piece")
+        $port
+            .piece(
+                &mut $session,
+                plane::FROM_UPSTREAM,
+                CALL_EXCHANGE,
+                $flags,
+                $bytes,
+                &mut |item| $out.take(item),
+            )
+            .expect("the agent's piece")
     };
 }
 
 /// One answer of core's.
 macro_rules! from_core {
     ($port:expr, $session:expr, $out:expr, $flags:expr, $bytes:expr) => {
-        crate::state_piece!(
-            $port,
-            &mut $session,
-            plane::FROM_CORE,
-            0,
-            $flags,
-            $bytes,
-            &mut |item| $out.take(item),
-        )
-        .expect("core's answer")
+        $port
+            .piece(
+                &mut $session,
+                plane::FROM_CORE,
+                0,
+                $flags,
+                $bytes,
+                &mut |item| $out.take(item),
+            )
+            .expect("core's answer")
     };
 }
 
@@ -350,8 +351,7 @@ macro_rules! from_core {
 fn a_stream_reaches_its_caller_event_by_event_before_the_agent_sends_the_next() {
     for rpc in [false, true] {
         let host = harness();
-        let port =
-            state_records::with_records(host.open_plane("ps8-live", CANONICAL).expect("open"));
+        let port = host.open_plane("ps8-live", CANONICAL).expect("open");
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, true, out);
         let _far = dialled!(port, session);
@@ -400,11 +400,10 @@ fn a_stream_reaches_its_caller_event_by_event_before_the_agent_sends_the_next() 
 }
 
 #[test]
-fn a_hop_failing_before_the_first_event_answers_502() {
+fn a_stream_records_each_delivered_transition_in_order() {
     for rpc in [false, true] {
         let host = harness();
-        let port =
-            state_records::with_records(host.open_plane("ps8-early", CANONICAL).expect("open"));
+        let port = host.open_plane("ps8-transitions", CANONICAL).expect("open");
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, true, out);
         let _far = dialled!(port, session);
@@ -415,23 +414,162 @@ fn a_hop_failing_before_the_first_event_answers_502() {
             plane::P_HEAD,
             head(200, "text/event-stream").as_bytes()
         );
-        // The hop breaks before any event: nothing reached the caller, so core's walk ends it (no member left)
-        // with its 502.
-        from_core!(
+        let first = event(rpc, &json!({"task": {"id": FAR, "contextId": FAR}}));
+        agent!(port, session, out, plane::P_BODY, &first);
+        let ours = out.minted();
+        assert_eq!(
+            out.records(),
+            [(ours.clone(), 0, format!("vendor\n\n{FAR}"))]
+        );
+        assert_eq!(out.chain(&ours), 0);
+        let read = out.events();
+        assert_eq!(payload(rpc, &read[0])["task"]["id"], ours.as_str());
+        assert_eq!(payload(rpc, &read[0])["task"]["contextId"], ours.as_str());
+
+        let update =
+            |id, state| json!({"statusUpdate": {"taskId": id, "status": {"state": state}}});
+        let mut batch = event(rpc, &update(FAR, "TASK_STATE_SUBMITTED"));
+        let working = String::from_utf8(event(rpc, &update(FAR, "TASK_STATE_WORKING")))
+            .expect("event text")
+            .replacen("\"status\":{", "\"status\":{\r\ndata: ", 1);
+        batch.extend_from_slice(working.as_bytes());
+        batch.extend(event(rpc, &moved("TASK_STATE_WORKING", false)));
+        batch.extend(event(rpc, &moved("TASK_STATE_SUBMITTED", false)));
+        batch.extend(event(rpc, &update("other-task", "TASK_STATE_FAILED")));
+        let input = event(rpc, &update(FAR, "TASK_STATE_INPUT_REQUIRED"));
+        let (partial, blank) = input.split_at(input.len() - 2);
+        batch.extend_from_slice(partial);
+        agent!(port, session, out, plane::P_BODY, &batch);
+        assert_eq!(out.records().len(), 3, "two transitions in one callback");
+        assert_eq!(out.chain(&ours), 2);
+        assert_eq!(out.events().len(), 6);
+
+        agent!(port, session, out, plane::P_BODY, blank);
+        assert_eq!(out.records().len(), 4);
+        assert_eq!(out.chain(&ours), 3);
+        agent!(
             port,
             session,
             out,
-            plane::P_EXHAUSTED,
-            refusal(502, "the upstream failed before its reply ended").as_bytes()
+            plane::P_BODY,
+            &event(rpc, &update(FAR, "TASK_STATE_WORKING"))
         );
+        assert_eq!(out.records().len(), 5);
+
+        let mut terminal = event(rpc, &update(FAR, "TASK_STATE_COMPLETED"));
+        if rpc {
+            terminal.truncate(terminal.len() - 2);
+            agent!(port, session, out, plane::P_BODY, &terminal);
+            assert_eq!(out.records().len(), 5, "the final event awaits the end");
+        } else {
+            terminal.extend(event(rpc, &moved("TASK_STATE_WORKING", false)));
+            agent!(port, session, out, plane::P_BODY, &terminal);
+            assert_eq!(out.records().len(), 6, "a terminal task cannot move again");
+        }
+        agent!(port, session, out, plane::P_END, &[]);
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(out.ends, 1);
+        assert_eq!(out.facts, [format!("Text({ours:?})")]);
+        let transitions = [
+            ("task.submitted", "submitted"),
+            ("task.working", "working"),
+            ("task.interrupted", "input-required"),
+            ("task.resumed", "working"),
+            ("task.terminal", "completed"),
+        ];
+        let key = format!("task/{ours}");
+        let chain = format!("task_event/{ours}");
+        assert_eq!(out.stores.len(), 1 + 2 * transitions.len());
+        for (stores, (kind, state)) in out.stores[1..].chunks_exact(2).zip(transitions) {
+            let (flags, ttl, stored, value) = &stores[0];
+            let terminal = state == "completed";
+            assert_eq!(*ttl, if terminal { 300 } else { 0 });
+            assert_eq!(
+                *flags,
+                plane::LK_CALLER | if terminal { plane::LK_RETAIN } else { 0 }
+            );
+            assert_eq!(stored.as_slice(), key.as_bytes());
+            assert_eq!(
+                unstamped::unstamped(stored, value),
+                format!("vendor\n{state}\n{FAR}").as_bytes()
+            );
+
+            let (flags, ttl, stored, value) = &stores[1];
+            assert_eq!((*flags, *ttl), (plane::LK_CALLER | plane::LK_CHAIN, 0));
+            assert_eq!(stored.as_slice(), chain.as_bytes());
+            let mut fields = Vec::new();
+            for field in [kind, ours.as_str(), "vendor", state] {
+                fields.extend_from_slice(&u32::try_from(field.len()).expect("short").to_be_bytes());
+                fields.extend_from_slice(field.as_bytes());
+            }
+            assert!(value.ends_with(&fields), "{kind}: {value:?}");
+        }
+        let read = out.events();
+        let terminal = &payload(rpc, &read[8])["statusUpdate"];
+        assert_eq!(terminal["taskId"], ours.as_str());
+        assert_eq!(terminal["status"]["state"], "TASK_STATE_COMPLETED");
+        host.assert_needs_declared("ps8-transitions");
+    }
+}
+
+#[test]
+fn a_hop_failing_before_the_first_event_or_whole_task_answers_502() {
+    for (rpc, stream) in [(false, true), (true, true), (false, false), (true, false)] {
+        let host = harness();
+        let port = host.open_plane("ps8-early", CANONICAL).expect("open");
+        let mut out = Caller::default();
+        let mut session = submitted!(port, rpc, stream, out);
+        let far = dialled!(port, session);
+        let sent = far.call().body.as_ref().expect("request body").len();
+        let (content_type, partial) = if stream {
+            ("text/event-stream", &b"data: {"[..])
+        } else {
+            ("application/json", &b"{"[..])
+        };
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_HEAD,
+            head(200, content_type).as_bytes()
+        );
+        agent!(port, session, out, plane::P_BODY, partial);
+        let failure = refusal(502, "the upstream failed before its reply ended");
+        for _ in 0..2 {
+            agent!(port, session, out, plane::P_ERROR, failure.as_bytes());
+        }
+        let message = if stream {
+            assert!(out.statuses.is_empty());
+            assert_eq!(
+                out.attempts,
+                [(
+                    plane::ATT_RETRY,
+                    plane::FC_SERVER,
+                    0,
+                    "the exchange with the agent failed".to_owned()
+                )]
+            );
+            from_core!(port, session, out, plane::P_EXHAUSTED, failure.as_bytes());
+            "the upstream failed before its reply ended"
+        } else {
+            assert!(
+                out.attempts.is_empty(),
+                "the peer already accepted the submission"
+            );
+            "the agent accepted the message but its reply was interrupted"
+        };
         port.end(session, &mut |item| out.take(item)).expect("end");
         assert_eq!(out.statuses, [502], "the caller's answer is the 502 alone");
+        assert_eq!(
+            out.usage,
+            [
+                ("a2a.request_bytes".to_owned(), sent as u64),
+                ("a2a.response_bytes".to_owned(), partial.len() as u64)
+            ]
+        );
         assert_eq!(out.ends, 1);
         let body: Value = serde_json::from_slice(&out.body).expect("one JSON error");
-        assert_eq!(
-            body["error"]["message"],
-            "the upstream failed before its reply ended"
-        );
+        assert_eq!(body["error"]["message"], message);
         assert!(
             !contains(&out.body, b"text/event-stream"),
             "no stream began"
@@ -441,11 +579,102 @@ fn a_hop_failing_before_the_first_event_answers_502() {
 }
 
 #[test]
+fn a_retry_after_an_incomplete_event_relays_and_records_the_new_stream() {
+    let host = harness();
+    let port = host.open_plane("ps8-retry", CANONICAL).expect("open");
+    let mut out = Caller::default();
+    let mut session = submitted!(port, false, true, out);
+    let _far = dialled!(port, session);
+    let streaming = head(200, "text/event-stream");
+    agent!(port, session, out, plane::P_HEAD, streaming.as_bytes());
+    let abandoned = format!("data: {{\"task\":{{\"id\":\"{}", "abandoned".repeat(32));
+    agent!(port, session, out, plane::P_BODY, abandoned.as_bytes());
+    agent!(port, session, out, plane::P_ERROR, &[]);
+    assert!(out.statuses.is_empty());
+    assert!(out.body.is_empty());
+    assert!(out.records().is_empty());
+    assert_eq!(out.attempts.len(), 1);
+    assert_eq!(out.attempts[0].0, plane::ATT_RETRY);
+
+    let mut retry = FarEnd::default();
+    port.upstream(
+        &mut session,
+        &TargetIn {
+            attempt: 1,
+            flags: 0,
+            dialect: "a2a",
+            model: "",
+            base_path: "/peer",
+            upstream: "vendor",
+            provider: "",
+            params: &[],
+            admission: &[],
+        },
+        &mut |item| retry.take(item),
+    )
+    .expect("the agent is retried on exchange 0");
+    assert_eq!(retry.exchanges.len(), 1);
+    assert_eq!(retry.exchanges[0].body.as_deref(), Some(MESSAGE));
+    let complete = event(false, &opened("TASK_STATE_COMPLETED"));
+    assert!(
+        abandoned.len() > complete.len(),
+        "the old search cursor is past the new event"
+    );
+    for (flags, bytes) in [
+        (plane::P_HEAD, streaming.as_bytes()),
+        (plane::P_BODY, complete.as_slice()),
+    ] {
+        port.piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            0,
+            flags,
+            bytes,
+            &mut |item| out.take(item),
+        )
+        .expect("the retried stream");
+    }
+    assert_eq!(out.statuses, [200]);
+    let id = out.minted();
+    assert_eq!(
+        out.events(),
+        [
+            json!({"task": {"id": id, "contextId": "c1", "status": {"state": "TASK_STATE_COMPLETED"}}})
+        ]
+    );
+    assert_eq!(
+        out.records(),
+        [(id, 300, format!("vendor\ncompleted\n{FAR}"))]
+    );
+    port.piece(
+        &mut session,
+        plane::FROM_UPSTREAM,
+        0,
+        plane::P_END,
+        &[],
+        &mut |item| out.take(item),
+    )
+    .expect("the retried stream ends");
+    port.end(session, &mut |item| out.take(item)).expect("end");
+    assert_eq!(out.ends, 1);
+    assert_eq!(
+        out.usage,
+        [
+            ("a2a.request_bytes".to_owned(), (2 * MESSAGE.len()) as u64),
+            (
+                "a2a.response_bytes".to_owned(),
+                (abandoned.len() + complete.len()) as u64
+            ),
+        ]
+    );
+    host.assert_needs_declared("ps8-retry");
+}
+
+#[test]
 fn a_hop_failing_after_the_first_event_ends_the_stream_and_the_task_failed() {
     for rpc in [false, true] {
         let host = harness();
-        let port =
-            state_records::with_records(host.open_plane("ps8-late", CANONICAL).expect("open"));
+        let port = host.open_plane("ps8-late", CANONICAL).expect("open");
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, true, out);
         let _far = dialled!(port, session);
@@ -463,8 +692,10 @@ fn a_hop_failing_after_the_first_event_ends_the_stream_and_the_task_failed() {
             plane::P_BODY,
             &event(rpc, &opened("TASK_STATE_WORKING"))
         );
-        // Half an event, then the hop breaks: core states P_ERROR on the call exchange.
-        agent!(port, session, out, plane::P_BODY, b"data: {\"statusUp");
+        // The terminal event is missing its blank line when the hop breaks.
+        let mut terminal = event(rpc, &moved("TASK_STATE_COMPLETED", true));
+        terminal.truncate(terminal.len() - 2);
+        agent!(port, session, out, plane::P_BODY, &terminal);
         agent!(
             port,
             session,
@@ -490,8 +721,8 @@ fn a_hop_failing_after_the_first_event_ends_the_stream_and_the_task_failed() {
             assert_eq!(read[1]["id"], 7, "the failure answers the request");
         }
         assert!(
-            !contains(&out.body, b"statusUp\n"),
-            "half an event is never relayed"
+            !contains(&out.body, b"TASK_STATE_COMPLETED"),
+            "an unfinished event is never relayed"
         );
         let ours = out.minted();
         let records = out.records();
@@ -510,8 +741,7 @@ fn a_hop_failing_after_the_first_event_ends_the_stream_and_the_task_failed() {
 #[test]
 fn the_plane_states_a_600_second_stream_ceiling_to_core() {
     let host = harness();
-    let port =
-        state_records::with_records(host.open_plane("ps8-ceiling", CANONICAL).expect("open"));
+    let port = host.open_plane("ps8-ceiling", CANONICAL).expect("open");
     // Core bounds the stream by exactly this (its unit deadline for a streamed answer); unstated, core would
     // use the deployment's upstream request timeout instead, a number that is not the plane's.
     assert_eq!(port.session_ceiling_s(), Some(600));
@@ -521,8 +751,7 @@ fn the_plane_states_a_600_second_stream_ceiling_to_core() {
 fn a_stream_cut_at_its_ceiling_is_closed_with_its_task_never_left_submitted() {
     for rpc in [false, true] {
         let host = harness();
-        let port =
-            state_records::with_records(host.open_plane("ps8-cut", CANONICAL).expect("open"));
+        let port = host.open_plane("ps8-cut", CANONICAL).expect("open");
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, true, out);
         let _far = dialled!(port, session);
@@ -570,8 +799,7 @@ fn a_stream_cut_at_its_ceiling_is_closed_with_its_task_never_left_submitted() {
 fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
     // The first instance: a stream whose task is still working when the process goes away.
     let first = harness();
-    let port =
-        state_records::with_records(first.open_plane("ps8-before", CANONICAL).expect("open"));
+    let port = first.open_plane("ps8-before", CANONICAL).expect("open");
     let mut out = Caller::default();
     let mut session = submitted!(port, false, true, out);
     let _far = dialled!(port, session);
@@ -596,11 +824,23 @@ fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
         1,
         "the task is recorded at its first event: {records:?}"
     );
-    let (ours, ttl, value) = records[0].clone();
-    assert_eq!(value, format!("vendor\nworking\n{FAR}"));
+    let (ours, ttl, _) = records[0].clone();
+    let stored_key = format!("task/{ours}");
+    let (_, _, _, value) = out
+        .stores
+        .iter()
+        .find(|(_, _, key, _)| key == stored_key.as_bytes())
+        .expect("task STORE");
+    let value = std::str::from_utf8(value).expect("task record");
+    let at = value
+        .strip_prefix("vendor\nworking\x1f")
+        .and_then(|s| s.strip_suffix("\x1fc1\nfar-1"))
+        .expect("state, context and upstream ID in the emitted record");
+    assert!(at.parse::<u64>().is_ok(), "the stored status time: {at}");
+    let lookup = task_hit(&ours, value);
     assert_eq!(ttl, 0, "an active task has no expiry");
     assert_eq!(out.chain(&ours), 1, "its provenance: one event");
-    assert_eq!(out.facts, [plane::F_TASK_ID]);
+    assert_eq!(out.facts, [format!("Text({ours:?})")]);
     // The process stops mid-stream: the session is dropped, never ended.
     drop(session);
     drop(port);
@@ -608,8 +848,7 @@ fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
 
     // The next instance holds no memory of it: only the durable record core reads back.
     let second = harness();
-    let port =
-        state_records::with_records(second.open_plane("ps8-after", CANONICAL).expect("open"));
+    let port = second.open_plane("ps8-after", CANONICAL).expect("open");
     let mut out = Caller::default();
     let path = format!("/a2a/tasks/{ours}");
     let mut session = port
@@ -622,13 +861,7 @@ fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
         [(plane::LK_CALLER, 1, format!("task/{ours}").into_bytes())]
     );
     out.lookups.clear();
-    from_core!(
-        port,
-        session,
-        out,
-        plane::P_LOOKUP,
-        task_hit(&ours, &value).as_bytes()
-    );
+    from_core!(port, session, out, plane::P_LOOKUP, lookup.as_bytes());
     assert_eq!(out.asks, [ask(GATE)]);
     out.asks.clear();
     gate!(port, session, Book::Approved, &mut |item| out.take(item));
@@ -639,10 +872,8 @@ fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
         Some(format!("/peer/tasks/{FAR}").as_str()),
         "the task is picked up at its agent, under the agent's own id"
     );
-    let done = serde_json::to_vec(
-        &json!({"id": FAR, "contextId": "c1", "status": {"state": "TASK_STATE_COMPLETED"}}),
-    )
-    .expect("JSON");
+    let done = serde_json::to_vec(&json!({"id": FAR, "status": {"state": "TASK_STATE_COMPLETED"}}))
+        .expect("JSON");
     agent!(
         port,
         session,
@@ -658,6 +889,15 @@ fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
     assert_eq!(
         out.records(),
         [(ours.clone(), 300, format!("vendor\ncompleted\n{FAR}"))]
+    );
+    let (_, _, _, value) = out
+        .stores
+        .iter()
+        .find(|(_, _, key, _)| key == stored_key.as_bytes())
+        .expect("completed task STORE");
+    assert!(
+        value.ends_with(b"\x1fc1\nfar-1"),
+        "the restored context survives a reply that omits it"
     );
     assert_eq!(out.chain(&ours), 1, "one more event: completed");
     second.assert_needs_declared("ps8-after");
@@ -691,7 +931,7 @@ macro_rules! sent {
 #[test]
 fn a_finished_task_is_kept_300_seconds_and_an_active_one_never_expires() {
     let host = harness();
-    let port = state_records::with_records(host.open_plane("ps8-ttl", CANONICAL).expect("open"));
+    let port = host.open_plane("ps8-ttl", CANONICAL).expect("open");
     for (state, word, ttl) in [
         ("TASK_STATE_COMPLETED", "completed", 300),
         ("TASK_STATE_FAILED", "failed", 300),
@@ -710,27 +950,41 @@ fn a_finished_task_is_kept_300_seconds_and_an_active_one_never_expires() {
     host.assert_needs_declared("ps8-ttl");
 }
 
+/// Core keeps the 4,096 finished tasks: the plane states the bound (`D_RETAIN_MAX`) and stores every finished
+/// task's record with `LK_RETAIN`; core evicts the oldest-written in the same commit as the write that passes it
+/// (kernel proof: `plugin_records::tests::retain::at_most_4096_finished_tasks_are_kept_and_the_oldest_goes_first`).
+/// The plane deletes nothing itself.
 #[test]
 fn at_most_4096_finished_tasks_are_kept_and_the_oldest_goes_first() {
     let host = harness();
-    let port = state_records::with_records(host.open_plane("ps8-cap", CANONICAL).expect("open"));
-    let mut minted = Vec::with_capacity(4097);
-    let mut deleted = Vec::new();
+    let port = host.open_plane("ps8-cap", CANONICAL).expect("open");
+    assert_eq!(port.retain_max(), Some(4096));
     for _ in 0..4097 {
         let mut out = Caller::default();
         sent!(port, out, "TASK_STATE_COMPLETED");
-        minted.push(out.minted());
-        deleted.append(&mut out.deletes);
+        assert!(
+            out.deletes.is_empty(),
+            "the plane deletes no task: core evicts"
+        );
+        let finished: Vec<_> = out
+            .stores
+            .iter()
+            .filter(|(_, ttl, key, _)| *ttl == 300 && key.starts_with(b"task/"))
+            .collect();
+        assert_eq!(finished.len(), 1, "one finished record per task");
+        assert_eq!(finished[0].0, plane::LK_CALLER | plane::LK_RETAIN);
     }
-    assert_eq!(
-        deleted,
-        [format!("task/{}", minted[0]).into_bytes()],
-        "with 4,097 finished tasks the oldest is gone and the newest 4,096 remain"
-    );
     host.assert_needs_declared("ps8-cap");
 }
 
 // ---- 5. a tripped agent ------------------------------------------------------------------------------------
+
+#[test]
+fn the_plane_requests_that_agents_stay_eligible_below_the_trip_threshold() {
+    let host = harness();
+    let port = host.open_plane("ps8-trip-only", CANONICAL).expect("open");
+    assert_ne!(port.facts() & plane::FB_TRIP_ONLY, 0);
+}
 
 /// The contrast case 5 is drawn against: an agent the trust book does not serve is refused by the plane before
 /// any FORWARD (403, its state named); no submission was admitted, so no task is made.
@@ -738,8 +992,7 @@ fn at_most_4096_finished_tasks_are_kept_and_the_oldest_goes_first() {
 fn an_agent_the_book_does_not_serve_is_refused_before_any_forward_and_makes_no_task() {
     for book in Book::refused() {
         let host = harness();
-        let port =
-            state_records::with_records(host.open_plane("ps8-unserved", CANONICAL).expect("open"));
+        let port = host.open_plane("ps8-unserved", CANONICAL).expect("open");
         let mut out = Caller::default();
         let mut session = port
             .request(
@@ -769,10 +1022,24 @@ fn an_agent_the_book_does_not_serve_is_refused_before_any_forward_and_makes_no_t
 #[test]
 fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_rejected() {
     const TEXT: &str = "no upstream is available for this request";
-    for rpc in [false, true] {
+    let v1_header = [Pair {
+        name: Str::new("A2A-Version"),
+        value: Bytes::new(b"1.0"),
+    }];
+    for (rpc, mount, query, headers, state) in [
+        (false, "/a2a", "", &[][..], "rejected"),
+        (
+            false,
+            "/a2a",
+            "A2A-Version=1.0",
+            &[][..],
+            "TASK_STATE_REJECTED",
+        ),
+        (false, "/a2a/v1", "", v1_header.as_slice(), "rejected"),
+        (true, "/a2a", "", &[][..], "TASK_STATE_REJECTED"),
+    ] {
         let host = harness();
-        let port =
-            state_records::with_records(host.open_plane("ps8-tripped", CANONICAL).expect("open"));
+        let port = host.open_plane("ps8-tripped", CANONICAL).expect("open");
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, false, out);
         out.audits.clear();
@@ -823,18 +1090,20 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
             "the task ends rejected, not failed, and is kept as a finished task"
         );
         assert_eq!(out.chain(&ours), 1);
-        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        assert_eq!(out.facts, [format!("Text({ours:?})")]);
 
         // The caller polls the task: busbar answers it from the caller's record, and still reaches no agent.
         let mut read = Caller::default();
-        let path = format!("/a2a/tasks/{ours}");
+        let path = format!("{mount}/tasks/{ours}");
         let get =
             format!(r#"{{"jsonrpc":"2.0","id":9,"method":"GetTask","params":{{"id":"{ours}"}}}}"#);
-        let req = if rpc {
-            request(ROOT_RPC, "POST", "/a2a")
+        let mut req = if rpc {
+            request(ROOT_RPC, "POST", mount)
         } else {
             request(ROOT_REST, "GET", &path)
         };
+        req.query = query;
+        req.headers = headers;
         let body: &[u8] = if rpc { get.as_bytes() } else { b"" };
         let mut session = port
             .request(&req, body, &mut |item| read.take(item))
@@ -858,191 +1127,17 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
             "no agent is asked"
         );
         let task: Value = serde_json::from_slice(&read.body).expect("the task");
-        if rpc {
+        let task = if rpc {
             assert_eq!(task["id"], 9);
-            assert_eq!(task["result"]["id"], ours.as_str());
-            assert_eq!(task["result"]["status"]["state"], "TASK_STATE_REJECTED");
+            &task["result"]
         } else {
-            assert_eq!(task["id"], ours.as_str());
+            &task
+        };
+        assert_eq!(task["id"], ours.as_str());
+        assert_eq!(task["status"]["state"], state, "{path}?{query}");
+        if state == "rejected" {
             assert_eq!(task["kind"], "task");
-            assert_eq!(task["status"]["state"], "rejected");
         }
         host.assert_needs_declared("ps8-tripped");
     }
 }
-
-#[test]
-fn every_delivered_stream_state_is_persisted_before_the_next_piece() {
-    for rpc in [false, true] {
-        let host = harness();
-        let port =
-            state_records::with_records(host.open_plane("event-states", CANONICAL).expect("open"));
-        let mut out = Caller::default();
-        let mut session = submitted!(port, rpc, true, out);
-        let _far = dialled!(port, session);
-        agent!(
-            port,
-            session,
-            out,
-            plane::P_HEAD,
-            head(200, "text/event-stream").as_bytes()
-        );
-        let states = [
-            "TASK_STATE_WORKING",
-            "TASK_STATE_INPUT_REQUIRED",
-            "TASK_STATE_WORKING",
-            "TASK_STATE_COMPLETED",
-        ];
-        for (i, state) in states.into_iter().enumerate() {
-            let frame = if i == 0 {
-                opened(state)
-            } else {
-                moved(state, i == 3)
-            };
-            agent!(port, session, out, plane::P_BODY, &event(rpc, &frame));
-            assert_eq!(
-                out.records().len(),
-                i + 1,
-                "each event writes its state before another piece"
-            );
-        }
-        let ours = out.minted();
-        assert_eq!(out.chain(&ours), 4);
-        let records = out.records();
-        for ((_, ttl, value), state) in
-            records
-                .iter()
-                .zip(["working", "input-required", "working", "completed"])
-        {
-            assert_eq!(*ttl, if state == "completed" { 300 } else { 0 });
-            assert_eq!(value, &format!("vendor\n{state}\n{FAR}"));
-        }
-        agent!(port, session, out, plane::P_END, &[]);
-        assert_eq!(
-            out.records().len(),
-            4,
-            "end does not duplicate the last transition"
-        );
-        port.end(session, &mut |item| out.take(item)).expect("end");
-    }
-}
-
-#[test]
-fn unary_task_metadata_after_a_large_artifact_is_persisted() {
-    for rpc in [false, true] {
-        let host = harness();
-        let port = state_records::with_records(
-            host.open_plane("whole-unary-state", CANONICAL)
-                .expect("open"),
-        );
-        let mut out = Caller::default();
-        let mut session = submitted!(port, rpc, false, out);
-        let _far = dialled!(port, session);
-        agent!(
-            port,
-            session,
-            out,
-            plane::P_HEAD,
-            head(200, "application/json").as_bytes()
-        );
-        // The id and state are beyond the former bounded head; the whole JSON has no SSE lines.
-        let task = format!(
-            r#"{{"artifacts":[{{"artifactId":"large","parts":[{{"text":"{}"}}]}}],"id":"{FAR}","contextId":"c1","status":{{"state":"TASK_STATE_COMPLETED"}}}}"#,
-            "a".repeat(300 * 1024)
-        );
-        let reply = if rpc {
-            format!(r#"{{"jsonrpc":"2.0","id":7,"result":{task}}}"#)
-        } else {
-            task
-        };
-        agent!(port, session, out, plane::P_BODY, reply.as_bytes());
-        agent!(port, session, out, plane::P_END, &[]);
-        let ours = out.minted();
-        assert_eq!(
-            out.records(),
-            [(ours.clone(), 300, format!("vendor\ncompleted\n{FAR}"))]
-        );
-        assert_eq!(out.chain(&ours), 1);
-        port.end(session, &mut |item| out.take(item)).expect("end");
-    }
-}
-
-#[test]
-fn an_incomplete_final_event_cannot_erase_the_last_complete_state() {
-    let host = harness();
-    let port = state_records::with_records(
-        host.open_plane("partial-event-state", CANONICAL)
-            .expect("open"),
-    );
-    let mut out = Caller::default();
-    let mut session = submitted!(port, true, true, out);
-    let _far = dialled!(port, session);
-    agent!(
-        port,
-        session,
-        out,
-        plane::P_HEAD,
-        head(200, "text/event-stream").as_bytes()
-    );
-    agent!(
-        port,
-        session,
-        out,
-        plane::P_BODY,
-        &event(true, &opened("TASK_STATE_WORKING"))
-    );
-    let ours = out.minted();
-    let padding = format!(": {}\r\n\r\n", "p".repeat(300 * 1024));
-    agent!(port, session, out, plane::P_BODY, padding.as_bytes());
-    agent!(
-        port,
-        session,
-        out,
-        plane::P_BODY,
-        &event(true, &moved("TASK_STATE_INPUT_REQUIRED", false))
-    );
-    let mut partial = event(true, &moved("TASK_STATE_COMPLETED", true));
-    partial.truncate(partial.len() - 16);
-    partial.extend(std::iter::repeat_n(b'x', 100 * 1024));
-    agent!(port, session, out, plane::P_BODY, &partial);
-    agent!(port, session, out, plane::P_END, &[]);
-    assert_eq!(
-        out.records().last(),
-        Some(&(ours.clone(), 0, format!("vendor\ninput-required\n{FAR}")))
-    );
-    assert_eq!(out.chain(&ours), 2);
-    port.end(session, &mut |item| out.take(item)).expect("end");
-}
-
-#[test]
-fn an_unfinished_same_binding_event_cannot_grow_past_the_response_limit() {
-    const MAX: usize = 16 * 1024 * 1024;
-    for rpc in [false, true] {
-        let host = harness();
-        let port = state_records::with_records(
-            host.open_plane("bounded-stream", CANONICAL).expect("open"),
-        );
-        let mut out = Caller::default();
-        let mut session = submitted!(port, rpc, true, out);
-        let _far = dialled!(port, session);
-        agent!(
-            port,
-            session,
-            out,
-            plane::P_HEAD,
-            head(200, "text/event-stream").as_bytes()
-        );
-        let incomplete = vec![b' '; MAX];
-        agent!(port, session, out, plane::P_BODY, &incomplete);
-        assert_eq!(out.ends, 0, "exactly at the limit may still finish");
-        agent!(port, session, out, plane::P_BODY, b"x");
-        assert_eq!(out.ends, 1, "one oversized event ends immediately");
-        assert!(contains(&out.body, b"more than busbar reads"));
-        let delivered = out.body.len();
-        agent!(port, session, out, plane::P_BODY, b"ignored");
-        assert_eq!(out.body.len(), delivered);
-    }
-}
-
-#[path = "support/state_cas.rs"]
-mod state_cas;

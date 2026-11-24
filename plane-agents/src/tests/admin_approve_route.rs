@@ -72,7 +72,9 @@ fn the_admin_openapi_fragment_states_no_security() {
         .collect();
     let mut declared: Vec<&str> = route::ADMIN.iter().map(|(_, _, p)| *p).collect();
     let mut found = paths;
-    declared.sort();
-    found.sort();
+    // Stable, total order (`sort` on `&str` is refused by stable_sort_primitive, and an unstable
+    // sort by the crate-wide rows).
+    declared.sort_by(Ord::cmp);
+    found.sort_by(Ord::cmp);
     assert_eq!(found, declared);
 }

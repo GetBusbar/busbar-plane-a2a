@@ -70,17 +70,35 @@ fn an_older_bag_converts_to_canonical_settings_and_core_config() {
 
 #[test]
 fn a_bearer_credential_maps_to_the_bearer_auth_form() {
-    let bag = r#"{"a": {"url": "https://a.example/", "pin": {"mechanism": "unpinned"},
-        "upstream_credential": {"secret": {"$secret": 1}, "placement": "bearer", "lease_ttl_ms": 1000}}}"#;
-    let s = settle(bag.as_bytes()).expect("settles");
-    assert!(s.upstreams.is_empty());
-    let config = parse(&s.config.expect("CONFIG"));
-    let up = &config["agents"]["a"];
-    assert_eq!(
-        up["auth"],
-        json!({"bearer": {"$secret": 1}, "cache_max_s": 1})
-    );
-    assert!(s.approvals.is_empty());
+    for placement in [None, Some(json!("bearer")), Some(json!({"bearer": {}}))] {
+        let mut bag = json!({"a": {"url": "https://a.example/", "pin": {"mechanism": "unpinned"},
+            "upstream_credential": {"secret": {"$secret": 1}, "lease_ttl_ms": 1000}}});
+        if let Some(placement) = placement {
+            bag["a"]["upstream_credential"]["placement"] = placement;
+        }
+        let s = settle(&serde_json::to_vec(&bag).expect("JSON")).expect("settles");
+        assert!(s.upstreams.is_empty());
+        let config = parse(&s.config.expect("CONFIG"));
+        let up = &config["agents"]["a"];
+        assert_eq!(
+            up["auth"],
+            json!({"bearer": {"$secret": 1}, "cache_max_s": 1})
+        );
+        assert!(s.approvals.is_empty());
+    }
+}
+
+#[test]
+fn invalid_legacy_placement_reports_the_field_without_credential_values() {
+    let bag = br#"{"a": {"pin": {"mechanism": "unpinned"},
+        "upstream_credential": {"secret": "secret-placeholder", "placement": "bareer", "lease_ttl_ms": 1000}}}"#;
+    let error = settle(bag).expect_err("invalid placement");
+    assert_eq!(error.code(), refused::R_CONFIG);
+    assert!(error
+        .text()
+        .contains("agents.a.upstream_credential.placement"));
+    assert!(!error.text().contains("bareer"));
+    assert!(!error.text().contains("secret-placeholder"));
 }
 
 #[test]
@@ -284,11 +302,36 @@ fn the_documented_registration_with_url_still_converts_the_url() {
 }
 
 #[test]
-fn a_registration_named_agents_is_told_apart_by_its_pin() {
-    let s = settle(br#"{"agents": {"pin": {"mechanism": "unpinned"}}}"#).expect("registration");
-    assert!(s.agents.contains_key("agents"));
-    let neither = settle(br#"{"agents": {"allow_private": true}}"#).expect_err("neither");
-    assert_eq!(neither.code(), refused::R_CONFIG);
+fn legacy_agents_and_pin_names_settle_after_core_removes_the_url() {
+    for (bag, name) in [
+        (
+            br#"{"agents": {"pin": {"mechanism": "unpinned"}}}"#.as_slice(),
+            "agents",
+        ),
+        (
+            br#"{"agents": {"pin": {"pin": {"mechanism": "unpinned"}}}}"#.as_slice(),
+            "pin",
+        ),
+    ] {
+        let settled = settle(bag).expect("registration");
+        assert_eq!(settled.agents.len(), 1);
+        assert!(settled.agents.contains_key(name));
+        let config = parse(&settled.config.expect("canonical settings"));
+        assert_eq!(config["agents"][name]["pin"], "unpinned");
+        assert!(config["agents"][name].get("url").is_none());
+    }
+}
+
+#[test]
+fn ambiguous_legacy_names_still_require_a_valid_pin() {
+    for bag in [
+        br#"{"agents": {"allow_private": true}}"#.as_slice(),
+        br#"{"agents": {"pin": {"mechanism": "unknown"}}}"#.as_slice(),
+        br#"{"agents": {"pin": {"pin": {"mechanism": "unknown"}}}}"#.as_slice(),
+    ] {
+        let failure = settle(bag).expect_err("invalid registration");
+        assert_eq!(failure.code(), refused::R_CONFIG);
+    }
 }
 
 #[test]
@@ -331,25 +374,23 @@ fn the_push_ca_is_a_bound_trust_handle_and_a_reserved_key() {
 }
 
 #[test]
-fn legacy_credential_placement_words_must_name_bearer() {
-    for placement in ["", "basic", "Bearer", "query", "bearre"] {
-        let bag = json!({
-            "vendor": {
-                "pin": {"mechanism": "unpinned"},
-                "upstream_credential": {
-                    "secret": {"$secret": 1},
-                    "placement": placement,
-                    "lease_ttl_ms": 1000
-                }
-            }
-        });
-        for input in [bag.clone(), json!({"agents": bag})] {
-            let error = settle(&serde_json::to_vec(&input).expect("JSON"))
-                .expect_err("unsupported placement word");
-            assert_eq!(error.code(), refused::R_CONFIG);
-            assert!(error
-                .text()
-                .contains("agents.vendor.upstream_credential.placement"));
-        }
+fn protocol_version_and_egress_scopes_are_refused_in_either_format() {
+    for (key, value) in [
+        ("protocol_version", json!("1.0")),
+        ("egress_scopes", json!(["x"])),
+    ] {
+        let mut current = json!({"format": 2, "agents": {"a": {"pin": "unpinned"}}});
+        current["agents"]["a"][key] = value.clone();
+        let refused_current =
+            settle(&serde_json::to_vec(&current).unwrap()).expect_err("format 2 names neither key");
+        assert_eq!(refused_current.code(), refused::R_CONFIG, "{key}");
+        assert!(refused_current.text().contains(key), "{key}");
+
+        let mut old = json!({"a": {"url": "https://a/", "pin": {"mechanism": "unpinned"}}});
+        old["a"][key] = value;
+        let refused_old = settle(&serde_json::to_vec(&old).unwrap())
+            .expect_err("a 1.5 registration is refused the same way");
+        assert_eq!(refused_old.code(), refused::R_CONFIG, "{key}");
+        assert!(refused_old.text().contains(key), "{key}");
     }
 }

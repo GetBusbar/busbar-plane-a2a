@@ -27,6 +27,47 @@ fn url_of(card: &Value, binding: &str) -> String {
 }
 
 #[test]
+fn conformance_v03_discovery_names_the_public_http_bindings() {
+    for (public_url, endpoint) in [
+        ("https://gw.example", "https://gw.example/a2a"),
+        ("http://127.0.0.1:18090", "http://127.0.0.1:18090/a2a"),
+        (
+            "https://ops@gw.example:8443/base/?x=1",
+            "https://gw.example:8443/a2a",
+        ),
+        ("http://[::1]", "http://[::1]/a2a"),
+    ] {
+        let c = card(public_url);
+        assert_eq!(
+            c.get("protocolVersion").and_then(|v| v.as_str()),
+            Some("0.3.0")
+        );
+        assert_eq!(c.get("url").and_then(|v| v.as_str()), Some(endpoint));
+        assert_eq!(
+            c.get("preferredTransport").and_then(|v| v.as_str()),
+            Some("JSONRPC")
+        );
+        let interfaces = c
+            .get("additionalInterfaces")
+            .and_then(|v| v.as_array())
+            .expect("0.3 interfaces");
+        for transport in ["JSONRPC", "HTTP+JSON"] {
+            let interface = interfaces
+                .iter()
+                .find(|i| i.get("transport").and_then(|v| v.as_str()) == Some(transport))
+                .expect(transport);
+            assert_eq!(
+                interface.get("url").and_then(|v| v.as_str()),
+                Some(endpoint)
+            );
+        }
+        // The 1.0 declaration continues to describe the same public HTTP endpoint.
+        assert_eq!(url_of(&c, "JSONRPC"), endpoint);
+        assert_eq!(url_of(&c, "HTTP+JSON"), endpoint);
+    }
+}
+
+#[test]
 fn every_address_comes_from_public_url() {
     let c = card("https://gw.example");
     assert_eq!(url_of(&c, "JSONRPC"), "https://gw.example/a2a");

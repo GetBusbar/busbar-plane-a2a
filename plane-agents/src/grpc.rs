@@ -4,7 +4,10 @@
 //! A2A gRPC final status and protobuf wire custody.
 
 use crate::proto::RpcFail;
-use base64::prelude::{Engine as _, BASE64_STANDARD, BASE64_STANDARD_NO_PAD};
+use base64::{
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    Engine as _,
+};
 use busbar_plugin_abi::{
     fail::Fail,
     plane::{tag, Respond},
@@ -129,12 +132,12 @@ fn status_trailers<W: Writer>(out: &mut W, fail: &RpcFail, more: &[u8]) -> Resul
     out.put_pair(
         generic::PAIR,
         "grpc-status-details-bin",
-        BASE64_STANDARD_NO_PAD.encode(&status).as_bytes(),
+        STANDARD_NO_PAD.encode(&status).as_bytes(),
     )
     .map_err(Fail::from)
 }
 
-const SERVICE: &str = "/lf.a2a.v1.A2AService/";
+pub(crate) const SERVICE: &str = "/lf.a2a.v1.A2AService/";
 
 pub(crate) fn method(path: &str) -> Option<&str> {
     path.rsplit_once(SERVICE).map(|(_, name)| name)
@@ -164,118 +167,99 @@ pub(crate) fn unframe_one(body: &[u8]) -> Result<&[u8], RpcFail> {
     Ok(message)
 }
 
+/// Decode the inbound ListTasks message without changing the filters it supplied.
+pub(crate) fn list_request(
+    body: &[u8],
+) -> Result<crate::grpc_model::pb::ListTasksRequest, RpcFail> {
+    decode_message(unframe_one(body)?)
+}
+
+/// Interpret the filters through the same validator as JSON-RPC, including ProtoJSON conversion errors.
+pub(crate) fn list_query(
+    request: &crate::grpc_model::pb::ListTasksRequest,
+) -> Result<crate::list::Query, RpcFail> {
+    let params = proto_json(request)?;
+    crate::list::query_json(Some(&params))
+}
+
+/// The client leg's request: `json`, the call's A2A 1.0 ProtoJSON params, as the framed `lf.a2a.v1` request its
+/// method takes, and the method's name.
+///
+/// # Errors
+/// `INVALID_PARAMS` for params the message cannot hold, or an operation that is never relayed.
+#[cfg(test)]
+pub(crate) fn request_frame(
+    op: crate::proto::Op,
+    json: &[u8],
+) -> Result<(&'static str, Vec<u8>), RpcFail> {
+    let (name, message) = crate::grpc_model::request_json(op, json)?;
+    Ok((name, frame(&message)))
+}
+
 pub(crate) fn compose(path: &str, body: &[u8]) -> Result<Vec<u8>, RpcFail> {
     use crate::grpc_model::pb;
     let method = method(path).ok_or_else(|| RpcFail::method_not_found(path))?;
     let op = crate::proto::op_of(method).ok_or_else(|| RpcFail::method_not_found(method))?;
     let bytes = unframe_one(body)?;
-    let params = match op {
+    match op {
         crate::proto::Op::Send | crate::proto::Op::Stream => {
-            decode::<pb::SendMessageRequest>(bytes)
+            compose_message::<pb::SendMessageRequest>(method, bytes)
         }
-        crate::proto::Op::GetTask => decode::<pb::GetTaskRequest>(bytes),
-        crate::proto::Op::ListTasks => decode::<pb::ListTasksRequest>(bytes),
-        crate::proto::Op::CancelTask => decode::<pb::CancelTaskRequest>(bytes),
-        crate::proto::Op::Subscribe => decode::<pb::SubscribeToTaskRequest>(bytes),
-        crate::proto::Op::PushSet => decode::<pb::TaskPushNotificationConfig>(bytes),
-        crate::proto::Op::PushGet => decode::<pb::GetTaskPushNotificationConfigRequest>(bytes),
-        crate::proto::Op::PushList => decode::<pb::ListTaskPushNotificationConfigsRequest>(bytes),
+        crate::proto::Op::GetTask => compose_message::<pb::GetTaskRequest>(method, bytes),
+        crate::proto::Op::ListTasks => compose_message::<pb::ListTasksRequest>(method, bytes),
+        crate::proto::Op::CancelTask => compose_message::<pb::CancelTaskRequest>(method, bytes),
+        crate::proto::Op::Subscribe => compose_message::<pb::SubscribeToTaskRequest>(method, bytes),
+        crate::proto::Op::PushSet => {
+            compose_message::<pb::TaskPushNotificationConfig>(method, bytes)
+        }
+        crate::proto::Op::PushGet => {
+            compose_message::<pb::GetTaskPushNotificationConfigRequest>(method, bytes)
+        }
+        crate::proto::Op::PushList => {
+            compose_message::<pb::ListTaskPushNotificationConfigsRequest>(method, bytes)
+        }
         crate::proto::Op::PushDelete => {
-            decode::<pb::DeleteTaskPushNotificationConfigRequest>(bytes)
+            compose_message::<pb::DeleteTaskPushNotificationConfigRequest>(method, bytes)
         }
-        crate::proto::Op::ExtendedCard => decode::<pb::GetExtendedAgentCardRequest>(bytes),
+        crate::proto::Op::ExtendedCard => {
+            compose_message::<pb::GetExtendedAgentCardRequest>(method, bytes)
+        }
         crate::proto::Op::Card => unreachable!(),
-    }?;
+    }
+}
+
+fn compose_message<M>(method: &str, bytes: &[u8]) -> Result<Vec<u8>, RpcFail>
+where
+    M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
+{
+    let mut message: M = decode_message(bytes)?;
+    message
+        .normal()
+        .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
     #[derive(serde::Serialize)]
-    struct Request<'a> {
+    struct Request<'a, M> {
         jsonrpc: &'static str,
         id: u32,
         method: &'a str,
-        params: sonic_rs::Value,
+        params: M,
     }
     sonic_rs::to_vec(&Request {
         jsonrpc: "2.0",
         id: 1,
         method,
-        params,
+        params: message,
     })
     .map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
 
-fn decode<M>(bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail>
-where
-    M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
-{
-    // A message that is not the method's request is the caller's fault: INVALID_ARGUMENT, never INTERNAL.
-    let mut message = M::decode(bytes).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    message
-        .normal()
-        .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    let json = sonic_rs::to_vec(&message).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
+fn decode_message<M: prost::Message + Default>(bytes: &[u8]) -> Result<M, RpcFail> {
+    M::decode(bytes).map_err(|e| RpcFail::invalid_params(&e.to_string()))
+}
+
+fn proto_json(message: &impl serde::Serialize) -> Result<sonic_rs::Value, RpcFail> {
+    let json = sonic_rs::to_vec(message).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
     sonic_rs::from_slice(&json).map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
-
-fn encode<M>(value: &sonic_rs::Value) -> Result<Vec<u8>, RpcFail>
-where
-    M: prost::Message + crate::grpc_model::Normal + serde::de::DeserializeOwned,
-{
-    let bytes = sonic_rs::to_vec(value).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    let mut message: M = sonic_rs::from_slice(&bytes)
-        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
-    message
-        .normal()
-        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
-    Ok(message.encode_to_vec())
-}
-
-/// The client leg's request (docs/a2a.md "Reaching an agent over the binding its card declares"): `json`, the
-/// call's A2A 1.0 ProtoJSON params, as the `lf.a2a.v1` request message its method takes, and the method's name.
-///
-/// # Errors
-/// `INVALID_PARAMS` for params the message cannot hold, or an operation that is never relayed.
-pub(crate) fn request_message(
-    op: crate::proto::Op,
-    json: &[u8],
-) -> Result<(&'static str, Vec<u8>), RpcFail> {
-    use crate::{grpc_model::pb, proto::Op};
-    Ok(match op {
-        Op::Send => ("SendMessage", to_proto::<pb::SendMessageRequest>(json)?),
-        Op::Stream => (
-            "SendStreamingMessage",
-            to_proto::<pb::SendMessageRequest>(json)?,
-        ),
-        Op::GetTask => ("GetTask", to_proto::<pb::GetTaskRequest>(json)?),
-        Op::CancelTask => ("CancelTask", to_proto::<pb::CancelTaskRequest>(json)?),
-        Op::Subscribe => (
-            "SubscribeToTask",
-            to_proto::<pb::SubscribeToTaskRequest>(json)?,
-        ),
-        Op::PushSet => (
-            "CreateTaskPushNotificationConfig",
-            to_proto::<pb::TaskPushNotificationConfig>(json)?,
-        ),
-        _ => {
-            return Err(RpcFail::invalid_params(
-                "this operation is never sent to an agent",
-            ))
-        }
-    })
-}
-
-fn to_proto<M>(json: &[u8]) -> Result<Vec<u8>, RpcFail>
-where
-    M: prost::Message + crate::grpc_model::Normal + serde::de::DeserializeOwned,
-{
-    let refused = |why: &dyn std::fmt::Display| {
-        RpcFail::invalid_params(&format!(
-            "the request cannot be stated on the agent's gRPC interface: {why}"
-        ))
-    };
-    let mut message: M = sonic_rs::from_slice(json).map_err(|e| refused(&e))?;
-    message.normal().map_err(|e| refused(&e))?;
-    Ok(message.encode_to_vec())
-}
-
 /// The client leg's answer: one `lf.a2a.v1` message an agent answered `op` with, as its A2A 1.0 ProtoJSON.
 ///
 /// # Errors
@@ -286,28 +270,72 @@ pub(crate) fn answer_message(
 ) -> Result<sonic_rs::Value, RpcFail> {
     use crate::{grpc_model::pb, proto::Op};
     match op {
-        Op::Send => from_proto::<pb::SendMessageResponse>(bytes),
-        Op::Stream | Op::Subscribe => from_proto::<pb::StreamResponse>(bytes),
-        Op::GetTask | Op::CancelTask => from_proto::<pb::Task>(bytes),
-        Op::PushSet => from_proto::<pb::TaskPushNotificationConfig>(bytes),
+        Op::Send => from_proto(bytes, |m: &pb::SendMessageResponse| match &m.payload {
+            Some(pb::send_message_response::Payload::Task(t)) => Some(("task", &t.status)),
+            _ => None,
+        }),
+        Op::Stream | Op::Subscribe => {
+            from_proto(bytes, |m: &pb::StreamResponse| match &m.payload {
+                Some(pb::stream_response::Payload::Task(t)) => Some(("task", &t.status)),
+                Some(pb::stream_response::Payload::StatusUpdate(u)) => {
+                    Some(("statusUpdate", &u.status))
+                }
+                _ => None,
+            })
+        }
+        Op::GetTask | Op::CancelTask => from_proto(bytes, |m: &pb::Task| Some(("", &m.status))),
+        Op::PushSet => from_proto(bytes, |_: &pb::TaskPushNotificationConfig| None),
         _ => Err(invalid_answer("this operation is never sent to an agent")),
     }
 }
 
-fn from_proto<M>(bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail>
+fn from_proto<M>(
+    bytes: &[u8],
+    task_status: impl FnOnce(&M) -> Option<(&'static str, &Option<crate::grpc_model::pb::TaskStatus>)>,
+) -> Result<sonic_rs::Value, RpcFail>
 where
     M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
 {
+    use crate::grpc_model::pb::TaskState;
+    use sonic_rs::{JsonValueMutTrait, Value};
+
     let mut message = M::decode(bytes).map_err(|_| {
         invalid_answer("the agent's gRPC answer is not the message its method answers with")
     })?;
+    // The SDK normalizer supplies missing statuses and folds unknown enum values to zero.
+    // At the agent boundary both would hide malformed input.
+    let mut unspecified = None;
+    if let Some((arm, status)) = task_status(&message) {
+        let status = status
+            .as_ref()
+            .ok_or_else(|| invalid_answer("the agent's gRPC task or update requires a status"))?;
+        let state = TaskState::try_from(status.state)
+            .map_err(|_| invalid_answer("the agent's gRPC task status names an unknown state"))?;
+        if state == TaskState::Unspecified {
+            unspecified = Some(arm);
+        }
+    }
     message
         .normal()
         .map_err(|_| invalid_answer("the agent's gRPC answer misses data its message requires"))?;
     let json = sonic_rs::to_vec(&message)
         .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))?;
-    sonic_rs::from_slice(&json)
-        .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))
+    let mut value: Value = sonic_rs::from_slice(&json)
+        .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))?;
+    // ProtoJSON omits the zero enum. A present TaskStatus with that state is indeterminate.
+    if let Some(arm) = unspecified {
+        let payload = if arm.is_empty() {
+            Some(&mut value)
+        } else {
+            value.get_mut(arm)
+        };
+        let status = payload
+            .and_then(|p| p.get_mut("status"))
+            .and_then(|s| s.as_object_mut())
+            .ok_or_else(|| invalid_answer("the agent's gRPC task status could not be rendered"))?;
+        status.insert("state", Value::from(TaskState::Unspecified.as_str_name()));
+    }
+    Ok(value)
 }
 
 /// A2A's `InvalidAgentResponseError` (A2A 1.0 section 5.4: -32006, INTERNAL, 502).
@@ -357,7 +385,8 @@ pub(crate) fn unframe(held: &[u8], max: usize) -> Result<Option<(usize, usize)>,
     Ok((held.len() >= 5 + len).then_some((5, 5 + len)))
 }
 
-// The classification fields of google.rpc.Status, Any and ErrorInfo. Unknown fields are skipped.
+// The fields of google.rpc.Status, google.protobuf.Any, and google.rpc.ErrorInfo
+// used for classification. Prost skips other fields, including provider metadata.
 #[derive(Clone, PartialEq, prost::Message)]
 struct StatusDetails {
     #[prost(int32, tag = "1")]
@@ -382,21 +411,19 @@ struct ErrorInfo {
     domain: String,
 }
 
-/// Refine a transport status only with a matching typed A2A ErrorInfo.
-pub(crate) fn detailed_fail(status: u32, message: &str, details: &[u8]) -> Option<RpcFail> {
-    if status == 0 || details.len() > 64 * 1024 {
+/// A recognized A2A reason consistent with both the rich status and the transport status.
+fn detailed_fail(status: u32, message: &str, encoded: &[u8]) -> Option<RpcFail> {
+    // Bound the allocation for an optional metadata field independently of the agent's message size.
+    if encoded.len() > 64 * 1024 {
         return None;
     }
-    // Binary metadata can arrive decoded from the SDK carrier or as HTTP base64 text.
-    let rich = StatusDetails::decode(details).ok().or_else(|| {
-        let engine = if details.ends_with(b"=") {
-            &BASE64_STANDARD
-        } else {
-            &BASE64_STANDARD_NO_PAD
-        };
-        let decoded = engine.decode(details).ok()?;
-        StatusDetails::decode(decoded.as_slice()).ok()
-    })?;
+    let engine = if encoded.ends_with(b"=") {
+        &STANDARD
+    } else {
+        &STANDARD_NO_PAD
+    };
+    let bytes = engine.decode(encoded).ok()?;
+    let rich = StatusDetails::decode(bytes.as_slice()).ok()?;
     if u32::try_from(rich.code).ok() != Some(status) {
         return None;
     }
@@ -415,9 +442,14 @@ pub(crate) fn detailed_fail(status: u32, message: &str, details: &[u8]) -> Optio
 
 /// The A2A error a gRPC status names (A2A 1.0 section 5.4, read the other way), `message` the agent's
 /// `grpc-message` (percent-decoded). `None` for OK.
-pub(crate) fn status_fail(code: u32, message: &str) -> Option<RpcFail> {
-    let (code, reason, http) = match code {
-        0 => return None,
+pub(crate) fn status_fail(status: u32, message: &str, details: Option<&[u8]>) -> Option<RpcFail> {
+    if status == 0 {
+        return None;
+    }
+    if let Some(fail) = details.and_then(|encoded| detailed_fail(status, message, encoded)) {
+        return Some(fail);
+    }
+    let (code, reason, http) = match status {
         3 => (-32602, "INVALID_PARAMS", 400),
         5 => (-32001, "TASK_NOT_FOUND", 404),
         9 => (-32002, "TASK_NOT_CANCELABLE", 409),
@@ -467,7 +499,6 @@ pub(crate) fn unpercent(text: &[u8]) -> String {
 }
 
 pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcFail> {
-    use crate::{grpc_model::pb, proto::Op};
     use sonic_rs::JsonValueTrait;
     let root = crate::json::parse(bytes).map_err(|e| match e {
         crate::json::Unread::TooDeep => RpcFail::refused(
@@ -480,52 +511,25 @@ pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcF
         crate::json::Unread::Invalid(_) => RpcFail::refused(500, "the agent answered invalid JSON"),
     })?;
     if let Some(error) = root.get("error").filter(|v| !v.is_null()) {
-        return Err(crate::leg::rpc_error(error));
+        let code = error.get("code").and_then(|v| v.as_i64()).unwrap_or(-32603);
+        let message = error
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("the request was refused");
+        // The reason token is protocol-defined; never accept backend-provided free text as a reason.
+        return Err(RpcFail {
+            http: 500,
+            ..crate::leg::fail_of(code, message)
+        });
     }
     let value = root.get("result").unwrap_or(&root);
-    match op {
-        Op::Send => encode::<pb::SendMessageResponse>(value),
-        Op::Stream | Op::Subscribe => encode::<pb::StreamResponse>(value),
-        Op::GetTask | Op::CancelTask => encode::<pb::Task>(value),
-        Op::ListTasks => encode::<pb::ListTasksResponse>(value),
-        Op::PushSet | Op::PushGet => encode::<pb::TaskPushNotificationConfig>(value),
-        Op::PushList => encode::<pb::ListTaskPushNotificationConfigsResponse>(value),
-        Op::ExtendedCard | Op::Card => encode::<pb::AgentCard>(value),
-        Op::PushDelete => Ok(Vec::new()),
-    }
+    crate::grpc_model::write_answer(op, value)
 }
 
 #[cfg(test)]
 mod tests {
     use busbar_plugin_abi::plane::tag;
     use busbar_plugin_abi::records::{Records, Reply};
-
-    #[test]
-    fn translated_errors_preserve_a2a_and_policy_reasons() {
-        use crate::proto::Op;
-        for (code, reason, status) in [
-            (-32005, "CONTENT_TYPE_NOT_SUPPORTED", 3),
-            (-32007, "EXTENDED_AGENT_CARD_NOT_CONFIGURED", 9),
-            (-32008, "EXTENSION_SUPPORT_REQUIRED", 9),
-            (-32009, "VERSION_NOT_SUPPORTED", 12),
-        ] {
-            let body = format!(r#"{{"error":{{"code":{code},"message":"denied"}}}}"#);
-            let fail = super::answer(Op::Send, body.as_bytes()).unwrap_err();
-            assert_eq!(fail.reason, reason);
-            assert_eq!(super::code(&fail), status);
-        }
-        for body in [
-            r#"{"error":{"code":-32000,"message":"vendor"}}"#,
-            r#"{"error":{"code":-32123,"message":"vendor"}}"#,
-            r#"{"error":{"code":-32000,"message":"vendor","data":[{"reason":"UNAVAILABLE"}]}}"#,
-            r#"{"error":{"code":-32000,"message":"vendor","data":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"vendor","reason":"UNAVAILABLE"}]}}"#,
-        ] {
-            let fail = super::answer(Op::Send, body.as_bytes()).unwrap_err();
-            assert_eq!(fail.reason, "INTERNAL");
-            assert_eq!(super::code(&fail), 13);
-            assert_eq!(fail.message, "vendor");
-        }
-    }
 
     #[test]
     fn c_plane_trailers_refusal_has_no_body() {
@@ -575,6 +579,72 @@ mod tests {
             );
         }
         assert_eq!(super::message("a b%é"), "a%20b%25%C3%A9");
+    }
+
+    #[test]
+    fn only_matching_grpc_details_refine_the_transport_status() {
+        use base64::Engine as _;
+        use prost::Message as _;
+        let detail = |ty: &str, domain: &str, reason: &str| super::StatusDetail {
+            type_url: ty.to_owned(),
+            value: super::ErrorInfo {
+                reason: reason.to_owned(),
+                domain: domain.to_owned(),
+            }
+            .encode_to_vec(),
+        };
+        let ty = crate::proto::ERROR_INFO_TYPE;
+        let domain = crate::proto::ERROR_INFO_DOMAIN;
+        let mut rich = super::StatusDetails {
+            code: 9,
+            details: vec![
+                detail("other.Detail", domain, "EXTENSION_SUPPORT_REQUIRED"),
+                detail(ty, "example.org", "EXTENSION_SUPPORT_REQUIRED"),
+                detail(ty, domain, "VERSION_NOT_SUPPORTED"),
+                detail(ty, domain, "OTHER_REASON"),
+            ],
+        };
+        let mapped = |rich: &super::StatusDetails| {
+            let data = super::STANDARD.encode(rich.encode_to_vec());
+            super::status_fail(9, "refused", Some(data.as_bytes()))
+                .unwrap()
+                .code
+        };
+        assert_eq!(mapped(&rich), -32002);
+        rich.details
+            .push(detail(ty, domain, "EXTENSION_SUPPORT_REQUIRED"));
+        assert_eq!(mapped(&rich), -32008);
+        rich.code = 12;
+        assert_eq!(mapped(&rich), -32002);
+        assert_eq!(
+            super::status_fail(9, "refused", Some(b"invalid!"))
+                .unwrap()
+                .code,
+            -32002
+        );
+    }
+
+    #[test]
+    fn rpc_errors_supply_canonical_grpc_reasons() {
+        for (code, status, reason) in [
+            (-32005, 3, "CONTENT_TYPE_NOT_SUPPORTED"),
+            (-32007, 9, "EXTENDED_AGENT_CARD_NOT_CONFIGURED"),
+            (-32008, 9, "EXTENSION_SUPPORT_REQUIRED"),
+            (-32009, 12, "VERSION_NOT_SUPPORTED"),
+            (-32601, 12, "METHOD_NOT_FOUND"),
+            (-32500, 13, "INTERNAL"),
+        ] {
+            let bytes = format!(
+                r#"{{"error":{{"code":{code},"message":"refused","data":[{{"reason":"UPSTREAM_REASON"}}]}}}}"#
+            );
+            let fail = super::answer(crate::proto::Op::Send, bytes.as_bytes())
+                .expect_err("an error answer");
+            assert_eq!(
+                (fail.code, super::code(&fail), fail.reason),
+                (code, status, reason)
+            );
+            assert_eq!(fail.message, "refused");
+        }
     }
 
     /// A2A v1.0 section 5.4 (GRPC-ERR-002): each A2A error's gRPC status.

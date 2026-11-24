@@ -87,6 +87,8 @@ pub(crate) fn agents_at(public_url: &str) -> Option<String> {
 }
 
 /// The card's bytes for `public_url`; `None` when `public_url` is not an absolute http(s) URL.
+/// The 0.3 HTTP discovery fields coexist with 1.0's versioned interfaces. The legacy declaration does not
+/// advertise gRPC: this plane serves only the 1.0 gRPC service, not 0.3's service.
 pub(crate) fn own(public_url: &str) -> Option<Vec<u8>> {
     let (scheme, authority) = origin(public_url)?;
     let http = format!("{}://{authority}{MOUNT}", scheme.to_ascii_lowercase());
@@ -97,6 +99,13 @@ pub(crate) fn own(public_url: &str) -> Option<Vec<u8>> {
                         busbar authorises, meters and records every task. The agents are not listed on \
                         this public card.",
         "version": env!("CARGO_PKG_VERSION"),
+        "protocolVersion": "0.3.0",
+        "url": http.as_str(),
+        "preferredTransport": "JSONRPC",
+        "additionalInterfaces": [
+            { "url": http.as_str(), "transport": "JSONRPC" },
+            { "url": http.as_str(), "transport": "HTTP+JSON" },
+        ],
         "supportedInterfaces": [
             { "url": http.as_str(), "protocolBinding": "JSONRPC", "protocolVersion": PROTOCOL_VERSION },
             { "url": http.as_str(), "protocolBinding": "HTTP+JSON", "protocolVersion": PROTOCOL_VERSION },

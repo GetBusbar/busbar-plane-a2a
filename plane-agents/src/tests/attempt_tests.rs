@@ -53,6 +53,27 @@ fn a_rate_limit_carries_what_the_agent_asked() {
 }
 
 #[test]
+fn overload_carries_the_agents_retry_after() {
+    for status in [503, 529] {
+        for (header, delay) in [
+            (Some(" \t12\t "), 12),
+            (Some("+60"), 0),
+            (Some("\u{a0}60\u{a0}"), 0),
+            (Some("18446744073709551616"), 0),
+            (Some("soon"), 0),
+            (None, 0),
+        ] {
+            let v = classify(status, header);
+            assert_eq!(
+                (v.verdict, v.class, v.retry_after_s),
+                (ATT_RETRY, FC_OVERLOADED, delay),
+                "{status} {header:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn server_side_failures_are_retried_on_another_member() {
     assert_eq!(
         (classify(500, None).verdict, classify(500, None).class),

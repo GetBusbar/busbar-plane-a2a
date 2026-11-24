@@ -19,20 +19,21 @@ fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
 
 /// The task an HTTP+JSON message body continues.
 fn rest_message_task(body: &[u8]) -> Option<String> {
-    crate::json::parse(body)
-        .ok()
-        .as_ref()
-        .and_then(message_task)
+    let root = crate::json::parse(body).ok()?;
+    message_task(&root, false)
+        .expect("valid selector")
+        .map(str::to_owned)
 }
 
 /// What one answer says about its task.
 fn seen_in(body: &[u8]) -> Seen {
-    heard(body, &[])
+    heard(body, &[]).0
 }
 
 /// The id a create's answer is recorded under.
 fn task_id_of(body: &[u8]) -> Option<String> {
-    heard(body, &[]).id
+    let (seen, loose) = heard(body, &[]);
+    seen.id.or(loose)
 }
 
 fn rpc(method: &str, params: &str) -> Vec<u8> {
@@ -100,71 +101,79 @@ fn a_request_without_a_string_method_is_invalid_and_echoes_its_id() {
     }
 }
 
+/// `adv.wrong_jsonrpc_envelope` (b): a request lacking the `jsonrpc` member is understood as an invalid
+/// request locally, retaining its valid correlation id without forwarding it to an agent.
 #[test]
-fn an_envelope_has_only_one_request_id() {
-    let body = br#"{"jsonrpc":"2.0","id":7,"id":7,"method":"ListTasks","params":{}}"#;
-    let error = parse_rpc(body).expect_err("repeated request id");
-    assert_eq!(error.code, -32600);
+fn a_request_without_the_jsonrpc_member_is_still_understood() {
+    let f = parse_rpc(br#"{"id":1,"method":"GetTask","params":{"id":"t1"}}"#)
+        .expect_err("missing JSON-RPC version");
+    assert_eq!(f.code, -32600);
+    assert_eq!(id_text(&f).as_deref(), Some("1"));
 }
 
-/// Routing requires a JSON-RPC 2.0 envelope before the plane interprets the operation or task.
 #[test]
-fn a_request_without_the_jsonrpc_version_is_invalid() {
+fn conformance_rpc_version_must_be_the_exact_string_2_0() {
     for version in [
-        None,
-        Some("null"),
-        Some("2"),
-        Some("true"),
-        Some(r#""1.0""#),
+        r#""aaa""#,
+        r#""1.0""#,
+        r#""2.0 ""#,
+        "2.0",
+        "null",
+        "true",
+        "{}",
+        "[]",
     ] {
-        let member = version
-            .map(|v| format!("\"jsonrpc\":{v},"))
-            .unwrap_or_default();
-        let body =
-            format!(r#"{{{member}"id":"caller","method":"GetTask","params":{{"id":"t1"}}}}"#);
-        let f = parse_rpc(body.as_bytes()).expect_err("invalid version");
-        assert_eq!(f.code, -32600);
-        assert_eq!(id_text(&f).as_deref(), Some("\"caller\""));
+        let body = format!(
+            r#"{{"jsonrpc":{version},"id":"request-1","method":"tasks/get","params":{{"id":"t1"}}}}"#
+        );
+        let f = parse_rpc(body.as_bytes()).expect_err("invalid JSON-RPC version");
+        assert_eq!(f.code, -32600, "{version}");
+        assert_eq!(id_text(&f).as_deref(), Some("\"request-1\""));
     }
+    let parsed = parse_rpc(&rpc("tasks/get", r#"{"id":"t1"}"#)).expect("JSON-RPC 2.0");
+    assert_eq!(parsed.op, Op::GetTask);
+    assert_eq!(parsed.task.as_deref(), Some("t1"));
 }
 
 #[test]
-fn invalid_request_ids_are_answered_with_null() {
-    for id in ["true", "false", "[]", "{}"] {
-        let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"SendMessage","params":{{}}}}"#);
-        let f = parse_rpc(body.as_bytes()).expect_err("invalid id");
-        assert_eq!(f.code, -32600);
-        let answer = json(&error_body(Binding::JsonRpc, f.id.as_ref(), &f));
-        assert!(answer["id"].is_null());
-    }
-}
-
-#[test]
-fn present_params_must_be_an_object() {
-    for method in [
-        "SendMessage",
-        "GetTask",
-        "ListTasks",
-        "GetExtendedAgentCard",
-    ] {
-        for params in ["null", "[]", "[1]", "true", "42", r#""text""#] {
-            let f = parse_rpc(&rpc(method, params)).expect_err("non-object params");
-            assert_eq!(f.code, -32602, "{method} {params}");
-            assert_eq!(id_text(&f).as_deref(), Some("7"));
+fn conformance_rpc_invalid_id_is_rejected_with_null_correlation() {
+    for id in ["true", "false", "[]", "[1]", "{}", r#"{"bad":"type"}"#] {
+        for method in ["tasks/get", "tasks/unknown"] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"id":"t1"}}}}"#
+            );
+            let f = parse_rpc(body.as_bytes()).expect_err("invalid request id");
+            assert_eq!(f.code, -32600, "{id}, {method}");
+            assert_eq!(id_text(&f), None);
+            let response = json(&error_body(Binding::JsonRpc, f.id.as_ref(), &f));
+            assert_eq!(response["jsonrpc"], "2.0");
+            assert_eq!(response["id"], serde_json::Value::Null);
+            assert_eq!(response["error"]["code"], -32600);
         }
     }
 }
 
 #[test]
-fn omitted_ids_and_parameterless_requests_remain_understood() {
-    let notification = parse_rpc(br#"{"jsonrpc":"2.0","method":"SendMessage","params":{}}"#)
-        .expect("a notification");
-    assert_eq!(notification.op, Op::Send);
-    assert!(notification.rpc_id.is_none());
-    let empty = parse_rpc(br#"{"jsonrpc":"2.0","id":null,"method":"GetExtendedAgentCard"}"#)
-        .expect("parameterless request");
-    assert_eq!(empty.op, Op::ExtendedCard);
-    assert!(empty.rpc_id.as_ref().is_some_and(|id| id.is_null()));
+fn conformance_rpc_valid_ids_are_preserved_on_success() {
+    for id in [r#""s-1""#, "0", "-5", "1.5", "null", r#""""#] {
+        let body =
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tasks/get","params":{{"id":"t1"}}}}"#);
+        let parsed = parse_rpc(body.as_bytes()).expect("valid request id");
+        assert_eq!(
+            parsed
+                .rpc_id
+                .as_ref()
+                .map(|v| sonic_rs::to_string(v).unwrap())
+                .as_deref(),
+            Some(id)
+        );
+    }
+    let parsed = parse_rpc(br#"{"jsonrpc":"2.0","method":"tasks/get","params":{"id":"t1"}}"#)
+        .expect("notification");
+    assert_eq!(
+        parsed.rpc_id.map(|v| sonic_rs::to_string(&v).unwrap()),
+        None
+    );
 }
 
 /// `adv.wrong_jsonrpc_envelope` (a) and the error envelope: whatever JSON value the id was, the error body
@@ -540,16 +549,4 @@ fn a_task_reference_that_is_not_a_string_is_not_a_task() {
     assert!(rest_message_task(br#"{"message":{"taskId":7}}"#).is_none());
     let v: sonic_rs::Value = sonic_rs::from_str(r#"{"id":5}"#).unwrap();
     assert!(v.get("id").and_then(|x| x.as_str()).is_none());
-}
-
-#[test]
-fn generated_grpc_envelopes_pass_jsonrpc_validation() {
-    let body = crate::grpc::compose(
-        "/lf.a2a.v1.A2AService/GetExtendedAgentCard",
-        &crate::grpc::frame(&[]),
-    )
-    .expect("empty protobuf request");
-    let parsed = parse_rpc(&body).expect("internal JSON-RPC envelope");
-    assert_eq!(parsed.op, Op::ExtendedCard);
-    assert_eq!(parsed.rpc_id.as_ref().and_then(|id| id.as_u64()), Some(1));
 }

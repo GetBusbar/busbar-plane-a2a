@@ -3,8 +3,9 @@
 
 //! THE gRPC LINE'S MESSAGES, generated from the a2aproject's own `a2a.proto` (vendored verbatim in `proto/`, with the minimal `google.api` option stubs it imports, from the `a2a-pb` 0.2.0 crate, Apache-2.0), as `a2a-pb` generated them: the prost messages with the well-known types mapped to the plane's own (`crate::wkt`, `pbjson-types`' mapping without its calendar crate), and pbjson's ProtoJSON serde for the `lf.a2a.v1` package, patched as `a2a-pb` patched it so a JSON `null` for a repeated or map member reads as empty (ARCHITECT ruling Q1 (C), 2026-10-04: the plane generates its messages; no gRPC server stack in a plane's closure).
 
+use std::collections::BTreeMap;
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const PROTO_FILES: &[&str] = &["proto/a2a.proto"];
 const PROTO_INCLUDES: &[&str] = &["proto"];
@@ -34,12 +35,39 @@ const NULL_REPEATED: &[&str] = &[
 ];
 
 const NULL_MAP: (&str, &str) = (
-    "map_.next_value::<std::collections::HashMap<_, _>>()?",
-    "map_.next_value::<Option<std::collections::HashMap<_, _>>>()?.unwrap_or_default()",
+    "map_.next_value::<std::collections::BTreeMap<_, _>>()?",
+    "map_.next_value::<Option<std::collections::BTreeMap<_, _>>>()?.unwrap_or_default()",
+);
+
+/// A null google.protobuf.Value is a selected oneof arm. Read it with Value's
+/// deserializer before the surrounding Option can interpret it as an absent field.
+const PART_DATA: (&str, &str) = (
+    "map_.next_value::<::std::option::Option<_>>()?.map(part::Content::Data)",
+    "Some(part::Content::Data(map_.next_value()?))",
+);
+
+/// Every proto `map` field becomes a `BTreeMap`, in prost's messages and in pbjson's serde alike:
+/// the request-path module that includes them bans `std::collections::HashMap` (SipHash), and
+/// neither generator can name another hasher. A map's members are the same; only the order they
+/// are walked in (and written out in) is now the key order instead of a per-process random one.
+const BTREE_MAP_PATHS: &[&str] = &["."];
+
+/// pbjson writes an enum member it cannot name as
+/// `serde::ser::Error::custom(format!("Invalid variant {}", v))`: `format!` allocates a String the
+/// request path bans. `Error::custom` takes any `Display`, so the same text goes through
+/// `format_args!` (no String).
+const INVALID_VARIANT: (&str, &str) = (
+    "serde::ser::Error::custom(format!(",
+    "serde::ser::Error::custom(format_args!(",
 );
 
 /// How many map fields the vendored proto has: the null-map patch must match each.
 const NULL_MAP_FIELDS: usize = 7;
+
+/// Preserve the OS error along with the stage and file that produced it.
+fn file_error(stage: &str, path: &Path, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{stage} {}: {error}", path.display()))
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rerun-if-changed=proto");
@@ -52,19 +80,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         .out_dir(&out_dir)
         .file_descriptor_set_path(&descriptor_path)
         .compile_well_known_types()
-        .extern_path(".google.protobuf", "crate::wkt");
+        .extern_path(".google.protobuf", "crate::wkt")
+        .btree_map(BTREE_MAP_PATHS);
     config.compile_protos(PROTO_FILES, PROTO_INCLUDES)?;
 
-    let descriptor_set = std::fs::read(&descriptor_path)?;
+    let descriptor_set = std::fs::read(&descriptor_path)
+        .map_err(|e| file_error("read descriptor", &descriptor_path, e))?;
     pbjson_build::Builder::new()
         .out_dir(&out_dir)
         .register_descriptors(&descriptor_set)?
+        .btree_map(BTREE_MAP_PATHS.iter().copied())
         .build(PROTOJSON_PACKAGES)?;
 
     let serde_path = out_dir.join("lf.a2a.v1.serde.rs");
-    let mut generated = std::fs::read_to_string(&serde_path)?;
+    let mut generated = std::fs::read_to_string(&serde_path)
+        .map_err(|e| file_error("read generated serde", &serde_path, e))?;
 
-    let proto = std::fs::read_to_string(PROTO_FILES[0])?;
+    let proto = std::fs::read_to_string(PROTO_FILES[0])
+        .map_err(|e| file_error("read vendored proto", Path::new(PROTO_FILES[0]), e))?;
+    if generated.matches(PART_DATA.0).count() != 1 {
+        return Err("expected one generated Part.data oneof deserializer".into());
+    }
+    generated = generated.replace(PART_DATA.0, PART_DATA.1);
     let maps = generated.matches(NULL_MAP.0).count();
     if maps != NULL_MAP_FIELDS {
         return Err(format!(
@@ -73,30 +110,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
     generated = generated.replace(NULL_MAP.0, NULL_MAP.1);
-    for member in NULL_REPEATED {
-        let needle = format!("{member}__ = Some(map_.next_value()?);");
-        let patch =
-            format!("{member}__ = Some(map_.next_value::<Option<_>>()?.unwrap_or_default());");
-        let (patched, hits) = replace_whole(&generated, &needle, &patch);
-        let declared = repeated_fields(&proto, member);
-        if declared == 0 || hits != declared {
-            return Err(format!(
-                "the null-repeated patch for `{member}` matched {hits} field(s), not the vendored \
-                 proto's {declared}"
-            )
-            .into());
-        }
-        generated = patched;
-    }
+    generated = patch_null_repeated(&generated, &proto)?;
     // pbjson writes its visitors' expectation as `write!(.., "{:?}", &FIELDS)`: the borrow is
     // redundant (`FIELDS` is already a reference), and clippy says so over the included file.
     generated = generated.replace("&FIELDS)", "FIELDS)");
+    let variants = generated.matches(INVALID_VARIANT.0).count();
+    generated = generated.replace(INVALID_VARIANT.0, INVALID_VARIANT.1);
+    if variants == 0 || generated.contains("format!(") {
+        return Err(format!(
+            "the invalid-variant patch matched {variants} site(s) and left a `format!` in the \
+             generated serde"
+        )
+        .into());
+    }
+    if generated.contains("HashMap") {
+        return Err("pbjson wrote a HashMap although every map path is a BTreeMap".into());
+    }
     // The generators write lint allowances; the crate bans every `#[allow]` (lint rule LR-110),
     // so the generated text is made not to need one. Each allowance the generators are known to
     // write is dropped, and the code it covered is made right here instead.
     let (generated, _) = without_allows(&generated, "pbjson-build")?;
     let prost_path = out_dir.join("lf.a2a.v1.rs");
-    let messages = std::fs::read_to_string(&prost_path)?;
+    let messages = std::fs::read_to_string(&prost_path)
+        .map_err(|e| file_error("read generated messages", &prost_path, e))?;
     // `#[allow(deprecated)]` covered pbjson's reading and writing of the proto's two
     // `[deprecated = true]` fields (OAuthFlows `implicit` and `password`), which prost marks
     // `#[deprecated]`. The plane must still carry them on the wire (the deprecation is the
@@ -111,8 +147,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
     let (messages, _) = without_allows(&messages, "prost-build")?;
-    std::fs::write(&prost_path, messages)?;
-    std::fs::write(serde_path, generated)?;
+    std::fs::write(&prost_path, messages)
+        .map_err(|e| file_error("write patched messages", &prost_path, e))?;
+    std::fs::write(&serde_path, generated)
+        .map_err(|e| file_error("write patched serde", &serde_path, e))?;
     Ok(())
 }
 
@@ -130,42 +168,57 @@ fn replace_lines(text: &str, needle: &str) -> (String, usize) {
     (out, hits)
 }
 
-/// How many fields named `name` the proto source `proto` declares `repeated`: every line `repeated <type> <name> = <tag>;`.
-fn repeated_fields(proto: &str, name: &str) -> usize {
-    proto
-        .lines()
-        .filter(|line| {
-            let mut words = line.split_whitespace();
-            words.next() == Some("repeated")
-                && words.next().is_some()
-                && words
-                    .next()
-                    .is_some_and(|field| field.split('=').next() == Some(name))
-        })
-        .count()
-}
+/// Treat null as empty for the listed repeated fields, matching each occurrence to a proto declaration.
+fn patch_null_repeated(text: &str, proto: &str) -> Result<String, Box<dyn Error>> {
+    const ASSIGNMENT: &str = "__ = Some(map_.next_value()?);";
+    const NULL_ASSIGNMENT: &str = "__ = Some(map_.next_value::<Option<_>>()?.unwrap_or_default());";
 
-/// `text` with every `needle` that starts a whole identifier replaced by `with`, and how many were:
-fn replace_whole(text: &str, needle: &str, with: &str) -> (String, usize) {
-    let mut out = String::with_capacity(text.len());
-    let (mut at, mut hits) = (0, 0);
-    while let Some(found) = text[at..].find(needle) {
-        let start = at + found;
-        let whole = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
-        out.push_str(&text[at..start]);
-        if whole {
-            out.push_str(with);
-            hits += 1;
-        } else {
-            out.push_str(needle);
+    let mut counts: BTreeMap<_, (usize, usize)> =
+        NULL_REPEATED.iter().map(|&name| (name, (0, 0))).collect();
+    for line in proto.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("repeated") {
+            continue;
         }
-        at = start + needle.len();
+        let count = words
+            .nth(1)
+            .and_then(|field| field.split('=').next())
+            .and_then(|name| counts.get_mut(name));
+        if let Some((declared, _)) = count {
+            *declared += 1;
+        }
     }
-    out.push_str(&text[at..]);
-    (out, hits)
+
+    let total: usize = counts.values().map(|&(declared, _)| declared).sum();
+    let mut out =
+        String::with_capacity(text.len() + total * (NULL_ASSIGNMENT.len() - ASSIGNMENT.len()));
+    let mut copied = 0;
+    for (at, _) in text.match_indices(ASSIGNMENT) {
+        // Read the complete name so `default_input_modes` counts only for itself.
+        let before = &text[..at];
+        let start = before
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            .len();
+        if let Some((_, hits)) = counts.get_mut(&text[start..at]) {
+            out.push_str(&text[copied..at]);
+            out.push_str(NULL_ASSIGNMENT);
+            copied = at + ASSIGNMENT.len();
+            *hits += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+
+    for &member in NULL_REPEATED {
+        let (declared, hits) = counts[member];
+        if declared == 0 || hits != declared {
+            return Err(format!(
+                "the null-repeated patch for `{member}` matched {hits} field(s), not the vendored \
+                 proto's {declared}"
+            )
+            .into());
+        }
+    }
+    Ok(out)
 }
 
 /// The lints the generators are known to allow, one `#[allow(..)]` line each. Dropping one of
