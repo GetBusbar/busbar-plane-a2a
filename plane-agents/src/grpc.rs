@@ -349,28 +349,72 @@ pub(crate) fn answer_message(
 ) -> Result<sonic_rs::Value, RpcFail> {
     use crate::{grpc_model::pb, proto::Op};
     match op {
-        Op::Send => from_proto::<pb::SendMessageResponse>(bytes),
-        Op::Stream | Op::Subscribe => from_proto::<pb::StreamResponse>(bytes),
-        Op::GetTask | Op::CancelTask => from_proto::<pb::Task>(bytes),
-        Op::PushSet => from_proto::<pb::TaskPushNotificationConfig>(bytes),
+        Op::Send => from_proto(bytes, |m: &pb::SendMessageResponse| match &m.payload {
+            Some(pb::send_message_response::Payload::Task(t)) => Some(("task", &t.status)),
+            _ => None,
+        }),
+        Op::Stream | Op::Subscribe => {
+            from_proto(bytes, |m: &pb::StreamResponse| match &m.payload {
+                Some(pb::stream_response::Payload::Task(t)) => Some(("task", &t.status)),
+                Some(pb::stream_response::Payload::StatusUpdate(u)) => {
+                    Some(("statusUpdate", &u.status))
+                }
+                _ => None,
+            })
+        }
+        Op::GetTask | Op::CancelTask => from_proto(bytes, |m: &pb::Task| Some(("", &m.status))),
+        Op::PushSet => from_proto(bytes, |_: &pb::TaskPushNotificationConfig| None),
         _ => Err(invalid_answer("this operation is never sent to an agent")),
     }
 }
 
-fn from_proto<M>(bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail>
+fn from_proto<M>(
+    bytes: &[u8],
+    task_status: impl FnOnce(&M) -> Option<(&'static str, &Option<crate::grpc_model::pb::TaskStatus>)>,
+) -> Result<sonic_rs::Value, RpcFail>
 where
     M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
 {
+    use crate::grpc_model::pb::TaskState;
+    use sonic_rs::{JsonValueMutTrait, Value};
+
     let mut message = M::decode(bytes).map_err(|_| {
         invalid_answer("the agent's gRPC answer is not the message its method answers with")
     })?;
+    // The SDK normalizer supplies missing statuses and folds unknown enum values to zero.
+    // At the agent boundary both would hide malformed input.
+    let mut unspecified = None;
+    if let Some((arm, status)) = task_status(&message) {
+        let status = status
+            .as_ref()
+            .ok_or_else(|| invalid_answer("the agent's gRPC task or update requires a status"))?;
+        let state = TaskState::try_from(status.state)
+            .map_err(|_| invalid_answer("the agent's gRPC task status names an unknown state"))?;
+        if state == TaskState::Unspecified {
+            unspecified = Some(arm);
+        }
+    }
     message
         .normal()
         .map_err(|_| invalid_answer("the agent's gRPC answer misses data its message requires"))?;
     let json = sonic_rs::to_vec(&message)
         .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))?;
-    sonic_rs::from_slice(&json)
-        .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))
+    let mut value: Value = sonic_rs::from_slice(&json)
+        .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))?;
+    // ProtoJSON omits the zero enum. A present TaskStatus with that state is indeterminate.
+    if let Some(arm) = unspecified {
+        let payload = if arm.is_empty() {
+            Some(&mut value)
+        } else {
+            value.get_mut(arm)
+        };
+        let status = payload
+            .and_then(|p| p.get_mut("status"))
+            .and_then(|s| s.as_object_mut())
+            .ok_or_else(|| invalid_answer("the agent's gRPC task status could not be rendered"))?;
+        status.insert("state", Value::from(TaskState::Unspecified.as_str_name()));
+    }
+    Ok(value)
 }
 
 /// A2A's `InvalidAgentResponseError` (A2A 1.0 section 5.4: -32006, INTERNAL, 502).

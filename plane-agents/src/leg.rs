@@ -221,8 +221,8 @@ fn artifact_update(value: &Value, v1: bool) -> J<'_> {
     ir::write_artifact_update(ir::read_artifact_update(value), v1)
 }
 
-/// What one answer or event carries, in either version's shape: A2A 1.0 wraps it in a one-member object
-/// (`task`, `message`, `statusUpdate`, `artifactUpdate`), A2A 0.3 tags it with `kind`.
+/// What one answer or event carries. A2A 1.0 and A2A 0.3 REST use oneof wrappers for sends and streams.
+/// A2A 0.3 JSON-RPC uses bare `kind`-tagged objects, which the legacy REST reader also accepts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Payload {
     Task,
@@ -231,30 +231,93 @@ enum Payload {
     ArtifactUpdate,
 }
 
-fn payload_of(value: &Value) -> (Payload, &Value) {
-    for (name, payload) in [
+fn legacy_payload_kind(tag: &Value) -> Option<Payload> {
+    match tag.as_str()? {
+        "task" => Some(Payload::Task),
+        "message" => Some(Payload::Message),
+        "status-update" => Some(Payload::StatusUpdate),
+        "artifact-update" => Some(Payload::ArtifactUpdate),
+        _ => None,
+    }
+}
+
+fn payload_of(op: Op, from: Leg, value: &Value) -> Result<(Payload, &Value), RpcFail> {
+    let invalid = || {
+        grpc::invalid_answer("the agent's answer does not carry the payload its operation requires")
+    };
+    if !value.is_object() {
+        return Err(invalid());
+    }
+    let mut arms = [
         ("task", Payload::Task),
         ("message", Payload::Message),
         ("statusUpdate", Payload::StatusUpdate),
         ("artifactUpdate", Payload::ArtifactUpdate),
-    ] {
-        if let Some(inner) = value.get(name).filter(|inner| inner.is_object()) {
-            return (payload, inner);
+    ]
+    .into_iter()
+    .filter_map(|(name, kind)| value.get(name).map(|inner| (kind, inner)));
+    let arm = arms.next();
+    let tag = value.get("kind");
+    let (kind, inner) = if matches!(op, Op::GetTask | Op::CancelTask) {
+        // Both versions return a bare task. Legacy agents may supply its kind tag.
+        if arm.is_some() || tag.is_some_and(|tag| from.v1 || tag.as_str() != Some("task")) {
+            return Err(invalid());
+        }
+        (Payload::Task, value)
+    } else if let Some((kind, inner)) = arm {
+        let legacy_rest = from.binding == Binding::Rest && (op == Op::Send || op.streams());
+        if (!from.v1 && !legacy_rest)
+            || tag.is_some()
+            || arms.next().is_some()
+            || !inner.is_object()
+        {
+            return Err(invalid());
+        }
+        if !from.v1
+            && inner
+                .get("kind")
+                .is_some_and(|tag| legacy_payload_kind(tag) != Some(kind))
+        {
+            return Err(invalid());
+        }
+        (kind, inner)
+    } else {
+        if from.v1 {
+            return Err(invalid());
+        }
+        let kind = tag.and_then(legacy_payload_kind).ok_or_else(invalid)?;
+        (kind, value)
+    };
+    if !op.streams() && matches!(kind, Payload::ArtifactUpdate | Payload::StatusUpdate) {
+        return Err(invalid());
+    }
+    if matches!(kind, Payload::Task | Payload::StatusUpdate) {
+        let id = if kind == Payload::Task {
+            "id"
+        } else {
+            "taskId"
+        };
+        let state = inner
+            .get("status")
+            .and_then(|status| status.get("state"))
+            .and_then(Value::as_str);
+        if inner.get(id).as_str().is_none_or(str::is_empty)
+            || !state.is_some_and(|s| {
+                crate::task::state_word(s).is_some()
+                    || matches!(s, "unknown" | "TASK_STATE_UNSPECIFIED")
+            })
+        {
+            return Err(grpc::invalid_answer(
+                "the agent's task or status update requires an ID and a valid status state",
+            ));
         }
     }
-    let payload = match value.get("kind").as_str() {
-        Some("message") => Payload::Message,
-        Some("status-update") => Payload::StatusUpdate,
-        Some("artifact-update") => Payload::ArtifactUpdate,
-        _ => Payload::Task,
-    };
-    (payload, value)
+    Ok((kind, inner))
 }
 
 /// One answer's (or one event's) payload at the target version: `SendMessageResponse`/`StreamResponse` (A2A 1.0,
 /// wrapped) or the bare kind-tagged object (A2A 0.3); a `GetTask` or `CancelTask` answer is the task itself in both.
-fn answer_payload(op: Op, value: &Value, v1: bool) -> J<'_> {
-    let (payload, inner) = payload_of(value);
+fn answer_payload(op: Op, payload: Payload, inner: &Value, v1: bool) -> J<'_> {
     if matches!(op, Op::GetTask | Op::CancelTask) {
         return task_object(inner, v1);
     }
@@ -841,6 +904,25 @@ pub(crate) struct Output {
     pub(crate) unread: bool,
 }
 
+/// A failure can carry readable error facts or leave the answer's content unread.
+#[derive(Clone)]
+enum ReadFailure {
+    Error(RpcFail),
+    Unread(RpcFail),
+}
+
+impl ReadFailure {
+    fn invalid(message: &str) -> Self {
+        Self::Unread(grpc::invalid_answer(message))
+    }
+
+    fn into_rpc(self) -> RpcFail {
+        match self {
+            Self::Error(fail) | Self::Unread(fail) => fail,
+        }
+    }
+}
+
 impl Answer {
     pub(crate) fn new(op: Op, from: Leg, to: Leg, rpc_id: Option<&str>) -> Answer {
         Answer {
@@ -917,7 +999,7 @@ impl Answer {
                 self.over = true;
                 self.held = Vec::new();
                 if self.stream {
-                    events.push(self.event(Err(grpc::invalid_answer(
+                    events.push(self.event(Err(ReadFailure::invalid(
                         "the agent answered an event larger than busbar reads",
                     ))));
                 }
@@ -937,14 +1019,15 @@ impl Answer {
                 match grpc::unframe(&self.held[done..], payload_limit) {
                     Ok(Some((start, end))) => {
                         let message = &self.held[done + start..done + end];
-                        let read = grpc::answer_message(self.op, message);
+                        let read =
+                            grpc::answer_message(self.op, message).map_err(ReadFailure::Unread);
                         let event = self.event(read.as_ref().map_err(Clone::clone));
                         events.push(event);
                         done += end;
                     }
                     Ok(None) => break,
                     Err(fail) => {
-                        events.push(self.event(Err(fail)));
+                        events.push(self.event(Err(ReadFailure::Unread(fail))));
                         self.over = true;
                         self.held = Vec::new();
                         return;
@@ -973,13 +1056,13 @@ impl Answer {
             let mut events = Vec::new();
             if self.from.binding == Binding::Grpc {
                 if !held.is_empty() && !self.over {
-                    events.push(self.event(Err(grpc::invalid_answer(
+                    events.push(self.event(Err(ReadFailure::invalid(
                         "the agent ended its stream inside a gRPC message",
                     ))));
                 } else if let Some(fail) = self.grpc_fail() {
                     if self.to.binding == Binding::Grpc {
                         self.project(Err(&fail));
-                        return End::GrpcFailure(fail);
+                        return End::GrpcFailure(fail.into_rpc());
                     }
                     events.push(self.event(Err(fail)));
                 }
@@ -996,9 +1079,9 @@ impl Answer {
             return End::Events(events);
         }
         let result = if self.over {
-            let error = grpc::invalid_answer("the agent answered more than busbar reads");
-            self.project(Err(&error));
-            Err(error)
+            let fail = ReadFailure::invalid("the agent answered more than busbar reads");
+            self.project(Err(&fail));
+            Err(fail.into_rpc())
         } else {
             self.whole(held)
         };
@@ -1013,7 +1096,7 @@ impl Answer {
         }
     }
 
-    fn grpc_fail(&self) -> Option<RpcFail> {
+    fn grpc_fail(&self) -> Option<ReadFailure> {
         match &self.grpc {
             GrpcStatus::Missing => Some(grpc::invalid_answer(
                 "the agent's gRPC answer omitted grpc-status",
@@ -1023,28 +1106,26 @@ impl Answer {
             )),
             GrpcStatus::Present(fail) => fail.clone(),
         }
+        .map(ReadFailure::Error)
     }
 
     /// A whole answer, in the relay form.
     fn whole(&mut self, held: Vec<u8>) -> Result<End, RpcFail> {
         let body = if self.from.binding == Binding::Grpc {
-            if let Some(fail) = self.grpc_fail() {
-                self.project(Err(&fail));
-                return Err(fail);
-            }
-            let message = match grpc::unframe(&held, HELD_MAX) {
-                Ok(Some((start, end))) if end == held.len() => &held[start..end],
-                Ok(_) => {
-                    let fail = grpc::invalid_answer("the agent's gRPC answer is not one message");
-                    self.project(Err(&fail));
-                    return Err(fail);
-                }
-                Err(fail) => {
-                    self.project(Err(&fail));
-                    return Err(fail);
+            let read = if let Some(fail) = self.grpc_fail() {
+                Err(fail)
+            } else {
+                match grpc::unframe(&held, HELD_MAX) {
+                    Ok(Some((start, end))) if end == held.len() => {
+                        grpc::answer_message(self.op, &held[start..end])
+                            .map_err(ReadFailure::Unread)
+                    }
+                    Ok(_) => Err(ReadFailure::invalid(
+                        "the agent's gRPC answer is not one message",
+                    )),
+                    Err(fail) => Err(ReadFailure::Unread(fail)),
                 }
             };
-            let read = grpc::answer_message(self.op, message);
             self.render(read.as_ref().map_err(Clone::clone))
         } else {
             match json::parse(&held) {
@@ -1058,11 +1139,13 @@ impl Answer {
                     let payload = self.payload(&root, self.status);
                     self.render(payload)
                 }
-                Err(_) if (400..600).contains(&self.status) => self.render(Err(RpcFail::refused(
-                    self.status,
-                    "the agent refused the request",
-                ))),
-                Err(_) => self.render(Err(grpc::invalid_answer(
+                Err(_) if (400..600).contains(&self.status) => {
+                    self.render(Err(ReadFailure::Error(RpcFail::refused(
+                        self.status,
+                        "the agent refused the request",
+                    ))))
+                }
+                Err(_) => self.render(Err(ReadFailure::invalid(
                     "the agent's answer is not one JSON document",
                 ))),
             }
@@ -1116,7 +1199,7 @@ impl Answer {
         }
         // The error facts cover code and message. Any retained extra member is outside the projection.
         output.unread |= envelope.len() > 3 || error_object.len() > 2;
-        self.project(Err(&rpc_error(error, status)));
+        self.project(Err(&ReadFailure::Error(rpc_error(error, status))));
         true
     }
 
@@ -1134,18 +1217,18 @@ impl Answer {
                 event
             }
             Ok(root) => self.event(self.payload(&root, 200)),
-            Err(_) => self.event(Err(grpc::invalid_answer(
+            Err(_) => self.event(Err(ReadFailure::invalid(
                 "the agent's event is not one JSON document",
             ))),
         }
     }
 
     /// What one JSON document from the agent carries: its payload, or the error it states.
-    fn payload<'v>(&self, root: &'v Value, status: u16) -> Result<&'v Value, RpcFail> {
+    fn payload<'v>(&self, root: &'v Value, status: u16) -> Result<&'v Value, ReadFailure> {
         match self.from.binding {
             Binding::JsonRpc => {
                 if let Some(error) = root.get("error").filter(|e| !e.is_null()) {
-                    return Err(rpc_error(error, status));
+                    return Err(ReadFailure::Error(rpc_error(error, status)));
                 }
                 if !(200..300).contains(&status) {
                     let http = if (400..600).contains(&status) {
@@ -1153,30 +1236,34 @@ impl Answer {
                     } else {
                         502
                     };
-                    return Err(RpcFail::refused(http, "the agent refused the request"));
+                    return Err(ReadFailure::Error(RpcFail::refused(
+                        http,
+                        "the agent refused the request",
+                    )));
                 }
                 root.get("result").ok_or_else(|| {
-                    grpc::invalid_answer("the agent's JSON-RPC answer carries no result")
+                    ReadFailure::invalid("the agent's JSON-RPC answer carries no result")
                 })
             }
             Binding::Rest | Binding::Grpc => {
                 if !(200..300).contains(&status) || root.get("error").is_some_and(Value::is_object)
                 {
-                    return Err(rest_error(root, status));
+                    return Err(ReadFailure::Error(rest_error(root, status)));
                 }
                 Ok(root)
             }
         }
     }
 
-    fn project(&mut self, read: Result<&Value, &RpcFail>) {
+    fn project(&mut self, read: Result<(Payload, &Value), &ReadFailure>) {
         if let Some(output) = &mut self.output {
             let facts = match read {
-                Ok(payload) => output_answer(payload),
-                Err(fail) => crate::output::Answer::Error {
+                Ok((kind, inner)) => output_answer(kind, inner),
+                Err(ReadFailure::Error(fail)) => crate::output::Answer::Error {
                     code: fail.code,
                     message: &fail.message,
                 },
+                Err(ReadFailure::Unread(_)) => crate::output::Answer::Unread,
             };
             output.unread |= facts.unread();
             if facts.write(&mut output.bytes).is_err() {
@@ -1186,9 +1273,12 @@ impl Answer {
     }
 
     /// One answer in the relay form, preserving its classified failure until the caller binding renders it.
-    fn render(&mut self, read: Result<&Value, RpcFail>) -> Result<Vec<u8>, RpcFail> {
+    fn render(&mut self, read: Result<&Value, ReadFailure>) -> Result<Vec<u8>, RpcFail> {
+        let read = read
+            .and_then(|value| payload_of(self.op, self.from, value).map_err(ReadFailure::Unread));
         self.project(read.as_ref().copied());
-        let mapped = answer_payload(self.op, read?, self.to.v1);
+        let (kind, inner) = read.map_err(ReadFailure::into_rpc)?;
+        let mapped = answer_payload(self.op, kind, inner, self.to.v1);
         match self.to.binding {
             Binding::JsonRpc | Binding::Grpc => envelope(&self.id, "result", None, &mapped),
             Binding::Rest => bytes_of(&mapped),
@@ -1206,7 +1296,7 @@ impl Answer {
     }
 
     /// One event in the relay form: `data: <json>` and a blank line.
-    fn event(&mut self, read: Result<&Value, RpcFail>) -> Vec<u8> {
+    fn event(&mut self, read: Result<&Value, ReadFailure>) -> Vec<u8> {
         let body = self
             .render(read)
             .unwrap_or_else(|fail| self.error_body(&fail));
@@ -1359,18 +1449,8 @@ fn output_artifact(value: &Value) -> crate::output::Artifact<'_> {
 }
 
 /// Both versions' envelopes converge here; the output serializer only sees semantic IR.
-fn output_answer(value: &Value) -> crate::output::Answer<'_> {
+fn output_answer(kind: Payload, value: &Value) -> crate::output::Answer<'_> {
     use crate::output::Answer;
-    // A oneof must have one arm. Keep ambiguous or malformed arms unread instead of selecting
-    // the first one and silently hiding content in the others.
-    let arms = ["task", "message", "statusUpdate", "artifactUpdate"];
-    let mut present = arms.iter().filter_map(|name| value.get(*name));
-    if let Some(first) = present.next() {
-        if !first.is_object() || present.next().is_some() {
-            return Answer::Unread;
-        }
-    }
-    let (kind, value) = payload_of(value);
     if matches!(kind, Payload::Task)
         && ["history", "artifacts"]
             .iter()
