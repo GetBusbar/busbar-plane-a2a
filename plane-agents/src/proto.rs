@@ -7,6 +7,8 @@
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Object, Value};
 
+use crate::json;
+
 /// The `@type` of the detail entry an A2A error carries: `google.rpc.ErrorInfo`.
 pub(crate) const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 /// The `ErrorInfo.domain` every A2A error is reported under.
