@@ -642,6 +642,7 @@ impl A2a {
                     out,
                     &RpcFail::refused(403, "origin is not allowed for this agent"),
                 )?;
+                wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
                 return Ok(call);
             }
         }
@@ -654,12 +655,14 @@ impl A2a {
             BrowserLine::Chat => {
                 let Ok(random) = h.random::<RUN_ID_BYTES>() else {
                     call.refuse(out, &RpcFail::refused(503, "the run could not be started"))?;
+                    wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
                     return Ok(call);
                 };
                 match chat::to_run_input(body, &run_id(&random)) {
                     Ok(input) => input,
                     Err(_) => {
                         call.refuse(out, &RpcFail::invalid_request(CHAT_INVALID))?;
+                        wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
                         return Ok(call);
                     }
                 }
@@ -672,6 +675,7 @@ impl A2a {
                 BrowserLine::Chat => CHAT_INVALID,
             };
             call.refuse(out, &RpcFail::invalid_request(why))?;
+            wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
             return Ok(call);
         }
         entitle_agent(&mut call, out)?;
@@ -1313,11 +1317,23 @@ impl Plane for A2a {
             ));
         };
         if agent.protocol == Protocol::AgUi {
-            // An AG-UI agent publishes no card: nothing is fetched and nothing is sighted.
-            return Err(Fail::refused_because(
-                refused::R_INVALID,
+            // An AG-UI agent publishes no card: nothing is fetched and nothing is sighted. The probe is declined
+            // (ATTEMPT ATT_DECLINE alone, which core reads as no verdict), never refused: an error would count
+            // against an agent the plane serves.
+            let declined = Verdict {
+                verdict: plane::ATT_DECLINE,
+                class: plane::FC_NONE,
+                retry_after_s: 0,
+            };
+            wire::attempt(
+                out,
+                declined,
                 "the sighting probe names an agent that speaks ag-ui and publishes no card",
-            ));
+            )?;
+            return Ok(Call {
+                agent: Some(name.to_owned()),
+                ..Call::default()
+            });
         }
         let mut call = Call {
             agent: Some(name.to_owned()),
