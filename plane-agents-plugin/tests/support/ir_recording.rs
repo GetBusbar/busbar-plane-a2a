@@ -115,8 +115,8 @@ impl SessionInput<'_> {
                 bytes,
             } => json!(["piece", from, exchange, flags, STANDARD.encode(bytes)]),
             Self::Upstream(target) => json!(["upstream", {
-                "attempt": target.attempt, "flags": target.flags, "dialect": target.dialect,
-                "model": target.model, "base_path": target.base_path, "upstream": target.upstream,
+                "attempt": target.attempt, "flags": target.flags, "protocol": target.protocol,
+                "member": target.member, "base_path": target.base_path, "upstream": target.upstream,
                 "provider": target.provider, "params": recorded_pairs(target.params),
                 "admission": STANDARD.encode(target.admission)
             }]),
@@ -288,7 +288,7 @@ fn record_cell(
             .expect("upstream route");
         let (method, path) = route.split_once(' ').expect("fixture method and path");
         let (carrier, suffix) = if upstream == "grpc-v10" {
-            (plane::CARRIER_GRPC, path)
+            (plane::CARRIER_DEFAULT, path)
         } else {
             (
                 plane::CARRIER_DEFAULT,

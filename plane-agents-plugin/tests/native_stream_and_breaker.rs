@@ -616,8 +616,8 @@ fn a_retry_after_an_incomplete_event_relays_and_records_the_new_stream() {
         &TargetIn {
             attempt: 1,
             flags: 0,
-            dialect: "a2a",
-            model: "",
+            protocol: "a2a",
+            member: "",
             base_path: "/peer",
             upstream: "vendor",
             provider: "",

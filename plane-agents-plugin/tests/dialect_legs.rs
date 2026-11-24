@@ -766,7 +766,9 @@ fn a_grpc_caller_receives_unavailable_from_a_grpc_agent() {
             Some(("t1", "vendor\nworking\nfar-t1")),
             CARD_GRPC_V10,
         );
-        assert_eq!(seen.call().carrier, plane::CARRIER_GRPC);
+        // The gRPC leg names its protocol on the default carrier (T_PROTOCOL; CARRIER_GRPC is retired).
+        assert_eq!(seen.call().carrier, plane::CARRIER_DEFAULT);
+        assert_eq!(seen.call().protocol.as_deref(), Some("grpc"));
         assert_eq!(seen.call().body, framed(&field(2, b"far-t1")));
 
         let trailers = grpc_trailers("14");
