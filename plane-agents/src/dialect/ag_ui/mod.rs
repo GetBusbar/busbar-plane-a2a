@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Browser ingress for agent runs. The request path selects the caller's wire.
 
+// Test-only until the browser line in session.rs calls it: an unused item fails clippy -D warnings,
+// and the fleet bans a dead_code escape (busbar-release LINT-RULES LR-110, BP06).
+#[cfg(test)]
+pub(crate) mod chat;
 mod exchange;
 pub(super) mod stream;
 pub use exchange::RunExchange;
