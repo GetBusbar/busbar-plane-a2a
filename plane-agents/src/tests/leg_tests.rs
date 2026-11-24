@@ -1347,7 +1347,7 @@ fn unsupported_grpc_version_refuses_before_reading_a_message() {
 #[test]
 fn registration_round_trips_through_each_binding_with_only_target_bytes() {
     let callback = "https://busbar.example/a2a/push";
-    let expected = br#"{"jsonrpc":"2.0","id":1,"method":"tasks/pushNotificationConfig/set","params":{"taskId":"far-1","pushNotificationConfig":{"id":"busbar-far-1","url":"https://busbar.example/a2a/push","authentication":{"schemes":["Bearer"],"credentials":"tok"}}}}"#;
+    let expected = br#"{"jsonrpc":"2.0","id":1,"method":"tasks/pushNotificationConfig/set","params":{"taskId":"far-1","pushNotificationConfig":{"id":"busbar-far-1","url":"https://busbar.example/a2a/push","token":"tok"}}}"#;
     for target in [JSONRPC_V03, REST_V03, JSONRPC_V10, REST_V10, GRPC_V10] {
         let sent = mirror(target, "far-1", callback, "tok").expect("registration");
         let back = request(

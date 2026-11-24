@@ -18,10 +18,18 @@ pub(crate) struct PushConfig<'a> {
     pub(crate) task_id: Option<&'a str>,
     pub(crate) id: Option<&'a str>,
     pub(crate) url: &'a str,
+    /// The config's own `token` (A2A: "a token unique for this task or session"), which the receiver of a
+    /// notification expects back in `X-A2A-Notification-Token`. Busbar's registration with an agent carries its
+    /// per-task push token here; a caller's set naming one is refused by [`crate::push::set_fields`].
+    pub(crate) token: Option<&'a str>,
     pub(crate) authentication: Option<Authentication<'a>>,
 }
 /// The longest config id taken: the key-text bound of the IF's handles (HANDLE, SIGNAL, CHANNEL keys).
 const ID_MAX: usize = 128;
+/// Why a caller's config `token` is refused (busbar takes none from a caller; only its own registration states one).
+const TOKEN_NOT_TAKEN: &str =
+    "a push notification config `token` is not taken: no header or body member of a delivery \
+     would carry it; name the webhook's credential in `authentication`";
 /// UnsupportedOperation (-32004).
 fn unsupported(detail: &str) -> RpcFail {
     RpcFail {
@@ -102,15 +110,15 @@ impl<'a> PushConfig<'a> {
                 "a push notification config must name the `url` busbar is to call",
             ));
         };
-        if config
+        let token = match config
             .get("token")
-            .is_some_and(|t| !t.is_null() && t.as_str() != Some(""))
+            .filter(|v| !v.is_null())
+            .map(Value::as_str)
         {
-            return Err(unsupported(
-                "a push notification config `token` is not taken: no header or body member of a delivery would carry \
-                 it; name the webhook's credential in `authentication`",
-            ));
-        }
+            None | Some(Some("")) => None,
+            Some(Some(token)) if is_field_value(token) => Some(token),
+            _ => return Err(unsupported(TOKEN_NOT_TAKEN)),
+        };
         let id = match config.get("id").filter(|v| !v.is_null()).map(Value::as_str) {
             None | Some(Some("")) => None,
             Some(Some(id)) if is_config_id(id) => Some(id),
@@ -130,8 +138,14 @@ impl<'a> PushConfig<'a> {
             task_id: scope.and_then(|s| s.get("taskId")).and_then(Value::as_str),
             id,
             url,
+            token,
             authentication,
         })
+    }
+
+    /// UnsupportedOperation for a caller's set that names a `token`: busbar does not take one from a caller.
+    pub(crate) fn caller_token_refused(&self) -> Option<RpcFail> {
+        self.token.map(|_| unsupported(TOKEN_NOT_TAKEN))
     }
 }
 
@@ -150,6 +164,7 @@ impl<'a> WirePush<'a> {
                 task_id: Some(task),
                 id: Some(id),
                 url,
+                token: None,
                 authentication: None,
             },
             v1,
@@ -197,6 +212,10 @@ impl Inner<'_> {
             }
         }
         map.serialize_entry("url", wire.config.url)?;
+        // A public answer never repeats a token; only a registration states one.
+        if let (Some(token), false) = (wire.config.token, wire.public) {
+            map.serialize_entry("token", token)?;
+        }
         if let Some(auth) = &wire.config.authentication {
             map.serialize_entry("authentication", &WireAuth(auth, wire.v1))?;
         }

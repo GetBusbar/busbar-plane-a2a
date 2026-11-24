@@ -83,4 +83,4 @@ pub(crate) use operation::{Op, RpcFail, CODE_REFUSED};
 mod exchange;
 pub(crate) use exchange::*;
 mod push;
-pub(crate) use push::{Authentication, PushConfig, WirePush};
+pub(crate) use push::{PushConfig, WirePush};

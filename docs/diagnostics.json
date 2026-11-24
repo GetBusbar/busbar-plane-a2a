@@ -192,8 +192,8 @@
     "plugin": "busbar-plane-agents",
     "slug": "a2a-push-check-unavailable",
     "title": "A2A push registration could not mint its callback token",
-    "summary": "The gateway could not obtain randomness for the callback token or the host returned an unusable signing result. The registration returns 503. The warning identifies the failed stage.",
-    "action": "Check the host random or signature service named in the warning and retry the registration.",
+    "summary": "The gateway could not obtain randomness from the host for the callback token. The registration returns 503 and any held registration stays active.",
+    "action": "Check the host random service and retry the registration.",
     "since": "1.6.0",
     "retired": false
   },

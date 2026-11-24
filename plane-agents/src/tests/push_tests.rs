@@ -9,7 +9,7 @@
 use busbar_plugin_abi::host::CryptoErr;
 use busbar_plugin_abi::need::egress;
 use busbar_plugin_abi::plane::{
-    self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit, PushRec, SignRec, TrustAns,
+    self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit, PushRec, TrustAns,
 };
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
 
@@ -591,12 +591,12 @@ fn assert_missing_push_delete(a2a: &A2a, task: &str, record: &str) {
     );
 }
 
-fn wait_for_push_signature(a2a: &A2a, s: &mut Call) {
-    let mut out = Reply::new();
-    a2a.push_judged(s, plane::DEST_ALLOWED, &mut out, || Ok([2; 32]))
-        .expect("callback accepted");
-    assert_eq!(s.stage, Stage::Minting);
-    assert!(tags(&out).contains(&tag::SIGN));
+/// The set is past its lookup and awaits core's verdict on its callback: its task is reserved and nothing is installed.
+/// This is the one window a set has before its config is held (the token is minted on the verdict itself, with no
+/// signature to wait for); a test installs with `push_minted`, as the verdict does.
+fn awaiting_verdict(s: &Call) {
+    assert_eq!(s.stage, Stage::Judging);
+    assert!(s.push_reservation.is_some());
 }
 
 fn push_state(a2a: &A2a, mac: u8, state: &str) -> push::Inbound {
@@ -711,37 +711,31 @@ fn a_push_set_mints_a_random_token_unsigned_and_holds_only_its_hash() {
 }
 
 #[test]
-fn repeated_push_sets_sign_distinct_registration_inputs() {
+fn repeated_push_sets_mint_distinct_tokens_from_the_host_randomness() {
     let a2a = configured(PUBLISHED);
-    let payloads = [0x24, 0x42].map(|byte| {
+    let tokens = [0x24, 0x42].map(|byte| {
         let mut s = admit_push_set(&a2a, CALLBACK);
         let mut out = Reply::new();
-        let nonce = [byte; 32];
+        let secret = [byte; push::NONCE_LEN];
         a2a.core_answer(
             &mut s,
             plane::P_JUDGED,
             judged(plane::DEST_ALLOWED).as_bytes(),
             &mut out,
             &super::unhashed,
-            || Ok(nonce),
+            || Ok(secret),
         )
-        .expect("minting");
-        assert_eq!(s.stage, Stage::Minting);
-        let (sign, payload) = Records::new(out.as_bytes())
-            .flatten()
-            .find(|record| record.tag == tag::SIGN)
-            .expect("SIGN")
-            .pod_tail::<SignRec>()
-            .expect("a detached signing request");
-        assert_eq!(sign.flags, plane::SIGN_JWS_DETACHED);
-        let mut expected = b"busbar-a2a-push-token/v1\0t1".to_vec();
-        expected.extend_from_slice(&nonce);
-        assert_eq!(payload, expected.as_slice());
-        a2a.push_minted(&mut s, Some([byte; 32]), &mut Reply::new())
-            .expect("registration held after signing");
-        payload.to_vec()
+        .expect("minted");
+        assert_eq!(s.stage, Stage::Trusting);
+        assert!(!tags(&out).contains(&tag::SIGN));
+        let (_, _, token) = s.mirror_of.clone().expect("the token busbar registers");
+        assert_eq!(token, push::token("far-1", &secret));
+        let body = String::from_utf8(s.mirror.clone().expect("the registration")).expect("JSON");
+        assert!(body.contains(&format!(r#""token":"{token}""#)), "{body}");
+        assert!(!body.contains("authentication"), "{body}");
+        token
     });
-    assert_ne!(payloads[0], payloads[1]);
+    assert_ne!(tokens[0], tokens[1]);
 }
 
 #[test]
@@ -754,41 +748,32 @@ fn failed_push_token_mint_preserves_the_held_registration() {
     let book = &a2a.agents["vendor"].pushes;
     let before = book.view("far-1", "t1").expect("config held");
 
-    for nonce in [Err(CryptoErr::Rng), Ok([8; 32])] {
-        let mut replacement = admit_push_set(&a2a, "https://hooks.example.com/replacement");
-        let mut out = Reply::new();
-        let signing_requested = nonce.is_ok();
-        a2a.core_answer(
-            &mut replacement,
-            plane::P_JUDGED,
-            judged(plane::DEST_ALLOWED).as_bytes(),
-            &mut out,
-            &super::unhashed,
-            || nonce,
-        )
-        .expect("verdict processed");
-        if signing_requested {
-            assert!(tags(&out).contains(&tag::SIGN));
-            out = Reply::new();
-            let mut warning = None;
-            a2a.push_signed(&mut replacement, &[], &mut out, |stage| {
-                warning = Some(stage)
-            })
-            .expect("missing signature refused");
-            assert_eq!(warning, Some("push token signature unavailable"));
-        }
+    let mut replacement = admit_push_set(&a2a, "https://hooks.example.com/replacement");
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut replacement,
+        plane::P_JUDGED,
+        judged(plane::DEST_ALLOWED).as_bytes(),
+        &mut out,
+        &super::unhashed,
+        || Err(CryptoErr::Rng),
+    )
+    .expect("verdict processed");
 
-        assert_eq!(response_status(&out), 503);
-        assert_eq!(replacement.stage, Stage::Answered);
-        assert_eq!(book.view("far-1", "t1").as_ref(), Some(&before));
-        assert_eq!(book.len(), 1);
-        assert!(replacement.mirror.is_none());
-        assert!(replacement.push_reservation.is_none());
-        let emitted = tags(&out);
-        for tag in [tag::SIGN, tag::STORE, tag::TRUST, tag::FORWARD, tag::UP_NEW] {
-            assert!(!emitted.contains(&tag), "{emitted:?}");
-        }
+    assert_eq!(response_status(&out), 503);
+    assert_eq!(replacement.stage, Stage::Answered);
+    assert_eq!(book.view("far-1", "t1").as_ref(), Some(&before));
+    assert_eq!(book.len(), 1);
+    assert!(replacement.mirror.is_none());
+    assert!(replacement.push_reservation.is_none());
+    let emitted = tags(&out);
+    for tag in [tag::SIGN, tag::STORE, tag::TRUST, tag::FORWARD, tag::UP_NEW] {
+        assert!(!emitted.contains(&tag), "{emitted:?}");
     }
+    assert!(matches!(
+        push_state(&a2a, 7, "input-required"),
+        push::Inbound::Taken(Some(_))
+    ));
 }
 
 #[test]
@@ -847,7 +832,7 @@ fn a_colliding_task_cannot_replace_or_retire_the_existing_registration() {
         let (owner, other) = (first.task.clone().unwrap(), second.task.clone().unwrap());
         let accepted = push_lookup_answer(&a2a, &mut first, RECORD);
         assert!(tags(&accepted).contains(&tag::JUDGE));
-        wait_for_push_signature(&a2a, &mut first);
+        awaiting_verdict(&first);
 
         let conflicts = |call: &mut Call| {
             let out = push_lookup_answer(&a2a, call, RECORD);
@@ -910,7 +895,7 @@ fn a_colliding_task_cannot_replace_or_retire_the_existing_registration() {
 fn cancelling_the_first_set_before_install_releases_the_slot() {
     let a2a = configured(PUBLISHED);
     let mut first = admit_push_set(&a2a, CALLBACK);
-    wait_for_push_signature(&a2a, &mut first);
+    awaiting_verdict(&first);
     let mut second = looking_push_set_for(&a2a, "t2", CALLBACK);
     drop(first);
     assert!(a2a.agents["vendor"].pushes.is_idle());
@@ -949,7 +934,7 @@ fn a_colliding_task_can_register_after_the_config_is_deleted_or_the_task_ends() 
         let mut second = looking_push_set_for(&a2a, "t2", CALLBACK);
         let out = push_lookup_answer(&a2a, &mut second, "vendor\nworking\nfar-1");
         assert!(tags(&out).contains(&tag::JUDGE));
-        wait_for_push_signature(&a2a, &mut second);
+        awaiting_verdict(&second);
         a2a.push_minted(&mut second, Some([9; 32]), &mut Reply::new())
             .expect("second config held");
         assert_eq!(book.view("far-1", "t2").expect("second config").id, "t2");
@@ -976,7 +961,7 @@ fn two_agents_can_hold_registrations_for_the_same_far_id() {
     let out = push_lookup_answer(&a2a, &mut second, "travel\nworking\nfar-1");
     assert!(tags(&out).contains(&tag::JUDGE));
     for (call, mac, expected_url) in [(&mut first, 7, CALLBACK), (&mut second, 9, other_url)] {
-        wait_for_push_signature(&a2a, call);
+        awaiting_verdict(call);
         a2a.push_minted(call, Some([mac; 32]), &mut Reply::new())
             .expect("the agent's config is held");
         let push::Inbound::Taken(Some(onward)) = push_state(&a2a, mac, "input-required") else {
@@ -1013,11 +998,11 @@ fn push_install_enforces_instance_capacity_across_agent_books() {
     }
     assert_eq!(a2a.pushes_held(), push::HELD_MAX - 1);
 
-    // Both sets are ready for a signature while the instance has one slot left.
+    // Both sets await their verdict while the instance has one slot left.
     let mut first = reserved("vendor", "ours-vendor", "far-vendor");
     let mut second = reserved("travel", "ours-travel", "far-travel");
-    wait_for_push_signature(&a2a, &mut first);
-    wait_for_push_signature(&a2a, &mut second);
+    awaiting_verdict(&first);
+    awaiting_verdict(&second);
     a2a.push_minted(&mut first, Some([2; 32]), &mut Reply::new())
         .expect("the final slot is installed");
     assert_eq!(first.stage, Stage::Trusting);
@@ -1034,7 +1019,7 @@ fn push_install_enforces_instance_capacity_across_agent_books() {
     let mut replacement = reserved("vendor", "ours-0", "far-0");
     let replacement_url = "https://hooks.example.com/replacement";
     replacement.callback = Some(Callback::read(replacement_url).expect("callback"));
-    wait_for_push_signature(&a2a, &mut replacement);
+    awaiting_verdict(&replacement);
     a2a.push_minted(&mut replacement, Some([4; 32]), &mut Reply::new())
         .expect("a replacement is installed at capacity");
     assert_eq!(replacement.stage, Stage::Trusting);
@@ -1088,7 +1073,7 @@ fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_s
         first.push_set = Some(config(CALLBACK, "first", "old-credential"));
         let out = push_lookup_answer(&a2a, &mut first, initial_record);
         assert!(tags(&out).contains(&tag::JUDGE));
-        wait_for_push_signature(&a2a, &mut first);
+        awaiting_verdict(&first);
         a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new())
             .expect("original config held");
         super::finish_set(&mut first, &mut Reply::new()).expect("first set finished");
@@ -1107,7 +1092,7 @@ fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_s
         replacement.push_set = Some(config(REPLACEMENT, "rotated", "new-credential"));
         let out = push_lookup_answer(&a2a, &mut replacement, replacement_record);
         assert!(tags(&out).contains(&tag::JUDGE));
-        wait_for_push_signature(&a2a, &mut replacement);
+        awaiting_verdict(&replacement);
         let book = &a2a.agents["vendor"].pushes;
         let original = book.view("far-1", "t1").expect("original config");
         assert_missing_push_delete(&a2a, "t2", LEGACY);
@@ -1191,7 +1176,7 @@ fn completion_during_rotation_invalidates_the_old_token_and_refuses_the_replacem
         if !during_lookup {
             let out = push_lookup_answer(&a2a, &mut replacement, "vendor\nworking\nfar-1");
             assert!(tags(&out).contains(&tag::JUDGE));
-            wait_for_push_signature(&a2a, &mut replacement);
+            awaiting_verdict(&replacement);
         }
         assert!(matches!(
             push_state(&a2a, 7, "completed"),
@@ -1271,11 +1256,7 @@ fn a_terminal_observation_retires_a_pending_first_registration() {
     let a2a = configured(PUBLISHED);
     let mut pending = admit_push_set(&a2a, CALLBACK);
     let book = &a2a.agents["vendor"].pushes;
-    a2a.push_judged(&mut pending, plane::DEST_ALLOWED, &mut Reply::new(), || {
-        Ok([7; 32])
-    })
-    .expect("waiting for the signer");
-    assert_eq!(pending.stage, Stage::Minting);
+    awaiting_verdict(&pending);
     assert!(book.view("far-1", "t1").is_none());
 
     a2a.push_observe(&Call {

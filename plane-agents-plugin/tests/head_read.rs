@@ -10,8 +10,15 @@ use busbar_plugin_abi::plane::{self, tag};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 
-/// What this plane's code reads, written out by hand from its read sites (session.rs request head loop and the origin check).
-const READS: &[&str] = &["a2a-extensions", "a2a-version", "content-type", "origin"];
+/// What this plane's code reads, written out by hand from its read sites (session.rs request head loop, the origin
+/// check, and the push callback's `X-A2A-Notification-Token` in `push_in`).
+const READS: &[&str] = &[
+    "a2a-extensions",
+    "a2a-version",
+    "content-type",
+    "origin",
+    "x-a2a-notification-token",
+];
 
 /// The eight head fields the engine used to hard-code by name (`CLIENT_CREDENTIAL_FIELDS` of the kernel's
 /// plane port): every one a credential carrier. They were a deny-list, so none is a field a plane reads: the

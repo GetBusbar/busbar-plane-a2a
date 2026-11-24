@@ -3,26 +3,25 @@
 
 //! Push notifications, delivered (docs/a2a.md "Push notifications"; the site's docs/a2a.mdx "Push notifications",
 //! C16 and C117's PUSH-DELIVER cases), proved at the admitted native boundary with the plugin test host. Core is
-//! played step by step: the caller's own task record, the destination judge, the host's signature, the trust book
+//! played step by step: the caller's own task record, the destination judge, the host's randomness, the trust book
 //! and the agent's answers are canned records, and every effect the plane states is logged in order.
 //!
 //! What the plane promises and these tests hold it to:
 //! - a caller sets a push config on a task Busbar holds as live (every binding's set verb); the caller's URL and
 //!   credential never reach the agent: Busbar registers its own callback, `<public_url>/a2a/push`, with the agent
-//!   under a per-task token, and every byte sent to the agent is scanned for the caller's canaries;
+//!   under a per-task token in the config's own `token` member, and every byte sent to the agent is scanned for
+//!   the caller's canaries;
 //! - an `http` callback is refused by scheme whatever the judge answers, and no setting relaxes it;
 //! - the callback is judged at registration and again for every delivery: a host that turns private between the
 //!   two is refused then, and nothing is queued;
 //! - an event the agent pushes is one PUSH to the caller's webhook, composed from Busbar's own ids, never the
 //!   agent's; the plane states it once and never again (its retries, at most three attempts, are core's queue's);
-//! - the token is `<agent's task id>.<64 lower-case hex>` from the host's signature; a wrong token, another task's
-//!   token, or the token of a task that has ended is refused 401 and costs nothing further (no judge, no push);
+//! - the token is `<agent's task id>.<64 lower-case hex>` of 256 random bits, nothing signed, presented back in
+//!   `X-A2A-Notification-Token` (never `Authorization`); a wrong token, another task's token, or the token of a
+//!   task that has ended is refused 401 and costs nothing further (no judge, no push);
 //! - Busbar's card says `pushNotifications: true` only with an `https` `public_url`.
 
-use base64::Engine as _;
-use busbar_plugin_abi::plane::{
-    self, tag, JudgeAns, LookupHit, SignedRec, TrustAns, SIGN_JWS_DETACHED,
-};
+use busbar_plugin_abi::plane::{self, tag, JudgeAns, LookupHit, TrustAns};
 use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, Writer};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::harness::Harness;
@@ -47,8 +46,6 @@ const HOOK_HOST: &[u8] = b"hooks.example.com";
 const SECRET: &[u8] = b"caller-secret-7f3a";
 /// The agent's address and its own task ids: what must never reach the caller's webhook.
 const BACKEND: &str = "/backend";
-/// The domain the token signs ahead of the task id and registration nonce (docs/a2a.md "The callback token").
-const DOMAIN: &[u8] = b"busbar-a2a-push-token/v1\0";
 /// The agent card the look reads (pinned by the connection: any JSON card).
 const CARD: &[u8] = br#"{"name":"Vendor","version":"1.0"}"#;
 
@@ -95,13 +92,8 @@ impl Log {
                 ("store", d)
             }
             PlaneOut::Judge { dest, .. } => ("judge", dest.as_bytes().to_vec()),
-            PlaneOut::Sign { flags, payload, .. } => {
-                assert_eq!(
-                    flags, SIGN_JWS_DETACHED,
-                    "the token is a detached signature"
-                );
-                ("sign", payload.to_vec())
-            }
+            // Core is asked to sign nothing for a push registration: any SIGN is counted and refused by the tests.
+            PlaneOut::Sign { payload, .. } => ("sign", payload.to_vec()),
             PlaneOut::Trust { check, .. } => ("trust", check.to_string().into_bytes()),
             PlaneOut::Sight { party, .. } => ("sight", party.as_bytes().to_vec()),
             PlaneOut::Push { recs, .. } => {
@@ -233,7 +225,7 @@ fn request<'a>(route: u32, method: &'a str, path: &'a str) -> PlaneIn<'a> {
     }
 }
 
-/// The agent's `POST /a2a/push`: public, no identity, the token as `Authorization: Bearer`.
+/// The agent's `POST /a2a/push`: public, no identity, the token in `X-A2A-Notification-Token`.
 fn pushed<'a>(headers: &'a [Pair<'a>]) -> PlaneIn<'a> {
     PlaneIn {
         route: PUSH_IN,
@@ -249,10 +241,6 @@ fn pushed<'a>(headers: &'a [Pair<'a>]) -> PlaneIn<'a> {
         work: "",
         ticket_record: &[],
     }
-}
-
-fn bearer(token: &str) -> String {
-    format!("Bearer {token}")
 }
 
 fn header<'a>(name: &'a str, value: &'a str) -> Pair<'a> {
@@ -302,40 +290,45 @@ fn judged(verdict: u32) -> Reply {
     r
 }
 
-/// The host's deterministic 64-byte detached signature under SIGN check 1.
-fn signed(byte: u8) -> Reply {
-    let mut nested = Reply::new();
-    nested
-        .put_text(tag::SG_PROTECTED, "eyJhbGciOiJFZERTQSJ9")
-        .expect("protected");
-    nested
-        .put_text(
-            tag::SG_SIGNATURE,
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-                std::array::from_fn::<_, 64, _>(|i| byte.wrapping_add(i as u8)),
-            ),
-        )
-        .expect("signature");
-    let mut r = Reply::new();
-    r.put_pod_tail(
-        tag::SIGNED,
-        &SignedRec {
-            check: 1,
-            status: 0,
-        },
-        nested.as_bytes(),
-    )
-    .expect("signed");
-    r
+/// The first value of member `name` at any depth of `value`.
+fn member<'v>(value: &'v serde_json::Value, name: &str) -> Option<&'v serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get(name)
+            .or_else(|| map.values().find_map(|inner| member(inner, name))),
+        serde_json::Value::Array(items) => items.iter().find_map(|inner| member(inner, name)),
+        _ => None,
+    }
 }
 
-/// The expected token carries the first 32 signature octets, in order.
-fn token_of(far: &str, byte: u8) -> String {
-    let mut token = format!("{far}.");
-    for offset in 0..32 {
-        token.push_str(&format!("{:02x}", byte.wrapping_add(offset)));
-    }
-    token
+/// The token Busbar registered with the agent in `log`: the `token` member of the registration it sent (no
+/// `authentication`: the token is never a credential the agent would put in `Authorization`).
+fn registered_token(log: &Log) -> String {
+    let registration = log
+        .of("up_body")
+        .filter_map(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+        .find(|body| body.to_string().contains("/a2a/push"))
+        .expect("Busbar's registration was sent to the agent");
+    assert!(
+        member(&registration, "authentication").is_none(),
+        "the token is not handed over as a credential: {registration}"
+    );
+    let token = member(&registration, "token")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("the registration carries the token: {registration}"));
+    let (_, hex) = token.rsplit_once('.').expect("<far>.<hex>");
+    assert_eq!(hex.len(), 64, "256 bits as 64 hex digits: {token}");
+    assert!(
+        hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{token}"
+    );
+    token.to_owned()
+}
+
+/// `token` with its last hex digit changed: the same shape, another secret.
+fn forged(token: &str) -> String {
+    let (head, last) = token.split_at(token.len() - 1);
+    format!("{head}{}", if last == "0" { "1" } else { "0" })
 }
 
 fn trusted(check: u32) -> Reply {
@@ -387,14 +380,15 @@ fn set_body(url: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// A whole set on `task` (the agent's id `far`), the host signing with `byte`, the agent accepting Busbar's
-/// callback: the log of every effect, ending with the caller's answer.
+/// A whole set on `task` (the agent's id `far`), the token minted from the host's randomness on the judge's
+/// verdict, the agent accepting Busbar's callback: the log of every effect, ending with the caller's answer, and
+/// the token Busbar registered.
 macro_rules! register {
-    ($port:expr, $task:expr, $far:expr, $byte:expr) => {
-        register!($port, $task, $far, $byte, "working")
+    ($port:expr, $task:expr, $far:expr) => {
+        register!($port, $task, $far, "working")
     };
-    ($port:expr, $task:expr, $far:expr, $byte:expr, $state:expr) => {{
-    let (port, task, far, byte): (&_, &str, &str, u8) = (&$port, $task, $far, $byte);
+    ($port:expr, $task:expr, $far:expr, $state:expr) => {{
+    let (port, task, far): (&_, &str, &str) = (&$port, $task, $far);
     let mut log = Log::default();
     let path = format!("/a2a/tasks/{task}/pushNotificationConfigs");
     let body = set_body(HOOK);
@@ -423,23 +417,7 @@ macro_rules! register {
         judged(plane::DEST_ALLOWED).as_bytes(),
         log
     );
-    let payloads: Vec<_> = log.of("sign").collect();
-    assert_eq!(payloads.len(), 1, "the host signs once per registration");
-    let prefix = [DOMAIN, task.as_bytes()].concat();
-    assert_eq!(
-        payloads[0].strip_prefix(prefix.as_slice()).map(<[u8]>::len),
-        Some(32),
-        "the host signs the domain, Busbar's task id and a 32-byte nonce"
-    );
-    piece!(
-        port,
-        session,
-        plane::FROM_CORE,
-        0,
-        plane::P_SIGNED,
-        signed(byte).as_bytes(),
-        log
-    );
+    assert_eq!(log.count("sign"), 0, "core is asked to sign nothing for a push token");
     assert_eq!(log.texts("trust"), ["1"], "the agent's card is asked first");
     assert_eq!(log.count("forward"), 0, "nothing goes out before the book");
     piece!(
@@ -503,7 +481,8 @@ macro_rules! register {
         log
     );
     port.end(session, &mut |o| log.take(o)).expect("end");
-    log
+    let token = registered_token(&log);
+    (log, token)
     }};
 }
 
@@ -517,8 +496,7 @@ macro_rules! push_event {
         let (port, token, body, verdict): (&_, &str, &[u8], u32) =
             (&$port, $token, $body, $verdict);
         let mut log = Log::default();
-        let auth = bearer(token);
-        let headers = [header("authorization", &auth)];
+        let headers = [header("x-a2a-notification-token", token)];
         let mut session = port
             .request(&pushed(&headers), body, &mut |o| log.take(o))
             .expect("request");
@@ -564,7 +542,7 @@ impl Push {
 fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_callers_webhook() {
     let host = harness();
     let port = host.open_plane("push-deliver", PUBLISHED).expect("open");
-    let log = register!(port, "t1", "far-1", 7);
+    let (log, token) = register!(port, "t1", "far-1");
 
     let to_agent = log.to_agent();
     assert!(!to_agent.is_empty(), "the agent was sent the registration");
@@ -576,7 +554,6 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
             String::from_utf8_lossy(&to_agent)
         );
     }
-    let token = token_of("far-1", 7);
     for busbars in [b"https://gw.example/a2a/push".as_slice(), token.as_bytes()] {
         assert!(
             contains(&to_agent, busbars),
@@ -767,9 +744,9 @@ fn native_push_a_callback_turned_private_is_refused_at_delivery() {
     let port = host
         .open_plane("push-private-deliver", PUBLISHED)
         .expect("open");
-    register!(port, "t1", "far-1", 7);
+    let (_, token) = register!(port, "t1", "far-1");
     let event = br#"{"id":"far-1","kind":"task","status":{"state":"input-required"}}"#;
-    let push = push_event!(port, &token_of("far-1", 7), event, plane::DEST_INTERNAL);
+    let push = push_event!(port, &token, event, plane::DEST_INTERNAL);
     assert_eq!(push.log.texts("judge"), [HOOK], "judged again at delivery");
     assert_eq!(push.log.statuses(), [202], "{}", push.text());
     assert_eq!(
@@ -790,8 +767,7 @@ fn native_push_a_callback_turned_private_is_refused_at_delivery() {
 fn native_push_an_event_is_pushed_once_and_never_again_by_the_plane() {
     let host = harness();
     let port = host.open_plane("push-once", PUBLISHED).expect("open");
-    register!(port, "t1", "far-1", 7);
-    let token = token_of("far-1", 7);
+    let (_, token) = register!(port, "t1", "far-1");
     let interrupted = br#"{"id":"far-1","kind":"task","status":{"state":"input-required"}}"#;
     let first = push_event!(port, &token, interrupted, plane::DEST_ALLOWED);
     assert_eq!(first.log.count("push"), 1, "{}", first.text());
@@ -813,14 +789,15 @@ fn native_push_an_event_is_pushed_once_and_never_again_by_the_plane() {
 fn native_push_a_token_is_bound_to_its_task_and_dies_with_it() {
     let host = harness();
     let port = host.open_plane("push-token", PUBLISHED).expect("open");
-    register!(port, "t1", "far-1", 7);
-    register!(port, "t2", "far-2", 9);
+    let (_, token) = register!(port, "t1", "far-1");
+    let (_, other_token) = register!(port, "t2", "far-2");
+    assert_ne!(token, other_token, "each registration draws its own secret");
     let event = |far: &str, state: &str| {
         format!(r#"{{"id":"{far}","kind":"task","status":{{"state":"{state}"}}}}"#).into_bytes()
     };
 
-    // Task 1's signature presented for task 2, a forged signature, no token at all.
-    let crossed = format!("far-2.{}", &token_of("far-1", 7)["far-1.".len()..]);
+    // Task 1's secret presented for task 2, a forged secret, no token at all.
+    let crossed = format!("far-2.{}", &token["far-1.".len()..]);
     push_event!(
         port,
         &crossed,
@@ -830,7 +807,7 @@ fn native_push_a_token_is_bound_to_its_task_and_dies_with_it() {
     .refused(401);
     push_event!(
         port,
-        &token_of("far-1", 8),
+        &forged(&token),
         &event("far-1", "working"),
         plane::DEST_ALLOWED
     )
@@ -845,7 +822,6 @@ fn native_push_a_token_is_bound_to_its_task_and_dies_with_it() {
     Push { log }.refused(401);
 
     // Task 1 ends: its terminal report is delivered, and then its token is dead.
-    let token = token_of("far-1", 7);
     let done = push_event!(
         port,
         &token,
@@ -875,19 +851,19 @@ fn native_push_a_token_is_bound_to_its_task_and_dies_with_it() {
     // Task 2's token still serves task 2.
     let other = push_event!(
         port,
-        &token_of("far-2", 9),
+        &other_token,
         &event("far-2", "input-required"),
         plane::DEST_ALLOWED
     );
     assert_eq!(other.log.count("push"), 1, "{}", other.text());
 }
 
-/// The push callback is CALLER_PUBLIC on the admitted image, never ANYONE: core reads no busbar credential there and
-/// ignores a presented one, so the agent's own bearer (busbar's per-task token, which no busbar auth instance knows)
-/// is never verified by core, refused with core's 401 or stripped: it reaches the plane as sent, under
-/// `PlaneReq.auth` CALLER_PUBLIC with no identity, and the plane alone judges it. A foreign bearer is therefore
-/// answered by the plane's own push-token refusal, and the registered one is delivered. Busbar's card and the RFC
-/// 9728 document are public the same way.
+/// The push callback is CALLER_PUBLIC on the admitted image, never ANYONE: core reads no busbar credential there, and
+/// the agent presents busbar's per-task token (which no busbar auth instance knows) in A2A's own
+/// `X-A2A-Notification-Token` field, which no auth kind carries: it reaches the plane as sent, under `PlaneReq.auth`
+/// CALLER_PUBLIC with no identity, and the plane alone judges it. A foreign token is answered by the plane's own
+/// push-token refusal, the registered one in `Authorization` alone is not read (that field is core's), and the
+/// registered one in its own field is delivered. Busbar's card and the RFC 9728 document are public the same way.
 #[test]
 fn native_push_the_callback_is_public_so_the_agents_own_bearer_is_judged_by_the_plane() {
     const RESOURCE_METADATA: u32 = 13;
@@ -902,10 +878,10 @@ fn native_push_the_callback_is_public_so_the_agents_own_bearer_is_judged_by_the_
     }
     assert_eq!(pushed(&[]).auth, plane::CALLER_PUBLIC);
     assert!(pushed(&[]).identity.is_empty());
-    register!(port, "t1", "far-1", 7);
+    let (_, token) = register!(port, "t1", "far-1");
     let event = br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#;
 
-    // A bearer busbar never issued: the plane saw it (core ignored it) and refuses it in its own words.
+    // A token busbar never issued: the plane saw it and refuses it in its own words.
     let foreign = push_event!(port, "not-a-busbar-token", event, plane::DEST_ALLOWED);
     foreign.refused(401);
     assert!(
@@ -916,8 +892,18 @@ fn native_push_the_callback_is_public_so_the_agents_own_bearer_is_judged_by_the_
         foreign.text()
     );
 
-    // The token busbar registered, presented as the agent's own bearer: delivered.
-    let delivered = push_event!(port, &token_of("far-1", 7), event, plane::DEST_ALLOWED);
+    // The registered token as an `Authorization` bearer only: not the field the plane reads, so refused.
+    let mut log = Log::default();
+    let bearer = format!("Bearer {token}");
+    let headers = [header("authorization", &bearer)];
+    let session = port
+        .request(&pushed(&headers), event, &mut |o| log.take(o))
+        .expect("request");
+    port.end(session, &mut |o| log.take(o)).expect("end");
+    Push { log }.refused(401);
+
+    // The token busbar registered, in its own field: delivered.
+    let delivered = push_event!(port, &token, event, plane::DEST_ALLOWED);
     assert_eq!(delivered.log.statuses(), [202], "{}", delivered.text());
     assert_eq!(delivered.log.count("push"), 1, "{}", delivered.text());
 }
@@ -928,8 +914,7 @@ fn native_push_the_callback_is_public_so_the_agents_own_bearer_is_judged_by_the_
 fn native_push_the_push_endpoint_bounds_size_shape_and_volume() {
     let host = harness();
     let port = host.open_plane("push-bounds", PUBLISHED).expect("open");
-    register!(port, "t1", "far-1", 7);
-    let token = token_of("far-1", 7);
+    let (_, token) = register!(port, "t1", "far-1");
     push_event!(
         port,
         &token,
@@ -961,7 +946,7 @@ fn native_push_the_push_endpoint_bounds_size_shape_and_volume() {
 fn native_push_get_list_and_delete_answer_from_busbar_and_never_echo_the_credential() {
     let host = harness();
     let port = host.open_plane("push-read", PUBLISHED).expect("open");
-    register!(port, "t1", "far-1", 7);
+    let (_, token) = register!(port, "t1", "far-1");
     let headers = [Pair {
         name: Str::new("A2A-Version"),
         value: Bytes::new(b"1.0"),
@@ -1043,7 +1028,7 @@ fn native_push_get_list_and_delete_answer_from_busbar_and_never_echo_the_credent
         }
     }
     let event = br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#;
-    push_event!(port, &token_of("far-1", 7), event, plane::DEST_ALLOWED).refused(401);
+    push_event!(port, &token, event, plane::DEST_ALLOWED).refused(401);
 }
 
 /// The JSON-RPC set (v1.0 spelling) takes the same path: the caller's url and credential never reach the agent.
@@ -1083,18 +1068,9 @@ fn native_push_the_json_rpc_set_never_hands_the_agent_the_callers_callback() {
     );
     assert_eq!(
         log.count("sign"),
-        1,
+        0,
         "{:?}",
         log.evs.iter().map(|e| e.0).collect::<Vec<_>>()
-    );
-    piece!(
-        port,
-        session,
-        plane::FROM_CORE,
-        0,
-        plane::P_SIGNED,
-        signed(7).as_bytes(),
-        log
     );
     piece!(
         port,
@@ -1172,6 +1148,10 @@ fn native_push_the_json_rpc_set_never_hands_the_agent_the_callers_callback() {
         );
     }
     assert_eq!(log.statuses(), [200]);
+    assert!(
+        registered_token(&log).starts_with("far-1."),
+        "the v1.0 registration carries the token in its own member"
+    );
     let answer: serde_json::Value = serde_json::from_slice(&log.body()).expect("JSON");
     assert_eq!(answer["id"], 3, "{answer}");
     assert_eq!(answer["result"]["url"], HOOK, "{answer}");
@@ -1217,9 +1197,9 @@ fn native_push_uses_the_configured_ca_and_the_registered_task_context() {
     let bag = serde_json::to_vec(&bag).expect("encode config");
     let host = harness();
     let port = host.open_plane("push-trust-context", &bag).expect("open");
-    register!(port, "t1", "far-1", 7, "working\x1f80\x1fconversation-2");
+    let (_, token) = register!(port, "t1", "far-1", "working\x1f80\x1fconversation-2");
     let event = br#"{"id":"far-1","contextId":"backend-only","kind":"task","status":{"state":"input-required"}}"#;
-    let pushed = push_event!(port, &token_of("far-1", 7), event, plane::DEST_ALLOWED);
+    let pushed = push_event!(port, &token, event, plane::DEST_ALLOWED);
     let queued = pushed.log.texts("push");
     let [delivery] = queued.as_slice() else {
         panic!("one delivery");

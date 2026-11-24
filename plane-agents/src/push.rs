@@ -12,11 +12,12 @@
 //!
 //! A callback the set verb registers is held in this instance's [`Book`] for the task's agent, with the caller's
 //! credential, until the task ends or the config is deleted. Busbar registers its OWN callback with the agent,
-//! `<public_url>/a2a/push`, under a per-task token ([`ask_token`], [`token`]): the first 32 bytes of the host
-//! signing service's signature over [`TOKEN_DOMAIN`], busbar's task id and a fresh 32-byte host nonce. The
-//! token is 64 lower-case hex digits after the agent's task id. A replacement registration rotates it. When the
-//! agent pushes an event to that endpoint ([`inbound`]), the token is checked in constant time against the held
-//! registration. The push is bounded (a fixed 60-second window of 60, 64 KiB), the reported state goes through
+//! `<public_url>/a2a/push`, under a per-task token ([`token`]) in the config's own `token` member: 256 bits from
+//! the host's CSPRNG, as 64 lower-case hex digits after the agent's task id. Nothing is signed: core is asked for
+//! no signature. The plane holds only the secret's SHA-256, and a replacement registration rotates it. When the
+//! agent pushes an event to that endpoint ([`inbound`]) it presents the token in `X-A2A-Notification-Token`; the
+//! presented secret's SHA-256 is compared in constant time with the hash held for that one task. The push is
+//! bounded (a fixed 60-second window of 60, 64 KiB), the reported state goes through
 //! the transition rule, and a move is delivered onward
 //! ([`Onward`]): judged again by core, then one PUSH intent to the caller's webhook, composed from busbar's own ids
 //! and never from the pushed body. Core's push queue dials it through its guard (judging every connection again),
@@ -30,8 +31,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::host::ct_eq;
 use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::plane::{self, tag, JudgeAns, JudgeRec, PushRec, SignRec, SignedRec};
+use busbar_plugin_abi::plane::{self, tag, JudgeAns, JudgeRec, PushRec};
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, Writer};
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
@@ -56,13 +58,13 @@ const INLINE_KEYS: &[&str] = &["pushNotificationConfig", "taskPushNotificationCo
 
 /// Busbar's own callback endpoint under `public_url`'s origin (the plane's [`crate::route::PUSH_IN`] route).
 pub(crate) const CALLBACK_PATH: &str = "/a2a/push";
-/// The versioned domain a token's signature covers ahead of busbar's task id and the registration nonce.
-const TOKEN_DOMAIN: &[u8] = b"busbar-a2a-push-token/v1\0";
-/// The host's random bytes per token mint.
+/// The head field an agent presents busbar's per-task token in at [`CALLBACK_PATH`]: A2A's own notification-token
+/// field, which no auth kind carries (stated in [`crate::HEAD_READ`] so core lends it; `authorization` never is).
+pub(crate) const TOKEN_FIELD: &str = "x-a2a-notification-token";
+/// The bytes of a token's secret: 256 bits drawn from the host's CSPRNG per registration (docs/a2a.md: 64
+/// lower-case hex digits after the agent's task id).
 pub(crate) const NONCE_LEN: usize = 32;
-/// The SIGN check number of a token (one per request).
-const CHECK_SIGN: u32 = 1;
-/// The bytes of the host's signature a token carries (docs/a2a.md: the first 32, as 64 lower-case hex digits).
+/// The bytes the plane holds per token: the SHA-256 of its secret.
 const MAC_LEN: usize = 32;
 /// The most registrations one instance holds (docs/a2a.md: at most 4096 tokens per instance).
 pub(crate) const HELD_MAX: usize = 4096;
@@ -401,6 +403,9 @@ pub(crate) fn set_fields(
         Binding::JsonRpc | Binding::Grpc => root.get("params"),
     };
     let config = crate::ir::PushConfig::read(scope)?;
+    if let Some(refused) = config.caller_token_refused() {
+        return Err(refused);
+    }
     Ok(SetCfg {
         id: config.id.map(str::to_owned),
         credential: config.authentication.and_then(|a| {
@@ -478,88 +483,29 @@ pub(crate) fn named_config(
     }
 }
 
-/// SIGN the registration token for busbar's task `ours`: a detached signature over [`TOKEN_DOMAIN`], the task
-/// id and a fresh, fixed-length host nonce (core picks the key and keeps custody of it).
-pub(crate) fn ask_token<W: Writer>(
-    out: &mut W,
-    ours: &str,
-    nonce: &[u8; NONCE_LEN],
-) -> Result<(), Fail> {
-    let mut payload = Vec::with_capacity(TOKEN_DOMAIN.len() + ours.len() + nonce.len());
-    payload.extend_from_slice(TOKEN_DOMAIN);
-    payload.extend_from_slice(ours.as_bytes());
-    payload.extend_from_slice(nonce);
-    out.put_pod_tail(
-        tag::SIGN,
-        &SignRec {
-            check: CHECK_SIGN,
-            flags: plane::SIGN_JWS_DETACHED,
-        },
-        &payload,
-    )?;
-    Ok(())
-}
-
-/// The first [`MAC_LEN`] bytes of the signature core answered for [`ask_token`] (P_SIGNED); None when it refused
-/// or its signature is shorter.
-pub(crate) fn mac_in(bytes: &[u8]) -> Option<[u8; MAC_LEN]> {
-    let (head, nested) = Records::new(bytes)
-        .flatten()
-        .filter(|rec| rec.tag == tag::SIGNED)
-        .filter_map(|rec| rec.pod_tail::<SignedRec>().ok())
-        .find(|(head, _)| head.check == CHECK_SIGN)?;
-    if head.status != 0 {
-        return None;
-    }
-    let signature = Records::new(nested)
-        .flatten()
-        .find(|rec| rec.tag == tag::SG_SIGNATURE)?;
-    let raw = base64url(signature.text().ok()?)?;
-    raw.get(..MAC_LEN)?.try_into().ok()
-}
-
-/// Unpadded (or padded) base64url (RFC 4648 section 5); None for any other text.
-fn base64url(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim_end_matches('=');
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let mut bits: u32 = 0;
-    let mut held = 0;
-    for b in text.bytes() {
-        let sextet = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => return None,
-        };
-        bits = (bits << 6) | u32::from(sextet);
-        held += 6;
-        if held >= 8 {
-            held -= 8;
-            out.push(u8::try_from((bits >> held) & 0xff).ok()?);
-        }
-    }
-    Some(out)
-}
-
-/// The token the agent presents for its task `far`: `<far>.<64 lower-case hex>`.
-pub(crate) fn token(far: &str, mac: &[u8; MAC_LEN]) -> String {
+/// The token the agent presents for its task `far`: `<far>.<64 lower-case hex>`, the hex the task's
+/// [`NONCE_LEN`]-byte random secret. It is answered to the agent once, in its registration, and never held.
+pub(crate) fn token(far: &str, secret: &[u8; NONCE_LEN]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(far.len() + 1 + 2 * MAC_LEN);
+    let mut out = String::with_capacity(far.len() + 1 + 2 * NONCE_LEN);
     out.push_str(far);
     out.push('.');
-    for b in mac {
+    for b in secret {
         out.push(char::from(HEX[usize::from(b >> 4)]));
         out.push(char::from(HEX[usize::from(b & 0x0f)]));
     }
     out
 }
 
-/// A presented token's task id and signature bytes; None unless it is `<id>.<64 lower-case hex>`.
-fn read_token(text: &str) -> Option<(&str, [u8; MAC_LEN])> {
+/// What the plane holds for a token: the SHA-256 of its secret, never the secret.
+fn held_of(secret: &[u8; NONCE_LEN]) -> [u8; MAC_LEN] {
+    busbar_contract::crypto::sha256(secret)
+}
+
+/// A presented token's task id and secret; None unless it is `<id>.<64 lower-case hex>`.
+fn read_token(text: &str) -> Option<(&str, [u8; NONCE_LEN])> {
     let (far, hex) = text.rsplit_once('.')?;
-    if far.is_empty() || hex.len() != 2 * MAC_LEN {
+    if far.is_empty() || hex.len() != 2 * NONCE_LEN {
         return None;
     }
     let digit = |b: u8| match b {
@@ -567,25 +513,23 @@ fn read_token(text: &str) -> Option<(&str, [u8; MAC_LEN])> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         _ => None,
     };
-    let mut mac = [0; MAC_LEN];
-    for (slot, pair) in mac.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+    let mut secret = [0; NONCE_LEN];
+    for (slot, pair) in secret.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
         *slot = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
-    Some((far, mac))
+    Some((far, secret))
 }
 
-/// `a == b` in time that depends on neither's bytes.
-fn same(a: &[u8; MAC_LEN], b: &[u8; MAC_LEN]) -> bool {
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// The token an `Authorization: Bearer <token>` value presents.
-pub(crate) fn bearer(value: &[u8]) -> Option<&str> {
+/// The token an `X-A2A-Notification-Token` value presents: the token itself (a leading `Bearer ` scheme word is
+/// read past, so a value copied from an `Authorization` spelling still names the same token).
+fn presented(value: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(value).ok()?.trim();
-    let (scheme, token) = text.split_once(' ')?;
-    scheme
-        .eq_ignore_ascii_case("bearer")
-        .then_some(token.trim_start())
+    let token = match text.split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => token.trim_start(),
+        Some(_) => return None,
+        None => text,
+    };
+    (!token.is_empty()).then_some(token)
 }
 
 /// The instance retains each authenticated task's count for the whole fixed window, even after
@@ -646,9 +590,9 @@ impl Budgets {
     }
 }
 
-/// One task's registration: busbar's id for it, the token's signature bytes (None: no token was minted, so the
-/// agent cannot push), the caller's config and credential, the version it was set in, the state the task was
-/// last seen in.
+/// One task's registration: busbar's id for it, the SHA-256 of its token's secret (None: no token was minted, so
+/// the agent cannot push; the secret itself is never held), the caller's config and credential, the version it was
+/// set in, the state the task was last seen in. It is forgotten when the task ends or the config is deleted.
 pub(crate) struct Reg {
     ours: String,
     context: Option<String>,
@@ -661,10 +605,11 @@ pub(crate) struct Reg {
 }
 
 impl Reg {
-    /// The registration a set verb makes for busbar's task `ours`, last seen in `state`.
+    /// The registration a set verb makes for busbar's task `ours`, last seen in `state`, under the token minted from
+    /// `secret` (of which only its SHA-256 is kept).
     pub(crate) fn new(
         ours: &str,
-        mac: Option<[u8; MAC_LEN]>,
+        secret: Option<[u8; NONCE_LEN]>,
         set: &SetCfg,
         url: &Callback,
         v1: bool,
@@ -676,7 +621,7 @@ impl Reg {
             context: context
                 .filter(|context| !context.is_empty())
                 .map(str::to_owned),
-            mac,
+            mac: secret.as_ref().map(held_of),
             id: set.id.clone().unwrap_or_else(|| ours.to_owned()),
             url: url.clone(),
             credential: set.credential.clone(),
@@ -976,25 +921,28 @@ impl Inbound {
 /// order. A missing or malformed token, or one that fails to match a held registration, is 401. A spent budget
 /// is 429, a new budget at instance capacity is 503, a body over 64 KiB is 413, and invalid JSON is 400.
 /// Otherwise 202, with an [`Onward`] delivery for each admitted transition. A terminal transition revokes
-/// the registration. `now_ns` is monotonic for admission and `now_s` dates the onward webhook.
+/// the registration. `token` is the presented `X-A2A-Notification-Token` value ([`presented`]); its secret's SHA-256
+/// is compared in constant time with the hash held for the task it names, and for no other. `now_ns` is monotonic
+/// for admission and `now_s` dates the onward webhook.
 pub(crate) fn inbound<'b>(
     books: impl Iterator<Item = &'b Book>,
     lookups: &Lookups,
     budgets: &Mutex<Budgets>,
-    authorization: Option<&[u8]>,
+    token: Option<&[u8]>,
     body: &[u8],
     now_ns: u64,
     now_s: u64,
 ) -> Inbound {
-    let Some((far, mac)) = authorization.and_then(bearer).and_then(read_token) else {
+    let Some((far, secret)) = token.and_then(presented).and_then(read_token) else {
         return Inbound::refused(401, UNADDRESSED);
     };
+    let mac = held_of(&secret);
     for book in books {
         let mut registrations = book.lock();
         let Some(reg) = registrations
             .held
             .get_mut(far)
-            .filter(|reg| reg.mac.as_ref().is_some_and(|m| same(m, &mac)))
+            .filter(|reg| reg.mac.as_ref().is_some_and(|m| ct_eq(m, &mac)))
         else {
             continue;
         };
@@ -1235,7 +1183,7 @@ pub(crate) fn render(answer: &Answer<'_>, rpc_id: Option<&Value>) -> Vec<u8> {
 mod budget_tests {
     use super::{
         inbound, token, Book, BudgetRefusal, Budgets, Callback, Inbound, Lookups, Mutex, Reg,
-        SetCfg, HELD_MAX, MAC_LEN, WINDOW_NS, WINDOW_PUSHES,
+        SetCfg, HELD_MAX, NONCE_LEN, WINDOW_NS, WINDOW_PUSHES,
     };
 
     #[test]
@@ -1270,18 +1218,18 @@ mod budget_tests {
                 0,
             )
         };
-        let first = register([1; MAC_LEN]);
+        let first = register([1; NONCE_LEN]);
         assert!(matches!(send(&first, 0), Inbound::Taken(None)));
         for _ in 1..WINDOW_PUSHES {
             assert!(matches!(send(&first, WINDOW_NS), Inbound::Taken(None)));
         }
-        let replacement = register([2; MAC_LEN]);
+        let replacement = register([2; NONCE_LEN]);
         assert!(matches!(
             send(&replacement, WINDOW_NS),
             Inbound::Refused { status: 429, .. }
         ));
         assert!(book.delete("far", "ours", None).expect("deleted"));
-        let next = register([3; MAC_LEN]);
+        let next = register([3; NONCE_LEN]);
         assert!(matches!(
             send(&replacement, WINDOW_NS),
             Inbound::Refused { status: 401, .. }

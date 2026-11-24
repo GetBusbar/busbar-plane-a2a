@@ -29,7 +29,8 @@ Operators can fetch and verify a registered agent's card with the `connect` oper
 credential never reach the agent: core judges the URL (`JUDGE`, OPEN_WEB, resolve and refuse private), anything
 but `https` is refused by scheme, and a refused verdict is answered in its own words. An allowed set is held for
 the caller's live task; busbar registers its own callback, `<public_url>/a2a/push`, with the agent under a
-per-task token the host signs (`SIGN`), and an event the agent pushes there is judged again and delivered to the
+per-task random token (256 bits, held only as its SHA-256, nothing signed) in the config's `token` member, and an
+event the agent pushes there with `X-A2A-Notification-Token` is judged again and delivered, unsigned, to the
 caller's webhook through core's push queue (`PUSH`), composed from busbar's own ids. Get, list and delete are
 answered by busbar. An inline config on a message is not taken (PushNotificationNotSupported).
 

@@ -114,8 +114,6 @@ enum Stage {
     Connecting,
     /// The `health` admin verb is paging task chains through core.
     Healthing,
-    /// A push-config set whose callback core allowed: waiting on the host's signature for the task's token.
-    Minting,
     /// A push the agent made to busbar's callback endpoint moves the task: waiting on core's judge of the caller's
     /// callback before the delivery is queued.
     Delivering,
@@ -929,14 +927,6 @@ impl A2a {
                     if s.failed && s.dialled && s.mirror.is_none() && s.received_bytes > 0 {
                         report_usage(s, out)?;
                     }
-                }
-                if s.stage == Stage::Minting
-                    && flags & plane::P_SIGNED != 0
-                    && flags & plane::P_EXHAUSTED == 0
-                {
-                    return self.push_signed(s, bytes, out, |stage| {
-                        h.log_error(busbar_plugin_abi::host::level::WARN, ERR_PUSH_MINT, stage)
-                    });
                 }
                 self.core_answer(s, flags, bytes, out, &sha256, || {
                     h.random().inspect_err(|_| {
@@ -2707,8 +2697,10 @@ fn refuse_list<W: Writer>(s: &mut Call, out: &mut W, fail: &RpcFail) -> Result<(
 
 impl A2a {
     /// `POST /a2a/push`, busbar's own callback endpoint (docs/a2a.md "Busbar's callback endpoint"): public, the
-    /// agent presenting the per-task token. A refusal costs nothing further; a push that moves its task asks core
-    /// to judge the caller's callback again before the delivery is queued ([`push::inbound`]).
+    /// agent presenting the per-task token in the protocol's own `X-A2A-Notification-Token` field
+    /// ([`push::TOKEN_FIELD`]; `authorization` is core's and never read here). A refusal costs nothing further; a push
+    /// that moves its task asks core to judge the caller's callback again before the delivery is queued
+    /// ([`push::inbound`]).
     fn push_in<W: Writer>(
         &self,
         h: &Host,
@@ -2716,11 +2708,11 @@ impl A2a {
         body: &[u8],
         out: &mut W,
     ) -> Result<Call, Fail> {
-        let authorization = req
+        let token = req
             .headers
             .get()
             .iter()
-            .find(|pair| pair.name.get().eq_ignore_ascii_case("authorization"))
+            .find(|pair| pair.name.get().eq_ignore_ascii_case(push::TOKEN_FIELD))
             .map(|pair| pair.value.get());
         let mut call = Call {
             binding: Binding::Rest,
@@ -2733,7 +2725,7 @@ impl A2a {
             books,
             &self.push_lookups,
             &self.push_budgets,
-            authorization,
+            token,
             body,
             h.mono_ns(),
             h.now_s(),
@@ -2864,8 +2856,9 @@ impl A2a {
     }
 
     /// Core judged a set's callback. Its scheme is judged first (only `https`, whatever the verdict), then the
-    /// verdict. If Busbar has an `https` callback, draw a fresh nonce before signing the token or replacing any
-    /// held config. Without a callback, the registration is held without a token.
+    /// verdict. If Busbar has an `https` callback, the task's token is minted from a fresh 256-bit secret drawn from
+    /// the host's CSPRNG before any held config is replaced; core is asked to sign nothing. Without a callback, the
+    /// registration is held without a token.
     fn push_judged<W: Writer>(
         &self,
         s: &mut Call,
@@ -2876,24 +2869,20 @@ impl A2a {
         if let Some(fail) = s.callback.as_ref().and_then(|cb| cb.refused(verdict)) {
             return s.refuse(out, &fail);
         }
-        let Some((_, ours, _)) = self.push_task(s) else {
+        if self.push_task(s).is_none() {
             let fail = RpcFail::invalid_params(
                 "the agent has not named this task yet: a push notification config can follow once it has",
             );
             return s.refuse(out, &fail);
-        };
+        }
         if self.callback().is_none() {
             return self.push_minted(s, None, out);
         }
-        let Ok(nonce) = push_nonce() else {
+        let Ok(secret) = push_nonce() else {
             let fail = RpcFail::refused(503, "the push notification token could not be minted");
             return s.refuse(out, &fail);
         };
-        let reservation = s.push_reservation.take();
-        push::ask_token(out, &ours, &nonce)?;
-        s.push_reservation = reservation;
-        s.stage = Stage::Minting;
-        Ok(())
+        self.push_minted(s, Some(secret), out)
     }
 
     /// PushNotificationNotSupported for a push-config verb when busbar's published card says
@@ -2922,28 +2911,14 @@ impl A2a {
         Some((agent, ids.ours.clone(), far))
     }
 
-    /// An unusable host signing reply refuses the pending registration and identifies the stage.
-    fn push_signed<W: Writer>(
-        &self,
-        s: &mut Call,
-        bytes: &[u8],
-        out: &mut W,
-        warn: impl FnOnce(&'static str),
-    ) -> Result<(), Fail> {
-        let mac = push::mac_in(bytes);
-        if mac.is_none() {
-            warn("push token signature unavailable");
-        }
-        self.push_minted(s, mac, out)
-    }
-
-    /// The host answered with the task's token (`mac` its first 32 bytes). A live task's config is registered
-    /// after a successful signature, or without a token when there is no gateway callback. With a token, the
-    /// mirror follows once the trust book serves the agent's card.
+    /// The task's token is minted from `secret` (None: no gateway callback, so no token). A live task's config is
+    /// registered holding only the secret's SHA-256; the token itself (`<far>.<hex of secret>`) goes to the agent
+    /// once, in the config's `token` member of busbar's registration, which follows once the trust book serves the
+    /// agent's card.
     fn push_minted<W: Writer>(
         &self,
         s: &mut Call,
-        mac: Option<[u8; 32]>,
+        secret: Option<[u8; push::NONCE_LEN]>,
         out: &mut W,
     ) -> Result<(), Fail> {
         let (Some((_, ours, far)), Some(callback), Some(reservation)) = (
@@ -2955,7 +2930,7 @@ impl A2a {
             return s.refuse(out, &fail);
         };
         let at = self.callback();
-        if at.is_some() && mac.is_none() {
+        if at.is_some() && secret.is_none() {
             let fail = RpcFail::refused(503, "the push notification token could not be minted");
             return s.refuse(out, &fail);
         }
@@ -2964,7 +2939,7 @@ impl A2a {
         let set = s.push_set.as_ref().unwrap_or(&named);
         let reg = push::Reg::new(
             &ours,
-            mac,
+            secret,
             set,
             &callback,
             s.v1,
@@ -2974,10 +2949,10 @@ impl A2a {
         if let Err(fail) = self.hold_push(&reservation, reg) {
             return s.refuse(out, &fail);
         }
-        let (Some(mac), Some(at)) = (mac, at) else {
+        let (Some(secret), Some(at)) = (secret, at) else {
             return set_answer(s, out);
         };
-        let token = push::token(&far, &mac);
+        let token = push::token(&far, &secret);
         let binding = if s.binding == Binding::Grpc {
             Binding::JsonRpc
         } else {

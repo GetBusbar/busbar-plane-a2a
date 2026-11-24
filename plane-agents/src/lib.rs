@@ -109,8 +109,15 @@ pub const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The client head fields this plane reads (D_HEAD_READ). Core lends a plane no client head field it did not
 /// state, and never a credential carrier: `content-type` types the request, `a2a-version` and `a2a-extensions`
-/// are the protocol's own, and `origin` is the browser-origin check.
-pub const HEAD_READ: &[&str] = &["a2a-extensions", "a2a-version", "content-type", "origin"];
+/// are the protocol's own, `origin` is the browser-origin check, and `x-a2a-notification-token` is the protocol's own
+/// field an agent presents busbar's per-task push token in at `/a2a/push` (no auth kind carries it).
+pub const HEAD_READ: &[&str] = &[
+    "a2a-extensions",
+    "a2a-version",
+    "content-type",
+    "origin",
+    push::TOKEN_FIELD,
+];
 
 /// The error numbers this plugin's refusals and log lines may carry (D_ERRORS), strictly ascending. Their docs
 /// are `docs/diagnostics.json`.

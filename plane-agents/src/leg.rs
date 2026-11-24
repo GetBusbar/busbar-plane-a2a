@@ -309,7 +309,9 @@ pub(crate) fn request(
     )
 }
 
-/// Busbar's own push-callback registration for the agent's task `far`, on the agent's leg.
+/// Busbar's own push-callback registration for the agent's task `far`, on the agent's leg. The per-task token
+/// travels in the config's own `token` member (the agent presents it back in `X-A2A-Notification-Token`), never as
+/// an `authentication` credential the agent would put in `Authorization`.
 ///
 /// # Errors
 /// The registration could not be written.
@@ -320,10 +322,8 @@ pub(crate) fn mirror(to: Leg, far: &str, callback: &str, token: &str) -> Result<
         task_id: Some(far),
         id: Some(&id),
         url: callback,
-        authentication: Some(ir::Authentication {
-            scheme: "Bearer",
-            credentials: Some(token),
-        }),
+        token: Some(token),
+        authentication: None,
     };
     crate::dialect::registration(to, config).map_err(|_| Fail::unsupported())
 }
