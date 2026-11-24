@@ -173,8 +173,10 @@ fn settle_after_a_partial_stream_bills_once() {
             &mut Reply::new(),
         )
         .unwrap();
+    // Part of the first frame: the client has nothing yet, so nothing is stated until `settle`.
+    let part = &STARTED[..STARTED.len() - 2];
     let mut first = Reply::new();
-    exchange.piece(plane::P_BODY, STARTED, &mut first).unwrap();
+    exchange.piece(plane::P_BODY, part, &mut first).unwrap();
     assert!(usages(&first).is_empty());
 
     let mut settled = Reply::new();
@@ -183,7 +185,7 @@ fn settle_after_a_partial_stream_bills_once() {
     assert_eq!(billed.len(), 2);
     let request = include_bytes!("fixtures/run.json").len() as u64;
     assert!(billed.contains(&(CLASS_REQUEST_BYTES.to_owned(), request)));
-    assert!(billed.contains(&(CLASS_RESPONSE_BYTES.to_owned(), STARTED.len() as u64)));
+    assert!(billed.contains(&(CLASS_RESPONSE_BYTES.to_owned(), part.len() as u64)));
 
     let mut again = Reply::new();
     exchange.settle(&mut again).unwrap();
@@ -209,6 +211,76 @@ fn settle_after_end_states_nothing() {
         )
         .unwrap();
     assert_eq!(usages(&out).len(), 2);
+    let mut settled = Reply::new();
+    exchange.settle(&mut settled).unwrap();
+    assert!(usages(&settled).is_empty());
+}
+
+/// The last amount stated for `class` (USAGE is cumulative: a later one replaces an earlier one).
+fn last(stated: &[(String, u64)], class: &str) -> Option<u64> {
+    stated
+        .iter()
+        .rev()
+        .find(|(c, _)| c == class)
+        .map(|(_, amount)| *amount)
+}
+
+/// Money: once the client has bytes, every piece states the running totals, so a session core drops
+/// without `end` (abort, timeout, shutdown) is still billed what the agent sent so far.
+#[test]
+fn every_committed_piece_states_the_running_usage() {
+    let mut exchange = opened();
+    exchange
+        .piece(
+            plane::P_HEAD,
+            head("text/event-stream").as_bytes(),
+            &mut Reply::new(),
+        )
+        .unwrap();
+    let request = include_bytes!("fixtures/run.json").len() as u64;
+    let mut first = Reply::new();
+    exchange.piece(plane::P_BODY, STARTED, &mut first).unwrap();
+    let first = usages(&first);
+    assert_eq!(last(&first, CLASS_REQUEST_BYTES), Some(request));
+    assert_eq!(
+        last(&first, CLASS_RESPONSE_BYTES),
+        Some(STARTED.len() as u64)
+    );
+
+    const TEXT: &[u8] = b"data: {\"type\":\"TEXT_MESSAGE_START\",\"messageId\":\"m1\",\"role\":\"assistant\"}\n\n";
+    let mut second = Reply::new();
+    exchange.piece(plane::P_BODY, TEXT, &mut second).unwrap();
+    let second = usages(&second);
+    assert_eq!(last(&second, CLASS_REQUEST_BYTES), Some(request));
+    assert_eq!(
+        last(&second, CLASS_RESPONSE_BYTES),
+        Some((STARTED.len() + TEXT.len()) as u64),
+        "cumulative, not the piece alone"
+    );
+
+    // Nothing new to state: `settle` adds nothing, and the last value per class stands.
+    let mut settled = Reply::new();
+    exchange.settle(&mut settled).unwrap();
+    assert!(usages(&settled).is_empty());
+}
+
+/// An attempt that failed before the client saw a byte states nothing: core retries it or refuses the call,
+/// and a later attempt's totals are the session's.
+#[test]
+fn an_attempt_failed_before_commit_states_no_usage() {
+    let mut exchange = opened();
+    exchange
+        .piece(
+            plane::P_HEAD,
+            head("text/event-stream").as_bytes(),
+            &mut Reply::new(),
+        )
+        .unwrap();
+    let mut out = Reply::new();
+    exchange
+        .piece(plane::P_BODY, b"data: not an event\n\n", &mut out)
+        .unwrap();
+    assert!(usages(&out).is_empty());
     let mut settled = Reply::new();
     exchange.settle(&mut settled).unwrap();
     assert!(usages(&settled).is_empty());

@@ -415,14 +415,64 @@ fn end_bills_a_cancelled_run() {
         1,
         "the run is committed at its first frame"
     );
-    let billed = usage(&end(s));
-    assert_eq!(billed.len(), 2, "{billed:?}");
-    assert!(
-        billed.contains(&(CLASS_REQUEST_BYTES.to_owned(), RUN.len() as u64)),
+    // USAGE is cumulative (the last value per class wins): what the session stated, through `end`.
+    let mut billed = usage(&relayed);
+    billed.extend(usage(&end(s)));
+    assert_eq!(
+        last(&billed, CLASS_REQUEST_BYTES),
+        Some(RUN.len() as u64),
         "{billed:?}"
     );
-    assert!(
-        billed.contains(&(CLASS_RESPONSE_BYTES.to_owned(), part.len() as u64)),
+    assert_eq!(
+        last(&billed, CLASS_RESPONSE_BYTES),
+        Some(part.len() as u64),
+        "{billed:?}"
+    );
+}
+
+/// The last amount stated for `class` (USAGE is cumulative: a later one replaces an earlier one).
+fn last(stated: &[(String, u64)], class: &str) -> Option<u64> {
+    stated
+        .iter()
+        .rev()
+        .find(|(c, _)| c == class)
+        .map(|(_, amount)| *amount)
+}
+
+/// F (money): a session core drops without calling `end` (abort, timeout, shutdown) is billed from the USAGE already
+/// answered, so every relayed piece states the running totals. (The run line: the fixture stream answers the run it
+/// names; the useChat line's run id is random, and its exchange is covered in exchange_tests.)
+#[test]
+fn a_run_dropped_without_end_is_billed_what_was_relayed() {
+    let (_, mut s) = granted(BrowserLine::Run, "ui", RUN);
+    upstream(&mut s, "ag-ui", "ui");
+    piece(
+        &mut s,
+        plane::FROM_UPSTREAM,
+        plane::P_HEAD,
+        &head("text/event-stream"),
+    );
+    let cut = EVENTS
+        .windows(b"TEXT_MESSAGE_END".len())
+        .position(|w| w == b"TEXT_MESSAGE_END")
+        .expect("a frame to cut before");
+    let (first, second) = EVENTS[..cut].split_at(cut / 2);
+    let mut billed = usage(&piece(&mut s, plane::FROM_UPSTREAM, plane::P_BODY, first));
+    billed.extend(usage(&piece(
+        &mut s,
+        plane::FROM_UPSTREAM,
+        plane::P_BODY,
+        second,
+    )));
+    drop(s);
+    assert_eq!(
+        last(&billed, CLASS_REQUEST_BYTES),
+        Some(RUN.len() as u64),
+        "{billed:?}"
+    );
+    assert_eq!(
+        last(&billed, CLASS_RESPONSE_BYTES),
+        Some(cut as u64),
         "{billed:?}"
     );
 }
