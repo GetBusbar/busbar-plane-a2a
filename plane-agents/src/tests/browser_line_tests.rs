@@ -386,6 +386,136 @@ fn a_use_chat_call_without_randomness_is_503_audited() {
     assert_eq!(audits(&asked), [plane::AUDIT_REJECTED]);
 }
 
+/// Every AUDIT stated: `(verdict, action, resource)`, as core reads the record (the action is the first
+/// `action_len` bytes of the tail, the resource the rest).
+fn audit_rows(records: &[u8]) -> Vec<(u32, Vec<u8>, Vec<u8>)> {
+    Records::new(records)
+        .flatten()
+        .filter(|r| r.tag == tag::AUDIT)
+        .filter_map(|r| {
+            r.pod_tail::<AuditRec>().ok().map(|(a, tail)| {
+                let at = usize::try_from(a.action_len)
+                    .unwrap_or(usize::MAX)
+                    .min(tail.len());
+                (a.verdict, tail[..at].to_vec(), tail[at..].to_vec())
+            })
+        })
+        .collect()
+}
+
+/// Designer 2 (13:34) point 2, designer 2B (14:09) point 2: the row each refusal before the grant states carries
+/// the plane's fixed fields only. With a hostile Origin, an extra header and a body all carrying attacker text,
+/// the origin 403 (an unlisted and a repeated Origin), the invalid-body 400s (a RunAgentInput and a useChat
+/// request) and the no-randomness 503 each state exactly one AUDIT row, rejected, whose action is the closed
+/// word `agent.call` and whose resource is exactly the configured agent name `ui`: no Origin, header or body
+/// byte reaches either.
+#[test]
+fn a_refusal_before_the_grant_audits_only_the_closed_action_and_the_agent_name() {
+    const EVIL: &str = "https://evil.example/ORIGIN-BYTES";
+    const MARKERS: [&[u8]; 5] = [
+        b"evil",
+        b"ORIGIN-BYTES",
+        b"x-attacker",
+        b"HEADER-BYTES",
+        b"BODY-BYTES",
+    ];
+    let pair = |name: &'static str, value: &'static str| Pair {
+        name: Str::new(name),
+        value: Bytes::new(value.as_bytes()),
+    };
+    let extra = pair("X-Attacker", "HEADER-BYTES");
+    let hostile = [pair("Origin", EVIL), extra];
+    let repeated = [pair("Origin", ORIGIN), pair("Origin", EVIL), extra];
+    let admitted = [pair("Origin", ORIGIN), extra];
+    let run_body: &[u8] = br#"{"threadId":"t","runId":"BODY-BYTES","messages":"none"}"#;
+    let chat_body: &[u8] = br#"{"id":"BODY-BYTES","messages":[]}"#;
+    let cases: [(&str, &'static Host, BrowserLine, &[Pair<'_>], &[u8], u32); 7] = [
+        (
+            "unlisted origin, run",
+            &host_vt::HOST,
+            BrowserLine::Run,
+            &hostile,
+            run_body,
+            403,
+        ),
+        (
+            "unlisted origin, chat",
+            &host_vt::HOST,
+            BrowserLine::Chat,
+            &hostile,
+            chat_body,
+            403,
+        ),
+        (
+            "repeated origin, run",
+            &host_vt::HOST,
+            BrowserLine::Run,
+            &repeated,
+            run_body,
+            403,
+        ),
+        (
+            "repeated origin, chat",
+            &host_vt::HOST,
+            BrowserLine::Chat,
+            &repeated,
+            chat_body,
+            403,
+        ),
+        (
+            "invalid RunAgentInput",
+            &host_vt::HOST,
+            BrowserLine::Run,
+            &admitted,
+            run_body,
+            400,
+        ),
+        (
+            "invalid useChat request",
+            &host_vt::HOST,
+            BrowserLine::Chat,
+            &admitted,
+            chat_body,
+            400,
+        ),
+        (
+            "no randomness",
+            &BARE_HOST,
+            BrowserLine::Chat,
+            &admitted,
+            chat_body,
+            503,
+        ),
+    ];
+    for (case, host, line, headers, body, refused_with) in cases {
+        let (route, path) = line_path(line, "ui");
+        let (asked, _s) = request_on(host, &plane_req(route, &path, 0, headers), body);
+        assert_eq!(status(&asked), Some(refused_with), "{case}");
+        assert_eq!(count(&asked, tag::ENTITLE), 0, "{case}: before the grant");
+        assert_eq!(
+            audit_rows(&asked),
+            [(
+                plane::AUDIT_REJECTED,
+                super::CALL_ACTION.as_bytes().to_vec(),
+                b"ui".to_vec()
+            )],
+            "{case}: one rejected row of the closed action and the configured agent name"
+        );
+        for record in Records::new(&asked)
+            .flatten()
+            .filter(|r| r.tag == tag::AUDIT)
+        {
+            for marker in MARKERS {
+                assert!(
+                    !record.body.windows(marker.len()).any(|w| w == marker),
+                    "{case}: no request byte ({}) reaches the audit record",
+                    String::from_utf8_lossy(marker)
+                );
+            }
+        }
+    }
+}
+
 /// D: only the ag-ui target of the agent the run names is dialled; any other attempt is declined unsent.
 #[test]
 fn an_attempt_whose_target_protocol_is_not_ag_ui_is_declined() {
