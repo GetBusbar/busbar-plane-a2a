@@ -12,7 +12,8 @@ use std::sync::Arc;
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_abi::host_side::{entry, host_vt};
 use busbar_plugin_abi::plane::{
-    self, pack, slot, tag, AttemptRec, EntitleAns, PlaneReq, RefusalRec, Respond, UsageRec,
+    self, pack, slot, tag, AttemptRec, AuditRec, EntitleAns, PlaneReq, RefusalRec, Respond,
+    UsageRec,
 };
 use busbar_plugin_abi::plugin::__rt::{
     host::{OpenAnswer, OutLease, Session},
@@ -529,34 +530,85 @@ fn exhaustion_answers_the_browser_error_shape() {
     assert_eq!(count(&answered, tag::STORE), 0);
 }
 
-/// C: an A2A route naming an `ag-ui` agent is refused 400 pointing at its browser line, and the agent is never
-/// dialled as A2A: no grant asked, no trust asked, no FORWARD. Its operator's `connect` reports it has no card.
+/// The verdict of every AUDIT stated.
+fn audits(records: &[u8]) -> Vec<u32> {
+    Records::new(records)
+        .flatten()
+        .filter(|r| r.tag == tag::AUDIT)
+        .filter_map(|r| r.pod_tail::<AuditRec>().ok().map(|(a, _)| a.verdict))
+        .collect()
+}
+
+const A2A_SEND: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+const A2A_REST: &[u8] =
+    br#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
+
+/// The A2A calls naming `agent`: JSON-RPC and HTTP+JSON sends.
+fn a2a_calls(agent: &str) -> [(u32, String, &'static [u8]); 2] {
+    [
+        (route::AGENT_RPC, format!("/a2a/agents/{agent}"), A2A_SEND),
+        (
+            route::AGENT_REST,
+            format!("/a2a/agents/{agent}/message:send"),
+            A2A_REST,
+        ),
+    ]
+}
+
+/// C, condition 5: an A2A route naming an `ag-ui` agent says nothing about the agent's protocol before the grant. The
+/// grant is asked exactly as for an A2A agent, and an ungranted caller gets the same grant refusal either way.
+#[test]
+fn an_a2a_call_to_an_ag_ui_agent_reveals_nothing_before_the_grant() {
+    for agent in ["ui", "vendor"] {
+        for (route, path, body) in a2a_calls(agent) {
+            let (asked, mut s) = request(&plane_req(route, &path, 0, &[]), body);
+            assert_eq!(status(&asked), None, "{path}: nothing is answered yet");
+            assert_eq!(count(&asked, tag::ENTITLE), 1, "{path}: the grant is asked");
+            let shown = String::from_utf8_lossy(&bodies(&asked, tag::BODY).concat()).into_owned();
+            assert!(!shown.contains("ag-ui"), "{path}: {shown}");
+
+            let refused = piece(&mut s, plane::FROM_CORE, plane::P_ENTITLE, &entitled(0));
+            assert_eq!(status(&refused), Some(403), "{path}");
+            let refusal =
+                String::from_utf8_lossy(&bodies(&refused, tag::BODY).concat()).into_owned();
+            assert!(!refusal.contains("ag-ui"), "{path}: {refusal}");
+            assert!(!refusal.contains("/a2a/ag-ui/"), "{path}: {refusal}");
+            assert_eq!(count(&refused, tag::TRUST), 0, "{path}");
+            assert_eq!(count(&refused, tag::FORWARD), 0, "{path}");
+        }
+    }
+}
+
+/// C: granted, an A2A route naming an `ag-ui` agent is refused 400 pointing at its browser line, audited rejected,
+/// and the agent is never dialled as A2A: no trust asked, no FORWARD.
 #[test]
 fn an_a2a_call_to_an_ag_ui_agent_is_refused_undialled() {
-    const SEND: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
-    const REST: &[u8] =
-        br#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
-    for (route, path, body) in [
-        (route::AGENT_RPC, "/a2a/agents/ui", SEND),
-        (route::AGENT_REST, "/a2a/agents/ui/message:send", REST),
-    ] {
-        let (asked, _s) = request(&plane_req(route, path, 0, &[]), body);
-        assert_eq!(status(&asked), Some(400), "{path}");
-        let refusal = String::from_utf8_lossy(&bodies(&asked, tag::BODY).concat()).into_owned();
+    for (route, path, body) in a2a_calls("ui") {
+        let (_, mut s) = request(&plane_req(route, &path, 0, &[]), body);
+        let answered = piece(&mut s, plane::FROM_CORE, plane::P_ENTITLE, &entitled(1));
+        assert_eq!(status(&answered), Some(400), "{path}");
+        let refusal = String::from_utf8_lossy(&bodies(&answered, tag::BODY).concat()).into_owned();
         assert!(
             refusal.contains("speaks ag-ui") && refusal.contains("/a2a/ag-ui/ui"),
             "{path}: {refusal}"
         );
-        assert_eq!(count(&asked, tag::ENTITLE), 0, "{path}");
-        assert_eq!(count(&asked, tag::TRUST), 0, "{path}");
-        assert_eq!(count(&asked, tag::FORWARD), 0, "{path}");
+        assert_eq!(audits(&answered), [plane::AUDIT_REJECTED], "{path}");
+        assert_eq!(count(&answered, tag::TRUST), 0, "{path}");
+        assert_eq!(count(&answered, tag::FORWARD), 0, "{path}");
     }
+}
+
+/// C: the operator's `connect` of an `ag-ui` agent reports it has no card, audited rejected, with nothing fetched.
+#[test]
+fn connect_reports_an_ag_ui_agent_has_no_card() {
     let (connected, _s) = request(
         &plane_req(route::ADMIN_CONNECT, "/agents/ui/connect", 0, &[]),
         b"",
     );
     assert_eq!(status(&connected), Some(400));
     assert_eq!(count(&connected, tag::FORWARD), 0);
+    assert_eq!(count(&connected, tag::TRUST), 0);
+    assert_eq!(audits(&connected), [plane::AUDIT_REJECTED]);
     let report = String::from_utf8_lossy(&bodies(&connected, tag::BODY).concat()).into_owned();
     assert!(report.contains("no card"), "{report}");
 }
