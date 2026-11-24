@@ -129,6 +129,9 @@ pub struct Call {
     rpc_id: Option<String>,
     /// The agent named by the path or query (a hint for a task verb, the target for any other).
     agent: Option<String>,
+    /// The call named no agent: every registered agent, in the order core was asked for the caller's grant on
+    /// each (check 1 the first); emptied once core's answer decided the agent ([`Call::choose`]).
+    unnamed: Vec<String>,
     /// The HTTP+JSON request's method ([`verb`]); empty for the other bindings, which POST.
     http_method: &'static str,
     /// REST path after the mount plus its query; empty for JSON-RPC.
@@ -227,6 +230,27 @@ pub struct Call {
 }
 
 impl Call {
+    /// Core answered the grants a call that named no agent asked ([`A2a::entitle`]); `held` = the checks it
+    /// granted. The one agent the caller holds is the call's agent. Several are never chosen among, and none is
+    /// no agent: either is refused with how to name one, naming no agent the caller holds.
+    fn choose(&mut self, held: &[u32]) -> Result<(), RpcFail> {
+        let asked = std::mem::take(&mut self.unnamed);
+        let mut granted = (1..)
+            .zip(asked)
+            .filter(|(check, _)| held.contains(check))
+            .map(|(_, agent)| agent);
+        match (granted.next(), granted.next()) {
+            (Some(agent), None) => {
+                self.agent = Some(agent);
+                Ok(())
+            }
+            (None, _) => Err(RpcFail::invalid_params(NAME_THE_AGENT)),
+            (Some(_), Some(_)) => Err(RpcFail::invalid_params(&format!(
+                "the caller is granted more than one agent: {NAME_THE_AGENT}"
+            ))),
+        }
+    }
+
     fn rpc_id_value(&self) -> Option<Value> {
         self.rpc_id
             .as_deref()
@@ -354,7 +378,41 @@ fn entitle_agent(call: &mut Call, out: &mut impl Writer) -> Result<(), Fail> {
     Ok(())
 }
 
+/// How a call that names no agent names one (docs/a2a.md "Resolving an agent at the plane endpoint").
+const NAME_THE_AGENT: &str = "name the agent: /a2a/agents/{agent} (or ?agent=)";
+
 impl A2a {
+    /// Why a call for `agent` (None: it names none) can reach no agent at all, before core is asked anything: a
+    /// name this plane does not register, or no name in a deployment that registers no agent.
+    fn unresolvable(&self, agent: Option<&str>) -> Option<RpcFail> {
+        match agent {
+            Some(agent) if !self.agents.contains_key(agent) => {
+                Some(RpcFail::refused(404, &format!("no such agent: {agent}")))
+            }
+            None if self.agents.is_empty() => Some(RpcFail::invalid_params(NAME_THE_AGENT)),
+            _ => None,
+        }
+    }
+
+    /// Asks core for the caller's grant on the call's agent. A call that names none asks, in this one answer, for
+    /// the grant of every agent this plane registers (check `n` = the `n`th by name); the agent is decided once,
+    /// on core's answer ([`Call::choose`]): the one the caller holds, if it holds exactly one.
+    fn entitle<W: Writer>(&self, call: &mut Call, out: &mut W) -> Result<(), Fail> {
+        if call.agent.is_some() {
+            return entitle_agent(call, out);
+        }
+        for (check, agent) in (1..).zip(self.agents.keys()) {
+            out.put_pod_tail(
+                tag::ENTITLE,
+                &EntitleRec { check, _r: 0 },
+                grant(agent).as_bytes(),
+            )?;
+        }
+        call.unnamed = self.agents.keys().cloned().collect();
+        call.stage = Stage::Entitling;
+        Ok(())
+    }
+
     fn browser_request(
         &self,
         req: &PlaneReq<'_>,
@@ -848,14 +906,7 @@ impl A2a {
             call.push_lookup = self.lookup_task(call.op, task, out)?;
             call.stage = Stage::Looking;
         } else {
-            let Some(agent) = &call.agent else {
-                let fail =
-                    RpcFail::invalid_params("name the agent: /a2a/agents/{agent} (or ?agent=)");
-                call.refuse(out, &fail)?;
-                return Ok(call);
-            };
-            if !self.agents.contains_key(agent) {
-                let fail = RpcFail::refused(404, &format!("no such agent: {agent}"));
+            if let Some(fail) = self.unresolvable(call.agent.as_deref()) {
                 call.refuse(out, &fail)?;
                 return Ok(call);
             }
@@ -870,7 +921,7 @@ impl A2a {
                     }
                 }
             }
-            entitle_agent(&mut call, out)?;
+            self.entitle(&mut call, out)?;
         }
         project(req.flags, &call, text, read, out)?;
         // What the agent is sent. A request that sets a push callback is never forwarded: its body is not kept.
@@ -2349,6 +2400,7 @@ impl A2a {
         }
         let mut hit: Option<task::Held> = None;
         let mut granted: Option<bool> = None;
+        let mut held: Vec<u32> = Vec::new();
         for rec in Records::new(bytes).flatten() {
             match rec.tag {
                 tag::LOOKUP_HIT => {
@@ -2388,6 +2440,9 @@ impl A2a {
                 tag::ENTITLE_ANS => {
                     if let Ok(ans) = rec.pod::<EntitleAns>() {
                         granted = Some(ans.granted == 1);
+                        if ans.granted == 1 {
+                            held.push(ans.check);
+                        }
                     }
                 }
                 _ => {}
@@ -2449,6 +2504,17 @@ impl A2a {
                 }
             },
             Stage::Entitling if flags & plane::P_ENTITLE != 0 => {
+                if !s.unnamed.is_empty() {
+                    // The call named no agent: the one the caller holds is its agent, decided here, once.
+                    if let Err(fail) = s.choose(&held) {
+                        return if s.op == Op::ListTasks {
+                            refuse_list(s, out, &fail)
+                        } else {
+                            s.refuse(out, &fail)
+                        };
+                    }
+                    granted = Some(true);
+                }
                 if s.op == Op::ListTasks {
                     return list_granted(s, granted == Some(true), out);
                 }
@@ -2600,21 +2666,10 @@ impl A2a {
             Ok(query) => s.list = query,
             Err(fail) => s.list_refused = Some(fail),
         }
-        let Some(agent) = s.agent.as_deref() else {
-            let fail = RpcFail::invalid_params("name the agent: /a2a/agents/{agent} (or ?agent=)");
-            return refuse_list(s, out, &fail);
-        };
-        if !self.agents.contains_key(agent) {
-            let fail = RpcFail::refused(404, &format!("no such agent: {agent}"));
+        if let Some(fail) = self.unresolvable(s.agent.as_deref()) {
             return refuse_list(s, out, &fail);
         }
-        out.put_pod_tail(
-            tag::ENTITLE,
-            &EntitleRec { check: 1, _r: 0 },
-            grant(agent).as_bytes(),
-        )?;
-        s.stage = Stage::Entitling;
-        Ok(())
+        self.entitle(s, out)
     }
 }
 
