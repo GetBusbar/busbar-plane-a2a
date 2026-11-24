@@ -628,3 +628,290 @@ fn with_rq_project_the_run_states_a_conversation() {
         assert_eq!(text(first, "content"), Some("Hello"), "{line:?}");
     }
 }
+
+/// One native entry's status and answer records (a refusal is a status, not a panic).
+fn answer_with(
+    entry_slot: usize,
+    call: impl FnOnce(&mut OutLease<'_>) -> Status,
+) -> (Status, Vec<u8>) {
+    let mut backing = vec![0; 1 << 16];
+    entry::guard_fixed(1, entry_slot as u8, &mut backing, |out| {
+        let status = call(out);
+        (status, out.with_answer(<[u8]>::to_vec))
+    })
+    .expect("native entry")
+}
+
+/// A hook's rewrite of the session's projected conversation.
+fn rewrite(s: &mut Plane, conversation: &[u8]) -> (Status, Vec<u8>) {
+    answer_with(slot::rewrite, |out| {
+        pack::rewrite(0, Bytes::new(conversation), |call| {
+            s.call(slot::rewrite, call, out)
+        })
+    })
+}
+
+/// The body the next attempt posts to the `ui` agent.
+fn posted(s: &mut Plane) -> Vec<u8> {
+    bodies(&upstream(s, "ag-ui", "ui"), tag::UP_BODY).concat()
+}
+
+/// An event stream answering the run `input` names: started, one text message, finished.
+fn events_for(input: &[u8]) -> Vec<u8> {
+    let read: Value = sonic_rs::from_slice(input).expect("the run input is JSON");
+    let thread = text(&read, "threadId").expect("a thread id");
+    let run = text(&read, "runId").expect("a run id");
+    format!(
+        "data: {{\"type\":\"RUN_STARTED\",\"threadId\":\"{thread}\",\"runId\":\"{run}\"}}\n\n\
+         data: {{\"type\":\"TEXT_MESSAGE_START\",\"messageId\":\"a1\",\"role\":\"assistant\"}}\n\n\
+         data: {{\"type\":\"TEXT_MESSAGE_CONTENT\",\"messageId\":\"a1\",\"delta\":\"Hi\"}}\n\n\
+         data: {{\"type\":\"TEXT_MESSAGE_END\",\"messageId\":\"a1\"}}\n\n\
+         data: {{\"type\":\"RUN_FINISHED\",\"threadId\":\"{thread}\",\"runId\":\"{run}\"}}\n\n"
+    )
+    .into_bytes()
+}
+
+/// `with_messages` swaps the RunAgentInput's `messages` value and keeps every other byte as the browser wrote it; a
+/// body with no `messages` member gives nothing.
+#[test]
+fn with_messages_replaces_only_the_messages() {
+    let replaced = super::with_messages(RUN, r#"[{"id":"m9","role":"user","content":"Bye"}]"#)
+        .expect("the run has messages");
+    assert_eq!(
+        replaced,
+        br#"{"threadId":"thread-1","runId":"run-1","messages":[{"id":"m9","role":"user","content":"Bye"}],"tools":[],"context":[],"state":{},"forwardedProps":{}}"#
+    );
+    let spaced = br#"{ "runId" : "r",  "messages" : [ 1 ] , "x":{"messages":2} }"#;
+    assert_eq!(
+        super::with_messages(spaced, "[]").expect("messages"),
+        br#"{ "runId" : "r",  "messages" : [] , "x":{"messages":2} }"#
+    );
+    assert_eq!(super::with_messages(br#"{"threadId":"t"}"#, "[]"), None);
+    assert_eq!(super::with_messages(b"not json", "[]"), None);
+}
+
+/// A hook's rewrite of a browser run: the next attempt posts the run with the rewrite's messages (its ids, tools and
+/// state as the browser sent them), and the run's facts are stated again.
+#[test]
+fn a_rewrite_of_a_browser_run_replaces_its_messages() {
+    let (_, mut s) = granted(BrowserLine::Run, "ui", RUN);
+    let messages = r#"[{"id":"m1","role":"user","content":"[REDACTED]"}]"#;
+    let (status, facts) = rewrite(&mut s, format!(r#"{{"messages":{messages}}}"#).as_bytes());
+    assert_eq!(status, Status::OK);
+    assert!(
+        count(&facts, generic::FACT) > 0,
+        "the rewritten run's facts are stated"
+    );
+    let sent = posted(&mut s);
+    assert_eq!(
+        sent,
+        super::with_messages(RUN, messages).expect("the run has messages")
+    );
+    assert!(crate::RunSubmission::parse(&sent).is_ok());
+}
+
+/// A rewrite that is not a messages list, or whose messages do not make a valid RunAgentInput, is refused and core
+/// keeps the original: the next attempt posts the run as the browser sent it.
+#[test]
+fn an_unfit_rewrite_of_a_browser_run_is_refused_and_the_run_kept() {
+    for conversation in [
+        b"not json".as_slice(),
+        br#"{"turns":[]}"#,
+        br#"{"messages":{"role":"user"}}"#,
+        br#"{"messages":[{"id":"m1","role":"wizard","content":"x"}]}"#,
+    ] {
+        let (_, mut s) = granted(BrowserLine::Run, "ui", RUN);
+        let shown = String::from_utf8_lossy(conversation);
+        let (status, _) = rewrite(&mut s, conversation);
+        assert_ne!(status, Status::OK, "{shown}");
+        assert_eq!(posted(&mut s), RUN, "{shown}");
+    }
+}
+
+/// B: an ungranted browser caller gets core's grant refusal (403) and nothing else: no FORWARD, no trust asked, and
+/// nothing about the agent's protocol, on either line and for an `ag-ui` and an A2A agent alike.
+#[test]
+fn an_ungranted_browser_run_is_403_and_never_forwarded() {
+    for (line, input) in LINES {
+        for agent in ["ui", "vendor"] {
+            let (asked, mut s) = browser(line, agent, 0, input);
+            assert_eq!(count(&asked, tag::ENTITLE), 1, "{line:?} {agent}");
+            let refused = piece(&mut s, plane::FROM_CORE, plane::P_ENTITLE, &entitled(0));
+            assert_eq!(status(&refused), Some(403), "{line:?} {agent}");
+            assert_eq!(count(&refused, tag::FORWARD), 0, "{line:?} {agent}");
+            assert_eq!(count(&refused, tag::TRUST), 0, "{line:?} {agent}");
+            let error = answered_json(&refused);
+            let said = message(&error);
+            assert!(
+                !said.contains("ag-ui") && !said.contains("a2a"),
+                "{line:?} {agent}: {error}"
+            );
+            assert!(error.get("jsonrpc").is_none(), "{line:?} {agent}: {error}");
+        }
+    }
+}
+
+/// E, output gates: with RQ_OUTPUT every answer that carries client bytes carries the OUTPUT projection too, on the
+/// run line and on the useChat line (where the projection is still the AG-UI frame's).
+#[test]
+fn with_rq_output_every_body_carries_output() {
+    for (line, input) in LINES {
+        let (asked, mut s) = browser(line, "ui", plane::RQ_OUTPUT, input);
+        assert_eq!(count(&asked, tag::ENTITLE), 1, "{line:?}");
+        piece(&mut s, plane::FROM_CORE, plane::P_ENTITLE, &entitled(1));
+        let attempt = upstream(&mut s, "ag-ui", "ui");
+        let events = events_for(&bodies(&attempt, tag::UP_BODY).concat());
+        piece(
+            &mut s,
+            plane::FROM_UPSTREAM,
+            plane::P_HEAD,
+            &head("text/event-stream"),
+        );
+        let (first, rest) = events.split_at(events.len() / 2);
+        for (flags, bytes) in [(plane::P_BODY, first), (plane::P_BODY | plane::P_END, rest)] {
+            let answered = piece(&mut s, plane::FROM_UPSTREAM, flags, bytes);
+            if count(&answered, tag::BODY) > 0 {
+                assert!(count(&answered, tag::OUTPUT) > 0, "{line:?}");
+            }
+        }
+    }
+}
+
+/// Condition 2: the agent's RUN_ERROR text never reaches the browser or the OUTPUT projection, on either line, and
+/// no agent response header is relayed (the browser's head is the status and the stream's media only).
+#[test]
+fn an_agents_error_text_and_headers_never_reach_the_browser() {
+    const SECRET: &str = "db-password=hunter2";
+    for (line, input) in LINES {
+        let (_, mut s) = browser(line, "ui", plane::RQ_OUTPUT, input);
+        piece(&mut s, plane::FROM_CORE, plane::P_ENTITLE, &entitled(1));
+        let attempt = upstream(&mut s, "ag-ui", "ui");
+        let sent: Value =
+            sonic_rs::from_slice(&bodies(&attempt, tag::UP_BODY).concat()).expect("JSON");
+        let thread = text(&sent, "threadId").expect("thread");
+        let run = text(&sent, "runId").expect("run");
+        let mut agent_head = Reply::new();
+        agent_head
+            .put_pod(generic::H_STATUS, &U32Rec { value: 200, _r: 0 })
+            .expect("fits");
+        for (name, value) in [
+            ("content-type", "text/event-stream"),
+            ("set-cookie", "session=agent"),
+            ("x-agent-internal", SECRET),
+            ("access-control-allow-origin", "*"),
+        ] {
+            agent_head
+                .put_pair(generic::PAIR, name, value.as_bytes())
+                .expect("fits");
+        }
+        let head_answer = piece(
+            &mut s,
+            plane::FROM_UPSTREAM,
+            plane::P_HEAD,
+            agent_head.as_bytes(),
+        );
+        let failed = format!(
+            "data: {{\"type\":\"RUN_STARTED\",\"threadId\":\"{thread}\",\"runId\":\"{run}\"}}\n\n\
+             data: {{\"type\":\"RUN_ERROR\",\"message\":\"{SECRET}\"}}\n\n"
+        );
+        let answered = piece(
+            &mut s,
+            plane::FROM_UPSTREAM,
+            plane::P_BODY | plane::P_END,
+            failed.as_bytes(),
+        );
+        for records in [&head_answer, &answered] {
+            for name in [
+                "set-cookie",
+                "x-agent-internal",
+                "access-control-allow-origin",
+            ] {
+                assert!(
+                    !Records::new(records)
+                        .flatten()
+                        .filter(|r| r.tag == generic::PAIR)
+                        .any(|r| r.pair().is_ok_and(|(n, _)| n.eq_ignore_ascii_case(name))),
+                    "{line:?}: {name} relayed"
+                );
+            }
+        }
+        for key in [tag::BODY, tag::OUTPUT] {
+            let shown = String::from_utf8_lossy(&bodies(&answered, key).concat()).into_owned();
+            assert!(!shown.contains(SECRET), "{line:?}: {shown}");
+        }
+        let shown = String::from_utf8_lossy(&bodies(&answered, tag::BODY).concat()).into_owned();
+        assert!(shown.contains("agent run failed"), "{line:?}: {shown}");
+    }
+}
+
+/// Condition 4: the plane adds no CORS header of its own (core's `cors` responder owns them): neither a hostile
+/// origin's 403 nor a served run carries any `access-control-*` header from the plane.
+#[test]
+fn the_plane_adds_no_cors_headers() {
+    let cors = |records: &[u8]| {
+        Records::new(records)
+            .flatten()
+            .filter(|r| r.tag == generic::PAIR)
+            .any(|r| {
+                r.pair()
+                    .is_ok_and(|(n, _)| n.to_ascii_lowercase().starts_with("access-control-"))
+            })
+    };
+    for (line, input) in LINES {
+        let (hostile, _s) = browser_from(line, "ui", "https://evil.example", 0, input);
+        assert_eq!(status(&hostile), Some(403), "{line:?}");
+        assert!(!cors(&hostile), "{line:?}");
+        let (_, mut s) = granted(line, "ui", input);
+        let attempt = upstream(&mut s, "ag-ui", "ui");
+        let events = events_for(&bodies(&attempt, tag::UP_BODY).concat());
+        piece(
+            &mut s,
+            plane::FROM_UPSTREAM,
+            plane::P_HEAD,
+            &head("text/event-stream"),
+        );
+        let served = piece(
+            &mut s,
+            plane::FROM_UPSTREAM,
+            plane::P_BODY | plane::P_END,
+            &events,
+        );
+        assert_eq!(count(&served, tag::RESPOND), 1, "{line:?}");
+        assert!(!cors(&served), "{line:?}");
+    }
+}
+
+/// C: core's sighting probe naming an `ag-ui` agent is refused: it publishes no card, so nothing is fetched.
+#[test]
+fn a_sighting_probe_of_an_ag_ui_agent_is_refused() {
+    let image = Admitted::linked(&crate::PLUGIN).expect("the linked plane");
+    let mut opened = OutLease::new(vec![0; 1 << 16], 1 << 16).expect("open lease");
+    let OpenAnswer::Done(Status::OK, Some(instance)) =
+        image.open::<kind::Plane>(&host_vt::HOST, BAG.to_vec(), 0, &mut opened)
+    else {
+        panic!("open the linked plane")
+    };
+    let target = plane::Target {
+        attempt: 0,
+        flags: plane::TGT_SIGHT,
+        protocol: Str::new("ag-ui"),
+        member: Str::EMPTY,
+        base_path: Str::new("/run"),
+        upstream: Str::new("ui"),
+        provider: Str::EMPTY,
+        params: Slice::EMPTY,
+        admission: Bytes::EMPTY,
+    };
+    let mut session = None;
+    let (status, records) = answer_with(slot::probe, |out| {
+        let (status, opened) = pack::probe(0, &target, |call| {
+            instance.open_session(slot::probe, call, out)
+        });
+        session = opened;
+        status
+    });
+    assert_ne!(status, Status::OK);
+    assert!(session.is_none(), "no probe session");
+    assert_eq!(count(&records, generic::H_PATH), 0, "nothing is fetched");
+    assert_eq!(count(&records, tag::SIGHT), 0, "nothing is sighted");
+}
