@@ -416,14 +416,18 @@ fn an_answer_is_read_back_into_every_relay_form() {
         answered,
         serde_json::json!({"jsonrpc": "2.0", "id": 7, "result": {"kind": "task", "id": "far-task-1", "contextId": "ctx-1", "status": {"state": "completed"}, "artifacts": [{"artifactId": "a-1", "parts": [{"kind": "text", "text": "hi back"}]}]}})
     );
-    let v03 = br#"{"kind":"task","id":"far-task-1","contextId":"ctx-1","status":{"state":"completed"},"artifacts":[{"artifactId":"a-1","parts":[{"kind":"text","text":"hi back"}]}]}"#;
-    let (_, answered) = whole(Op::Send, REST_V03, REST_V10, 200, v03);
-    assert_eq!(
-        answered,
-        serde_json::json!({"task": {"id": "far-task-1", "contextId": "ctx-1", "status": {"state": "TASK_STATE_COMPLETED"}, "artifacts": [{"artifactId": "a-1", "parts": [{"text": "hi back"}]}]}})
-    );
+    let v03 = r#"{"kind":"task","id":"far-task-1","contextId":"ctx-1","status":{"state":"completed"},"artifacts":[{"artifactId":"a-1","parts":[{"kind":"text","text":"hi back"}]}]}"#;
+    let wrapped = format!(r#"{{"task":{v03}}}"#);
+    for payload in [v03, wrapped.as_str()] {
+        let (status, answered) = whole(Op::Send, REST_V03, REST_V10, 200, payload.as_bytes());
+        assert_eq!(status, 200, "{payload}");
+        assert_eq!(
+            answered,
+            serde_json::json!({"task": {"id": "far-task-1", "contextId": "ctx-1", "status": {"state": "TASK_STATE_COMPLETED"}, "artifacts": [{"artifactId": "a-1", "parts": [{"text": "hi back"}]}]}})
+        );
+    }
     // A GetTask answer is the task itself in both versions.
-    let (_, answered) = whole(Op::GetTask, REST_V03, JSONRPC_V10, 200, v03);
+    let (_, answered) = whole(Op::GetTask, REST_V03, JSONRPC_V10, 200, v03.as_bytes());
     assert_eq!(
         answered["result"]["status"]["state"],
         "TASK_STATE_COMPLETED"
@@ -617,7 +621,7 @@ fn translated_json_answers_require_the_source_dialect_and_method_envelope() {
     let v1_wrapped = r#"{"task":{"id":"t","status":{"state":"TASK_STATE_WORKING"}}}"#;
     let legacy_tagged = r#"{"kind":"task","id":"t","status":{"state":"working"}}"#;
     let legacy_bare = r#"{"id":"t","status":{"state":"working"}}"#;
-    let legacy_wrapped = r#"{"task":{"id":"t","status":{"state":"working"}}}"#;
+    let legacy_wrapped = r#"{"task":{"kind":"task","id":"t","status":{"state":"working"}}}"#;
     for (op, from, payload) in [
         (Op::Send, JSONRPC_V10, v1_bare),
         (Op::Send, JSONRPC_V10, legacy_tagged),
@@ -675,8 +679,8 @@ fn translated_sse_events_require_the_source_dialect_envelope() {
         ),
         (
             Op::Subscribe,
-            REST_V03,
-            r#"{"task":{"id":"t","status":{"state":"working"}}}"#,
+            JSONRPC_V03,
+            r#"{"jsonrpc":"2.0","id":7,"result":{"task":{"kind":"task","id":"t","status":{"state":"working"}}}}"#,
         ),
     ] {
         let mut answer = Answer::new(op, from, JSONRPC_V10, Some("7"));
@@ -692,6 +696,31 @@ fn translated_sse_events_require_the_source_dialect_envelope() {
         assert_eq!(body["error"]["code"], -32006);
         assert!(body.get("result").is_none());
         assert_unread_answer(&mut answer);
+    }
+}
+
+#[test]
+fn legacy_rest_stream_and_subscribe_read_wrapped_and_bare_events() {
+    let bare = r#"{"kind":"status-update","taskId":"t","contextId":"c","status":{"state":"working"},"final":false}"#;
+    let wrapped = format!(r#"{{"statusUpdate":{bare}}}"#);
+    let expected = serde_json::json!({"jsonrpc":"2.0","id":7,"result":{
+        "statusUpdate":{"taskId":"t","contextId":"c","status":{"state":"TASK_STATE_WORKING"}}
+    }});
+    for op in [Op::Stream, Op::Subscribe] {
+        let mut answer = Answer::new(op, REST_V03, JSONRPC_V10, Some("7"));
+        answer.screen_output();
+        assert!(answer.head(200, Some("text/event-stream"), &[]));
+        for payload in [bare, wrapped.as_str()] {
+            let mut events = Vec::new();
+            answer.body(format!("data: {payload}\n\n").as_bytes(), &mut events);
+            let [event] = events.as_slice() else {
+                panic!("one event for {op:?} {payload}");
+            };
+            let data = sse_data(event).expect("SSE data");
+            let body: serde_json::Value = serde_json::from_slice(&data).expect("JSON-RPC answer");
+            assert_eq!(body, expected);
+            assert!(!answer.take_output().unwrap().unread);
+        }
     }
 }
 
@@ -1154,14 +1183,42 @@ fn assert_unread_answer(answer: &mut Answer) {
 
 #[test]
 fn output_gate_projects_rejected_wrappers_as_unread() {
-    for payload in [
-        r#"{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"},"history":[],"artifacts":[]},"message":{"parts":[{"text":"secret"}]}}"#,
-        r#"{"task":null}"#,
-        r#"{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"}},"kind":"message"}"#,
-        r#"{"task":{"id":"t","status":{}}}"#,
+    for (from, payload) in [
+        (
+            JSONRPC_V10,
+            r#"{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"},"history":[],"artifacts":[]},"message":{"parts":[{"text":"secret"}]}}"#,
+        ),
+        (JSONRPC_V10, r#"{"task":null}"#),
+        (
+            JSONRPC_V10,
+            r#"{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"}},"kind":"message"}"#,
+        ),
+        (JSONRPC_V10, r#"{"task":{"id":"t","status":{}}}"#),
+        (
+            REST_V03,
+            r#"{"task":{"kind":"task","id":"t","status":{"state":"completed"}},"message":{}}"#,
+        ),
+        (REST_V03, r#"{"task":null}"#),
+        (
+            REST_V03,
+            r#"{"kind":"task","id":"t","status":{"state":"completed"},"task":{"kind":"task","id":"other","status":{"state":"working"}}}"#,
+        ),
+        (
+            REST_V03,
+            r#"{"task":{"kind":"message","id":"t","status":{"state":"completed"}}}"#,
+        ),
+        (
+            REST_V03,
+            r#"{"task":{"kind":null,"id":"t","status":{"state":"completed"}}}"#,
+        ),
     ] {
-        let input = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{payload}}}"#);
-        let mut answer = Answer::new(Op::Send, JSONRPC_V10, JSONRPC_V10, Some("1"));
+        let rpc = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{payload}}}"#);
+        let input = if from.binding == Binding::JsonRpc {
+            rpc.as_str()
+        } else {
+            payload
+        };
+        let mut answer = Answer::new(Op::Send, from, JSONRPC_V10, Some("1"));
         answer.screen_output();
         assert!(!answer.head(200, Some("application/json"), &[]));
         answer.body(input.as_bytes(), &mut Vec::new());

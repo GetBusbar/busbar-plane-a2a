@@ -224,14 +224,24 @@ fn artifact_update(value: &Value, v1: bool) -> J<'_> {
     ir::write_artifact_update(ir::read_artifact_update(value), v1)
 }
 
-/// What one answer or event carries, in either version's shape: A2A 1.0 wraps it in a one-member object
-/// (`task`, `message`, `statusUpdate`, `artifactUpdate`), A2A 0.3 tags it with `kind`.
+/// What one answer or event carries. A2A 1.0 and A2A 0.3 REST use oneof wrappers for sends and streams.
+/// A2A 0.3 JSON-RPC uses bare `kind`-tagged objects, which the legacy REST reader also accepts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Payload {
     Task,
     Message,
     StatusUpdate,
     ArtifactUpdate,
+}
+
+fn legacy_payload_kind(tag: &Value) -> Option<Payload> {
+    match tag.as_str()? {
+        "task" => Some(Payload::Task),
+        "message" => Some(Payload::Message),
+        "status-update" => Some(Payload::StatusUpdate),
+        "artifact-update" => Some(Payload::ArtifactUpdate),
+        _ => None,
+    }
 }
 
 fn payload_of(op: Op, from: Leg, value: &Value) -> Result<(Payload, &Value), RpcFail> {
@@ -249,30 +259,36 @@ fn payload_of(op: Op, from: Leg, value: &Value) -> Result<(Payload, &Value), Rpc
     ]
     .into_iter()
     .filter_map(|(name, kind)| value.get(name).map(|inner| (kind, inner)));
+    let arm = arms.next();
     let tag = value.get("kind");
     let (kind, inner) = if matches!(op, Op::GetTask | Op::CancelTask) {
         // Both versions return a bare task. Legacy agents may supply its kind tag.
-        if arms.next().is_some() || tag.is_some_and(|tag| from.v1 || tag.as_str() != Some("task")) {
+        if arm.is_some() || tag.is_some_and(|tag| from.v1 || tag.as_str() != Some("task")) {
             return Err(invalid());
         }
         (Payload::Task, value)
-    } else if from.v1 {
-        let (kind, inner) = arms.next().ok_or_else(invalid)?;
-        if tag.is_some() || arms.next().is_some() || !inner.is_object() {
+    } else if let Some((kind, inner)) = arm {
+        let legacy_rest = from.binding == Binding::Rest && (op == Op::Send || op.streams());
+        if (!from.v1 && !legacy_rest)
+            || tag.is_some()
+            || arms.next().is_some()
+            || !inner.is_object()
+        {
+            return Err(invalid());
+        }
+        if !from.v1
+            && inner
+                .get("kind")
+                .is_some_and(|tag| legacy_payload_kind(tag) != Some(kind))
+        {
             return Err(invalid());
         }
         (kind, inner)
     } else {
-        if arms.next().is_some() {
+        if from.v1 {
             return Err(invalid());
         }
-        let kind = match tag.as_str() {
-            Some("task") => Payload::Task,
-            Some("message") => Payload::Message,
-            Some("status-update") => Payload::StatusUpdate,
-            Some("artifact-update") => Payload::ArtifactUpdate,
-            _ => return Err(invalid()),
-        };
+        let kind = tag.and_then(legacy_payload_kind).ok_or_else(invalid)?;
         (kind, value)
     };
     if !op.streams() && matches!(kind, Payload::ArtifactUpdate | Payload::StatusUpdate) {
