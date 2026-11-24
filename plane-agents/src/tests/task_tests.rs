@@ -8,14 +8,14 @@
 use sonic_rs::JsonValueTrait;
 
 use crate::task::{
-    chain_key, event_entry, event_kind, event_to_caller, heard, held, is_terminal, mint, record,
+    chain_key, event_entry, event_kind, event_to_caller, heard, held, is_terminal, mint,
     record_key, record_stamped, state_word, tail_to_agent, to_agent, to_caller, ttl_for, Ids, Seen,
     MINT_BYTES, TERMINAL_TTL_S,
 };
 
 /// What one answer says about its task.
 fn seen_in(body: &[u8]) -> Seen {
-    heard(body, &[]).0
+    heard(body, &[])
 }
 
 #[test]
@@ -205,7 +205,7 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
     );
 
     // The record is made under busbar's id and holds the agent's.
-    let (key_len, tail) = record(&ours, "planner", Some("submitted"), "1");
+    let (key_len, tail) = record_stamped(&ours, "planner", Some("submitted"), "1", None);
     let store =
         std::collections::HashMap::from([(tail[..key_len].to_vec(), tail[key_len..].to_vec())]);
     assert!(
@@ -362,7 +362,7 @@ fn record_keeps_status_time_and_context_and_reads_the_old_form() {
             Some(context).filter(|c| !c.is_empty())
         );
     }
-    let (key_len, tail) = record("o", "planner", Some("working"), "far");
+    let (key_len, tail) = record_stamped("o", "planner", Some("working"), "far", None);
     let old = held(&tail[key_len..]).expect("an old record");
     assert_eq!(
         (old.state, old.at, old.context),

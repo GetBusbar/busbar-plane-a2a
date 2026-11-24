@@ -232,6 +232,16 @@ impl Call {
             .and_then(|s| sonic_rs::from_str(s).ok())
     }
 
+    /// The captured task state, skipping the partial first line of the bounded tail.
+    fn seen_task(&self) -> task::Seen {
+        let tail = &self.seen_tail[self.seen_tail.len().saturating_sub(TAIL_MAX)..];
+        let from = tail
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(tail.len(), |i| i + 1);
+        task::heard(&self.captured, &tail[from..])
+    }
+
     /// The leg the caller spoke: its binding at its version (busbar's own callback registration at the version
     /// the caller's set was spelled in).
     fn caller_leg(&self) -> Leg {
@@ -1705,13 +1715,7 @@ fn record_task(
     let (id, Some(far)) = (ids.ours.as_str(), ids.far.as_deref()) else {
         return Ok(());
     };
-    // The tail is the latest TAIL_MAX bytes and starts mid-line: read it from its first line break.
-    let tail = &s.seen_tail[s.seen_tail.len().saturating_sub(TAIL_MAX)..];
-    let from = tail
-        .iter()
-        .position(|b| *b == b'\n')
-        .map_or(tail.len(), |i| i + 1);
-    let (seen, _) = task::heard(&s.captured, &tail[from..]);
+    let seen = s.seen_task();
     // A task the agent already ended keeps the agent's word; any other ends as `ended` says.
     let agent_said = seen.state.or(s.held_state);
     let seen_state = match ended {
@@ -1970,7 +1974,7 @@ impl A2a {
             match rec.tag {
                 tag::LOOKUP_HIT => {
                     if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
-                        // `<agent>\n<state>\n<agent's task id>` (`task::record`).
+                        // `<agent>\n<state>\n<agent's task id>` (`task::record_stamped`).
                         let held = usize::try_from(head.key_len)
                             .ok()
                             .and_then(|n| tail.get(n..))
@@ -2482,12 +2486,7 @@ impl A2a {
         if agent.pushes.is_empty() {
             return;
         }
-        let tail = &s.seen_tail[s.seen_tail.len().saturating_sub(TAIL_MAX)..];
-        let from = tail
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(tail.len(), |i| i + 1);
-        if let Some(state) = task::heard(&s.captured, &tail[from..]).0.state {
+        if let Some(state) = s.seen_task().state {
             agent.pushes.observe(far, &ids.ours, state);
         }
     }

@@ -4,6 +4,7 @@
 //! A2A gRPC final status and protobuf wire custody.
 
 use crate::proto::RpcFail;
+use base64::prelude::{Engine as _, BASE64_STANDARD_NO_PAD};
 use busbar_plugin_abi::{
     fail::Fail,
     plane::{tag, Respond},
@@ -62,20 +63,6 @@ fn field(out: &mut Vec<u8>, number: u8, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let bits = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for shift in [18, 12, 6, 0].into_iter().take(chunk.len() + 1) {
-            out.push(char::from(ALPHABET[((bits >> shift) & 63) as usize]));
-        }
-    }
-    out
-}
-
 /// The historical google.rpc.Status / Any / ErrorInfo bytes, without a body message.
 pub(crate) fn refuse<W: Writer>(out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
     out.put_pod(
@@ -121,9 +108,9 @@ fn status_trailers<W: Writer>(out: &mut W, fail: &RpcFail, more: &[u8]) -> Resul
     let code = code(fail);
     let mut info = Vec::new();
     field(&mut info, 1, fail.reason.as_bytes());
-    field(&mut info, 2, b"a2a-protocol.org");
+    field(&mut info, 2, crate::proto::ERROR_INFO_DOMAIN.as_bytes());
     let mut any = Vec::new();
-    field(&mut any, 1, b"type.googleapis.com/google.rpc.ErrorInfo");
+    field(&mut any, 1, crate::proto::ERROR_INFO_TYPE.as_bytes());
     field(&mut any, 2, &info);
     let mut status = vec![8, code as u8];
     field(&mut status, 2, fail.message.as_bytes());
@@ -141,7 +128,7 @@ fn status_trailers<W: Writer>(out: &mut W, fail: &RpcFail, more: &[u8]) -> Resul
     out.put_pair(
         generic::PAIR,
         "grpc-status-details-bin",
-        base64(&status).as_bytes(),
+        BASE64_STANDARD_NO_PAD.encode(&status).as_bytes(),
     )
     .map_err(Fail::from)
 }

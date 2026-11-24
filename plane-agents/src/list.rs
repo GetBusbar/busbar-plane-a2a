@@ -9,6 +9,7 @@
 //! caller's scope ([`ask`]), keeps those on the agent the request names ([`page`]) and answers with Busbar's ids
 //! and the last state it saw, nothing else ([`render`]). The plane keeps no list of its own.
 
+use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{self, tag, LookupHit, LookupRec};
 use busbar_plugin_abi::records::{Records, Writer};
@@ -32,7 +33,8 @@ const CODE_UNSUPPORTED: i64 = -32004;
 const TOKEN_VERSION: u8 = 2;
 /// The longest task id listed (the bound of a task id as a caller reference, `HANDLE`).
 const ID_MAX: usize = 128;
-const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+/// The version byte and big-endian timestamp before a page token's task ID.
+const TOKEN_HEADER_LEN: usize = 1 + std::mem::size_of::<u64>();
 
 /// A task id a list names and a page token carries: 1 to [`ID_MAX`] printable ASCII characters, as every id
 /// Busbar mints is (22 characters of base64url).
@@ -276,7 +278,7 @@ pub(crate) fn ask<W: Writer>(out: &mut W) -> Result<(), Fail> {
             flags: plane::LK_PREFIX | plane::LK_CALLER,
             limit: HELD_MAX + 1,
         },
-        task::record_key("").as_bytes(),
+        task::RECORD_PREFIX.as_bytes(),
     )?;
     Ok(())
 }
@@ -296,7 +298,6 @@ pub(crate) struct Listed {
 /// caller holds across all agents. A record that names no agent's id holds a task nothing may be done with
 /// (A2A-TASKIDS: `GetTask` on it is `TASK_NOT_FOUND`), so it is not listed; it still counts toward the bound.
 pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
-    let prefix = task::record_key("");
     let mut count = 0;
     let mut tasks = Vec::new();
     for rec in Records::new(bytes).flatten() {
@@ -316,7 +317,7 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
         };
         let id = std::str::from_utf8(key)
             .ok()
-            .and_then(|key| key.strip_prefix(prefix.as_str()))
+            .and_then(|key| key.strip_prefix(task::RECORD_PREFIX))
             .filter(|id| listable(id.as_bytes()));
         let (Some(id), Some(held)) = (id, task::held(value)) else {
             continue;
@@ -433,41 +434,22 @@ fn order(t: &Listed) -> (std::cmp::Reverse<u64>, &str) {
 /// A page token: the version byte, the last listed task's status time (8 bytes, big-endian) then its id, in
 /// unpadded base64url. It names a place in the caller's own list and grants nothing.
 fn token(at: u64, id: &str) -> String {
-    let mut raw = Vec::with_capacity(9 + id.len());
+    let mut raw = Vec::with_capacity(TOKEN_HEADER_LEN + id.len());
     raw.push(TOKEN_VERSION);
     raw.extend_from_slice(&at.to_be_bytes());
     raw.extend_from_slice(id.as_bytes());
-    let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
-    for chunk in raw.chunks(3) {
-        let bits = (u32::from(chunk[0]) << 16)
-            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
-            | u32::from(chunk.get(2).copied().unwrap_or(0));
-        for shift in [18, 12, 6, 0].into_iter().take(chunk.len() + 1) {
-            out.push(char::from(BASE64URL[((bits >> shift) & 63) as usize]));
-        }
-    }
-    out
+    BASE64_URL_SAFE_NO_PAD.encode(raw)
 }
 
 /// The id a page token this build issued names; None for any other text (not canonical unpadded base64url, a
 /// version this build does not write, or no id a task can have).
 fn token_id(text: &str) -> Option<(u64, String)> {
-    let mut raw = Vec::with_capacity(text.len() * 3 / 4);
-    let mut bits = 0u32;
-    let mut held = 0u32;
-    for b in text.bytes() {
-        let sextet = BASE64URL.iter().position(|c| *c == b)?;
-        bits = (bits << 6) | u32::try_from(sextet).ok()?;
-        held += 6;
-        if held >= 8 {
-            held -= 8;
-            raw.push(u8::try_from((bits >> held) & 0xff).ok()?);
-        }
-    }
-    // Left-over bits are padding: fewer than a character's and all zero, or the text is not one this build wrote.
-    if held >= 6 || bits & ((1 << held) - 1) != 0 {
+    // Even before decoding, a token longer than the header and largest listable ID cannot be ours.
+    const MAX_ENCODED_LEN: usize = ((TOKEN_HEADER_LEN + ID_MAX) * 8).div_ceil(6);
+    if text.len() > MAX_ENCODED_LEN {
         return None;
     }
+    let raw = BASE64_URL_SAFE_NO_PAD.decode(text).ok()?;
     let (&version, rest) = raw.split_first()?;
     let (at, id) = rest.split_at_checked(8)?;
     if version != TOKEN_VERSION || !listable(id) {

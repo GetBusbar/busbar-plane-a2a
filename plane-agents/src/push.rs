@@ -923,7 +923,7 @@ pub(crate) fn inbound<'b>(
         if crate::json::parse(body).is_err() {
             return Inbound::refused(400, "a push body is one JSON value");
         }
-        let (seen, _) = task::heard(body, &[]);
+        let seen = task::heard(body, &[]);
         // A push about another task than the token's, or with no state this build reads, moves nothing.
         let Some(state) = seen
             .state

@@ -11,6 +11,7 @@
 //! of its path and query.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
@@ -112,32 +113,37 @@ pub(crate) fn bodyless(binding: Binding, body: &[u8]) -> bool {
 /// `None` when a name repeats (`id` included): the params would be ambiguous, so the request is not projected
 /// and a rewrite of it is REFUSED R_INVALID.
 pub(crate) fn path_params(task: &str, query: &str) -> Option<Params<'static>> {
-    let mut names: Vec<String> = vec!["id".to_owned()];
+    let mut names = BTreeSet::new();
     let mut text = String::from("{\"id\":");
     text.push_str(&sonic_rs::to_string(task).ok()?);
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = decoded(name)?;
-        if names.contains(&name) {
+        if name == "id" {
             return None;
         }
-        let value = decoded(value)?;
         text.push(',');
-        text.push_str(&sonic_rs::to_string(name.as_str()).ok()?);
+        text.push_str(&sonic_rs::to_string(&name).ok()?);
+        if !names.insert(name) {
+            return None;
+        }
         text.push(':');
+        let value = decoded(value)?;
         match value.parse::<i64>() {
             Ok(number) => text.push_str(&number.to_string()),
-            Err(_) => text.push_str(&sonic_rs::to_string(value.as_str()).ok()?),
+            Err(_) => text.push_str(&sonic_rs::to_string(&value).ok()?),
         }
-        names.push(name);
     }
     text.push('}');
     Some(Params(Cow::Owned(text)))
 }
 
 /// `text` with its `%XX` escapes decoded; `None` when an escape is malformed or the result is not UTF-8.
-fn decoded(text: &str) -> Option<String> {
+fn decoded(text: &str) -> Option<Cow<'_, str>> {
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Some(Cow::Borrowed(text));
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while let Some(&b) = bytes.get(at) {
@@ -150,7 +156,7 @@ fn decoded(text: &str) -> Option<String> {
             at += 1;
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out).ok().map(Cow::Owned)
 }
 
 /// The same params: the same members with equal values, in any order.

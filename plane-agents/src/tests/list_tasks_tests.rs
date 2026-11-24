@@ -132,7 +132,7 @@ struct Core {
 
 impl Core {
     /// `caller` holds busbar's task `ours` on `agent`, in `state`, the agent's own id being `far`. The record is
-    /// the one the plane writes (`task::record`).
+    /// the one the plane writes (`task::record_stamped`).
     fn holds(
         &mut self,
         caller: &'static str,
@@ -141,7 +141,7 @@ impl Core {
         state: Option<&str>,
         far: &str,
     ) {
-        let (key_len, record) = task::record(ours, agent, state, far);
+        let (key_len, record) = task::record_stamped(ours, agent, state, far, None);
         self.records.push((caller, key_len, record));
     }
 

@@ -14,8 +14,7 @@ fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
 
 /// The id a create's answer is recorded under.
 fn task_id_of(body: &[u8]) -> Option<String> {
-    let (seen, loose) = crate::task::heard(body, &[]);
-    seen.id.or(loose)
+    crate::task::heard(body, &[]).id
 }
 
 fn rpc(method: &str, params: &str) -> Vec<u8> {

@@ -44,24 +44,23 @@ pub(crate) enum Asked {
 /// JSON requires, numbers in their ECMAScript form).
 pub(crate) fn payload(card: &[u8]) -> Result<Vec<u8>, &'static str> {
     let card = crate::json::parse(card).map_err(|_| NOT_JSON)?;
+    canonical_payload(&card)
+}
+
+fn canonical_payload(card: &Value) -> Result<Vec<u8>, &'static str> {
     if card.get_type() != JsonType::Object {
         return Err(NOT_OBJECT);
     }
     let mut out = String::new();
-    canonical(&mut out, &card, Some(SIGNATURES))?;
+    canonical(&mut out, card, Some(SIGNATURES))?;
     Ok(out.into_bytes())
 }
 
-/// The card's `signatures` array, as the agent wrote it.
-pub(crate) fn signatures(card: &[u8]) -> Result<Vec<u8>, &'static str> {
+/// Canonicalize the card, then read its original signatures array for the verification request.
+fn signed_parts(card: &[u8]) -> Result<(Vec<u8>, sonic_rs::LazyValue<'_>), &'static str> {
     let parsed = crate::json::parse(card).map_err(|_| NOT_JSON)?;
-    let Some(member) = parsed.as_object().and_then(|card| card.get(&SIGNATURES)) else {
-        return Err(if parsed.get_type() == JsonType::Object {
-            UNSIGNED
-        } else {
-            NOT_OBJECT
-        });
-    };
+    let signed = canonical_payload(&parsed)?;
+    let member = parsed.get(SIGNATURES).ok_or(UNSIGNED)?;
     let Some(array) = member.as_array() else {
         return Err(NOT_ARRAY);
     };
@@ -69,11 +68,11 @@ pub(crate) fn signatures(card: &[u8]) -> Result<Vec<u8>, &'static str> {
         return Err(UNSIGNED);
     }
     let raw = sonic_rs::get_from_slice(card, [SIGNATURES]).map_err(|_| NOT_JSON)?;
-    Ok(raw.as_raw_str().as_bytes().to_vec())
+    Ok((signed, raw))
 }
 
 /// State TRUST(TRUST_VERIFY) for `agent`'s `card` under `check`: TR_PARTY the agent, TR_PAYLOAD
-/// [`payload`], TR_SIGNATURES [`signatures`]. Nothing is stated for a card that cannot be verified
+/// [`payload`], TR_SIGNATURES the array as the agent wrote it. Nothing is stated for a card that cannot be verified
 /// ([`Asked::Refused`]): a card with no signatures is a failed sighting without asking.
 pub(crate) fn ask<W: Writer>(
     out: &mut W,
@@ -81,18 +80,14 @@ pub(crate) fn ask<W: Writer>(
     card: &[u8],
     check: u32,
 ) -> Result<Asked, Fail> {
-    let signed = match payload(card) {
-        Ok(signed) => signed,
-        Err(why) => return Ok(Asked::Refused(why)),
-    };
-    let signatures = match signatures(card) {
-        Ok(signatures) => signatures,
+    let (signed, signatures) = match signed_parts(card) {
+        Ok(parts) => parts,
         Err(why) => return Ok(Asked::Refused(why)),
     };
     let mut tail = Reply::new();
     tail.put_text(tag::TR_PARTY, agent)?;
     tail.put(tag::TR_PAYLOAD, &signed)?;
-    tail.put(tag::TR_SIGNATURES, &signatures)?;
+    tail.put(tag::TR_SIGNATURES, signatures.as_raw_str().as_bytes())?;
     out.put_pod_tail(
         tag::TRUST,
         &TrustRec {
@@ -343,22 +338,19 @@ mod tests {
 
     #[test]
     fn a_card_with_no_signatures_cannot_be_asked_about() {
-        assert_eq!(signatures(br#"{"name":"a"}"#), Err(UNSIGNED));
-        assert_eq!(
-            signatures(br#"{"name":"a","signatures":[]}"#),
-            Err(UNSIGNED)
-        );
-        assert_eq!(
-            signatures(br#"{"signatures":{"protected":"e30"}}"#),
-            Err(NOT_ARRAY)
-        );
-        assert_eq!(signatures(b"[]"), Err(NOT_OBJECT));
-        assert_eq!(payload(b"[]"), Err(NOT_OBJECT));
         let mut out = Reply::new();
-        assert_eq!(
-            ask(&mut out, "billing", br#"{"name":"a"}"#, 7).unwrap(),
-            Asked::Refused(UNSIGNED)
-        );
+        for (card, why) in [
+            (br#"{"name":"a"}"#.as_slice(), UNSIGNED),
+            (br#"{"name":"a","signatures":[]}"#, UNSIGNED),
+            (br#"{"signatures":{"protected":"e30"}}"#, NOT_ARRAY),
+            (b"[]", NOT_OBJECT),
+        ] {
+            assert_eq!(
+                ask(&mut out, "billing", card, 7).unwrap(),
+                Asked::Refused(why)
+            );
+        }
+        assert_eq!(payload(b"[]"), Err(NOT_OBJECT));
         assert!(out.as_bytes().is_empty(), "nothing is stated");
     }
 

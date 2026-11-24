@@ -27,13 +27,12 @@ fn rest_message_task(body: &[u8]) -> Option<String> {
 
 /// What one answer says about its task.
 fn seen_in(body: &[u8]) -> Seen {
-    heard(body, &[]).0
+    heard(body, &[])
 }
 
 /// The id a create's answer is recorded under.
 fn task_id_of(body: &[u8]) -> Option<String> {
-    let (seen, loose) = heard(body, &[]);
-    seen.id.or(loose)
+    heard(body, &[]).id
 }
 
 fn rpc(method: &str, params: &str) -> Vec<u8> {

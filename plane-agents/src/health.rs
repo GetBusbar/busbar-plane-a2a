@@ -23,9 +23,6 @@ pub(crate) const PAGE: u32 = 100;
 /// The audit action of the verb.
 pub(crate) const AUDIT_ACTION: &str = "a2a.health";
 
-/// The key prefix of the task records.
-const TASK_PREFIX: &str = "task/";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Phase {
     #[default]
@@ -70,7 +67,7 @@ impl Health {
                 flags: plane::LK_PREFIX | plane::LK_CALLER,
                 limit: TASKS_MAX,
             },
-            TASK_PREFIX.as_bytes(),
+            task::RECORD_PREFIX.as_bytes(),
         )?;
         Ok(Health::default())
     }
@@ -95,7 +92,10 @@ impl Health {
                             .ok()
                             .and_then(|n| tail.get(..n))
                             .map(String::from_utf8_lossy);
-                        if let Some(id) = key.as_deref().and_then(|k| k.strip_prefix(TASK_PREFIX)) {
+                        if let Some(id) = key
+                            .as_deref()
+                            .and_then(|k| k.strip_prefix(task::RECORD_PREFIX))
+                        {
                             self.tasks.push(id.to_owned());
                         }
                     }

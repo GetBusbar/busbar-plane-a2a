@@ -15,7 +15,9 @@
 //!   to the task, so its entropy is the host's, never the agent's.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
+use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD};
 use sonic_rs::{JsonValueMutTrait, JsonValueTrait, Value};
 
 /// How long a terminal task stays readable after the plane saw it end (1.5.5's `TERMINAL_TTL_SECS`).
@@ -81,32 +83,18 @@ pub(crate) fn unreached(ours: &str, state: &str, v1: bool) -> Value {
     }
 }
 
+/// The storage key prefix shared by task records and prefix lookups.
+pub(crate) const RECORD_PREFIX: &str = "task/";
+
 /// The record key of one task.
 pub(crate) fn record_key(task: &str) -> String {
-    format!("task/{task}")
+    format!("{RECORD_PREFIX}{task}")
 }
 
 /// Busbar's id for a fresh task: `random`, the host's bytes, in unpadded base64url (RFC 4648 section 5), 22
 /// characters. The plane holds no random source of its own.
 pub(crate) fn mint(random: &[u8; MINT_BYTES]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(MINT_BYTES.div_ceil(3) * 4);
-    for chunk in random.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        let sextets = [
-            b0 >> 2,
-            ((b0 & 0x03) << 4) | (b1 >> 4),
-            ((b1 & 0x0f) << 2) | (b2 >> 6),
-            b2 & 0x3f,
-        ];
-        // n bytes carry n + 1 characters; no padding is written.
-        for sextet in &sextets[..=chunk.len()] {
-            out.push(char::from(ALPHABET[usize::from(*sextet)]));
-        }
-    }
-    out
+    BASE64_URL_SAFE_NO_PAD.encode(random)
 }
 
 /// One task's id on each side of busbar: the caller's (`ours`, busbar's own) and the agent's (`far`), once known.
@@ -138,11 +126,7 @@ impl Ids {
 /// One task's record, `(key length, key then value)`: keyed by busbar's id `ours`, its value
 /// `<agent>\n<state>\n<agent's task id>` (the state empty while none was seen; the agent's id last, so it may hold
 /// any character).
-pub(crate) fn record(ours: &str, agent: &str, state: Option<&str>, far: &str) -> (usize, Vec<u8>) {
-    record_stamped(ours, agent, state, far, None)
-}
-
-/// [`record`] with the task's status timestamp (UNIX seconds) and context id, which a list filters and sorts by.
+/// The optional status timestamp (UNIX seconds) and context id are used to filter and sort the list.
 /// They ride in the state field after a unit separator (`<state>\x1f<seconds>\x1f<context>`, the context with `%`,
 /// line feed and unit separator percent-escaped), so a record from an earlier build still reads.
 pub(crate) fn record_stamped(
@@ -152,29 +136,31 @@ pub(crate) fn record_stamped(
     far: &str,
     stamp: Option<(u64, &str)>,
 ) -> (usize, Vec<u8>) {
-    let mut tail = record_key(ours).into_bytes();
-    let key_len = tail.len();
-    let mut state = state.unwrap_or_default().to_owned();
+    let key_len = RECORD_PREFIX.len() + ours.len();
+    let state = state.unwrap_or_default();
+    // Two separators and at most 20 decimal digits for a u64 timestamp.
+    let stamp_len = stamp.map_or(0, |(_, context)| 2 + 20 + context.len());
+    let mut tail =
+        String::with_capacity(key_len + agent.len() + state.len() + far.len() + 2 + stamp_len);
+    tail.push_str(RECORD_PREFIX);
+    tail.push_str(ours);
+    tail.push_str(agent);
+    tail.push('\n');
+    tail.push_str(state);
     if let Some((at, context)) = stamp {
-        state.push(UNIT);
-        state.push_str(&at.to_string());
-        state.push(UNIT);
+        write!(tail, "{UNIT}{at}{UNIT}").expect("writing to a String cannot fail");
         for c in context.chars() {
             match c {
-                '%' => state.push_str("%25"),
-                '\n' => state.push_str("%0A"),
-                UNIT => state.push_str("%1F"),
-                c => state.push(c),
+                '%' => tail.push_str("%25"),
+                '\n' => tail.push_str("%0A"),
+                UNIT => tail.push_str("%1F"),
+                c => tail.push(c),
             }
         }
     }
-    tail.reserve(agent.len() + state.len() + far.len() + 2);
-    tail.extend_from_slice(agent.as_bytes());
-    tail.push(b'\n');
-    tail.extend_from_slice(state.as_bytes());
-    tail.push(b'\n');
-    tail.extend_from_slice(far.as_bytes());
-    (key_len, tail)
+    tail.push('\n');
+    tail.push_str(far);
+    (key_len, tail.into_bytes())
 }
 
 /// What a task's record holds: the agent that holds the task, the last state seen, and the agent's own id. A
@@ -194,7 +180,7 @@ pub(crate) struct Held<'a> {
 /// The separator of the state field's parts ([`record_stamped`]).
 const UNIT: char = '\u{1f}';
 
-/// A task record's value ([`record`]). None for a value that names no agent.
+/// A task record's value ([`record_stamped`]). None for a value that names no agent.
 pub(crate) fn held(value: &[u8]) -> Option<Held<'_>> {
     let text = std::str::from_utf8(value).ok()?;
     let mut fields = text.splitn(3, '\n');
@@ -540,32 +526,37 @@ pub(crate) struct Seen {
     pub state: Option<&'static str>,
 }
 
+impl Seen {
+    fn complete(&self) -> bool {
+        self.id.is_some() && self.context.is_some() && self.state.is_some()
+    }
+}
+
 /// What an agent's answer says about the task it answers about, in every shape the protocol answers with: a
 /// JSON-RPC result or an HTTP+JSON body (a task, v1.0's `{task}` or `{statusUpdate}`, v0.3's `kind:
 /// status-update`), or the events of an SSE stream, where the last event to state a value is the one that stands.
 /// A message result names no task. `head` is the answer from its start and `tail` the end of a long one. The
 /// task's id is read from the answer as the agent sent it: the agent's own (the caller reads busbar's,
 /// [`to_caller`]).
-///
-/// The second value is an `id` the answer carries where a task's would be in a shape that names no task (the
-/// first such in `head`), which [`to_caller`] reads as the task's too.
-pub(crate) fn heard(head: &[u8], tail: &[u8]) -> (Seen, Option<String>) {
+pub(crate) fn heard(head: &[u8], tail: &[u8]) -> Seen {
     let mut seen = Seen::default();
-    let mut loose = None;
-    read(tail, &mut seen, None);
-    read(head, &mut seen, Some(&mut loose));
-    (seen, loose)
+    read(tail, &mut seen);
+    read(head, &mut seen);
+    seen
 }
 
 /// Fill what `seen` lacks from `body`. A stream's events are read last first and only until nothing is lacking,
 /// so a long stream costs its last event, not every one. Lines are split as bytes: a stream cut at a byte bound
 /// loses the line it was cut in, never the lines before it.
-fn read(body: &[u8], seen: &mut Seen, mut loose: Option<&mut Option<String>>) {
+fn read(body: &[u8], seen: &mut Seen) {
+    if body.is_empty() || seen.complete() {
+        return;
+    }
     if let Ok(root) = crate::json::parse(body) {
-        return note(&root, seen, loose);
+        return note(&root, seen);
     }
     for line in body.split(|b| *b == b'\n').rev() {
-        if seen.id.is_some() && seen.context.is_some() && seen.state.is_some() {
+        if seen.complete() {
             return;
         }
         let event = line
@@ -573,7 +564,7 @@ fn read(body: &[u8], seen: &mut Seen, mut loose: Option<&mut Option<String>>) {
             .and_then(|data| std::str::from_utf8(data).ok())
             .and_then(|data| crate::json::parse(data.trim().as_bytes()).ok());
         if let Some(event) = event {
-            note(&event, seen, loose.as_deref_mut());
+            note(&event, seen);
         }
     }
 }
@@ -583,7 +574,7 @@ fn text(value: Option<&Value>) -> Option<&str> {
 }
 
 /// Fill what `seen` lacks from one answer or event; it is read after every later one, so what is held stands.
-fn note(root: &Value, seen: &mut Seen, loose: Option<&mut Option<String>>) {
+fn note(root: &Value, seen: &mut Seen) {
     let holder = if root.get("jsonrpc").is_some() {
         match root.get("result") {
             Some(result) => result,
@@ -606,24 +597,16 @@ fn note(root: &Value, seen: &mut Seen, loose: Option<&mut Option<String>>) {
             _ => Some((holder, "id")),
         }
     };
-    let id = named.and_then(|(payload, key)| text(payload.get(key)));
-    if let Some((payload, _)) = named {
-        if seen.context.is_none() {
-            seen.context = text(payload.get("contextId")).map(str::to_owned);
-        }
-        if seen.state.is_none() {
-            seen.state =
-                text(payload.get("status").and_then(|s| s.get("state"))).and_then(state_word);
-        }
+    let Some((payload, key)) = named else {
+        return;
+    };
+    if seen.id.is_none() {
+        seen.id = text(payload.get(key)).map(str::to_owned);
     }
-    match (id, loose) {
-        (Some(id), _) if seen.id.is_none() => seen.id = Some(id.to_owned()),
-        // Earlier events are read later, so the first event's is the one left standing.
-        (None, Some(loose)) => {
-            if let Some(id) = text(holder.get("task").unwrap_or(holder).get("id")) {
-                *loose = Some(id.to_owned());
-            }
-        }
-        _ => {}
+    if seen.context.is_none() {
+        seen.context = text(payload.get("contextId")).map(str::to_owned);
+    }
+    if seen.state.is_none() {
+        seen.state = text(payload.get("status").and_then(|s| s.get("state"))).and_then(state_word);
     }
 }
