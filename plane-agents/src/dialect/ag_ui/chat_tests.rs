@@ -10,6 +10,18 @@ const USE_CHAT_FILE: &[u8] = include_bytes!("fixtures/use-chat-file.json");
 const STARTED: &[u8] =
     b"data: {\"type\":\"RUN_STARTED\",\"threadId\":\"thread-1\",\"runId\":\"run-1\"}\n\n";
 
+/// Feed a raw wire frame as `RunStream` would: its data lines joined and parsed once.
+fn feed(chat: &mut Transcoder, wire: &[u8]) -> Vec<u8> {
+    let data: Vec<&str> = std::str::from_utf8(wire)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|value| value.strip_prefix(' ').unwrap_or(value))
+        .collect();
+    let event = (!data.is_empty()).then(|| crate::json::parse(data.join("\n").as_bytes()).unwrap());
+    chat.frame(event.as_ref())
+}
+
 #[test]
 fn a_use_chat_submission_becomes_a_run_input() {
     let wire = to_run_input(USE_CHAT, "run-1").expect("text-only useChat body");
@@ -96,14 +108,14 @@ fn ag_ui_text_events_become_ui_message_stream_chunks() {
     for byte in EVENTS.chunks(1) {
         stream
             .push(byte, |frame| {
-                out.extend(chat.frame(frame.wire));
+                out.extend(chat.frame(frame.event));
                 Ok(())
             })
             .unwrap();
     }
     stream
         .finish(|frame| {
-            out.extend(chat.frame(frame.wire));
+            out.extend(chat.frame(frame.event));
             Ok(())
         })
         .unwrap();
@@ -125,14 +137,14 @@ fn ag_ui_text_events_become_ui_message_stream_chunks() {
 #[test]
 fn reasoning_events_become_reasoning_chunks() {
     let mut chat = Transcoder::new("run-1");
-    let mut out = chat.frame(STARTED);
+    let mut out = feed(&mut chat, STARTED);
     for frame in [
         b"data: {\"type\":\"REASONING_MESSAGE_START\",\"messageId\":\"r1\",\"role\":\"reasoning\"}\n\n"
             .as_slice(),
         b"data: {\"type\":\"REASONING_MESSAGE_CONTENT\",\"messageId\":\"r1\",\"delta\":\"Think\"}\n\n",
         b"data: {\"type\":\"REASONING_MESSAGE_END\",\"messageId\":\"r1\"}\n\n",
     ] {
-        out.extend(chat.frame(frame));
+        out.extend(feed(&mut chat, frame));
     }
     assert_eq!(
         std::str::from_utf8(&out).unwrap(),
@@ -153,34 +165,63 @@ fn a_run_error_becomes_a_fixed_error_chunk() {
     let mut chat = Transcoder::new("run-1");
     stream
         .push(STARTED, |frame| {
-            chat.frame(frame.wire);
+            chat.frame(frame.event);
             Ok(())
         })
         .unwrap();
     let mut out = Vec::new();
     stream
         .push(provider, |frame| {
-            out.extend(chat.frame(frame.wire));
+            out.extend(chat.frame(frame.event));
             Ok(())
         })
         .unwrap();
     assert_eq!(out, FIXED);
     assert_eq!(chat.finish(), b"data: [DONE]\n\n");
-    assert!(chat.frame(STARTED).is_empty());
+    assert!(feed(&mut chat, STARTED).is_empty());
     assert!(chat.finish().is_empty());
 
     // Even an uncleaned provider frame yields only the fixed text.
     let mut chat = Transcoder::new("run-1");
-    chat.frame(STARTED);
-    assert_eq!(chat.frame(provider), FIXED);
+    feed(&mut chat, STARTED);
+    assert_eq!(feed(&mut chat, provider), FIXED);
 }
 
 #[test]
 fn an_unterminated_run_ends_with_the_fixed_error() {
     let mut chat = Transcoder::new("run-1");
-    chat.frame(STARTED);
+    feed(&mut chat, STARTED);
     assert_eq!(
         chat.finish(),
         b"data: {\"type\":\"error\",\"errorText\":\"agent run failed\"}\n\ndata: [DONE]\n\n"
     );
+}
+
+#[test]
+fn a_multi_line_frame_is_parsed_once_and_transcodes_like_its_single_line_form() {
+    let multi = b": keep-alive\nevent: message\ndata: {\"type\":\"TEXT_MESSAGE_CONTENT\",\ndata: \"messageId\":\"assistant-1\",\ndata: \"delta\":\"Hello\"}\n\n";
+    let single = b"data: {\"type\":\"TEXT_MESSAGE_CONTENT\",\"messageId\":\"assistant-1\",\"delta\":\"Hello\"}\n\n";
+    let opened = b"data: {\"type\":\"TEXT_MESSAGE_START\",\"messageId\":\"assistant-1\",\"role\":\"assistant\"}\n\n";
+    let mut stream = RunSubmission::parse(INPUT).unwrap().into_stream();
+    let mut chat = Transcoder::new("run-1");
+    let mut out = Vec::new();
+    let mut events = 0;
+    for bytes in [STARTED, opened.as_slice(), multi.as_slice()] {
+        stream
+            .push(bytes, |frame| {
+                events += usize::from(frame.event.is_some());
+                out.extend(chat.frame(frame.event));
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(events, 3);
+    let mut reference = Transcoder::new("run-1");
+    let mut expected = feed(&mut reference, STARTED);
+    expected.extend(feed(&mut reference, opened));
+    expected.extend(feed(&mut reference, single));
+    assert_eq!(out, expected);
+    assert!(std::str::from_utf8(&out).unwrap().ends_with(
+        "data: {\"type\":\"text-delta\",\"id\":\"assistant-1\",\"delta\":\"Hello\"}\n\n"
+    ));
 }

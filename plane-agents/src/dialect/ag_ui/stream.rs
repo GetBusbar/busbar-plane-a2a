@@ -153,6 +153,8 @@ pub struct RunFrame<'a> {
     pub output: &'a [u8],
     /// The frame contains content outside the projection.
     pub unread: bool,
+    /// The frame's parsed JSON event, or None for a frame without data. Parsed once, here.
+    pub event: Option<&'a Value>,
 }
 
 /// Per-attempt decoder. Dropping it releases the pending frame and the SDK verifier.
@@ -266,6 +268,7 @@ fn decode(
             wire,
             output: &output,
             unread: side_fields,
+            event: None,
         });
     }
     let data = fields.join("\n");
@@ -317,6 +320,7 @@ fn decode(
         wire: rendered,
         output: &output,
         unread,
+        event: Some(&value),
     })
 }
 

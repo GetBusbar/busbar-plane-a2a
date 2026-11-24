@@ -60,7 +60,7 @@ impl Piece {
     fn frame(&mut self, frame: RunFrame<'_>, screen: bool, chat: Option<&mut Transcoder>) {
         self.seen = true;
         match chat {
-            Some(chat) => self.body.extend_from_slice(&chat.frame(frame.wire)),
+            Some(chat) => self.body.extend_from_slice(&chat.frame(frame.event)),
             None => self.body.extend_from_slice(frame.wire),
         }
         if screen {

@@ -5,7 +5,6 @@
 //! the requested run's text and reasoning. Every other event is left out of the client body, and an
 //! agent's error text never crosses.
 
-use busbar_contract::protocol::sse_lines;
 use serde::Serialize;
 use sonic_rs::{JsonValueTrait, Value};
 
@@ -170,17 +169,17 @@ impl Transcoder {
         }
     }
 
-    /// Chunks for one verified frame, as `RunFrame::wire` gives it. A comment, another run's frame or an
-    /// event the chat line does not carry gives nothing.
-    pub(crate) fn frame(&mut self, wire: &[u8]) -> Vec<u8> {
+    /// Chunks for one verified frame, from the event `RunStream` already parsed (`RunFrame::event`). A
+    /// comment, another run's frame or an event the chat line does not carry gives nothing.
+    pub(crate) fn frame(&mut self, event: Option<&Value>) -> Vec<u8> {
         let mut out = Vec::new();
         if matches!(self.phase, Phase::Failed | Phase::Closed) {
             return out;
         }
-        let Some(event) = data(wire) else {
+        let Some(event) = event else {
             return out;
         };
-        let Some(kind) = field(&event, "type") else {
+        let Some(kind) = field(event, "type") else {
             return out;
         };
         // An error ends the stream wherever it arrives; the agent's message is never read.
@@ -193,14 +192,14 @@ impl Transcoder {
             return out;
         }
         if self.phase == Phase::Waiting {
-            if kind == "RUN_STARTED" && field(&event, "runId") == Some(self.run_id.as_str()) {
+            if kind == "RUN_STARTED" && field(event, "runId") == Some(self.run_id.as_str()) {
                 Chunk::Start.write(&mut out);
                 self.phase = Phase::Running;
             }
             return out;
         }
-        let id = field(&event, "messageId");
-        let delta = field(&event, "delta");
+        let id = field(event, "messageId");
+        let delta = field(event, "delta");
         let chunk = match (kind, id, delta) {
             ("TEXT_MESSAGE_START", Some(id), _) => Chunk::TextStart { id },
             ("TEXT_MESSAGE_CONTENT", Some(id), Some(delta)) => Chunk::TextDelta { id, delta },
@@ -210,7 +209,7 @@ impl Transcoder {
                 Chunk::ReasoningDelta { id, delta }
             }
             ("REASONING_MESSAGE_END", Some(id), _) => Chunk::ReasoningEnd { id },
-            ("RUN_FINISHED", ..) if field(&event, "runId") == Some(self.run_id.as_str()) => {
+            ("RUN_FINISHED", ..) if field(event, "runId") == Some(self.run_id.as_str()) => {
                 Chunk::Finish.write(&mut out);
                 out.extend_from_slice(DONE);
                 self.phase = Phase::Closed;
@@ -242,21 +241,4 @@ impl Transcoder {
 
 fn field<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
     event.get(key).and_then(Value::as_str)
-}
-
-/// The JSON event of an SSE frame, or None for a frame without data.
-fn data(wire: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(wire).ok()?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let fields: Vec<_> = sse_lines(text)
-        .into_iter()
-        .filter_map(|line| {
-            let (key, value) = line.split_once(':').unwrap_or((line, ""));
-            (key == "data").then(|| value.strip_prefix(' ').unwrap_or(value))
-        })
-        .collect();
-    if fields.is_empty() {
-        return None;
-    }
-    json::parse(fields.join("\n").as_bytes()).ok()
 }
