@@ -574,6 +574,19 @@ impl A2a {
             .is_some_and(|agent| agent.protocol == Protocol::AgUi)
     }
 
+    /// An A2A call the caller may make ([`admit`]), unless its agent speaks AG-UI: that agent is never dialled as A2A,
+    /// so the call is refused 400 pointing at its browser line and audited rejected. This runs only after the grant
+    /// (or the caller's own task record), so a caller without it learns nothing about the agent's protocol
+    /// (docs/a2a.md "The order of checks").
+    fn admit_a2a<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        if self.ag_ui(s.agent.as_deref()) {
+            let agent = s.agent.clone().unwrap_or_default();
+            s.refuse(out, &speaks_ag_ui(&agent))?;
+            return wire::audit(out, plane::AUDIT_REJECTED, action_of(s.op), &agent);
+        }
+        admit(s, out)
+    }
+
     /// A browser run the caller holds the grant for. An A2A agent is refused, naming its protocol (stated only now,
     /// so an ungranted caller learns nothing about the agent). An AG-UI agent has no card, so there is no card look
     /// and no TRUST_SERVES: the run is forwarded at once, and core's Verify step on that FORWARD is its trust gate
@@ -928,15 +941,6 @@ impl A2a {
                 call.refuse(out, &fail)?;
                 return Ok(call);
             }
-        }
-
-        // An A2A route (a call, or a card read) naming an agent that speaks AG-UI: it is never dialled as A2A, and
-        // nothing is asked of core. Busbar's own card names no agent.
-        if req.route != route::CARD_ROOT && self.ag_ui(call.agent.as_deref()) {
-            let agent = call.agent.clone().unwrap_or_default();
-            call.refuse(out, &speaks_ag_ui(&agent))?;
-            wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, &agent)?;
-            return Ok(call);
         }
 
         // Busbar's own card (never an agent's): protocol content built from core's `public_url` alone. Without
@@ -2860,7 +2864,7 @@ impl A2a {
                     if s.op.is_push_config() {
                         return self.push_held(s, out);
                     }
-                    admit(s, out)
+                    self.admit_a2a(s, out)
                 }
                 _ => {
                     let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
@@ -2886,7 +2890,7 @@ impl A2a {
                     if let Some(line) = s.browser_line {
                         return self.browser_granted(s, line, out);
                     }
-                    return admit(s, out);
+                    return self.admit_a2a(s, out);
                 }
                 let agent = s.agent.as_deref().unwrap_or_default();
                 let fail = RpcFail::refused(
@@ -3221,7 +3225,7 @@ impl A2a {
                 },
                 None => None,
             };
-            admit(s, out)?;
+            self.admit_a2a(s, out)?;
             if s.stage == Stage::Judging {
                 s.push_reservation = reservation;
             }

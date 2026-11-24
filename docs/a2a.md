@@ -83,7 +83,7 @@ trust:
 
 Core checks the pin when it dials, before any request byte is sent, and checks the approval on every call. An AG-UI agent that is not approved is refused by core and is never dialled.
 
-An AG-UI agent named on an A2A route (JSON-RPC, HTTP+JSON, gRPC or its card) is refused with HTTP 400 and the message ``agent `<name>` speaks ag-ui; call /a2a/ag-ui/<name>``. It is never dialled as A2A. The operator's `connect` reports that the agent has no card.
+An AG-UI agent named on an A2A route (JSON-RPC, HTTP+JSON, gRPC or its card) is refused with HTTP 400 and the message ``agent `<name>` speaks ag-ui; call /a2a/ag-ui/<name>``, audited as rejected. The refusal comes only after the caller's grant is checked, so a caller without the grant gets the same grant refusal as for any agent and learns nothing about the protocol. It is never dialled as A2A. The operator's `connect` reports that the agent has no card.
 
 ## Configuration
 
