@@ -230,14 +230,26 @@ pub struct Call {
 }
 
 impl Call {
-    /// Core answered the grants a call that named no agent asked ([`A2a::entitle`]); `held` = the checks it
-    /// granted. The one agent the caller holds is the call's agent. Several are never chosen among, and none is
-    /// no agent: either is refused with how to name one, naming no agent the caller holds.
-    fn choose(&mut self, held: &[u32]) -> Result<(), RpcFail> {
+    /// Core answered the grants a call that named no agent asked ([`A2a::entitle`]); `answered` = the
+    /// `(check, granted)` of each ENTITLE_ANS. The one agent the caller holds is the call's agent. Several are
+    /// never chosen among, and none is no agent: either is refused with how to name one, naming no agent the
+    /// caller holds. An answer that is not exactly one ENTITLE_ANS per check asked (a check missing, one never
+    /// asked, one answered twice) is refused the same way: a check with no answer is never read as "not
+    /// granted", which would choose among agents the plane has no answer for.
+    fn choose(&mut self, answered: &[(u32, bool)]) -> Result<(), RpcFail> {
         let asked = std::mem::take(&mut self.unnamed);
+        let whole = answered.len() == asked.len()
+            && (1..)
+                .take(asked.len())
+                .all(|check: u32| answered.iter().filter(|(c, _)| *c == check).count() == 1);
+        if !whole {
+            return Err(RpcFail::invalid_params(&format!(
+                "the caller's grants were not all answered: {NAME_THE_AGENT}"
+            )));
+        }
         let mut granted = (1..)
             .zip(asked)
-            .filter(|(check, _)| held.contains(check))
+            .filter(|(check, _)| answered.contains(&(*check, true)))
             .map(|(_, agent)| agent);
         match (granted.next(), granted.next()) {
             (Some(agent), None) => {
@@ -381,15 +393,38 @@ fn entitle_agent(call: &mut Call, out: &mut impl Writer) -> Result<(), Fail> {
 /// How a call that names no agent names one (docs/a2a.md "Resolving an agent at the plane endpoint").
 const NAME_THE_AGENT: &str = "name the agent: /a2a/agents/{agent} (or ?agent=)";
 
+/// The most registered agents a call that names no agent asks core about: one ENTITLE per registered agent, all in
+/// the one request answer, and one ENTITLE_ANS each in core's one answer. A deployment registering more refuses the
+/// unnamed call with [`NAME_THE_AGENT`] before asking anything (docs/a2a.md "Resolving an agent at the plane
+/// endpoint" states the number).
+///
+/// Sized from the ABI's record limits (busbar-plugin-abi `records.rs`: every record is the 8-byte head plus its
+/// body zero-padded to 8, `record_size`). One ask is the head, `EntitleRec` (8 bytes, `kinds/plane.rs`) and the
+/// grant `agent:<name>`, a name at most 64 bytes (`migrate::check_name`): at most [`UNNAMED_ASK_BYTES`]. One
+/// answer is the head and `EntitleAns` (8 bytes): [`UNNAMED_ANS_BYTES`]. At the cap the asks take 22,528 bytes, a
+/// sixteenth at most of the 1 MiB output ceiling core clamps a plane's answer to (`plugin.rs` `max_out`: "default
+/// 1 MiB"), leaving the rest to the call's projection; the answers take 4,096 bytes of core's Reply, whose cap is
+/// 16 MiB (`records.rs` `REPLY_CAP`, IF section 3.2), so core never drops one for want of room.
+const UNNAMED_MAX: usize = 256;
+/// One unnamed call's ENTITLE ask at most: head 8 + `EntitleRec` 8 + `agent:` 6 + a 64-byte name, padded to 8.
+const UNNAMED_ASK_BYTES: usize = (8 + 8 + 6 + 64).div_ceil(8) * 8;
+/// One ENTITLE_ANS: head 8 + `EntitleAns` 8.
+const UNNAMED_ANS_BYTES: usize = 8 + 8;
+const _: () = assert!(UNNAMED_MAX * UNNAMED_ASK_BYTES <= (1 << 20) / 16);
+const _: () = assert!(UNNAMED_MAX * UNNAMED_ANS_BYTES <= 16 << 20);
+
 impl A2a {
     /// Why a call for `agent` (None: it names none) can reach no agent at all, before core is asked anything: a
-    /// name this plane does not register, or no name in a deployment that registers no agent.
+    /// name this plane does not register, or no name in a deployment that registers no agent, or more agents than
+    /// an unnamed call asks about ([`UNNAMED_MAX`]).
     fn unresolvable(&self, agent: Option<&str>) -> Option<RpcFail> {
         match agent {
             Some(agent) if !self.agents.contains_key(agent) => {
                 Some(RpcFail::refused(404, &format!("no such agent: {agent}")))
             }
-            None if self.agents.is_empty() => Some(RpcFail::invalid_params(NAME_THE_AGENT)),
+            None if self.agents.is_empty() || self.agents.len() > UNNAMED_MAX => {
+                Some(RpcFail::invalid_params(NAME_THE_AGENT))
+            }
             _ => None,
         }
     }
@@ -2400,7 +2435,7 @@ impl A2a {
         }
         let mut hit: Option<task::Held> = None;
         let mut granted: Option<bool> = None;
-        let mut held: Vec<u32> = Vec::new();
+        let mut answered: Vec<(u32, bool)> = Vec::new();
         for rec in Records::new(bytes).flatten() {
             match rec.tag {
                 tag::LOOKUP_HIT => {
@@ -2440,9 +2475,7 @@ impl A2a {
                 tag::ENTITLE_ANS => {
                     if let Ok(ans) = rec.pod::<EntitleAns>() {
                         granted = Some(ans.granted == 1);
-                        if ans.granted == 1 {
-                            held.push(ans.check);
-                        }
+                        answered.push((ans.check, ans.granted == 1));
                     }
                 }
                 _ => {}
@@ -2506,7 +2539,7 @@ impl A2a {
             Stage::Entitling if flags & plane::P_ENTITLE != 0 => {
                 if !s.unnamed.is_empty() {
                     // The call named no agent: the one the caller holds is its agent, decided here, once.
-                    if let Err(fail) = s.choose(&held) {
+                    if let Err(fail) = s.choose(&answered) {
                         return if s.op == Op::ListTasks {
                             refuse_list(s, out, &fail)
                         } else {
