@@ -1084,7 +1084,7 @@ impl Book {
             })
     }
 
-    /// Delete the task's matching registration and token if a set is not underway.
+    /// Delete the task's matching registration and token unless that task has a set underway.
     pub(crate) fn delete(
         &self,
         far: &str,
@@ -1092,7 +1092,7 @@ impl Book {
         named: Option<&str>,
     ) -> Result<bool, RpcFail> {
         let mut state = self.lock();
-        if state.pending.contains_key(far) {
+        if state.pending.get(far).is_some_and(|set| set.ours == ours) {
             return Err(set_in_progress());
         }
         let matches = state

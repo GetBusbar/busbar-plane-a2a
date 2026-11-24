@@ -576,6 +576,21 @@ fn push_lookup_answer(a2a: &A2a, s: &mut Call, record: &str) -> Reply {
     out
 }
 
+fn assert_missing_push_delete(a2a: &A2a, task: &str, record: &str) {
+    let mut call = Call {
+        task: Some(task.to_owned()),
+        ..with_callback(Op::PushDelete, Stage::Looking)
+    };
+    let out = push_lookup_answer(a2a, &mut call, record);
+    assert_eq!(response_status(&out), 400);
+    let error = client_error(&out);
+    assert_eq!(error["details"][0]["reason"], "INVALID_PARAMS");
+    assert_eq!(
+        error["message"],
+        format!("task {task} has no push notification config")
+    );
+}
+
 fn wait_for_push_signature(a2a: &A2a, s: &mut Call) {
     let mut out = Reply::new();
     a2a.push_judged(s, plane::DEST_ALLOWED, &mut out, || Ok([2; 32]))
@@ -693,31 +708,26 @@ fn failed_push_token_mint_preserves_the_held_registration() {
 fn a_push_set_reserves_its_task_through_the_mirror_end() {
     let a2a = configured(PUBLISHED);
     let mut active = admit_push_set(&a2a, CALLBACK);
+    let assert_busy = || {
+        for op in [Op::PushSet, Op::PushDelete] {
+            let mut waiting = if op == Op::PushSet {
+                looking_push_set(&a2a, CALLBACK)
+            } else {
+                with_callback(op, Stage::Looking)
+            };
+            let out = push_lookup_answer(&a2a, &mut waiting, "vendor\nworking\nfar-1");
+            assert_eq!(response_status(&out), 503, "{op:?}");
+            assert!(!tags(&out).contains(&tag::JUDGE), "{op:?}");
+        }
+    };
+    assert_busy();
     a2a.push_minted(&mut active, Some([7; 32]), &mut Reply::new())
         .expect("registration held");
     let mut out = Reply::new();
     super::mirror_piece(&mut active, plane::P_HEAD, &mut out).expect("caller answered");
     assert_eq!(response_status(&out), 200);
 
-    for op in [Op::PushSet, Op::PushDelete] {
-        let mut waiting = if op == Op::PushSet {
-            looking_push_set(&a2a, CALLBACK)
-        } else {
-            with_callback(op, Stage::Looking)
-        };
-        let mut out = Reply::new();
-        a2a.core_answer(
-            &mut waiting,
-            plane::P_LOOKUP,
-            hit("t1", "vendor\nworking\nfar-1").as_bytes(),
-            &mut out,
-            &super::unhashed,
-            super::unexpected_push_nonce,
-        )
-        .expect("answered");
-        assert_eq!(response_status(&out), 503, "{op:?}");
-        assert!(!tags(&out).contains(&tag::JUDGE), "{op:?}");
-    }
+    assert_busy();
     let book = &a2a.agents["vendor"].pushes;
     assert_eq!(book.view("far-1", "t1").expect("config held").url, CALLBACK);
     assert!(
@@ -769,6 +779,7 @@ fn a_colliding_task_cannot_replace_or_retire_the_existing_registration() {
         };
         let refusal = conflicts(&mut second);
         book.observe(&a2a.push_lookups, "far-1", &other, "completed");
+        assert_missing_push_delete(&a2a, &other, RECORD);
 
         let mut out = Reply::new();
         a2a.push_minted(&mut first, Some([7; 32]), &mut out)
@@ -777,12 +788,15 @@ fn a_colliding_task_cannot_replace_or_retire_the_existing_registration() {
         super::mirror_piece(&mut first, plane::P_HEAD, &mut Reply::new()).expect("mirror head");
         let mut retry = looking_push_set_for(&a2a, &other, CALLBACK);
         assert_eq!(conflicts(&mut retry), refusal);
+        let before = book.view("far-1", &owner).expect("held config");
+        assert_missing_push_delete(&a2a, &other, RECORD);
+        assert_eq!(book.view("far-1", &owner).as_ref(), Some(&before));
         super::mirror_piece(&mut first, plane::P_END, &mut Reply::new()).expect("mirror end");
 
-        let before = book.view("far-1", &owner).expect("held config");
         let mut retry = looking_push_set_for(&a2a, &other, CALLBACK);
         assert_eq!(conflicts(&mut retry), refusal);
-        for op in [Op::PushGet, Op::PushList, Op::PushDelete] {
+        assert_missing_push_delete(&a2a, &other, RECORD);
+        for op in [Op::PushGet, Op::PushList] {
             let mut call = Call {
                 task: Some(other.clone()),
                 ..with_callback(op, Stage::Looking)
@@ -1007,6 +1021,10 @@ fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_s
         let out = push_lookup_answer(&a2a, &mut replacement, replacement_record);
         assert!(tags(&out).contains(&tag::JUDGE));
         wait_for_push_signature(&a2a, &mut replacement);
+        let book = &a2a.agents["vendor"].pushes;
+        let original = book.view("far-1", "t1").expect("original config");
+        assert_missing_push_delete(&a2a, "t2", LEGACY);
+        assert_eq!(book.view("far-1", "t1").as_ref(), Some(&original));
         match observation {
             Observation::PriorPush => {}
             Observation::PushDuringSigning => observe_push(),
@@ -1020,8 +1038,15 @@ fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_s
         }
         a2a.push_minted(&mut replacement, Some([9; 32]), &mut Reply::new())
             .expect("replacement config held");
-        let book = &a2a.agents["vendor"].pushes;
-        assert_eq!(book.view("far-1", "t1").expect("replacement").id, "rotated");
+        super::mirror_piece(&mut replacement, plane::P_HEAD, &mut Reply::new())
+            .expect("mirror head");
+        let rotated = book.view("far-1", "t1").expect("replacement");
+        assert_eq!(rotated.id, "rotated");
+        assert_missing_push_delete(&a2a, "t2", LEGACY);
+        assert_eq!(book.view("far-1", "t1").as_ref(), Some(&rotated));
+        super::mirror_piece(&mut replacement, plane::P_END, &mut Reply::new()).expect("mirror end");
+        assert_missing_push_delete(&a2a, "t2", LEGACY);
+        assert_eq!(book.view("far-1", "t1").as_ref(), Some(&rotated));
         assert!(matches!(
             push_state(&a2a, 7, "input-required"),
             push::Inbound::Refused { status: 401, .. }
