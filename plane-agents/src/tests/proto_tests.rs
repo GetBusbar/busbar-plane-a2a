@@ -296,3 +296,41 @@ fn the_task_a_response_created_is_found_in_every_shape() {
         None
     );
 }
+
+/// A gateway refusal on HTTP+JSON is an AIP-193 error (A2A 1.0 section 11.6): the HTTP status, `error.code`,
+/// `error.status` and the words, and no `details`: the no-upstream 503 is not an A2A error, so it names no
+/// `google.rpc.ErrorInfo` (and no reason is invented for it).
+#[test]
+fn a_rest_refusal_is_aip193_with_no_error_info() {
+    for (http, word) in [
+        (503, "UNAVAILABLE"),
+        (401, "UNAUTHENTICATED"),
+        (403, "PERMISSION_DENIED"),
+        (404, "NOT_FOUND"),
+        (429, "RESOURCE_EXHAUSTED"),
+    ] {
+        let fail = RpcFail::refused(http, "no upstream is available for this request");
+        let body = error_body(Binding::Rest, None, &fail);
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["error"]["code"], http);
+        assert_eq!(v["error"]["status"], word);
+        assert_eq!(
+            v["error"]["message"],
+            "no upstream is available for this request"
+        );
+        assert!(v["error"].get("details").is_none(), "{http}: {v}");
+    }
+}
+
+/// An A2A-specific error still carries its `ErrorInfo` on HTTP+JSON.
+#[test]
+fn a_rest_a2a_error_keeps_its_error_info() {
+    let body = error_body(Binding::Rest, None, &RpcFail::task_not_found("t9"));
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(v["error"]["code"], 404);
+    assert_eq!(v["error"]["status"], "NOT_FOUND");
+    let d = &v["error"]["details"][0];
+    assert_eq!(d["@type"], "type.googleapis.com/google.rpc.ErrorInfo");
+    assert_eq!(d["reason"], "TASK_NOT_FOUND");
+    assert_eq!(d["domain"], "a2a-protocol.org");
+}

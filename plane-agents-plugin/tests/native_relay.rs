@@ -750,10 +750,13 @@ fn denied_agent_grants_never_forward_send_or_list_on_either_binding() {
         // trust book is never asked about an agent the caller may not reach (`Observed` fails on a TRUST).
         let answer = out.json(403);
         assert_eq!(answer["error"]["code"], if rpc { -32000 } else { 403 });
-        assert_eq!(
-            answer["error"][if rpc { "data" } else { "details" }][0]["reason"],
-            "PERMISSION_DENIED"
-        );
+        if rpc {
+            assert_eq!(answer["error"]["data"][0]["reason"], "PERMISSION_DENIED");
+        } else {
+            // A refusal is not an A2A error: http_json-v10 states it as AIP-193 (status word, no ErrorInfo).
+            assert_eq!(answer["error"]["status"], "PERMISSION_DENIED");
+            assert!(answer["error"].get("details").is_none(), "{answer}");
+        }
         assert!(out.lookups.is_empty());
         host.assert_needs_declared("native-denied-grant");
     }
@@ -1026,7 +1029,9 @@ fn refused_upstream_credentials_are_hard_failures_without_client_bytes() {
         assert_eq!(out.ends, 1);
         let body: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
         assert_eq!(body["error"]["message"], "no available agent");
-        assert_eq!(body["error"]["details"][0]["reason"], "UNAVAILABLE");
+        assert_eq!(body["error"]["code"], 503);
+        assert_eq!(body["error"]["status"], "UNAVAILABLE");
+        assert!(body["error"].get("details").is_none(), "{body}");
         assert!(!String::from_utf8_lossy(&out.body).contains("upstream-only"));
         host.assert_needs_declared("native-peer-auth");
     }
@@ -1219,7 +1224,11 @@ fn every_operation_asks_core_before_any_agent_on_both_bindings() {
             (
                 plane::P_ENTITLE,
                 entitlement(0),
-                &b"\"reason\":\"PERMISSION_DENIED\""[..],
+                if route == ROOT_REST {
+                    &b"\"status\":\"PERMISSION_DENIED\""[..]
+                } else {
+                    &b"\"reason\":\"PERMISSION_DENIED\""[..]
+                },
                 403,
             )
         } else {
@@ -1252,6 +1261,12 @@ fn every_operation_asks_core_before_any_agent_on_both_bindings() {
         assert_eq!(out.statuses, [rest_status], "{method} {path}");
         assert_eq!(out.ends, 1, "{method} {path}");
         assert!(contains(&out.body, reason), "{method} {path}");
+        assert!(
+            route != ROOT_REST
+                || rest_status != 403
+                || !contains(&out.body, b"google.rpc.ErrorInfo"),
+            "{method} {path}: a refusal on HTTP+JSON names no ErrorInfo"
+        );
         assert!(out.grants.is_empty() && out.lookups.is_empty());
         host.assert_needs_declared("native-auth-scope");
     }

@@ -1092,10 +1092,19 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
             assert_eq!(body["error"]["code"], 503);
             &body["error"]["details"]
         };
-        assert_eq!(details[0]["reason"], "UNAVAILABLE");
+        // A refusal is not an A2A error: on HTTP+JSON (AIP-193) it names no ErrorInfo, so the task it ended is
+        // the one detail; JSON-RPC keeps the ErrorInfo first.
+        let named = if rpc {
+            assert_eq!(details[0]["reason"], "UNAVAILABLE");
+            1
+        } else {
+            assert_eq!(body["error"]["status"], "UNAVAILABLE");
+            0
+        };
+        assert_eq!(details.as_array().map(Vec::len), Some(named + 1));
         let ours = out.minted();
         assert_eq!(
-            details[1],
+            details[named],
             json!({
                 "@type": "type.googleapis.com/google.rpc.ResourceInfo",
                 "resourceType": "a2a.busbar/task",
