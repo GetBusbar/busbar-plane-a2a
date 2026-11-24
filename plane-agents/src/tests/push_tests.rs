@@ -623,6 +623,93 @@ fn response_status(out: &Reply) -> u32 {
         .status
 }
 
+/// The reference SHA-256 a test hashes with in place of the host's crypto.
+fn reference_sha256(bytes: &[u8]) -> Result<[u8; 32], busbar_plugin_abi::fail::Fail> {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    Ok(digest.as_ref().try_into().expect("a SHA-256 is 32 bytes"))
+}
+
+/// The agent pushes a `working` event for its task `far-1` under `token`.
+fn pushed_under(a2a: &A2a, token: &str) -> push::Inbound {
+    let auth = format!("Bearer {token}");
+    push::inbound(
+        a2a.agents.values().map(|agent| &agent.pushes),
+        &a2a.push_lookups,
+        &a2a.push_budgets,
+        Some(auth.as_bytes()),
+        br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#,
+        1,
+        1,
+    )
+}
+
+/// B4-A2A-PUSH-SIGN (pm/designs/PLANE-SIGN.md): a push-config set mints its token from the host's random bytes
+/// alone. Core is asked to sign nothing (a DATA unit's answer may not state SIGN), the registration is held on the
+/// judge verdict without waiting for any P_SIGNED reply, the plane keeps only the SHA-256 of the secret, and the
+/// callback endpoint takes the minted token and refuses any other of the same shape.
+#[test]
+fn a_push_set_mints_a_random_token_unsigned_and_holds_only_its_hash() {
+    let a2a = configured(PUBLISHED);
+    let mut s = admit_push_set(&a2a, CALLBACK);
+    let secret = [0x5a; push::NONCE_LEN];
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut s,
+        plane::P_JUDGED,
+        judged(plane::DEST_ALLOWED).as_bytes(),
+        &mut out,
+        &reference_sha256,
+        || Ok(secret),
+    )
+    .expect("verdict processed");
+
+    // (a) No SIGN record: core never signs for a DATA unit.
+    let emitted = tags(&out);
+    assert!(
+        !emitted.contains(&tag::SIGN),
+        "a push-config set must not ask core to sign: {emitted:?}"
+    );
+    // (b) Registered on the verdict itself: no P_SIGNED reply is awaited.
+    assert_eq!(
+        s.stage,
+        Stage::Trusting,
+        "the set waits on nothing but the trust book"
+    );
+    let book = &a2a.agents["vendor"].pushes;
+    assert!(
+        book.view("far-1", "t1").is_some(),
+        "the config is held without a signature"
+    );
+    let token = s
+        .mirror_of
+        .as_ref()
+        .map(|(_, _, token)| token.clone())
+        .expect("the token busbar registers with the agent");
+    assert_eq!(token, push::token("far-1", &secret));
+
+    // (c) The held value is the secret's SHA-256, never the secret.
+    let held = book.held_mac("far-1").expect("a token is held");
+    assert_ne!(held, secret, "the token secret itself must not be stored");
+    assert_eq!(held, reference_sha256(&secret).expect("hashed"));
+
+    // (d) A wrong token of the right length, or the stored hash presented as a token, is refused.
+    let mut wrong = secret;
+    wrong[31] ^= 1;
+    for presented in [push::token("far-1", &wrong), push::token("far-1", &held)] {
+        assert!(
+            matches!(
+                pushed_under(&a2a, &presented),
+                push::Inbound::Refused { status: 401, .. }
+            ),
+            "{presented}"
+        );
+    }
+    assert!(matches!(
+        pushed_under(&a2a, &token),
+        push::Inbound::Taken(_)
+    ));
+}
+
 #[test]
 fn repeated_push_sets_sign_distinct_registration_inputs() {
     let a2a = configured(PUBLISHED);

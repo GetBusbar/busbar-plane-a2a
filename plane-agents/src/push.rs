@@ -895,6 +895,12 @@ impl Book {
             })
     }
 
+    /// The bytes held to check the agent's token for its task `far` (tests only: never answered to anyone).
+    #[cfg(test)]
+    pub(crate) fn held_mac(&self, far: &str) -> Option<[u8; MAC_LEN]> {
+        self.lock().held.get(far).and_then(|reg| reg.mac)
+    }
+
     /// Delete the task's matching registration and token unless that task has a set underway.
     pub(crate) fn delete(
         &self,
