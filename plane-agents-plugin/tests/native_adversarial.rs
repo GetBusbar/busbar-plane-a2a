@@ -247,7 +247,7 @@ fn accepted_envelopes_and_task_continuations_keep_the_caller_lookup() {
     let host = harness();
     let port = host.open_plane("native-envelope", CANONICAL).expect("open");
     for body in [
-        &br#"{"id":1,"method":"GetTask","params":{"id":"t1"}}"#[..],
+        &br#"{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"t1"}}"#[..],
         br#"{"jsonrpc":"2.0","id":1,"method":"GetTask","x-extra":{"a":[1,2]},"params":{"id":"t1","historyLength":2,"x-unknown":true}}"#,
         br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","messageId":"m1","taskId":"t1","parts":[]}}}"#,
         br#"{"jsonrpc":"2.0","id":1,"method":"message/stream","params":{"message":{"role":"user","messageId":"m1","taskId":"t1","parts":[]}}}"#,

@@ -81,11 +81,15 @@ fn dechunk(mut raw: &[u8]) -> io::Result<Vec<u8>> {
         if size == 0 {
             return Ok(out);
         }
-        if raw.len() < size + 2 {
-            return Err(bad("a chunk is truncated"));
+        let end = size
+            .checked_add(2)
+            .ok_or_else(|| bad("a chunk size is too large"))?;
+        let chunk = raw.get(..end).ok_or_else(|| bad("a chunk is truncated"))?;
+        if &chunk[size..] != b"\r\n" {
+            return Err(bad("a chunk has no terminating CRLF"));
         }
-        out.extend_from_slice(&raw[..size]);
-        raw = &raw[size + 2..];
+        out.extend_from_slice(&chunk[..size]);
+        raw = &raw[end..];
     }
 }
 

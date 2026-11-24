@@ -162,6 +162,10 @@ fn failed_or_malformed_discovery_is_not_an_absent_capability() {
 fn discovery_transport_failure_is_reported() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
     let port = listener.local_addr().expect("address").port();
-    drop(listener);
+    let peer = std::thread::spawn(move || {
+        let (connection, _) = listener.accept().expect("accept discovery request");
+        drop(connection);
+    });
     assert!(read_the_extended_card(port, "caller", &[]).is_err());
+    peer.join().expect("peer thread");
 }

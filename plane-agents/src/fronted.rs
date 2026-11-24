@@ -55,8 +55,7 @@ const REPLACED: [&str; 4] = [
 /// The card names no endpoint of its own, so there is no backend address to sweep it of.
 pub(crate) const NO_ENDPOINT: &str = "the agent's card names no endpoint of its own";
 /// No interface the card offers is JSON-RPC, the one binding served at a fronted agent's address.
-pub(crate) const NO_BINDING: &str =
-    "the agent's card offers no JSON-RPC interface, the one binding busbar serves at a fronted agent's address";
+pub(crate) const NO_BINDING: &str = "the agent's card offers no JSON-RPC interface, the one binding busbar serves at a fronted agent's address";
 /// A backend host or authority is still in the card after the rewrite.
 pub(crate) const BACKEND_SURVIVES: &str =
     "the agent's backend address still appears in its card after the rewrite";
@@ -68,6 +67,12 @@ pub(crate) fn rewrite(card: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
     if card.get_type() != JsonType::Object {
         return Err(card_verify::NOT_OBJECT);
     }
+    // Explicit protocol versions take precedence over interface fields on mixed cards.
+    let modern = match card.get("protocolVersion").and_then(|v| v.as_str()) {
+        Some(version) if version.trim().starts_with("0.3") => false,
+        Some(version) if version.trim().starts_with("1.") => true,
+        _ => card.get(SUPPORTED).is_some_and(Value::is_array),
+    };
     let authorities = backends(&card);
     if authorities.is_empty() {
         return Err(NO_ENDPOINT);
@@ -107,14 +112,19 @@ pub(crate) fn rewrite(card: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
         let mut http = Object::new();
         http.insert("scheme", "Bearer");
         http.insert("description", SCHEME_DESCRIPTION);
-        let mut scheme = Object::new();
-        scheme.insert("httpAuthSecurityScheme", http);
         let mut schemes = Object::new();
-        schemes.insert(SCHEME, scheme);
-        members.insert("securitySchemes", schemes);
         let mut required = Object::new();
-        required.insert(SCHEME, json!({"list": []}));
-        members.insert("securityRequirements", json!([{"schemes": required}]));
+        if modern {
+            schemes.insert(SCHEME, json!({"httpAuthSecurityScheme": http}));
+            required.insert(SCHEME, json!({"list": []}));
+            members.insert("securityRequirements", json!([{"schemes": required}]));
+        } else {
+            http.insert("type", "http");
+            schemes.insert(SCHEME, http);
+            required.insert(SCHEME, json!([]));
+            members.insert("security", json!([required]));
+        }
+        members.insert("securitySchemes", schemes);
     }
 
     let text = sonic_rs::to_vec(&card).map_err(|_| card_verify::NOT_JSON)?;

@@ -484,6 +484,11 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
         def.insert("tls".to_owned(), json!(&tls));
     }
     if let Some(credential) = &old.upstream_credential {
+        if matches!(&credential.placement, Placement::Word(word) if word != "bearer") {
+            return Err(config_error(format!(
+                "agents.{name}.upstream_credential.placement must be `bearer` or `{{header: <name>}}`"
+            )));
+        }
         def.insert("auth".to_owned(), auth(credential));
     }
     let approval = match (mechanism, key) {

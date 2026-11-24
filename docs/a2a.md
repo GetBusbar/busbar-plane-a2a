@@ -14,7 +14,7 @@ Cross-references: [MCP](/docs/mcp/) (the sibling plane, one vocabulary) · [Circ
 
 The `agents:` section registers external A2A agents. Registering one turns on **two** directions, and they are gated separately.
 
-**The receiving side** — Busbar *fronts* those agents. It serves its own agent card, an extended card that lists the agents a caller is entitled to, and the A2A operation surface on three bindings. A caller talks to Busbar; Busbar relays to the registered backend.
+**The receiving side** — Busbar *fronts* those agents. It serves its own agent card, rewritten discovery cards for registered agents, and the A2A operation surface on three bindings. A caller talks to Busbar; Busbar relays to the registered backend.
 
 **The delegating side** — Busbar reaches each registered agent as a client, at that agent's own `url`, over the binding its verified card declares (see [Reaching an agent over the binding its card declares](#reaching-an-agent-over-the-binding-its-card-declares)), presenting busbar's own credential for it where one is configured.
 
@@ -34,7 +34,9 @@ Busbar's own push callback has one further condition: Busbar registers its callb
 
 ## Configuration
 
-### The `agents:` section
+### Legacy registration input and migration
+
+The following unstamped 1.5 input is converted to format 2 on load; its pin objects are migration input, not canonical format-2 grammar. Split client identity references require the operator to combine the certificate chain and private key PEM into one secret before migration. For current inline and provider registrations, see [Registering an agent](#registering-an-agent).
 
 `agents:` is a sibling of `tools:` and the model plane's `pools:`: a map whose keys are registrations, with the same two words reserved at the section level on every plane.
 
@@ -66,7 +68,7 @@ Naming an agent `hooks` or `upstream_credentials` is refused by the shared secti
 | `allow_private` | bool | no | `false` | Lets this agent's own private, loopback or link-local host be reached. It is judged for this registration alone and widens nothing else; a cloud-metadata address stays refused whatever is written. |
 | `upstream_credentials` | `own` | no; **`passthrough` refused** | | |
 | `upstream_credential` | object | no | absent | Busbar's own credential for this agent. See below. Absent ⇒ the agent is dialled with no credential. |
-| `egress_scopes` | list of strings | no | `[]` | Judged for shape only (an empty name is refused) and **read by nothing**: no request is ever judged against this list. What gates a hop is the caller key's own `agent:<id>` grant for the agent it reaches. |
+| `egress_scopes` | list of strings | no | `[]` | **Refused when non-empty during migration** because no request is judged against this list. An empty list migrates; canonical registrations do not accept this key. What gates a hop is the caller key's own `agent:<id>` grant for the agent it reaches. |
 | `hooks` | list of bare names | no | `[]` | Adds to `agents.hooks:`. |
 
 **`upstream_credential`**, `deny_unknown_fields`, three fields and no more:
@@ -99,6 +101,21 @@ agents:
 
 #### Registering an agent
 
+Canonical registrations live under `a2a.agents` in a format-2 bag. An inline registration supplies `url`:
+
+```yaml
+a2a:
+  format: 2
+  agents:
+    planner:
+      url: https://planner.vendor.example/a2a
+      pin: unpinned
+      reverify_ttl: 5s
+      hooks: [planner-audit]
+```
+
+`unpinned` has no authenticity root and cannot be approved. Use a rooted pin and configure its host-owned trust material before serving a fronted agent.
+
 A registration states where the agent is in one of two forms. Both are judged by core's one connection resolver, and the plane's own bag holds the same thing either way: this plane's keys, never a url, `auth` or `tls`.
 
 The library form names an entry of the top-level `providers:` library. The entry belongs to this plane when its `protocol` is `a2a` (the one upstream dialect word this plane declares) or when it states no protocol, since this is a single-word plane. It carries the connection (`url`, `tls`, `auth`, `upstream_credentials`, `allow_private`, `insecure_transport`); core refuses a reference to an entry whose protocol is another plane's, naming the entry, its protocol and both blocks. The entry says only that the endpoint is an A2A agent: which of the three bindings is used is negotiated from the agent's card.
@@ -110,15 +127,17 @@ providers:
     url: https://planner.vendor.example/a2a
     auth: planner-outbound
 
-agents:
-  planner:
-    provider: planner-a2a                  # the connection comes from the entry
-    pin: { mechanism: jws_issuer_key, key: "MCowBQYDK2Vw…" }   # stays on the registration
-    reverify_ttl: 5s                       # stays on the registration
-    hooks: [planner-audit]                 # stays on the registration
+a2a:
+  format: 2
+  agents:
+    planner:
+      provider: planner-a2a                # the connection comes from the entry
+      pin: jws_issuer_key                  # the signing root belongs to the host trust book
+      reverify_ttl: 5s
+      hooks: [planner-audit]
 ```
 
-The inline form writes the same connection keys in the registration, as the example above the refusals table does. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
+The inline form writes the connection keys in the registration. A registration naming `provider:` may not combine it with `url`, `tls`, `auth`, `upstream_credentials`, `allow_private`, `insecure_transport` or `resource`; configure the connection on the provider entry.
 
 `pin`, the cadence (`reverify_ttl`, `recovery_backoff`) and `hooks` stay on the registration: they say what this deployment trusts and when it looks again, not how to reach the agent. `url`, `tls`, `auth`, `upstream_credentials`, `allow_private` and `insecure_transport` are the connection's, whichever form carries them.
 
@@ -137,7 +156,7 @@ The inline form writes the same connection keys in the registration, as the exam
 | **`upstream_credentials: passthrough`** | per entry, and at the section level | `validate_agent`; the kernel for the section key |
 | `upstream_credential.lease_ttl_ms: 0` | | `validate_agent` |
 | `upstream_credential.placement.header:` empty | | `validate_agent` |
-| `egress_scopes:` contains an empty name | an empty scope grants nothing and reads as though it grants something | `validate_agent` |
+| `egress_scopes:` is non-empty | the list is not enforced, so migration refuses it; canonical registrations refuse the key | the plane settings parser (`migrate.rs`) |
 | a dotted `hooks:` reference | the kernel sees every section; the plane's validator sees only its own | the kernel |
 
 **The `passthrough` refusal is the one to understand.** `passthrough` means "forward the CALLER's credential upstream". On the delegation plane that would hand a third-party vendor a working Busbar credential belonging to somebody else — the caller's key authenticated them *to Busbar* and authorised them against *Busbar's* scopes, and it means nothing anywhere else. **Busbar delegates as itself.** The word stays reserved on every plane so the vocabulary is learned once; the value is refused loudly.
@@ -243,7 +262,7 @@ Busbar's own card advertises every binding the plane serves at its mount — `JS
 
 ### A gRPC-specific limit, stated
 
-The gRPC binding is a typed parse, so a proto field the SDK's conversions do not carry is a field dropped on this binding only. Busbar's own card is narrowed to what the protobuf `AgentCard` carries before it is transcoded for `GetExtendedAgentCard`; the card served over the two HTTP bindings is untouched.
+The gRPC binding is a typed parse, so a proto field the SDK's conversions do not carry is a field dropped on this binding only.
 
 ---
 
@@ -288,7 +307,7 @@ allowed_scopes:
 
 **The public card** at `/.well-known/agent-card.json` is unauthenticated and therefore carries **no enumeration of fronted agents** — it cannot ask who is asking.
 
-**The extended card** (`GetExtendedAgentCard`, authenticated) is built from the caller's own catalogue. On `POST /a2a` it names no agent and is billed against the plane pool (see [Governance](#governance)).
+The public card declares `extendedAgentCard: false`. The extended-card methods return `ExtendedAgentCardNotConfigured` (`-32007` on JSON-RPC).
 
 ### Resolving an agent at the plane endpoint
 
@@ -481,13 +500,13 @@ Codes the plane no longer raises stay reserved in its catalogue and are never re
 
 **Every admitted unit leaves an audit row**, action `agent.call`, resource `agent:<agent_id>`: `applied` when the unit was served (its hop left the plane, or the plane answered it), rejected when it was refused after its admission — a gate, a budget, a breaker, a hop that never left.
 
-**Billing.** The plane reports units and never a price: a hop's moved bytes, and a fee unit, `per_request`, reported `1` once the unit is served, so a unit refused before that has its fee refunded. Verbs Busbar answers itself (`ListTasks`, the push-config verbs) are metered against the agent they named. `GetExtendedAgentCard` on `POST /a2a` names *no* agent, so its row names the **plane pool**, spelled as this plane's config section, `agents`; that cannot collide with a member row, because members are keyed with an `agent:` prefix. The task store records no charge: a charge, an audit row, a breaker verdict and an outbound credential are the kernel's.
+**Billing.** The plane reports units and never a price: a hop's moved bytes, and a fee unit, `per_request`, reported `1` once the unit is served, so a unit refused before that has its fee refunded. Verbs Busbar answers itself (`ListTasks`, the push-config verbs) are metered against the agent they named. The task store records no charge: a charge, an audit row, a breaker verdict and an outbound credential are the kernel's.
 
 **Hooks** attach as `agents.hooks:` ∪ `agents.<agent>.hooks:`. The plane's tail declares its hooks gated. Busbar runs an agent's rewrites first, then its gates, so a gate screens what would be sent to the agent, never the caller's original: the projected `{tool, arguments}` (the method as the target, `params` as the arguments), and the message parts for a gate granted `prompt`. A veto is answered at the hook's own status. A hook that fails, or a rewrite the plane cannot apply to the message, follows that hook's `on_error`: `reject` refuses the call, any other lets it go on unchanged. A `prompt: rw` hook that names no `on_error` gets `reject`.
 
 **The per-task provenance chain** is one hash chain per task, kept and verified by the host. Each event carries `ts`, `kind`, `context_id`, `principal`, `agent_id` and `state`, each length-prefixed so no byte can cross a field boundary unseen; the host frames the previous hash, the chain's scope and the sequence ahead of them. `request_id` is not chained. Event kinds include `task.submitted`, `task.delegated`, `task.artifact`, the state moves, and the three push kinds above. The claim is **tamper-evidence, not tamper-prevention**: the restore reports breaks while still holding the rows.
 
-**Egress is gated by the caller's grant.** A hop reaches an agent only when the caller's key holds the `agent:<id>` grant for that agent; Busbar does not spend its own credential on behalf of a caller that is not itself authorised for the backend agent. `egress_scopes:` is not read.
+**Egress is gated by the caller's grant.** A hop reaches an agent only when the caller's key holds the `agent:<id>` grant for that agent; Busbar does not spend its own credential on behalf of a caller that is not itself authorised for the backend agent. `egress_scopes:` is refused in canonical registrations; a non-empty legacy list is refused during migration.
 
 ---
 
@@ -495,14 +514,10 @@ Codes the plane no longer raises stay reserved in its catalogue and are never re
 
 | Operation | What it does |
 |---|---|
-| `connect` operation under `/api/v1/admin/kinds/plane/instances/{instance}/ops` | **Reaches the network.** Fetches the agent's card, verifies it against the operator's root, records it as the agent's card records, and reports the fingerprint. It **approves nothing**. A card that could not be authenticated is still a `200`, with the reason in `failure` and the state `error`. Audited as `connect`. |
-| `approve` operation under `/api/v1/admin/kinds/plane/instances/{instance}/ops` | Body `{"fingerprint": "…"}` — the fingerprint `connect` reported, echoed back. The card is re-fetched and re-verified, and an approval naming any other fingerprint is refused. Audited as `approve`. |
+| `POST /api/v1/admin/agents/{name}/connect` | Fetches and verifies the registered agent's card and records its sighting. It approves nothing. Returns `agent`, `fingerprint`, `state`, `pin_mechanism`, `approvable`, `failure` and a `card` summary (`name`, `version`, `protocolVersion`, `url`). A verification failure is a `200` with `state: error` and a reason in `failure`. |
+| `POST /api/v1/admin/agents/{name}/approve` | Core's trust operation accepts `{"fingerprint":"…"}` for the sighting reported by `connect`. It compares the reviewed fingerprint with the current trust-book sighting, without fetching the card again. A stale fingerprint returns `409 reviewed_digest_stale`. |
 
-Both use the generic kind-instance admin mount. Discover the exact declared operation paths in runtime OpenAPI; the old absolute agent admin paths are removed. <!-- docs-truth: A-1 remount; connect and card verification depend on the approved a2a-five implementation --> Without them every registration stays pending and no fronted agent can serve.
-
-`connect` deliberately does not approve: adopting what was seen is a separate, explicit operator act, so a poisoned card cannot be adopted by the same call that fetched it. `unpinned` cannot be approved.
-
-Both verbs answer the same `A2aTrustView`: `{name, state, pin_mechanism, fingerprint, pin_changed, added, changed, removed, observed_skills, failure}`, where `state` is `pending`, `approved`, `quarantined`, `suspended` or `error`, derived on every read. The approved card and its skills are host records (`card`, `card_approval`), so a restart keeps what drift is judged against.
+These operations are served at the absolute admin paths above. `connect` deliberately does not approve: adopting a sighting is a separate operator act. `unpinned` cannot be approved.
 
 ---
 

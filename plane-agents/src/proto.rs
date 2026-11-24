@@ -239,13 +239,24 @@ pub(crate) fn message_task(root: &Value) -> Option<String> {
 /// Understand one JSON-RPC request, `root` being its body as read ([`json::parse`]).
 ///
 /// # Errors
-/// -32600 for a body that is not a request, -32601 for an unknown method, -32602 for a task verb with no task,
-/// each echoing the request's `id`.
+/// -32600 for an invalid envelope, -32601 for an unknown method, -32602 for non-object parameters or a task
+/// verb with no task. Errors echo a valid request id; an invalid id is answered with null.
 pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
     if !root.is_object() {
         return Err(RpcFail::invalid_request("a JSON-RPC request is one object"));
     }
-    let id = root.get("id").cloned();
+    let id = root.get("id");
+    if id.is_some_and(|id| id.as_str().is_none() && !id.is_number() && !id.is_null()) {
+        return Err(RpcFail::invalid_request(
+            "the request id must be a string, number, or null",
+        ));
+    }
+    if root.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Err(
+            RpcFail::invalid_request("the jsonrpc version must be 2.0").with_id(id.cloned())
+        );
+    }
+    let id = id.cloned();
     let Some(method) = root.get("method").and_then(|m| m.as_str()) else {
         return Err(RpcFail::invalid_request("the request names no method").with_id(id));
     };
@@ -253,6 +264,11 @@ pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
         return Err(RpcFail::method_not_found(method).with_id(id));
     };
     let params = root.get("params");
+    // A2A's named parameters are an object, including on the internal gRPC envelope. Absent params remain
+    // valid for parameterless methods and notifications; task verbs still require their task below.
+    if params.is_some_and(|params| !params.is_object()) {
+        return Err(RpcFail::invalid_params("params must be an object").with_id(id));
+    }
     // A push-config verb names its task as `taskId` (v1.0, and v0.3's `set`), where `id` is the config's own id;
     // v0.3's `get`/`list`/`delete` name it as `id`. Every other task verb names it as `id` or a resource name.
     // A present `taskId` is the only answer: an empty one names no task (never the config's `id`).

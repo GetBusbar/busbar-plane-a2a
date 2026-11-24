@@ -47,7 +47,7 @@ mod sign;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -234,22 +234,30 @@ const PORT_BASE: &str = "A2A_CONFORMANCE_PORT_BASE";
 /// How many ports past the base the run may use.
 const PORT_SPAN: u16 = 400;
 
-type PortCounter = AtomicU16;
+type PortCounter = AtomicU32;
 
 fn port_range() -> Option<&'static (u16, PortCounter)> {
     static RANGE: OnceLock<Option<(u16, PortCounter)>> = OnceLock::new();
     RANGE
         .get_or_init(|| {
             let base = std::env::var(PORT_BASE).ok()?.trim().parse::<u16>().ok()?;
-            Some((base, PortCounter::new(base)))
+            Some((base, PortCounter::new(u32::from(base))))
         })
         .as_ref()
 }
 
-/// Reserve one port from the configured range.
+/// Exclusive end of the configured range, including port 65535 when it fits.
+fn port_end(base: u16) -> u32 {
+    (u32::from(base) + u32::from(PORT_SPAN)).min(u32::from(u16::MAX) + 1)
+}
+
+/// Reserve one port without advancing an exhausted range or wrapping its counter.
 fn take_port(base: u16, next: &PortCounter) -> Option<u16> {
-    let p = next.fetch_add(1, Ordering::SeqCst);
-    (p < base.saturating_add(PORT_SPAN)).then_some(p)
+    next.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| {
+        (p < port_end(base)).then(|| p + 1)
+    })
+    .ok()
+    .and_then(|p| u16::try_from(p).ok())
 }
 
 fn listener() -> Res<TcpListener> {
@@ -257,7 +265,7 @@ fn listener() -> Res<TcpListener> {
         return TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|e| format!("no loopback port: {e}"));
     };
-    let end = base.saturating_add(PORT_SPAN);
+    let end = port_end(*base);
     loop {
         let p = take_port(*base, next)
             .ok_or_else(|| format!("no free loopback port in {base}..{end}"))?;
@@ -285,7 +293,7 @@ fn port_pair() -> Res<u16> {
         if p < u16::MAX && TcpListener::bind((Ipv4Addr::UNSPECIFIED, p + 1)).is_ok() {
             // The SUT takes `p + 1` too: no later listener of this run is given it.
             if let Some((_, next)) = port_range() {
-                next.fetch_max(p + 2, Ordering::SeqCst);
+                next.fetch_max(u32::from(p) + 2, Ordering::SeqCst);
             }
             return Ok(p);
         }
@@ -942,9 +950,30 @@ fn promote(admin: u16, operator: &str, dir: &Path) -> Res<String> {
     }
 }
 
-/// The extended card in both live spellings of its name: it states the capability, names the
-/// caller's agents, and never the backend's authority.
+/// Judge both extended-card spellings against the public discovery card: an unsupported
+/// capability is explicitly refused; a supported card names agents without backend addresses.
 fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
+    let discovery = get(data, CARD, None)
+        .map_err(|e| format!("the public discovery card could not be read: {e}"))?;
+    if discovery.status != 200 {
+        return Err(format!(
+            "the public discovery card answered {}",
+            discovery.status
+        ));
+    }
+    let card: Value = serde_json::from_slice(&discovery.body)
+        .map_err(|e| format!("the public discovery card is not JSON: {e}"))?;
+    let capabilities = card
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .ok_or("the public discovery card has no capabilities object")?;
+    let supported = match capabilities.get("extendedAgentCard") {
+        None => false,
+        Some(Value::Bool(supported)) => *supported,
+        Some(_) => {
+            return Err("the public discovery card's extendedAgentCard is not a boolean".to_owned())
+        }
+    };
     let auth = format!("Bearer {bound}");
     for method in ["GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard"] {
         let (code, doc) = post_json(
@@ -953,7 +982,16 @@ fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
             &[("authorization", auth.as_str()), ("a2a-version", "1.0")],
             &json!({ "jsonrpc": "2.0", "id": "xcard", "method": method }),
         )?;
-        if doc.get("error").is_some() {
+        if !supported {
+            if code != 400
+                || doc.pointer("/error/code").and_then(Value::as_i64) != Some(-32007)
+                || doc.get("result").is_some()
+            {
+                return Err(format!("{method}: an unsupported extended card must answer HTTP 400, -32007; got {code}: {}", show(&doc)));
+            }
+            continue;
+        }
+        if code != 200 || doc.get("error").is_some() {
             return Err(format!("{method} -> {code}: {}", show(&doc)));
         }
         let card = doc.get("result").cloned().unwrap_or(Value::Null);
