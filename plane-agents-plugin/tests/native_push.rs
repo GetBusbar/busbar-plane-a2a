@@ -821,6 +821,18 @@ fn native_push_a_token_is_bound_to_its_task_and_dies_with_it() {
     port.end(session, &mut |o| log.take(o)).expect("end");
     Push { log }.refused(401);
 
+    // Task 1's own valid token with a body about task 2: taken, so the agent does not retry, and it moves nothing
+    // (no judge, no delivery). Task 2's report below still moves it, so its state was not touched either.
+    let about_other = push_event!(
+        port,
+        &token,
+        &event("far-2", "input-required"),
+        plane::DEST_ALLOWED
+    );
+    assert_eq!(about_other.log.statuses(), [202], "{}", about_other.text());
+    assert_eq!(about_other.log.count("judge"), 0, "nothing is judged");
+    assert_eq!(about_other.log.count("push"), 0, "nothing is delivered");
+
     // Task 1 ends: its terminal report is delivered, and then its token is dead.
     let done = push_event!(
         port,

@@ -710,6 +710,9 @@ fn a_push_set_mints_a_random_token_unsigned_and_holds_only_its_hash() {
     ));
 }
 
+/// Binding test 2 of the B4-A2A-PUSH-SIGN review (the property `repeated_push_sets_sign_distinct_registration_inputs`
+/// held, re-expressed): a second set on the same task draws a new secret from the host's randomness, and that
+/// rotation retires the first: the first token is 401 from then on, the second is taken.
 #[test]
 fn repeated_push_sets_mint_distinct_tokens_from_the_host_randomness() {
     let a2a = configured(PUBLISHED);
@@ -736,6 +739,25 @@ fn repeated_push_sets_mint_distinct_tokens_from_the_host_randomness() {
         token
     });
     assert_ne!(tokens[0], tokens[1]);
+    // Rotation: the second set replaced the first registration, so only the second token addresses the task.
+    let book = &a2a.agents["vendor"].pushes;
+    assert_eq!(book.len(), 1, "one config per task");
+    assert_eq!(
+        book.held_mac("far-1"),
+        Some(reference_sha256(&[0x42; push::NONCE_LEN]).expect("hashed")),
+        "the held hash is the second secret's"
+    );
+    assert!(
+        matches!(
+            pushed_under(&a2a, &tokens[0]),
+            push::Inbound::Refused { status: 401, .. }
+        ),
+        "the first token is refused once the config is set again"
+    );
+    assert!(
+        matches!(pushed_under(&a2a, &tokens[1]), push::Inbound::Taken(_)),
+        "the second token is taken"
+    );
 }
 
 #[test]
@@ -1342,4 +1364,297 @@ fn every_push_config_verb_is_not_supported_when_the_card_says_false() {
     }
     assert!(http.push_unsupported(Op::GetTask).is_none());
     assert!(a2a().push_unsupported(Op::PushGet).is_none());
+}
+
+/// The agent pushes `body` for its task under `token` (in `X-A2A-Notification-Token`) at monotonic `now_ns`.
+fn pushed_at(a2a: &A2a, token: &str, body: &[u8], now_ns: u64) -> push::Inbound {
+    push::inbound(
+        a2a.agents.values().map(|agent| &agent.pushes),
+        &a2a.push_lookups,
+        &a2a.push_budgets,
+        Some(token.as_bytes()),
+        body,
+        now_ns,
+        1,
+    )
+}
+
+/// A set on busbar's task `ours` (the agent's `far`) held under `secret` at monotonic `now_ns`, finished.
+fn held_set(a2a: &A2a, ours: &str, far: &str, secret: u8, now_ns: u64) {
+    let mut s = looking_push_set_for(a2a, ours, CALLBACK);
+    let out = push_lookup_answer(a2a, &mut s, &format!("vendor\nworking\n{far}"));
+    assert!(tags(&out).contains(&tag::JUDGE));
+    awaiting_verdict(&s);
+    s.now_ns = now_ns;
+    a2a.push_minted(&mut s, Some([secret; push::NONCE_LEN]), &mut Reply::new())
+        .expect("config held");
+    super::finish_set(&mut s, &mut Reply::new()).expect("set finished");
+}
+
+/// Busbar's task id an onward delivery names: the `id` of the notification it queues.
+fn onward_task(onward: &push::Onward) -> String {
+    let mut out = Reply::new();
+    onward.put(&mut out, None).expect("onward notification");
+    let (_, nested) = Records::new(out.as_bytes())
+        .flatten()
+        .find(|record| record.tag == tag::PUSH)
+        .expect("PUSH")
+        .pod_tail::<PushRec>()
+        .expect("push records");
+    let body = Records::new(nested)
+        .flatten()
+        .find(|record| record.tag == tag::BODY)
+        .expect("notification body");
+    let note: serde_json::Value = serde_json::from_slice(body.body).expect("notification JSON");
+    note["id"].as_str().expect("an id").to_owned()
+}
+
+/// Binding test 3 of the B4-A2A-PUSH-SIGN review: a registration whose task never reaches a terminal state still
+/// expires. docs/a2a.md states the bound: 24 hours after its set, on the instance's monotonic clock, the held hash
+/// is forgotten and the token is 401, whether the agent pushed in the meantime or never did; an expired registration
+/// no longer holds a slot.
+#[test]
+fn a_registration_whose_task_never_ends_expires_a_day_after_its_set() {
+    const DAY_NS: u64 = 86_400 * 1_000_000_000;
+    const SET_AT: u64 = 5_000_000_000;
+    let working = br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#;
+    let token = push::token("far-1", &[7; push::NONCE_LEN]);
+
+    // Pushed to until the bound, refused at it: the task is still `working`, never terminal.
+    let a2a = configured(PUBLISHED);
+    held_set(&a2a, "t1", "far-1", 7, SET_AT);
+    let book = &a2a.agents["vendor"].pushes;
+    assert!(matches!(
+        pushed_at(&a2a, &token, working, SET_AT + DAY_NS - 1),
+        push::Inbound::Taken(None)
+    ));
+    assert!(
+        matches!(
+            pushed_at(&a2a, &token, working, SET_AT + DAY_NS),
+            push::Inbound::Refused { status: 401, .. }
+        ),
+        "a day after its set the token is dead"
+    );
+    assert!(
+        book.view("far-1", "t1").is_none(),
+        "the config is forgotten"
+    );
+    assert!(book.held_mac("far-1").is_none(), "the held hash is gone");
+    assert_eq!(a2a.pushes_held(), 0);
+
+    // Never pushed at all: the next set anywhere on the instance finds it expired and it holds no slot.
+    let a2a = configured(PUBLISHED);
+    held_set(&a2a, "t1", "far-1", 7, SET_AT);
+    held_set(&a2a, "t2", "far-2", 9, SET_AT + DAY_NS);
+    let book = &a2a.agents["vendor"].pushes;
+    assert!(
+        book.view("far-1", "t1").is_none(),
+        "an idle registration expires unpushed"
+    );
+    assert!(book.held_mac("far-1").is_none());
+    assert_eq!(a2a.pushes_held(), 1, "only the fresh set is held");
+    assert!(matches!(
+        pushed_at(&a2a, &token, working, SET_AT + DAY_NS),
+        push::Inbound::Refused { status: 401, .. }
+    ));
+    // A set again restarts the bound with a fresh token.
+    held_set(&a2a, "t1", "far-1", 8, SET_AT + DAY_NS);
+    let fresh = push::token("far-1", &[8; push::NONCE_LEN]);
+    assert!(matches!(
+        pushed_at(&a2a, &fresh, working, SET_AT + 2 * DAY_NS - 1),
+        push::Inbound::Taken(None)
+    ));
+}
+
+/// Binding test 4 of the B4-A2A-PUSH-SIGN review: a valid token for task A presented with a body about task B is
+/// taken (202, so the agent does not retry-loop) and moves nothing: neither A nor B changes state, and nothing is
+/// delivered for either. Each task then moves under its own token, as a delivery for itself alone.
+#[test]
+fn a_valid_token_for_one_task_with_a_body_about_another_moves_nothing() {
+    let a2a = configured(PUBLISHED);
+    held_set(&a2a, "t1", "far-1", 7, 1);
+    held_set(&a2a, "t2", "far-2", 9, 1);
+    let first = push::token("far-1", &[7; push::NONCE_LEN]);
+    let second = push::token("far-2", &[9; push::NONCE_LEN]);
+    let about = |far: &str| {
+        format!(r#"{{"id":"{far}","kind":"task","status":{{"state":"input-required"}}}}"#)
+            .into_bytes()
+    };
+    for (token, other) in [(&first, "far-2"), (&second, "far-1")] {
+        assert!(
+            matches!(
+                pushed_at(&a2a, token, &about(other), 1),
+                push::Inbound::Taken(None)
+            ),
+            "{token} about {other}"
+        );
+    }
+    // Neither task moved: `input-required` is still a move for each, delivered under its own id.
+    for (token, far, ours) in [(&first, "far-1", "t1"), (&second, "far-2", "t2")] {
+        let push::Inbound::Taken(Some(onward)) = pushed_at(&a2a, token, &about(far), 1) else {
+            panic!("{far} had not moved, so its own report moves it");
+        };
+        assert_eq!(onward_task(&onward), ours);
+    }
+}
+
+/// Binding change 4 of the B4-A2A-PUSH-SIGN review: a refused callback (401) is operator-visible, one count on the
+/// plane's own counter per refusal with no label, and neither the presented token, its secret, its SHA-256 nor the
+/// held hash appears in the answer (status, headers, error text, metric labels) or in any log line.
+mod refused_callbacks {
+    use std::sync::Mutex;
+
+    use busbar_plugin_abi::host::{Ctx, Host, HostFns};
+    use busbar_plugin_abi::plane::{self, tag, PlaneReq};
+    use busbar_plugin_abi::records::{metric, tag as generic, MetricObs, Records, Reply};
+    use busbar_plugin_abi::types::{Bytes, Pair, Slice, Str};
+
+    use super::{configured, held_set, reference_sha256, response_status, PUBLISHED};
+    use crate::push;
+
+    static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    extern "C" fn log(_: Ctx<'_>, _level: u32, _error: u32, text: Str<'_>) {
+        if let Ok(mut lines) = LOGGED.lock() {
+            lines.push(text.get().to_owned());
+        }
+    }
+    extern "C" fn every_level(_: Ctx<'_>) -> u32 {
+        7
+    }
+    extern "C" fn mono(_: Ctx<'_>) -> u64 {
+        2
+    }
+    extern "C" fn now(_: Ctx<'_>) -> u64 {
+        1_000_000_000
+    }
+
+    /// A host that keeps every log line the plane writes.
+    static LOGGING: Host = Host::new(
+        0,
+        HostFns {
+            now: Some(now),
+            mono: Some(mono),
+            random: None,
+            crypto: None,
+            log: Some(log),
+            log_level: Some(every_level),
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// The agent's `POST /a2a/push` presenting `value` in `X-A2A-Notification-Token`, answered into a reply.
+    fn pushed(a2a: &crate::A2a, value: &str) -> Reply {
+        let headers = [Pair {
+            name: Str::new("X-A2A-Notification-Token"),
+            value: Bytes::new(value.as_bytes()),
+        }];
+        let req = PlaneReq {
+            route: crate::route::PUSH_IN,
+            flags: 0,
+            auth: plane::CALLER_PUBLIC,
+            _r: 0,
+            method: Str::new("POST"),
+            path: Str::new("/a2a/push"),
+            query: Str::EMPTY,
+            headers: Slice::new(&headers[..]),
+            identity: Bytes::EMPTY,
+            request_id: 1,
+            carrier: 0,
+            work: Str::EMPTY,
+            ticket_record: Bytes::EMPTY,
+        };
+        let mut out = Reply::new();
+        a2a.push_in(
+            &LOGGING,
+            &req,
+            br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#,
+            &mut out,
+        )
+        .expect("answered");
+        out
+    }
+
+    /// The counter observations an answer carries: (op, value, whether it carries no label).
+    fn counted(out: &Reply) -> Vec<(u32, f64, bool)> {
+        Records::new(out.as_bytes())
+            .flatten()
+            .filter(|record| record.tag == generic::METRIC)
+            .map(|record| {
+                let (obs, labels) = record.pod_tail::<MetricObs>().expect("a metric");
+                (obs.op, obs.value, labels.is_empty())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_refused_push_is_counted_and_states_neither_the_token_nor_its_hash() {
+        let a2a = configured(PUBLISHED);
+        held_set(&a2a, "t1", "far-1", 7, 1);
+        let held = a2a.agents["vendor"]
+            .pushes
+            .held_mac("far-1")
+            .expect("a hash is held");
+        let mut wrong = [7; push::NONCE_LEN];
+        wrong[0] ^= 1;
+        for presented in [
+            push::token("far-1", &wrong),
+            push::token("far-1", &held),
+            push::token("far-9", &[7; push::NONCE_LEN]),
+            "not-a-busbar-token".to_owned(),
+        ] {
+            let out = pushed(&a2a, &presented);
+            assert_eq!(response_status(&out), 401, "{presented}");
+            assert_eq!(
+                counted(&out),
+                [(metric::MX_ADD, 1.0, true)],
+                "each 401 is counted once, with no label: {presented}"
+            );
+            let mut secrets = vec![presented.clone(), hex(&held)];
+            let mut raw = vec![held.to_vec()];
+            if let Some((_, secret)) = presented.rsplit_once('.') {
+                secrets.push(secret.to_owned());
+                let bytes: Vec<u8> = (0..secret.len() / 2)
+                    .filter_map(|i| u8::from_str_radix(&secret[2 * i..2 * i + 2], 16).ok())
+                    .collect();
+                let digest = reference_sha256(&bytes).expect("hashed");
+                secrets.push(hex(&digest));
+                raw.push(digest.to_vec());
+            }
+            let logged = LOGGED.lock().map(|l| l.join("\n")).unwrap_or_default();
+            for needle in secrets.iter().map(|s| s.as_bytes().to_vec()).chain(raw) {
+                let shown = String::from_utf8_lossy(&needle).into_owned();
+                assert!(
+                    !contains(out.as_bytes(), &needle),
+                    "the refusal states `{shown}`"
+                );
+                assert!(
+                    !contains(logged.as_bytes(), &needle),
+                    "a log line states `{shown}`"
+                );
+            }
+            let records: Vec<u16> = Records::new(out.as_bytes())
+                .flatten()
+                .map(|record| record.tag)
+                .collect();
+            for intent in [tag::JUDGE, tag::PUSH] {
+                assert!(!records.contains(&intent), "{records:?}");
+            }
+        }
+
+        // The registered token is taken (202) and counts no refusal.
+        let taken = pushed(&a2a, &push::token("far-1", &[7; push::NONCE_LEN]));
+        assert_eq!(response_status(&taken), 202);
+        assert!(counted(&taken).is_empty());
+    }
 }
