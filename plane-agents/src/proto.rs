@@ -279,7 +279,7 @@ fn message_selector(message: &Value) -> Result<Option<&str>, &'static str> {
         .filter_map(|(key, value)| match key {
             "taskId" => Some(Ok(value.as_str())),
             "task_id" => Some(Err("use message.taskId to select a task")),
-            _ => {}
+            _ => None,
         });
     agreed_message_task(tasks)
 }
