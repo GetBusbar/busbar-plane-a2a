@@ -9,9 +9,9 @@
 use busbar_plugin_abi::host::CryptoErr;
 use busbar_plugin_abi::need::egress;
 use busbar_plugin_abi::plane::{
-    self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit, SignRec, TrustAns,
+    self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit, PushRec, SignRec, TrustAns,
 };
-use busbar_plugin_abi::records::{Records, Reply, Writer};
+use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
 
 use super::{answered_here, Call, Stage};
 use crate::proto::{parse_rest, Binding, Op, Parsed, RpcFail};
@@ -107,14 +107,17 @@ fn tags(out: &Reply) -> Vec<u16> {
         .collect()
 }
 
-/// The error the client was answered with (HTTP+JSON shape).
-fn client_error(out: &Reply) -> serde_json::Value {
+fn response_json(out: &Reply) -> serde_json::Value {
     let body = Records::new(out.as_bytes())
         .flatten()
         .find(|r| r.tag == tag::BODY)
         .expect("the client got a body");
-    let v: serde_json::Value = serde_json::from_slice(body.body).expect("the body is JSON");
-    v["error"].clone()
+    serde_json::from_slice(body.body).expect("the body is JSON")
+}
+
+/// The error the client was answered with (HTTP+JSON shape).
+fn client_error(out: &Reply) -> serde_json::Value {
+    response_json(out)["error"].clone()
 }
 
 fn granted() -> Reply {
@@ -536,9 +539,14 @@ fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
 }
 
 fn looking_push_set(a2a: &A2a, url: &str) -> Call {
+    looking_push_set_for(a2a, "t1", url)
+}
+
+fn looking_push_set_for(a2a: &A2a, ours: &str, url: &str) -> Call {
     Call {
+        task: Some(ours.to_owned()),
         push_lookup: a2a
-            .lookup_task(Op::PushSet, "t1", &mut Reply::new())
+            .lookup_task(Op::PushSet, ours, &mut Reply::new())
             .expect("scoped lookup"),
         callback: Some(Callback::read(url).expect("a well-formed callback")),
         ..with_callback(Op::PushSet, Stage::Looking)
@@ -547,19 +555,47 @@ fn looking_push_set(a2a: &A2a, url: &str) -> Call {
 
 fn admit_push_set(a2a: &A2a, url: &str) -> Call {
     let mut s = looking_push_set(a2a, url);
+    let out = push_lookup_answer(a2a, &mut s, "vendor\nworking\nfar-1");
+    assert_eq!(s.stage, Stage::Judging);
+    assert!(tags(&out).contains(&tag::JUDGE));
+    s
+}
+
+fn push_lookup_answer(a2a: &A2a, s: &mut Call, record: &str) -> Reply {
+    let hit = hit(s.task.as_deref().expect("task"), record);
     let mut out = Reply::new();
     a2a.core_answer(
-        &mut s,
+        s,
         plane::P_LOOKUP,
-        hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+        hit.as_bytes(),
         &mut out,
         &super::unhashed,
         super::unexpected_push_nonce,
     )
-    .expect("admitted");
-    assert_eq!(s.stage, Stage::Judging);
-    assert!(tags(&out).contains(&tag::JUDGE));
-    s
+    .expect("lookup answered");
+    out
+}
+
+fn wait_for_push_signature(a2a: &A2a, s: &mut Call) {
+    let mut out = Reply::new();
+    a2a.push_judged(s, plane::DEST_ALLOWED, &mut out, || Ok([2; 32]))
+        .expect("callback accepted");
+    assert_eq!(s.stage, Stage::Minting);
+    assert!(tags(&out).contains(&tag::SIGN));
+}
+
+fn push_state(a2a: &A2a, mac: u8, state: &str) -> push::Inbound {
+    let auth = format!("Bearer {}", push::token("far-1", &[mac; 32]));
+    let body = format!(r#"{{"id":"far-1","kind":"task","status":{{"state":"{state}"}}}}"#);
+    push::inbound(
+        a2a.agents.values().map(|agent| &agent.pushes),
+        &a2a.push_lookups,
+        &a2a.push_budgets,
+        Some(auth.as_bytes()),
+        body.as_bytes(),
+        1,
+        1,
+    )
 }
 
 fn response_status(out: &Reply) -> u32 {
@@ -699,6 +735,158 @@ fn a_push_set_reserves_its_task_through_the_mirror_end() {
 }
 
 #[test]
+fn a_colliding_task_cannot_replace_or_retire_the_existing_registration() {
+    const RECORD: &str = "vendor\nworking\nfar-1";
+    for reverse in [false, true] {
+        let a2a = configured(PUBLISHED);
+        let book = &a2a.agents["vendor"].pushes;
+        let left = looking_push_set_for(&a2a, "task-left", CALLBACK);
+        let right = looking_push_set_for(&a2a, "task-right", "https://hooks.example.com/right");
+        let (mut first, mut second) = if reverse {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        let (owner, other) = (first.task.clone().unwrap(), second.task.clone().unwrap());
+        let accepted = push_lookup_answer(&a2a, &mut first, RECORD);
+        assert!(tags(&accepted).contains(&tag::JUDGE));
+        wait_for_push_signature(&a2a, &mut first);
+
+        let conflicts = |call: &mut Call| {
+            let out = push_lookup_answer(&a2a, call, RECORD);
+            assert_eq!(response_status(&out), 503);
+            assert_eq!(call.stage, Stage::Answered);
+            assert!(call.mirror.is_none() && call.push_reservation.is_none());
+            let emitted = tags(&out);
+            for intent in [tag::JUDGE, tag::SIGN, tag::TRUST, tag::FORWARD, tag::UP_NEW] {
+                assert!(!emitted.contains(&intent), "{emitted:?}");
+            }
+            let error = client_error(&out);
+            for private in [owner.as_str(), other.as_str(), "far-1", "hooks.example.com"] {
+                assert!(!error["message"].as_str().unwrap().contains(private));
+            }
+            error
+        };
+        let refusal = conflicts(&mut second);
+        book.observe(&a2a.push_lookups, "far-1", &other, "completed");
+
+        let mut out = Reply::new();
+        a2a.push_minted(&mut first, Some([7; 32]), &mut out)
+            .expect("the first task installed its registration");
+        assert!(tags(&out).contains(&tag::TRUST));
+        super::mirror_piece(&mut first, plane::P_HEAD, &mut Reply::new()).expect("mirror head");
+        let mut retry = looking_push_set_for(&a2a, &other, CALLBACK);
+        assert_eq!(conflicts(&mut retry), refusal);
+        super::mirror_piece(&mut first, plane::P_END, &mut Reply::new()).expect("mirror end");
+
+        let before = book.view("far-1", &owner).expect("held config");
+        let mut retry = looking_push_set_for(&a2a, &other, CALLBACK);
+        assert_eq!(conflicts(&mut retry), refusal);
+        for op in [Op::PushGet, Op::PushList, Op::PushDelete] {
+            let mut call = Call {
+                task: Some(other.clone()),
+                ..with_callback(op, Stage::Looking)
+            };
+            let response = push_lookup_answer(&a2a, &mut call, RECORD);
+            if op == Op::PushList {
+                assert_eq!(response_status(&response), 200);
+                assert_eq!(response_json(&response), serde_json::json!([]));
+            } else {
+                assert_eq!(response_status(&response), 400);
+            }
+        }
+        book.observe(&a2a.push_lookups, "far-1", &other, "completed");
+        assert_eq!(book.view("far-1", &owner), Some(before.clone()));
+        assert_eq!(book.len(), 1);
+        let push::Inbound::Taken(Some(onward)) = push_state(&a2a, 7, "input-required") else {
+            panic!("the first task's token should still deliver");
+        };
+        assert_eq!(onward.callback().url(), before.url);
+    }
+}
+
+#[test]
+fn cancelling_the_first_set_before_install_releases_the_slot() {
+    let a2a = configured(PUBLISHED);
+    let mut first = admit_push_set(&a2a, CALLBACK);
+    wait_for_push_signature(&a2a, &mut first);
+    let mut second = looking_push_set_for(&a2a, "t2", CALLBACK);
+    drop(first);
+    assert!(a2a.agents["vendor"].pushes.is_idle());
+    let out = push_lookup_answer(&a2a, &mut second, "vendor\nworking\nfar-1");
+    assert!(tags(&out).contains(&tag::JUDGE));
+    assert_eq!(second.stage, Stage::Judging);
+}
+
+#[test]
+fn a_colliding_task_can_register_after_the_config_is_deleted_or_the_task_ends() {
+    for completed in [false, true] {
+        let a2a = configured(PUBLISHED);
+        let mut first = admit_push_set(&a2a, CALLBACK);
+        a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new())
+            .expect("first config held");
+        let book = &a2a.agents["vendor"].pushes;
+        if completed {
+            assert!(matches!(
+                push_state(&a2a, 7, "completed"),
+                push::Inbound::Taken(Some(_))
+            ));
+            assert!(book.view("far-1", "t1").is_none());
+            let mut second = looking_push_set_for(&a2a, "t2", CALLBACK);
+            let out = push_lookup_answer(&a2a, &mut second, "vendor\nworking\nfar-1");
+            assert_eq!(
+                response_status(&out),
+                503,
+                "the mirror still holds the slot"
+            );
+        }
+        super::mirror_piece(&mut first, plane::P_END, &mut Reply::new()).expect("mirror end");
+        if !completed {
+            assert!(book.delete("far-1", "t1", None).expect("config deleted"));
+        }
+
+        let mut second = looking_push_set_for(&a2a, "t2", CALLBACK);
+        let out = push_lookup_answer(&a2a, &mut second, "vendor\nworking\nfar-1");
+        assert!(tags(&out).contains(&tag::JUDGE));
+        wait_for_push_signature(&a2a, &mut second);
+        a2a.push_minted(&mut second, Some([9; 32]), &mut Reply::new())
+            .expect("second config held");
+        assert_eq!(book.view("far-1", "t2").expect("second config").id, "t2");
+        assert!(matches!(
+            push_state(&a2a, 7, "input-required"),
+            push::Inbound::Refused { status: 401, .. }
+        ));
+        assert!(matches!(
+            push_state(&a2a, 9, "input-required"),
+            push::Inbound::Taken(Some(_))
+        ));
+    }
+}
+
+#[test]
+fn two_agents_can_hold_registrations_for_the_same_far_id() {
+    let a2a = configured(
+        br#"{"format":2,"public_url":"https://gw.example.com","agents":{"vendor":{"pin":"cert_spki"},"travel":{"pin":"cert_spki"}}}"#,
+    );
+    let mut first = admit_push_set(&a2a, CALLBACK);
+    let other_url = "https://hooks.example.com/travel";
+    let mut second = looking_push_set_for(&a2a, "t2", other_url);
+    second.agent = Some("travel".to_owned());
+    let out = push_lookup_answer(&a2a, &mut second, "travel\nworking\nfar-1");
+    assert!(tags(&out).contains(&tag::JUDGE));
+    for (call, mac, expected_url) in [(&mut first, 7, CALLBACK), (&mut second, 9, other_url)] {
+        wait_for_push_signature(&a2a, call);
+        a2a.push_minted(call, Some([mac; 32]), &mut Reply::new())
+            .expect("the agent's config is held");
+        let push::Inbound::Taken(Some(onward)) = push_state(&a2a, mac, "input-required") else {
+            panic!("each agent's token should deliver");
+        };
+        assert_eq!(onward.callback().url(), expected_url);
+    }
+    assert_eq!(a2a.pushes_held(), 2);
+}
+
+#[test]
 fn push_install_enforces_instance_capacity_across_agent_books() {
     let a2a = configured(
         br#"{"format":2,"public_url":"https://gw.example.com","agents":{"vendor":{"pin":"cert_spki"},"travel":{"pin":"cert_spki"}}}"#,
@@ -725,17 +913,10 @@ fn push_install_enforces_instance_capacity_across_agent_books() {
     assert_eq!(a2a.pushes_held(), push::HELD_MAX - 1);
 
     // Both sets are ready for a signature while the instance has one slot left.
-    let mint = |s: &mut Call| {
-        let mut out = Reply::new();
-        a2a.push_judged(s, plane::DEST_ALLOWED, &mut out, || Ok([2; 32]))
-            .expect("callback accepted");
-        assert_eq!(s.stage, Stage::Minting);
-        assert!(tags(&out).contains(&tag::SIGN));
-    };
     let mut first = reserved("vendor", "ours-vendor", "far-vendor");
     let mut second = reserved("travel", "ours-travel", "far-travel");
-    mint(&mut first);
-    mint(&mut second);
+    wait_for_push_signature(&a2a, &mut first);
+    wait_for_push_signature(&a2a, &mut second);
     a2a.push_minted(&mut first, Some([2; 32]), &mut Reply::new())
         .expect("the final slot is installed");
     assert_eq!(first.stage, Stage::Trusting);
@@ -752,7 +933,7 @@ fn push_install_enforces_instance_capacity_across_agent_books() {
     let mut replacement = reserved("vendor", "ours-0", "far-0");
     let replacement_url = "https://hooks.example.com/replacement";
     replacement.callback = Some(Callback::read(replacement_url).expect("callback"));
-    mint(&mut replacement);
+    wait_for_push_signature(&a2a, &mut replacement);
     a2a.push_minted(&mut replacement, Some([4; 32]), &mut Reply::new())
         .expect("a replacement is installed at capacity");
     assert_eq!(replacement.stage, Stage::Trusting);
@@ -765,6 +946,167 @@ fn push_install_enforces_instance_capacity_across_agent_books() {
         replacement_url
     );
     assert_eq!(a2a.pushes_held(), push::HELD_MAX);
+}
+
+#[test]
+fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_settings() {
+    enum Observation {
+        PriorPush,
+        PushDuringSigning,
+        RelayDuringSigning,
+    }
+    const LEGACY: &str = "vendor\nworking\nfar-1";
+    const KNOWN: &str = "vendor\nworking\u{1f}10\u{1f}known-context\nfar-1";
+    const BACKFILLED: &str = "vendor\nworking\u{1f}10\u{1f}backfilled-context\nfar-1";
+    const REPLACEMENT: &str = "https://hooks.example.com/replacement";
+    let config = |url: &str, id: &str, credential: &str| {
+        let body = format!(
+            r#"{{"url":"{url}","id":"{id}","authentication":{{"scheme":"Bearer","credentials":"{credential}"}}}}"#
+        );
+        push::set_fields(Binding::Rest, &crate::json::parse(body.as_bytes())).expect("config")
+    };
+
+    for (observation, initial_record, replacement_record, context) in [
+        (Observation::PriorPush, KNOWN, LEGACY, "known-context"),
+        (
+            Observation::PushDuringSigning,
+            LEGACY,
+            BACKFILLED,
+            "backfilled-context",
+        ),
+        (
+            Observation::RelayDuringSigning,
+            KNOWN,
+            LEGACY,
+            "known-context",
+        ),
+    ] {
+        let a2a = configured(PUBLISHED);
+        let mut first = looking_push_set(&a2a, CALLBACK);
+        first.v1 = true;
+        first.push_set = Some(config(CALLBACK, "first", "old-credential"));
+        let out = push_lookup_answer(&a2a, &mut first, initial_record);
+        assert!(tags(&out).contains(&tag::JUDGE));
+        wait_for_push_signature(&a2a, &mut first);
+        a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new())
+            .expect("original config held");
+        super::finish_set(&mut first, &mut Reply::new()).expect("first set finished");
+
+        let observe_push = || {
+            assert!(matches!(
+                push_state(&a2a, 7, "input-required"),
+                push::Inbound::Taken(Some(_))
+            ));
+        };
+        if matches!(observation, Observation::PriorPush) {
+            observe_push();
+        }
+
+        let mut replacement = looking_push_set(&a2a, REPLACEMENT);
+        replacement.push_set = Some(config(REPLACEMENT, "rotated", "new-credential"));
+        let out = push_lookup_answer(&a2a, &mut replacement, replacement_record);
+        assert!(tags(&out).contains(&tag::JUDGE));
+        wait_for_push_signature(&a2a, &mut replacement);
+        match observation {
+            Observation::PriorPush => {}
+            Observation::PushDuringSigning => observe_push(),
+            Observation::RelayDuringSigning => a2a.push_observe(&Call {
+                op: Op::GetTask,
+                agent: Some("vendor".to_owned()),
+                ids: Some(crate::task::Ids::held("t1".to_owned(), "far-1".to_owned())),
+                delivered_state: Some("input-required"),
+                ..Call::default()
+            }),
+        }
+        a2a.push_minted(&mut replacement, Some([9; 32]), &mut Reply::new())
+            .expect("replacement config held");
+        let book = &a2a.agents["vendor"].pushes;
+        assert_eq!(book.view("far-1", "t1").expect("replacement").id, "rotated");
+        assert!(matches!(
+            push_state(&a2a, 7, "input-required"),
+            push::Inbound::Refused { status: 401, .. }
+        ));
+        assert!(matches!(
+            push_state(&a2a, 9, "input-required"),
+            push::Inbound::Taken(None)
+        ));
+        let push::Inbound::Taken(Some(onward)) = push_state(&a2a, 9, "working") else {
+            panic!("resumed working should deliver through the replacement config");
+        };
+        assert_eq!(onward.callback().url(), REPLACEMENT);
+
+        let mut out = Reply::new();
+        onward.put(&mut out, None).expect("onward notification");
+        let (_, nested) = Records::new(out.as_bytes())
+            .flatten()
+            .find(|record| record.tag == tag::PUSH)
+            .expect("PUSH")
+            .pod_tail::<PushRec>()
+            .expect("push records");
+        let authorization = Records::new(nested)
+            .flatten()
+            .filter(|record| record.tag == generic::PAIR)
+            .filter_map(|record| record.pair().ok())
+            .find(|(name, _)| *name == "authorization")
+            .expect("credential");
+        assert_eq!(authorization.1, b"Bearer new-credential".as_slice());
+        let body = Records::new(nested)
+            .flatten()
+            .find(|record| record.tag == tag::BODY)
+            .expect("notification body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(body.body).expect("notification JSON"),
+            serde_json::json!({
+                "id": "t1",
+                "contextId": context,
+                "kind": "task",
+                "status": {"state": "working", "timestamp": "1970-01-01T00:00:01Z"},
+            })
+        );
+    }
+}
+
+#[test]
+fn completion_during_rotation_invalidates_the_old_token_and_refuses_the_replacement() {
+    for during_lookup in [false, true] {
+        let a2a = configured(PUBLISHED);
+        let mut first = admit_push_set(&a2a, CALLBACK);
+        a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new())
+            .expect("original config held");
+        super::finish_set(&mut first, &mut Reply::new()).expect("first set finished");
+
+        let mut replacement = looking_push_set(&a2a, CALLBACK);
+        if !during_lookup {
+            let out = push_lookup_answer(&a2a, &mut replacement, "vendor\nworking\nfar-1");
+            assert!(tags(&out).contains(&tag::JUDGE));
+            wait_for_push_signature(&a2a, &mut replacement);
+        }
+        assert!(matches!(
+            push_state(&a2a, 7, "completed"),
+            push::Inbound::Taken(Some(_))
+        ));
+        let out = if during_lookup {
+            push_lookup_answer(&a2a, &mut replacement, "vendor\nworking\nfar-1")
+        } else {
+            let mut out = Reply::new();
+            a2a.push_minted(&mut replacement, Some([9; 32]), &mut out)
+                .expect("signing answer handled");
+            out
+        };
+        assert_eq!(response_status(&out), 400);
+        assert!(replacement.mirror.is_none());
+        let emitted = tags(&out);
+        for intent in [tag::JUDGE, tag::TRUST, tag::FORWARD, tag::UP_NEW] {
+            assert!(!emitted.contains(&intent), "{emitted:?}");
+        }
+        assert!(a2a.agents["vendor"].pushes.is_idle());
+        for mac in [7, 9] {
+            assert!(matches!(
+                push_state(&a2a, mac, "working"),
+                push::Inbound::Refused { status: 401, .. }
+            ));
+        }
+    }
 }
 
 #[test]
