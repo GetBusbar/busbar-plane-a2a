@@ -120,11 +120,8 @@ pub const HEAD_READ: &[&str] = &[
 ];
 
 /// The error numbers this plugin's refusals and log lines may carry (D_ERRORS), strictly ascending. Their docs
-/// are `docs/diagnostics.json`.
-pub const ERRORS: &[u16] = &[
-    2030, 7003, 7013, 7018, 7020, 7021, 7023, 7024, 7025, 7031, 7032, 7040, 7041, 7042, 7044, 7045,
-    7046, 7050, 7104,
-];
+/// are `docs/diagnostics.json`; retired rows there stay documented but are not declared.
+pub const ERRORS: &[u16] = &[7045, 7046, 7050];
 
 /// D_ADMIN_OPENAPI: the OpenAPI fragment of the admin verbs, keyed by their patterns.
 pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
