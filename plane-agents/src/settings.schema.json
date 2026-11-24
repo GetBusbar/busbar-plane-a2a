@@ -42,6 +42,7 @@
       "properties": {
         "browser_origins": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^https?://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9._-]+)(:[0-9]+)?$" }, "description": "Exact web origins allowed on this agent's browser lines. An empty list admits only requests without Origin." },
         "pin": { "enum": ["jws_issuer_key", "cert_spki", "mtls", "unpinned"] },
+        "protocol": { "enum": ["a2a", "ag-ui"], "description": "The protocol the agent speaks; absent is a2a. An ag-ui agent has no card, so its pin must be cert_spki or mtls." },
         "reverify_ttl": { "type": "string", "pattern": "^[0-9]+[smhd]?$" },
         "recovery_backoff": { "type": "string", "pattern": "^[0-9]+[smhd]?$" },
         "hooks": { "type": "array", "items": { "type": "string" } }
