@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::host::{Host, HostFns};
 use busbar_plugin_abi::host_side::{entry, host_vt};
 use busbar_plugin_abi::plane::{
     self, pack, slot, tag, AttemptRec, AuditRec, EntitleAns, PlaneReq, RefusalRec, Respond,
@@ -75,10 +76,31 @@ fn origin(value: &str) -> [Pair<'_>; 1] {
 
 /// Open the plane on [`BAG`] and send it one request: the request's answer and its session.
 fn request(req: &PlaneReq<'_>, body: &[u8]) -> (Vec<u8>, Plane) {
+    request_on(&host_vt::HOST, req, body)
+}
+
+/// A host that lends no service at all: in particular no randomness.
+static BARE_HOST: Host = Host::new(
+    0,
+    HostFns {
+        now: None,
+        mono: None,
+        random: None,
+        crypto: None,
+        log: None,
+        log_level: None,
+        grow: None,
+        deployment: None,
+        service: None,
+    },
+);
+
+/// [`request`] on `host`.
+fn request_on(host: &'static Host, req: &PlaneReq<'_>, body: &[u8]) -> (Vec<u8>, Plane) {
     let image = Admitted::linked(&crate::PLUGIN).expect("the linked plane");
     let mut opened = OutLease::new(vec![0; 1 << 16], 1 << 16).expect("open lease");
     let OpenAnswer::Done(Status::OK, Some(instance)) =
-        image.open::<kind::Plane>(&host_vt::HOST, BAG.to_vec(), 0, &mut opened)
+        image.open::<kind::Plane>(host, BAG.to_vec(), 0, &mut opened)
     else {
         panic!("open the linked plane")
     };
@@ -324,12 +346,17 @@ fn an_invalid_run_input_is_refused_before_entitle() {
         assert_eq!(status(&asked), Some(400), "{line:?} {shown}");
         assert_eq!(count(&asked, tag::ENTITLE), 0, "{line:?} {shown}");
         assert_eq!(count(&asked, tag::FORWARD), 0, "{line:?} {shown}");
+        assert_eq!(
+            audits(&asked),
+            [plane::AUDIT_REJECTED],
+            "{line:?} {shown}: audited rejected"
+        );
         let refusal = answered_json(&asked);
         assert!(!message(&refusal).is_empty(), "{line:?} {shown}: {refusal}");
     }
 }
 
-/// B: the origin check precedes everything: an unlisted origin is 403 and core is asked nothing.
+/// B: the origin check precedes everything: an unlisted origin is 403, audited rejected, and core is asked nothing.
 #[test]
 fn an_unlisted_origin_is_403_without_entitle() {
     for (line, input) in LINES {
@@ -337,8 +364,26 @@ fn an_unlisted_origin_is_403_without_entitle() {
             let (asked, _s) = browser_from(line, "ui", hostile, 0, input);
             assert_eq!(status(&asked), Some(403), "{line:?} {hostile}");
             assert_eq!(count(&asked, tag::ENTITLE), 0, "{line:?} {hostile}");
+            assert_eq!(
+                audits(&asked),
+                [plane::AUDIT_REJECTED],
+                "{line:?} {hostile}: audited rejected"
+            );
         }
     }
+}
+
+/// B: a useChat run whose run id cannot be drawn (the host lends no randomness) is 503, audited rejected, and core
+/// is asked nothing.
+#[test]
+fn a_use_chat_call_without_randomness_is_503_audited() {
+    let (route, path) = line_path(BrowserLine::Chat, "ui");
+    let headers = origin(ORIGIN);
+    let (asked, _s) = request_on(&BARE_HOST, &plane_req(route, &path, 0, &headers), CHAT);
+    assert_eq!(status(&asked), Some(503));
+    assert_eq!(count(&asked, tag::ENTITLE), 0);
+    assert_eq!(count(&asked, tag::FORWARD), 0);
+    assert_eq!(audits(&asked), [plane::AUDIT_REJECTED]);
 }
 
 /// D: only the ag-ui target of the agent the run names is dialled; any other attempt is declined unsent.
@@ -881,9 +926,11 @@ fn the_plane_adds_no_cors_headers() {
     }
 }
 
-/// C: core's sighting probe naming an `ag-ui` agent is refused: it publishes no card, so nothing is fetched.
+/// C: core's sighting probe naming an `ag-ui` agent is declined (ATTEMPT ATT_DECLINE alone, the probe answer core
+/// reads as "no verdict"), never an error core would count against a served agent: it publishes no card, so
+/// nothing is fetched and nothing is sighted.
 #[test]
-fn a_sighting_probe_of_an_ag_ui_agent_is_refused() {
+fn a_sighting_probe_of_an_ag_ui_agent_is_declined() {
     let image = Admitted::linked(&crate::PLUGIN).expect("the linked plane");
     let mut opened = OutLease::new(vec![0; 1 << 16], 1 << 16).expect("open lease");
     let OpenAnswer::Done(Status::OK, Some(instance)) =
@@ -910,9 +957,12 @@ fn a_sighting_probe_of_an_ag_ui_agent_is_refused() {
         session = opened;
         status
     });
-    assert_ne!(status, Status::OK);
-    assert!(session.is_none(), "no probe session");
+    assert_eq!(status, Status::OK, "a decline, not an error");
+    assert!(session.is_some(), "the probe session core drops");
+    assert_eq!(verdicts(&records), [plane::ATT_DECLINE]);
     assert_eq!(count(&records, generic::H_PATH), 0, "nothing is fetched");
+    assert_eq!(count(&records, generic::H_METHOD), 0, "nothing is fetched");
+    assert_eq!(count(&records, tag::UP_BODY), 0, "nothing is fetched");
     assert_eq!(count(&records, tag::SIGHT), 0, "nothing is sighted");
 }
 
@@ -938,6 +988,7 @@ fn a_run_whose_ids_break_the_id_rule_is_refused_before_entitle() {
         let (asked, _s) = browser(BrowserLine::Run, "ui", 0, body.as_bytes());
         assert_eq!(status(&asked), Some(400), "{body}");
         assert_eq!(count(&asked, tag::ENTITLE), 0, "{body}");
+        assert_eq!(audits(&asked), [plane::AUDIT_REJECTED], "{body}");
     }
     let (asked, _s) = browser(BrowserLine::Run, "ui", 0, run(&fits, &fits).as_bytes());
     assert_eq!(status(&asked), None, "ids at the limit are served");
