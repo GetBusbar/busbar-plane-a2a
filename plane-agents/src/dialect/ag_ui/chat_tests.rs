@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::chat::{to_run_input, Transcoder};
+use super::stream::{RunSubmission, StreamError};
+
+const INPUT: &[u8] = include_bytes!("fixtures/run.json");
+const EVENTS: &[u8] = include_bytes!("fixtures/events.sse");
+// A Vercel AI SDK useChat submission (UIMessage parts) and the same one carrying a file part.
+const USE_CHAT: &[u8] = include_bytes!("fixtures/use-chat.json");
+const USE_CHAT_FILE: &[u8] = include_bytes!("fixtures/use-chat-file.json");
+const STARTED: &[u8] =
+    b"data: {\"type\":\"RUN_STARTED\",\"threadId\":\"thread-1\",\"runId\":\"run-1\"}\n\n";
+
+#[test]
+fn a_use_chat_submission_becomes_a_run_input() {
+    let wire = to_run_input(USE_CHAT, "run-1").expect("text-only useChat body");
+    let input: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(input["threadId"], "chat-1");
+    assert_eq!(input["runId"], "run-1");
+    let messages = input["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["id"], "m1");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["content"], "Hello");
+    for key in ["tools", "context"] {
+        assert_eq!(input[key], serde_json::json!([]));
+    }
+    for key in ["state", "forwardedProps"] {
+        assert_eq!(input[key], serde_json::json!({}));
+    }
+    let submission = RunSubmission::parse(&wire).expect("a valid RunAgentInput");
+    assert_eq!(submission.messages(), 1);
+}
+
+#[test]
+fn a_use_chat_file_part_is_refused() {
+    assert_eq!(
+        to_run_input(USE_CHAT_FILE, "run-1").err(),
+        Some(StreamError::InvalidRequest)
+    );
+}
+
+#[test]
+fn malformed_use_chat_bodies_are_refused() {
+    for body in [
+        br#"{"messages":[{"id":"m1","role":"user","parts":[{"type":"text","text":"Hi"}]}]}"#
+            .as_slice(),
+        br#"{"id":"chat-1"}"#,
+        br#"{"id":"chat-1","messages":{}}"#,
+        br#"{"id":"chat-1","messages":[{"role":"user","parts":[{"type":"text","text":"Hi"}]}]}"#,
+        br#"{"id":"chat-1","messages":[{"id":"m1","role":"tool","parts":[{"type":"text","text":"Hi"}]}]}"#,
+        br#"{"id":"chat-1","messages":[{"id":"m1","role":"user","parts":[{"type":"reasoning","text":"Hi"}]}]}"#,
+        br#"{"id":"chat-1","messages":[{"id":"m1","role":"user","parts":[{"type":"text"}]}]}"#,
+        br#"{"id":"chat-1","id":"chat-2","messages":[]}"#,
+        br#"{"id":"chat 1","messages":[]}"#,
+        br#"{"id":"","messages":[]}"#,
+        b"not json",
+    ] {
+        assert_eq!(
+            to_run_input(body, "run-1").err(),
+            Some(StreamError::InvalidRequest),
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+    let long = format!(r#"{{"id":"{}","messages":[]}}"#, "a".repeat(257));
+    assert!(to_run_input(long.as_bytes(), "run-1").is_err());
+}
+
+#[test]
+fn text_parts_join_and_every_chat_role_is_kept() {
+    let body = br#"{"id":"chat-1","messages":[{"id":"s","role":"system","parts":[{"type":"text","text":"Be brief."}]},{"id":"u","role":"user","parts":[{"type":"text","text":"Hel"},{"type":"text","text":"lo"}]},{"id":"a","role":"assistant","parts":[{"type":"text","text":"Hi"}]}]}"#;
+    let wire = to_run_input(body, "run-1").unwrap();
+    let input: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    let roles: Vec<_> = input["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            ("system", "Be brief."),
+            ("user", "Hello"),
+            ("assistant", "Hi")
+        ]
+    );
+    assert_eq!(RunSubmission::parse(&wire).unwrap().messages(), 3);
+}
+
+#[test]
+fn ag_ui_text_events_become_ui_message_stream_chunks() {
+    let mut stream = RunSubmission::parse(INPUT).unwrap().into_stream();
+    let mut chat = Transcoder::new("run-1");
+    let mut out = Vec::new();
+    for byte in EVENTS.chunks(1) {
+        stream
+            .push(byte, |frame| {
+                out.extend(chat.frame(frame.wire));
+                Ok(())
+            })
+            .unwrap();
+    }
+    stream
+        .finish(|frame| {
+            out.extend(chat.frame(frame.wire));
+            Ok(())
+        })
+        .unwrap();
+    out.extend(chat.finish());
+    // The replayed earlier run, the comment and the unknown event reach no chunk.
+    assert_eq!(
+        std::str::from_utf8(&out).unwrap(),
+        concat!(
+            "data: {\"type\":\"start\"}\n\n",
+            "data: {\"type\":\"text-start\",\"id\":\"assistant-1\"}\n\n",
+            "data: {\"type\":\"text-delta\",\"id\":\"assistant-1\",\"delta\":\"Hello\"}\n\n",
+            "data: {\"type\":\"text-end\",\"id\":\"assistant-1\"}\n\n",
+            "data: {\"type\":\"finish\"}\n\n",
+            "data: [DONE]\n\n",
+        )
+    );
+}
+
+#[test]
+fn reasoning_events_become_reasoning_chunks() {
+    let mut chat = Transcoder::new("run-1");
+    let mut out = chat.frame(STARTED);
+    for frame in [
+        b"data: {\"type\":\"REASONING_MESSAGE_START\",\"messageId\":\"r1\",\"role\":\"reasoning\"}\n\n"
+            .as_slice(),
+        b"data: {\"type\":\"REASONING_MESSAGE_CONTENT\",\"messageId\":\"r1\",\"delta\":\"Think\"}\n\n",
+        b"data: {\"type\":\"REASONING_MESSAGE_END\",\"messageId\":\"r1\"}\n\n",
+    ] {
+        out.extend(chat.frame(frame));
+    }
+    assert_eq!(
+        std::str::from_utf8(&out).unwrap(),
+        concat!(
+            "data: {\"type\":\"start\"}\n\n",
+            "data: {\"type\":\"reasoning-start\",\"id\":\"r1\"}\n\n",
+            "data: {\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"Think\"}\n\n",
+            "data: {\"type\":\"reasoning-end\",\"id\":\"r1\"}\n\n",
+        )
+    );
+}
+
+#[test]
+fn a_run_error_becomes_a_fixed_error_chunk() {
+    const FIXED: &[u8] = b"data: {\"type\":\"error\",\"errorText\":\"agent run failed\"}\n\n";
+    let provider = b"data: {\"type\":\"RUN_ERROR\",\"message\":\"private error text\"}\n\n";
+    let mut stream = RunSubmission::parse(INPUT).unwrap().into_stream();
+    let mut chat = Transcoder::new("run-1");
+    stream
+        .push(STARTED, |frame| {
+            chat.frame(frame.wire);
+            Ok(())
+        })
+        .unwrap();
+    let mut out = Vec::new();
+    stream
+        .push(provider, |frame| {
+            out.extend(chat.frame(frame.wire));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(out, FIXED);
+    assert_eq!(chat.finish(), b"data: [DONE]\n\n");
+    assert!(chat.frame(STARTED).is_empty());
+    assert!(chat.finish().is_empty());
+
+    // Even an uncleaned provider frame yields only the fixed text.
+    let mut chat = Transcoder::new("run-1");
+    chat.frame(STARTED);
+    assert_eq!(chat.frame(provider), FIXED);
+}
+
+#[test]
+fn an_unterminated_run_ends_with_the_fixed_error() {
+    let mut chat = Transcoder::new("run-1");
+    chat.frame(STARTED);
+    assert_eq!(
+        chat.finish(),
+        b"data: {\"type\":\"error\",\"errorText\":\"agent run failed\"}\n\ndata: [DONE]\n\n"
+    );
+}

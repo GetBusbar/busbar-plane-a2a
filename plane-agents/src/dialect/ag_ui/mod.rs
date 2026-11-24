@@ -5,6 +5,8 @@ mod exchange;
 pub(super) mod stream;
 pub use exchange::RunExchange;
 #[cfg(test)]
+mod chat_tests;
+#[cfg(test)]
 mod exchange_tests;
 #[cfg(test)]
 mod tests;
