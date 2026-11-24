@@ -305,7 +305,9 @@ The map from Busbar's task id to the far end's is **kept in the task's own recor
 
 The host keeps a caller-scoped task record and its event chain. A named request reads the task from the caller’s scope. Push registrations live in the plane instance’s memory.
 
-The administrative health read lists the caller’s tasks and asks the host to verify their event chains. Its response includes `chain_breaks` for verified damage, `unread` for chains that could not be checked, and `truncated` if the task list exceeded its bound. A reported break leaves the task record intact.
+The administrative health read asks the host to verify event chains for up to 256 tasks held by the caller. Its response lists the first unverified entry for each affected task in `chain_breaks`, lists tasks with no usable chain state in `unread`, and sets `truncated` if the task list exceeded the bound. A reported break leaves the task record intact.
+
+`break_at_tail` is true when the last entry at the observed chain head is the first entry the host could not verify. That entry may be missing or invalid. The host reports the break position without identifying its cause. The deprecated `missing_tail` field remains an alias for `break_at_tail`.
 
 ### Retention
 
