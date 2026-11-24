@@ -13,7 +13,7 @@ pub(crate) use busbar_contract::jsonrpc::origin_admitted;
 
 mod ag_ui;
 pub use ag_ui::stream::{RunFrame, RunStream, RunSubmission, StreamError, RUN_PROTOCOL};
-pub(crate) use ag_ui::BrowserLine;
+pub(crate) use ag_ui::{chat, BrowserLine};
 pub use ag_ui::RunExchange;
 
 mod grpc_v03;
