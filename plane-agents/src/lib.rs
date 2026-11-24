@@ -26,7 +26,7 @@ use busbar_plugin_abi::host::Host;
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{self, tag, REQUIRED};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
+use busbar_plugin_abi::records::{settled, Full, Out, Writer as _};
 
 mod attempt;
 mod card;
@@ -102,8 +102,9 @@ mod settings_schema_tests;
 #[path = "tests/task_tests.rs"]
 mod task_tests;
 
-/// D_SCHEMA: stripped lifecycle settings, older conversion inputs and an explicit raw authored
-/// entry point. Core splits converted CONFIG before validating its lifecycle shape.
+/// D_SCHEMA: stripped lifecycle settings, the unmarked bag `open` judges (and refuses unless it holds only
+/// core's `public_url`) and an explicit raw authored entry point. Core splits CONFIG before validating its
+/// lifecycle shape.
 pub const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The error numbers this plugin's refusals and log lines may carry (D_ERRORS), strictly ascending. Their docs
@@ -118,6 +119,21 @@ pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
 
 /// D_ROOT_TERM: the one root config key this plane owns; core hands the whole `agents:` block to it.
 pub(crate) const ROOT_TERM: &str = "agents";
+
+/// D_GROUP_PATH: where this plane's member sets sit in its block, `agents.pools.<name>`. Disjoint from the
+/// `/agents/*` member path.
+pub(crate) const GROUP_PATH: &str = "/pools/*";
+
+/// D_METRIC_LABEL: the `(slot, word)` pairs this plane states: the label keys core publishes a member set and
+/// a member under, and the nouns it speaks them in.
+pub(crate) const METRIC_WORDS: &[(&str, &str)] = &[
+    ("member_set_label", "pool"),
+    ("member_label", "agent"),
+    ("noun.member_set", "pool"),
+    ("noun.member_sets", "pools"),
+    ("noun.member", "agent"),
+    ("noun.members", "agents"),
+];
 /// D_MOUNT: the path below core's `public_url` at which this plane instance is one protected resource.
 pub(crate) const MOUNT: &str = "/a2a";
 
@@ -126,7 +142,7 @@ pub(crate) const CLASS_REQUEST_BYTES: &str = "a2a.request_bytes";
 /// The billable class of the response bytes an agent answered with.
 pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 
-/// The routes this plane serves: id, method bits, auth mask, path pattern. Core owns the listener, the path
+/// The routes this plane serves: id, method bits, caller class, path pattern. Core owns the listener, the path
 /// claims and the authentication; the plane only names what it takes.
 pub(crate) mod route {
     /// `RouteRec.methods`: the kept encoding of core's route table (the abi names no method bits).
@@ -173,22 +189,19 @@ pub(crate) mod route {
     /// "The audience"): public by definition, since a caller who needs it has no token yet.
     pub(crate) const RESOURCE_METADATA: u32 = 13;
 
-    /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with auth exactly AUTH_OPERATOR, the pattern
-    /// relative to the instance's admin ops mount.
+    /// The admin verbs: `(id, methods, pattern)`, each ROUTE_ADMIN with caller class HOLDER (core runs its admin
+    /// chain because the route is ROUTE_ADMIN), the pattern relative to the instance's admin ops mount.
     pub(crate) const ADMIN: &[(u32, u32, &str)] = &[
         (ADMIN_HEALTH, GET, "/health"),
         (ADMIN_CONNECT, POST, "/agents/{name}/connect"),
     ];
 
-    /// The caller class a route's auth mask states: a public route admits anyone, every other route a
-    /// credential holder.
-    pub(crate) const fn caller_class(auth: u32) -> u32 {
-        if auth == super::plane::AUTH_PUBLIC {
-            super::plane::CALLER_ANYONE
-        } else {
-            super::plane::CALLER_HOLDER
-        }
-    }
+    /// A credential holder: core verifies the caller before the plane sees a byte (D_ROUTE_CALLER).
+    pub(crate) const HOLDER: u32 = super::plane::CALLER_HOLDER;
+    /// Public: core reads no credential on the route and ignores a presented one (busbar's own card, the push
+    /// callback whose agent presents its own bearer for the plane to judge, the RFC 9728 document a caller with a
+    /// stale token reads). Never ANYONE: that class verifies a presented credential and refuses a foreign one.
+    pub(crate) const PUBLIC: u32 = super::plane::CALLER_PUBLIC;
 
     /// The scope kind an agent's name is judged under: a key granted `agent: [billing]` reaches
     /// that agent and no other (`docs/a2a.md`).
@@ -196,17 +209,15 @@ pub(crate) mod route {
 
     /// A call to an agent: core's walk judges the agent's name against the key under `agent`, a
     /// unit is opened, and the tasks it creates are the caller's own, so the route is not served
-    /// to a subject its callers share. Its 401 names the metadata of the resource the caller's
-    /// credential must be bound to (RFC 9728 §5.1), and core binds the route to that resource.
-    const CALL: Admission = Admission::walk(KIND_AGENT)
-        .distinct()
-        .challenged(crate::card::CHALLENGE);
+    /// to a subject its callers share. Its 401 is core's: it names the metadata of the resource the
+    /// plane's mount is (`D_MOUNT`, RFC 9728 §5.1), the resource core binds the route to.
+    const CALL: Admission = Admission::walk(KIND_AGENT).distinct();
 
     /// A read of one fronted agent's card (docs/a2a.md "The three bindings": `chain`): judged under
     /// `agent` exactly as a call to that agent is, but it moves no money and creates nothing a
     /// caller owns, so its callers share it. On the wire this is the record a listing states
-    /// (scope walk, money none). Its 401 names the same resource metadata as a call's.
-    const CARD_READ: Admission = Admission::listing(KIND_AGENT).challenged(crate::card::CHALLENGE);
+    /// (scope walk, money none). Its 401 is core's, naming the same resource metadata as a call's.
+    const CARD_READ: Admission = Admission::listing(KIND_AGENT);
 
     /// Every route's record, by id: the data routes and the admin verbs. Busbar's own card is public
     /// and an admin verb is the operator's: scope none, money none.
@@ -227,76 +238,36 @@ pub(crate) mod route {
         (RESOURCE_METADATA, Admission::free()),
     ];
 
-    /// `(id, methods, auth, pattern)`. One agent's endpoint is `/a2a/agents/{agent_id}` under the mount (docs/a2a.md
-    /// "The three bindings, and what is mounted"); core puts a request on the most specific route that matches it,
-    /// so `POST` there is the agent's JSON-RPC endpoint and `GET` its card, never a row of `/a2a/{*rest}`. A
-    /// pattern matches its `/` spelling too.
+    /// `(id, methods, caller class, pattern)`. One agent's endpoint is `/a2a/agents/{agent_id}` under the mount
+    /// (docs/a2a.md "The three bindings, and what is mounted"); core puts a request on the most specific route that
+    /// matches it, so `POST` there is the agent's JSON-RPC endpoint and `GET` its card, never a row of
+    /// `/a2a/{*rest}`. A pattern matches its `/` spelling too.
     pub(crate) const TABLE: &[(u32, u32, u32, &str)] = &[
-        (
-            BrowserLine::RUN_ID,
-            POST,
-            super::plane::AUTH_PRINCIPAL,
-            BrowserLine::RUN_ROUTE,
-        ),
-        (
-            BrowserLine::CHAT_ID,
-            POST,
-            super::plane::AUTH_PRINCIPAL,
-            BrowserLine::CHAT_ROUTE,
-        ),
-        (
-            GRPC,
-            POST,
-            super::plane::AUTH_PRINCIPAL,
-            "/lf.a2a.v1.A2AService/{*method}",
-        ),
-        (
-            CARD_ROOT,
-            GET,
-            super::plane::AUTH_PUBLIC,
-            "/.well-known/agent-card.json",
-        ),
+        (BrowserLine::RUN_ID, POST, HOLDER, BrowserLine::RUN_ROUTE),
+        (BrowserLine::CHAT_ID, POST, HOLDER, BrowserLine::CHAT_ROUTE),
+        (GRPC, POST, HOLDER, "/lf.a2a.v1.A2AService/{*method}"),
+        (CARD_ROOT, GET, PUBLIC, "/.well-known/agent-card.json"),
         (
             CARD,
             GET,
-            super::plane::AUTH_PRINCIPAL,
+            HOLDER,
             "/a2a/agents/{agent_id}/.well-known/agent-card.json",
         ),
-        (
-            AGENT_CARD,
-            GET,
-            super::plane::AUTH_PRINCIPAL,
-            "/a2a/agents/{agent_id}",
-        ),
-        (
-            AGENT_RPC,
-            POST,
-            super::plane::AUTH_PRINCIPAL,
-            "/a2a/agents/{agent_id}",
-        ),
+        (AGENT_CARD, GET, HOLDER, "/a2a/agents/{agent_id}"),
+        (AGENT_RPC, POST, HOLDER, "/a2a/agents/{agent_id}"),
         (
             AGENT_REST,
             GET | POST | DELETE,
-            super::plane::AUTH_PRINCIPAL,
+            HOLDER,
             "/a2a/agents/{agent_id}/{*rest}",
         ),
-        (ROOT_RPC, POST, super::plane::AUTH_PRINCIPAL, "/a2a"),
-        (
-            PUSH_IN,
-            POST,
-            super::plane::AUTH_PUBLIC,
-            crate::push::CALLBACK_PATH,
-        ),
-        (
-            ROOT_REST,
-            GET | POST | DELETE,
-            super::plane::AUTH_PRINCIPAL,
-            "/a2a/{*rest}",
-        ),
+        (ROOT_RPC, POST, HOLDER, "/a2a"),
+        (PUSH_IN, POST, PUBLIC, crate::push::CALLBACK_PATH),
+        (ROOT_REST, GET | POST | DELETE, HOLDER, "/a2a/{*rest}"),
         (
             RESOURCE_METADATA,
             GET,
-            super::plane::AUTH_PUBLIC,
+            PUBLIC,
             crate::card::RESOURCE_METADATA_PATH,
         ),
     ];
@@ -410,29 +381,16 @@ pub struct A2a {
     /// bound no usable `public_url` (the metadata route then answers 404, and no credential route is mounted).
     pub(crate) resource_metadata: Option<Vec<u8>>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
-    converted: Option<Converted>,
+    converted: Option<Vec<u8>>,
     /// `agents.push.ca` as core bound it (its `$trust` handle): every delivery to a caller's webhook names it
     /// (PUSH_TRUST), so core trusts only that CA for it; None = the public roots.
     pub(crate) push_ca: Option<u32>,
 }
 
-#[derive(Debug)]
-struct Converted {
-    config: Vec<u8>,
-
-    approvals: Vec<(String, Vec<u8>)>,
-}
-
 impl Open for A2a {
-    /// The bag is judged and, if older, converted on every load path (boot, reload, admin install).
+    /// The bag is judged on every load path (boot, reload, admin install).
     async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let s = config.with(migrate::settle)?;
-        debug_assert!(s.upstreams.is_empty());
-        let converted = s.config.map(|config| Converted {
-            config,
-
-            approvals: s.approvals,
-        });
         Ok(A2a {
             agents: registrations(&s.agents)?,
             push_lookups: push::Lookups::default(),
@@ -446,21 +404,17 @@ impl Open for A2a {
                 })
             }),
             resource_metadata: s.public_url.as_deref().and_then(card::protected_resource),
-            converted,
+            converted: s.config,
             push_ca: s.push_ca,
         })
     }
 
-    /// Core's canonical settings and the core config an older bag held (round 31).
+    /// The canonical settings, written back as CONFIG (round 31).
     fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
-        let Some(c) = &self.converted else {
+        let Some(config) = &self.converted else {
             return Ok(());
         };
-        settled::config(w, &c.config)?;
-        for (name, approval) in &c.approvals {
-            settled::core_cfg(w, core_cfg::TRUST_APPROVAL, name, approval)?;
-        }
-        Ok(())
+        settled::config(w, config)
     }
 
     /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (an agent's url is core's
@@ -469,9 +423,6 @@ impl Open for A2a {
         let converted = migrate::settle(config).map_err(|_| Full)?;
         if let Some(bag) = converted.config {
             settled::config(w, &bag)?;
-            for (name, approval) in converted.approvals {
-                settled::core_cfg(w, core_cfg::TRUST_APPROVAL, &name, &approval)?;
-            }
         }
         Ok(())
     }
@@ -507,54 +458,57 @@ impl Open for A2a {
             .public_url_path("/public_url")
             .errors(ERRORS);
         d.upstream_path("/agents/*");
-        // The upstream dialect words: a `providers:` entry with `protocol: a2a` or `protocol: ag-ui` is this plane's. The three bindings are negotiated from the
-        // agent's card and stay the plane's business; the plane names no auth concept (the entry's `auth` is
-        // core's), so no credential presentation row is declared.
-        d.item_text(plane::tag::D_DIALECT, UPSTREAM_DIALECT);
-        d.item_text(plane::tag::D_DIALECT, AG_UI_DIALECT);
+        // Where this plane's member sets sit in its `agents:` block (`agents.pools.<name>.members`), and the
+        // words it names them and its members by. Disjoint from the member path above.
+        d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+        for &(slot, word) in METRIC_WORDS {
+            d.item_nested(tag::D_METRIC_LABEL, |n| {
+                n.put_text(tag::ML_SLOT, slot)?;
+                n.put_text(tag::ML_WORD, word)
+            });
+        }
+        // The provider protocol words: a `providers:` entry with `protocol: a2a` or `protocol: ag-ui` is this plane's.
+        // The three bindings are negotiated from the agent's card and stay the plane's business; the plane names no
+        // auth concept (the entry's `auth` is core's, and an agent registration never needs an outbound binding
+        // filled by the plane).
+        d.item_text(plane::tag::D_PROVIDER_PROTOCOL, UPSTREAM_DIALECT);
+        d.item_text(plane::tag::D_PROVIDER_PROTOCOL, AG_UI_DIALECT);
         // An inline registration stating no protocol is an A2A agent (the plane declares two words now, so core
         // would otherwise have to guess). A named registration takes its provider's protocol; core passes the
         // resolved protocol in the registration's lifecycle settings.
-        d.item_text(plane::tag::D_REGISTRATION_DEFAULT_DIALECT, UPSTREAM_DIALECT);
+        d.item_text(
+            plane::tag::D_REGISTRATION_DEFAULT_PROTOCOL,
+            UPSTREAM_DIALECT,
+        );
         // `agents.push.ca`: the operator CA push deliveries are pinned to. Core binds the PEM (`{"$trust": n}`).
         d.trust_path("/push/ca");
-        for (id, methods, auth, pattern) in route::TABLE {
+        // No route states a mask: its caller class (D_ROUTE_CALLER, below) is the whole statement of who it admits.
+        for (id, methods, _, pattern) in route::TABLE {
             d.item(
                 plane::tag::D_ROUTE,
-                &wire::route_body(*id, *methods, 0, *auth, pattern),
+                &wire::route_body(*id, *methods, 0, 0, pattern),
             );
         }
+        // An admin verb states no mask: HOLDER on a ROUTE_ADMIN route is the operator's (core's admin chain).
         for (id, methods, pattern) in route::ADMIN {
             d.item(
                 plane::tag::D_ROUTE,
-                &wire::route_body(
-                    *id,
-                    *methods,
-                    plane::ROUTE_ADMIN,
-                    plane::AUTH_OPERATOR,
-                    pattern,
-                ),
+                &wire::route_body(*id, *methods, plane::ROUTE_ADMIN, 0, pattern),
             );
         }
         // Every route states its record, so none can be mounted unadmitted.
         for (id, admission) in route::ADMISSIONS {
             d.item(route_record::D_ROUTE_ADMISSION, &admission.item(*id));
-            if let Some(challenge) = admission.challenge_item(*id) {
-                d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
-            }
         }
         // The caller class of every route: core binds auth to a route from its own config; the plane states
         // only who the route admits.
-        for (id, _, auth, _) in route::TABLE {
-            d.item(
-                tag::D_ROUTE_CALLER,
-                &wire::route_caller_body(*id, route::caller_class(*auth)),
-            );
+        for (id, _, class, _) in route::TABLE {
+            d.item(tag::D_ROUTE_CALLER, &wire::route_caller_body(*id, *class));
         }
         for (id, ..) in route::ADMIN {
             d.item(
                 tag::D_ROUTE_CALLER,
-                &wire::route_caller_body(*id, plane::CALLER_HOLDER),
+                &wire::route_caller_body(*id, route::HOLDER),
             );
         }
         d.item_text(plane::tag::D_MOUNT, MOUNT);
@@ -569,10 +523,11 @@ impl Open for A2a {
     }
 }
 
-/// `D_DIALECT`: the one upstream dialect word this plane declares, the `protocol` of a library entry it owns.
+/// `D_PROVIDER_PROTOCOL`: the provider-entry `protocol` word this plane serves, the `protocol` of a library entry it
+/// owns.
 pub(crate) const UPSTREAM_DIALECT: &str = "a2a";
 
-/// `D_DIALECT`: the AG-UI upstream dialect word, the `protocol` of a library entry naming an AG-UI agent.
+/// `D_PROVIDER_PROTOCOL`: the AG-UI `protocol` word, the `protocol` of a library entry naming an AG-UI agent.
 pub(crate) const AG_UI_DIALECT: &str = "ag-ui";
 
 // Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a

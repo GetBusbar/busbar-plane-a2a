@@ -47,8 +47,8 @@
 //! `trust_gate_tests::a_re_verification_that_does_not_verify_refuses_the_call`,
 //! `native_relay::a_task_record_cannot_override_the_named_agent`. Green here:
 //! [`c74_an_unapproved_member_gets_nothing_and_a_held_task_stays_with_its_member`]. The restriction holds because no
-//! failover exists: every call is pinned to the agent it names (`W_UPSTREAM`, core never reroutes) and migrate drops
-//! a 1.5.5 `agents.pools` block (`migrate.rs`, `"pools" => {}`); that gap is a NEEDS row, not a red here.
+//! failover exists: every call is pinned to the agent it names (`W_UPSTREAM`, core never reroutes), and the
+//! plane reads no `agents.pools` block; that gap is a NEEDS row, not a red here.
 //!
 //! **C31**, the A2A half (docs/security.md:288-290; docs/a2a.mdx:295-297): "The exception is the A2A agent-card
 //! fetch ... this one fetch follows up to three redirects. Every hop is guarded from scratch ... the hop count is

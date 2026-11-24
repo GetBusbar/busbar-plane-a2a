@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! BA-A2, the plane's half (ARCH-PLAN X03). Approving a fronted agent's card is the operator's act on core's trust
-//! book, and approval is never a plane verb (busbar-plugin-abi plane `AUTH_OPERATOR`, round 7: "approving an item
+//! book, and approval is never a plane verb (busbar-plugin-abi plane, ROUTE_ADMIN, round 7: "approving an item
 //! digest ... [is] core admin API only"), so the plane cannot approve what it sights itself. The route an operator
 //! calls is core's generic `POST /api/v1/admin/<term>/{name}/approve` under this plane's root term, which for this
 //! plane is `/agents/{name}/approve`; core re-sights, compares the fingerprint the operator reviewed, and approves.

@@ -24,7 +24,7 @@ use sonic_rs::{Array, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Obj
 use crate::json::members;
 use crate::proto::{self, Op};
 
-/// How long a terminal task stays readable after the plane saw it end (1.5.5's `TERMINAL_TTL_SECS`).
+/// How long a terminal task stays readable after the plane saw it end.
 pub(crate) const TERMINAL_TTL_S: u64 = 300;
 
 /// The most finished tasks one instance keeps, stated to core as `D_RETAIN_MAX` (docs/a2a.md): a finished task's
@@ -788,8 +788,7 @@ pub(crate) fn event_kind(from: Option<&str>, state: &str) -> &'static str {
 }
 
 /// One chain entry: `ts`, `kind`, `context_id`, `agent_id`, `state`, each a u32 big-endian length then its bytes,
-/// so no byte can cross a field boundary unseen (1.5.5 `tasks.rs` suffix fields, the principal now being the
-/// chain's own caller scope).
+/// so no byte can cross a field boundary unseen (the principal is the chain's own caller scope).
 pub(crate) fn event_entry(ts: u64, kind: &str, context: &str, agent: &str, state: &str) -> Vec<u8> {
     let ts = ts.to_string();
     let fields = [ts.as_str(), kind, context, agent, state];

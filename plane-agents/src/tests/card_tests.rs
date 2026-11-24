@@ -148,35 +148,56 @@ fn the_protected_resource_is_public_url_a2a() {
     assert!(crate::card::protected_resource("gw.example").is_none());
 }
 
-/// Every route a caller's credential is presented on states the RFC 9728 challenge naming that document (core
-/// binds the route to the resource it names); the document itself is public and moves no money.
+/// No route states a challenge (D_ROUTE_CHALLENGE is retired): core answers a credential route's 401 itself, for
+/// the resource the plane's mount names, `Bearer resource_metadata="<public_url>/.well-known/oauth-protected-
+/// resource<mount>"` (RFC 9728 §5.1). That is the text this plane stated before, so the mount and the document's
+/// path must keep naming one resource: the document path is the well-known segment followed by exactly the mount.
+/// The document itself is anyone's, a GET, and moves no money.
 #[test]
-fn every_credential_route_names_the_metadata_and_the_metadata_is_public() {
-    use busbar_plugin_abi::plane::{AUTH_PRINCIPAL, AUTH_PUBLIC};
-    for (id, methods, auth, pattern) in crate::route::TABLE {
+fn core_challenges_for_the_mount_and_the_metadata_is_public() {
+    use crate::route::{HOLDER, PUBLIC};
+    use crate::route_record::{Money, Scope};
+    assert_eq!(
+        crate::card::RESOURCE_METADATA_PATH,
+        format!("/.well-known/oauth-protected-resource{}", crate::MOUNT)
+    );
+    let core_challenge = format!(
+        "Bearer resource_metadata=\"{{public_url}}/.well-known/oauth-protected-resource{}\"",
+        crate::MOUNT
+    );
+    assert_eq!(
+        core_challenge,
+        "Bearer resource_metadata=\"{public_url}/.well-known/oauth-protected-resource/a2a\"",
+        "the 401 a caller of a credential route reads is unchanged"
+    );
+    let mut credential_routes = 0;
+    for (id, methods, class, pattern) in crate::route::TABLE {
         let (_, admission) = crate::route::ADMISSIONS
             .iter()
             .find(|(route, _)| route == id)
             .expect("a record");
-        if *auth == AUTH_PRINCIPAL {
-            assert_eq!(
-                admission.challenge,
-                Some(crate::card::CHALLENGE),
-                "{pattern}"
-            );
-        } else {
-            assert_eq!(admission.challenge, None, "{pattern}");
+        // The record is scope, money and callers only: there is nowhere left to state a challenge.
+        let item = admission.item(*id);
+        let kind = match admission.scope {
+            Scope::Walk(kind) => kind.len(),
+            Scope::None => 0,
+        };
+        assert_eq!(item.len(), 16 + kind, "{pattern}");
+        if *class == HOLDER {
+            credential_routes += 1;
         }
         if *id == crate::route::RESOURCE_METADATA {
             assert_eq!(
-                (*methods, *auth, *pattern),
+                (*methods, *class, *pattern),
                 (
                     crate::route::GET,
-                    AUTH_PUBLIC,
+                    PUBLIC,
                     "/.well-known/oauth-protected-resource/a2a"
                 )
             );
+            assert_eq!(admission.scope, Scope::None);
+            assert_eq!(admission.money, Money::None);
         }
     }
-    assert!(crate::card::CHALLENGE.contains(crate::card::RESOURCE_METADATA_PATH));
+    assert!(credential_routes > 0);
 }
