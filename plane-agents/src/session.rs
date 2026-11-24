@@ -1327,7 +1327,7 @@ fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(),
         task::ttl_for(Some(REJECTED)),
         &record,
     )?;
-    chain(h, out, &id, None, REJECTED, "", &agent)?;
+    chain(h.now_s(), out, &id, None, REJECTED, "", &agent)?;
     s.ended_now = Some(id.clone());
     out.put_fact_text(plane::F_TASK_ID, &id)?;
     s.recorded = true;
@@ -1597,7 +1597,7 @@ fn relayed(
         return wire::attempt(out, v, "the exchange with the agent failed");
     }
     if flags & plane::P_ERROR != 0 && !s.grpc_ended {
-        return cut(h, s, bytes, out);
+        return cut(h.now_s(), s, bytes, out);
     }
     if s.failed || s.grpc_ended || s.cut {
         return Ok(());
@@ -1640,7 +1640,7 @@ fn relayed(
         // caller holds its id, so a GetTask (after a restart too) finds it in flight (docs/a2a.md "Task ids").
         let named = s.ids.as_ref().is_some_and(|ids| ids.far.is_some());
         if s.op.streams() && s.op.creates_task() && s.task.is_none() && !s.recorded && named {
-            record_task(h, s, out, None)?;
+            record_task(h.now_s(), s, out, None)?;
         }
     }
     if flags & plane::P_END != 0 {
@@ -1680,7 +1680,7 @@ fn relayed(
 
         wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
         wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
-        record_task(h, s, out, None)?;
+        record_task(h.now_s(), s, out, None)?;
     }
     Ok(())
 }
@@ -1700,10 +1700,10 @@ const fn tracks(op: Op) -> bool {
 /// at the first event that names it (the caller holds its id from then on, so a restart finds it) and again at
 /// each later state; `ended` is the state the plane ends the task in whatever the agent said (`failed`, a hop
 /// that broke after the caller's answer began).
-fn record_task(
-    h: &Host,
+fn record_task<W: Writer>(
+    now_s: u64,
     s: &mut Call,
-    out: &mut Out<'_>,
+    out: &mut W,
     ended: Option<&'static str>,
 ) -> Result<(), Fail> {
     let (true, Some(agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
@@ -1748,7 +1748,7 @@ fn record_task(
             agent,
             state,
             far,
-            Some((h.now_s(), context.as_deref().unwrap_or_default())),
+            Some((now_s, context.as_deref().unwrap_or_default())),
         );
         store(
             out,
@@ -1766,7 +1766,7 @@ fn record_task(
         // that is the agent's task id is busbar's, as the caller read it.
         let context = seen.context.as_deref().unwrap_or_default();
         let context = if context == far { id } else { context };
-        chain(h, out, id, s.held_state, moved, context, agent)?;
+        chain(now_s, out, id, s.held_state, moved, context, agent)?;
     }
     s.held_state = state;
     s.held_context = context;
@@ -1776,7 +1776,7 @@ fn record_task(
 
 /// One entry of task `id`'s event chain: it moved `from` (None = first sight) to `state`.
 fn chain<W: Writer>(
-    h: &Host,
+    now_s: u64,
     out: &mut W,
     id: &str,
     from: Option<&str>,
@@ -1787,7 +1787,7 @@ fn chain<W: Writer>(
     let mut entry = task::chain_key(id).into_bytes();
     let key_len = entry.len();
     entry.extend_from_slice(&task::event_entry(
-        h.now_s(),
+        now_s,
         task::event_kind(from, state),
         context,
         agent,
@@ -1822,7 +1822,7 @@ fn commit<W: Writer>(
 /// cut it at the plane's stream ceiling, [`task::STREAM_CEILING_S`]). What was held of an unfinished event is
 /// dropped; a stream ends with one event stating the failure in the binding's error shape; the answer ends; and a
 /// submission's task ends `failed` rather than being left in its last state (docs/a2a.md "Delegating work").
-fn cut(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+fn cut<W: Writer>(now_s: u64, s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
     if s.cut {
         return Ok(());
     }
@@ -1840,7 +1840,7 @@ fn cut(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fa
     wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
     wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
     let ended = s.op.creates_task().then_some("failed");
-    record_task(h, s, out, ended)
+    record_task(now_s, s, out, ended)
 }
 
 /// Relay every whole event of the agent's stream held so far, each under busbar's task id
@@ -3481,5 +3481,81 @@ mod grpc_conformance {
                 .tag,
             tag::MSG
         );
+    }
+}
+
+#[cfg(test)]
+mod interrupted_bookkeeping {
+    use super::*;
+
+    fn working(binding: Binding) -> Call {
+        Call {
+            binding,
+            op: Op::Stream,
+            agent: Some("planner".into()),
+            ids: Some(task::Ids::held("ours".into(), "far".into())),
+            held_state: Some("working"),
+            recorded: true,
+            responded: true,
+            sent_bytes: 17,
+            received_bytes: 23,
+            ..Call::default()
+        }
+    }
+
+    fn assert_finished(call: &Call, out: &Reply, bodies: usize, trailers: usize) {
+        let records: Vec<_> = Records::new(out.as_bytes()).flatten().collect();
+        assert_eq!(records.iter().filter(|r| r.tag == tag::END).count(), 1);
+        assert_eq!(
+            records.iter().filter(|r| r.tag == tag::BODY).count(),
+            bodies
+        );
+        assert_eq!(
+            records.iter().filter(|r| r.tag == tag::TRAILERS).count(),
+            trailers
+        );
+        assert_eq!(records.iter().filter(|r| r.tag == tag::USAGE).count(), 2);
+        let (head, tail) = records
+            .iter()
+            .filter(|r| r.tag == tag::STORE)
+            .filter_map(|r| r.pod_tail::<StoreRec>().ok())
+            .find(|(h, _)| h.flags & plane::LK_CHAIN == 0)
+            .expect("task stored");
+        assert_eq!(head.ttl_s, task::TERMINAL_TTL_S);
+        assert_eq!(
+            task::held(&tail[head.key_len as usize..])
+                .expect("task")
+                .state,
+            Some("failed")
+        );
+        assert_eq!(call.held_state, Some("failed"));
+    }
+
+    #[test]
+    fn grpc_transport_cut_records_failure_and_usage_once() {
+        let mut call = working(Binding::Grpc);
+        let mut out = Reply::new();
+        cut(42, &mut call, &[], &mut out).expect("cut");
+        cut(43, &mut call, &[], &mut out).expect("duplicate cut");
+        assert_finished(&call, &out, 0, 1);
+    }
+
+    #[test]
+    fn sse_transport_cut_records_failure_and_usage_once() {
+        let mut call = working(Binding::JsonRpc);
+        let mut out = Reply::new();
+        cut(42, &mut call, &[], &mut out).expect("cut");
+        assert_finished(&call, &out, 1, 0);
+    }
+
+    #[test]
+    fn grpc_event_error_keeps_existing_trailers_and_end() {
+        let mut call = working(Binding::Grpc);
+        call.grpc_pending
+            .extend_from_slice(b"data: {\"error\":{\"code\":-32001,\"message\":\"missing\"}}\n\n");
+        let mut out = Reply::new();
+        grpc_events(&mut call, &mut out).expect("event error");
+        cut(42, &mut call, &[], &mut out).expect("bookkeeping");
+        assert_finished(&call, &out, 0, 1);
     }
 }

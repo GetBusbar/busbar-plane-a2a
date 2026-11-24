@@ -465,6 +465,33 @@ mod tests {
     use busbar_plugin_abi::records::{Records, Reply};
 
     #[test]
+    fn translated_errors_preserve_a2a_and_policy_reasons() {
+        use crate::proto::Op;
+        for (code, reason, status) in [
+            (-32005, "CONTENT_TYPE_NOT_SUPPORTED", 3),
+            (-32007, "EXTENDED_AGENT_CARD_NOT_CONFIGURED", 9),
+            (-32008, "EXTENSION_SUPPORT_REQUIRED", 9),
+            (-32009, "VERSION_NOT_SUPPORTED", 12),
+        ] {
+            let body = format!(r#"{{"error":{{"code":{code},"message":"denied"}}}}"#);
+            let fail = super::answer(Op::Send, body.as_bytes()).unwrap_err();
+            assert_eq!(fail.reason, reason);
+            assert_eq!(super::code(&fail), status);
+        }
+        for body in [
+            r#"{"error":{"code":-32000,"message":"vendor"}}"#,
+            r#"{"error":{"code":-32123,"message":"vendor"}}"#,
+            r#"{"error":{"code":-32000,"message":"vendor","data":[{"reason":"UNAVAILABLE"}]}}"#,
+            r#"{"error":{"code":-32000,"message":"vendor","data":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"vendor","reason":"UNAVAILABLE"}]}}"#,
+        ] {
+            let fail = super::answer(Op::Send, body.as_bytes()).unwrap_err();
+            assert_eq!(fail.reason, "INTERNAL");
+            assert_eq!(super::code(&fail), 13);
+            assert_eq!(fail.message, "vendor");
+        }
+    }
+
+    #[test]
     fn c_plane_trailers_refusal_has_no_body() {
         let mut out = Reply::new();
         super::refuse(&mut out, &crate::proto::RpcFail::refused(403, "denied")).expect("refusal");

@@ -393,3 +393,234 @@ fn busbar_s_callback_registration_is_spelled_on_the_agent_s_leg() {
     );
     assert_eq!(grpc.body[0], 0, "one uncompressed message");
 }
+
+#[test]
+fn translated_task_answers_reject_missing_or_wrong_payloads() {
+    for op in [Op::Send, Op::GetTask, Op::CancelTask] {
+        for from in [REST_V03, REST_V10, JSONRPC_V03, JSONRPC_V10] {
+            for payload in [
+                "null",
+                "42",
+                "[]",
+                "{}",
+                r#"{"task":null}"#,
+                r#"{"task":{}}"#,
+            ] {
+                let body = if from.binding == Binding::JsonRpc {
+                    format!(r#"{{"jsonrpc":"2.0","id":1,"result":{payload}}}"#)
+                } else {
+                    payload.to_owned()
+                };
+                let (status, answer) = whole(op, from, JSONRPC_V10, 200, body.as_bytes());
+                assert_eq!(status, 502, "{op:?} {from:?}: {body}");
+                assert!(answer.get("error").is_some());
+            }
+        }
+    }
+    // A 1.0 send requires its oneof wrapper, while task reads return bare tasks.
+    let bare = br#"{"id":"t","status":{"state":"TASK_STATE_COMPLETED"}}"#;
+    assert_eq!(whole(Op::Send, REST_V10, JSONRPC_V03, 200, bare).0, 502);
+    assert_eq!(whole(Op::GetTask, REST_V10, JSONRPC_V03, 200, bare).0, 200);
+    let ambiguous =
+        br#"{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"}},"message":{}}"#;
+    assert_eq!(
+        whole(Op::Send, REST_V10, JSONRPC_V03, 200, ambiguous).0,
+        502
+    );
+}
+
+#[test]
+fn empty_non_task_returns_do_not_require_task_fields() {
+    for op in [Op::PushDelete, Op::PushSet, Op::PushGet, Op::PushList] {
+        for payload in ["null", "{}", "[]"] {
+            assert_eq!(
+                whole(op, REST_V10, JSONRPC_V10, 200, payload.as_bytes()).0,
+                200
+            );
+        }
+    }
+}
+
+#[test]
+fn translated_grpc_answers_require_final_status_even_after_complete_messages() {
+    let task = grpc::answer(
+        Op::GetTask,
+        br#"{"jsonrpc":"2.0","id":1,"result":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"}}}"#,
+    ).expect("valid task");
+    for status in [None, Some("0"), Some("5")] {
+        let mut answer = Answer::new(Op::GetTask, GRPC_V10, JSONRPC_V10, Some("7"));
+        answer.head(200, Some("application/grpc"), &[]);
+        answer.body(&grpc::frame(&task), &mut Vec::new());
+        let mut trailers = busbar_plugin_abi::records::Reply::new();
+        if let Some(status) = status {
+            busbar_plugin_abi::records::Writer::put_pair(
+                &mut trailers,
+                generic::PAIR,
+                "grpc-status",
+                status.as_bytes(),
+            )
+            .expect("status");
+        }
+        answer.trailers(trailers.as_bytes());
+        let End::Whole {
+            status: http, body, ..
+        } = answer.end()
+        else {
+            panic!("whole");
+        };
+        assert_eq!(
+            http,
+            match status {
+                None => 502,
+                Some("0") => 200,
+                _ => 404,
+            }
+        );
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(body.get("result").is_some(), status == Some("0"));
+    }
+    let mut answer = Answer::new(Op::Subscribe, GRPC_V10, REST_V10, None);
+    assert!(answer.head(200, Some("application/grpc"), &[]));
+    let End::Events(events) = answer.end() else {
+        panic!("events");
+    };
+    assert_eq!(events.len(), 1);
+    assert!(text(&events[0]).contains("omitted grpc-status"));
+}
+
+#[test]
+fn missing_grpc_status_does_not_mask_http_transport_refusals() {
+    let mut answer = Answer::new(Op::GetTask, GRPC_V10, JSONRPC_V10, Some("7"));
+    answer.head(503, Some("text/plain"), &[]);
+    let End::Whole { status, body, .. } = answer.end() else {
+        panic!("whole");
+    };
+    assert_eq!(status, 503);
+    assert!(!text(&body).contains("omitted grpc-status"));
+}
+
+#[test]
+fn legacy_rest_accepts_proto_wrappers_and_bare_legacy_payloads() {
+    for state in [r#""working""#, r#""TASK_STATE_WORKING""#, "2", "null"] {
+        let task = format!(r#"{{"id":"t","status":{{"state":{state}}}}}"#);
+        let wrapped = format!(r#"{{"task":{task}}}"#);
+        assert_eq!(
+            whole(Op::Send, REST_V03, JSONRPC_V10, 200, wrapped.as_bytes()).0,
+            200
+        );
+        for op in [Op::GetTask, Op::CancelTask] {
+            // Task reads return a bare Task in both pinned REST protos.
+            for from in [REST_V03, REST_V10] {
+                assert_eq!(whole(op, from, JSONRPC_V10, 200, task.as_bytes()).0, 200);
+                assert_eq!(whole(op, from, JSONRPC_V10, 200, wrapped.as_bytes()).0, 502);
+            }
+        }
+    }
+    for task in [
+        r#"{"id":"t","status":{}}"#,
+        r#"{"kind":"task","id":"t","status":{"state":"unknown"}}"#,
+    ] {
+        let wrapped = format!(r#"{{"task":{task}}}"#);
+        assert_eq!(
+            whole(Op::Send, REST_V03, JSONRPC_V10, 200, wrapped.as_bytes()).0,
+            200
+        );
+    }
+    let bare = r#"{"kind":"status-update","taskId":"t","status":{"state":"working"}}"#;
+    let wrapped = format!(r#"{{"statusUpdate":{bare}}}"#);
+    for op in [Op::Stream, Op::Subscribe] {
+        for payload in [bare, wrapped.as_str()] {
+            let mut answer = Answer::new(op, REST_V03, JSONRPC_V10, Some("7"));
+            assert!(answer.head(200, Some("text/event-stream"), &[]));
+            let mut events = Vec::new();
+            answer.body(format!("data: {payload}\n\n").as_bytes(), &mut events);
+            assert_eq!(events.len(), 1);
+            let data = sse_data(&events[0]).expect("data");
+            let body: serde_json::Value = serde_json::from_slice(&data).expect("JSON");
+            assert_eq!(body["result"]["statusUpdate"]["taskId"], "t");
+        }
+    }
+    let message = br#"{"message":{"messageId":"m","role":"agent","parts":[]}}"#;
+    assert_eq!(whole(Op::Send, REST_V03, JSONRPC_V10, 200, message).0, 200);
+}
+
+#[test]
+fn translated_tasks_keep_previously_accepted_missing_status_defaults() {
+    for from in [REST_V03, REST_V10, JSONRPC_V03, JSONRPC_V10] {
+        for op in [Op::Send, Op::GetTask, Op::CancelTask] {
+            let bare = if !from.v1 {
+                r#"{"kind":"task","id":"t"}"#
+            } else {
+                r#"{"id":"t"}"#
+            };
+            let wrapped = format!(r#"{{"task":{bare}}}"#);
+            let payload = if op == Op::Send && (from.v1 || from.binding == Binding::Rest) {
+                wrapped.as_str()
+            } else {
+                bare
+            };
+            let rpc = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{payload}}}"#);
+            let body = if from.binding == Binding::JsonRpc {
+                rpc.as_str()
+            } else {
+                payload
+            };
+            let (status, value) = whole(op, from, JSONRPC_V10, 200, body.as_bytes());
+            assert_eq!(status, 200, "{op:?} {from:?}: {body}");
+            assert_eq!(
+                value["result"][if op == Op::Send { "task" } else { "id" }],
+                if op == Op::Send {
+                    serde_json::json!({"id":"t"})
+                } else {
+                    serde_json::json!("t")
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn translated_stream_limit_is_per_event_across_host_pieces() {
+    let mut event = b"data: {\"task\":{\"id\":\"t\"}}".to_vec();
+    event.resize(HELD_MAX - 2, b' ');
+    event.extend_from_slice(b"\n\n");
+    let tail = b"data: {\"task\":{\"id\":\"next\"}}\n\n";
+    let mut answer = Answer::new(Op::Subscribe, REST_V10, JSONRPC_V10, Some("7"));
+    assert!(answer.head(200, Some("text/event-stream"), &[]));
+    let mut events = Vec::new();
+    answer.body(&event[..event.len() - 1], &mut events);
+    assert!(events.is_empty());
+    let mut rest = vec![*event.last().unwrap()];
+    rest.extend_from_slice(tail);
+    answer.body(&rest, &mut events);
+    assert_eq!(events.len(), 2);
+    for (event, id) in events.iter().zip(["t", "next"]) {
+        let data = sse_data(event).expect("data");
+        let value: serde_json::Value = serde_json::from_slice(&data).expect("JSON");
+        assert_eq!(value["result"]["task"]["id"], id);
+    }
+    assert!(answer.held.is_empty());
+}
+
+#[test]
+fn grpc_payload_limit_excludes_the_five_framing_bytes() {
+    let mut message = vec![0x0a, 3, 0x0a, 1, b't'];
+    // Unknown length-delimited field 99: protobuf preserves compatibility by skipping it.
+    message.extend_from_slice(&[0x9a, 0x06]);
+    let padding = HELD_MAX - message.len() - 4;
+    let mut n = padding;
+    while n >= 128 {
+        message.push((n as u8 & 127) | 128);
+        n >>= 7;
+    }
+    message.push(n as u8);
+    message.resize(HELD_MAX, 0);
+    let mut answer = Answer::new(Op::Subscribe, GRPC_V10, JSONRPC_V10, Some("7"));
+    assert!(answer.head(200, Some("application/grpc"), &[]));
+    let mut events = Vec::new();
+    answer.body(&grpc::frame(&message), &mut events);
+    assert_eq!(events.len(), 1);
+    let data = sse_data(&events[0]).expect("data");
+    let value: serde_json::Value = serde_json::from_slice(&data).expect("JSON");
+    assert_eq!(value["result"]["task"]["id"], "t");
+}

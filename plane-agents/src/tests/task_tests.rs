@@ -369,3 +369,72 @@ fn record_keeps_status_time_and_context_and_reads_the_old_form() {
         (Some("working"), None, None)
     );
 }
+
+#[test]
+fn sse_boundaries_follow_wire_order_at_every_chunk_split() {
+    use crate::session::complete_events;
+    let events: &[&[u8]] = &[b"data: {}\r\n\r\n", b"data: {}\n\n", b"data: {}\r\n\n"];
+    let wire = events.concat();
+    assert_eq!(complete_events(&wire, 0).collect::<Vec<_>>(), events);
+    for split in 0..=wire.len() {
+        let mut pending = wire[..split].to_vec();
+        let mut found = Vec::new();
+        let mut consumed = 0;
+        for event in complete_events(&pending, 0) {
+            found.push(event.to_vec());
+            consumed += event.len();
+        }
+        pending.drain(..consumed);
+        let searched = pending.len();
+        pending.extend_from_slice(&wire[split..]);
+        found.extend(complete_events(&pending, searched).map(<[u8]>::to_vec));
+        assert_eq!(found, events, "split {split}");
+    }
+}
+
+#[test]
+fn multiline_sse_tracks_latest_state_and_preserves_tail_priority() {
+    let head = b"data: {\n data: ignored\ndata: \"id\":\"t\",\ndata: \"contextId\":\"c\",\ndata: \"status\":{\"state\":\"working\"}}\n\n";
+    let tail =
+        b"data: {\r\ndata: \"id\":\"t\",\r\ndata: \"status\":{\"state\":\"completed\"}}\r\n\r\n";
+    assert_eq!(
+        heard(&[head.as_slice(), tail.as_slice()].concat(), &[]).state,
+        Some("completed")
+    );
+    let seen = heard(head, tail);
+    assert_eq!(seen.id.as_deref(), Some("t"));
+    assert_eq!(seen.context.as_deref(), Some("c"));
+    assert_eq!(seen.state, Some("completed"));
+    assert_eq!(ttl_for(seen.state), TERMINAL_TTL_S);
+}
+
+#[test]
+fn sse_data_removes_only_one_ascii_space() {
+    use crate::session::event_data;
+    assert_eq!(
+        event_data([b"data:  x".as_slice()].into_iter())
+            .unwrap()
+            .as_ref(),
+        b" x"
+    );
+    assert_eq!(
+        event_data([b"data:\tx".as_slice()].into_iter())
+            .unwrap()
+            .as_ref(),
+        b"\tx"
+    );
+}
+
+#[test]
+fn unframed_sse_payload_waits_for_its_blank_line() {
+    let complete =
+        b"data: {\"id\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"working\"}}\n\n";
+    let partial = b"data: {\"id\":\"t\",\"status\":{\"state\":\"completed\"}}\n";
+    let mut stream = [complete.as_slice(), partial.as_slice()].concat();
+    assert_eq!(heard(&stream, &[]).state, Some("working"));
+    assert_eq!(heard(partial, &[]), Seen::default());
+    stream.extend_from_slice(b"data: additional payload\n\n");
+    assert_eq!(heard(&stream, &[]).state, Some("working"));
+    let framed = [partial.as_slice(), b"\n"].concat();
+    assert_eq!(heard(&framed, &[]).state, Some("completed"));
+}

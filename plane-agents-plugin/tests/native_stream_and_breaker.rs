@@ -857,3 +857,171 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
         host.assert_needs_declared("ps8-tripped");
     }
 }
+
+#[test]
+fn every_delivered_stream_state_is_persisted_before_the_next_piece() {
+    for rpc in [false, true] {
+        let host = harness();
+        let port = host.open_plane("event-states", CANONICAL).expect("open");
+        let mut out = Caller::default();
+        let mut session = submitted!(port, rpc, true, out);
+        let _far = dialled!(port, session);
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_HEAD,
+            head(200, "text/event-stream").as_bytes()
+        );
+        let states = [
+            "TASK_STATE_WORKING",
+            "TASK_STATE_INPUT_REQUIRED",
+            "TASK_STATE_WORKING",
+            "TASK_STATE_COMPLETED",
+        ];
+        for (i, state) in states.into_iter().enumerate() {
+            let frame = if i == 0 {
+                opened(state)
+            } else {
+                moved(state, i == 3)
+            };
+            agent!(port, session, out, plane::P_BODY, &event(rpc, &frame));
+            assert_eq!(
+                out.records().len(),
+                i + 1,
+                "each event writes its state before another piece"
+            );
+        }
+        let ours = out.minted();
+        assert_eq!(out.chain(&ours), 4);
+        let records = out.records();
+        for ((_, ttl, value), state) in
+            records
+                .iter()
+                .zip(["working", "input-required", "working", "completed"])
+        {
+            assert_eq!(*ttl, if state == "completed" { 300 } else { 0 });
+            assert_eq!(value, &format!("vendor\n{state}\n{FAR}"));
+        }
+        agent!(port, session, out, plane::P_END, &[]);
+        assert_eq!(
+            out.records().len(),
+            4,
+            "end does not duplicate the last transition"
+        );
+        port.end(session, &mut |item| out.take(item)).expect("end");
+    }
+}
+
+#[test]
+fn unary_task_metadata_after_a_large_artifact_is_persisted() {
+    for rpc in [false, true] {
+        let host = harness();
+        let port = host
+            .open_plane("whole-unary-state", CANONICAL)
+            .expect("open");
+        let mut out = Caller::default();
+        let mut session = submitted!(port, rpc, false, out);
+        let _far = dialled!(port, session);
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_HEAD,
+            head(200, "application/json").as_bytes()
+        );
+        // The id and state are beyond the former bounded head; the whole JSON has no SSE lines.
+        let task = format!(
+            r#"{{"artifacts":[{{"artifactId":"large","parts":[{{"text":"{}"}}]}}],"id":"{FAR}","contextId":"c1","status":{{"state":"TASK_STATE_COMPLETED"}}}}"#,
+            "a".repeat(300 * 1024)
+        );
+        let reply = if rpc {
+            format!(r#"{{"jsonrpc":"2.0","id":7,"result":{task}}}"#)
+        } else {
+            task
+        };
+        agent!(port, session, out, plane::P_BODY, reply.as_bytes());
+        agent!(port, session, out, plane::P_END, &[]);
+        let ours = out.minted();
+        assert_eq!(
+            out.records(),
+            [(ours.clone(), 300, format!("vendor\ncompleted\n{FAR}"))]
+        );
+        assert_eq!(out.chain(&ours), 1);
+        port.end(session, &mut |item| out.take(item)).expect("end");
+    }
+}
+
+#[test]
+fn an_incomplete_final_event_cannot_erase_the_last_complete_state() {
+    let host = harness();
+    let port = host
+        .open_plane("partial-event-state", CANONICAL)
+        .expect("open");
+    let mut out = Caller::default();
+    let mut session = submitted!(port, true, true, out);
+    let _far = dialled!(port, session);
+    agent!(
+        port,
+        session,
+        out,
+        plane::P_HEAD,
+        head(200, "text/event-stream").as_bytes()
+    );
+    agent!(
+        port,
+        session,
+        out,
+        plane::P_BODY,
+        &event(true, &opened("TASK_STATE_WORKING"))
+    );
+    let ours = out.minted();
+    let padding = format!(": {}\r\n\r\n", "p".repeat(300 * 1024));
+    agent!(port, session, out, plane::P_BODY, padding.as_bytes());
+    agent!(
+        port,
+        session,
+        out,
+        plane::P_BODY,
+        &event(true, &moved("TASK_STATE_INPUT_REQUIRED", false))
+    );
+    let mut partial = event(true, &moved("TASK_STATE_COMPLETED", true));
+    partial.truncate(partial.len() - 16);
+    partial.extend(std::iter::repeat_n(b'x', 100 * 1024));
+    agent!(port, session, out, plane::P_BODY, &partial);
+    agent!(port, session, out, plane::P_END, &[]);
+    assert_eq!(
+        out.records().last(),
+        Some(&(ours.clone(), 0, format!("vendor\ninput-required\n{FAR}")))
+    );
+    assert_eq!(out.chain(&ours), 2);
+    port.end(session, &mut |item| out.take(item)).expect("end");
+}
+
+#[test]
+fn an_unfinished_same_binding_event_cannot_grow_past_the_response_limit() {
+    const MAX: usize = 16 * 1024 * 1024;
+    for rpc in [false, true] {
+        let host = harness();
+        let port = host.open_plane("bounded-stream", CANONICAL).expect("open");
+        let mut out = Caller::default();
+        let mut session = submitted!(port, rpc, true, out);
+        let _far = dialled!(port, session);
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_HEAD,
+            head(200, "text/event-stream").as_bytes()
+        );
+        let incomplete = vec![b' '; MAX];
+        agent!(port, session, out, plane::P_BODY, &incomplete);
+        assert_eq!(out.ends, 0, "exactly at the limit may still finish");
+        agent!(port, session, out, plane::P_BODY, b"x");
+        assert_eq!(out.ends, 1, "one oversized event ends immediately");
+        assert!(contains(&out.body, b"more than busbar reads"));
+        let delivered = out.body.len();
+        agent!(port, session, out, plane::P_BODY, b"ignored");
+        assert_eq!(out.body.len(), delivered);
+    }
+}

@@ -891,3 +891,61 @@ fn an_agent_whose_card_declares_no_binding_busbar_speaks_is_never_dialled() {
     );
     host.assert_needs_declared("legs-unknown");
 }
+
+#[test]
+fn translated_http_refusals_keep_the_grpc_status_classification() {
+    for method in ["GetTask", "SubscribeToTask"] {
+        for (http, expected) in [
+            (400, "3"),
+            (401, "16"),
+            (402, "7"),
+            (403, "7"),
+            (404, "12"),
+            (409, "7"),
+            (415, "7"),
+            (422, "7"),
+            (429, "8"),
+            (451, "7"),
+            (503, "14"),
+        ] {
+            let host = harness();
+            let port = host
+                .open_plane("legs-grpc-policy", CANONICAL)
+                .expect("open");
+            let headers = [pair("a2a-version", b"1.0")];
+            let path = format!("/lf.a2a.v1.A2AService/{method}");
+            let mut req = request(GRPC, "POST", &path);
+            req.headers = &headers;
+            let body = framed(&field(2, b"t1"));
+            let (mut session, mut seen) = called!(
+                port,
+                req,
+                &body,
+                Some(("t1", "vendor\nworking\nfar-t1")),
+                CARD_HTTP_JSON_V10,
+            );
+            answer!(
+                port,
+                session,
+                seen,
+                &head(http, &[("content-type", "application/json")]),
+                &[(plane::P_BODY, &br#"{"error":{"message":"denied"}}"#[..])],
+            );
+            port.end(session, &mut |item| seen.take(item)).expect("end");
+            let statuses: Vec<_> = seen
+                .trailers
+                .iter()
+                .filter(|(name, _)| name == "grpc-status")
+                .map(|(_, value)| value.as_slice())
+                .collect();
+            assert_eq!(statuses, [expected.as_bytes()], "{method} HTTP {http}");
+            assert!(
+                seen.body.is_empty() && seen.msgs.is_empty(),
+                "a refusal carries no message"
+            );
+            assert_eq!(seen.statuses, [200]);
+            assert_eq!(seen.ends, 1);
+            host.assert_needs_declared("legs-grpc-policy");
+        }
+    }
+}
