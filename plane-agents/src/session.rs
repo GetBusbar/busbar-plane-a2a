@@ -2735,6 +2735,15 @@ impl A2a {
                 text,
                 retry_after,
             } => {
+                if status == 401 {
+                    // Operator-visible and label-free: the count is all that is stated, never the token or a hash.
+                    out.put_metric(
+                        push::REFUSED_METRIC,
+                        busbar_plugin_abi::records::metric::MX_ADD,
+                        1.0,
+                        &[],
+                    )?;
+                }
                 let headers: &[(&str, &str)] = if retry_after {
                     &[("retry-after", push::RETRY_AFTER)]
                 } else {
@@ -2764,13 +2773,22 @@ impl A2a {
         self.agents.values().map(|agent| agent.pushes.len()).sum()
     }
 
-    /// Count and install under one instance-wide lock. Deletions may free space while this runs.
-    fn hold_push(&self, reservation: &push::Reservation, reg: push::Reg) -> Result<(), RpcFail> {
+    /// Count and install under one instance-wide lock, at monotonic `now_ns`: every registration past its bound is
+    /// forgotten first, so a task that never ended holds no slot. Deletions may free space while this runs.
+    fn hold_push(
+        &self,
+        reservation: &push::Reservation,
+        reg: push::Reg,
+        now_ns: u64,
+    ) -> Result<(), RpcFail> {
         let _installs = self
             .push_installs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reservation.hold(reg, self.pushes_held() >= push::HELD_MAX)
+        for agent in self.agents.values() {
+            agent.pushes.expire(now_ns);
+        }
+        reservation.hold(reg, self.pushes_held() >= push::HELD_MAX, now_ns)
     }
 
     /// A push-config verb on the caller's own task (its record found). A set on a task that has ended is refused;
@@ -2778,6 +2796,10 @@ impl A2a {
     /// registration for the task, never relayed, and never repeat the caller's credential.
     fn push_held<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
         let task = self.push_task(s);
+        // A registration past its bound is neither answered, deleted nor in the way of a new set.
+        if let Some((agent, _, far)) = &task {
+            agent.pushes.expire_at(far, s.now_ns);
+        }
         if s.op == Op::PushSet {
             let lookup = s.push_lookup.take().ok_or_else(Fail::unsupported)?;
             let reservation = match task {
@@ -2946,7 +2968,7 @@ impl A2a {
             s.held_state,
             s.held_context.as_deref(),
         );
-        if let Err(fail) = self.hold_push(&reservation, reg) {
+        if let Err(fail) = self.hold_push(&reservation, reg, s.now_ns) {
             return s.refuse(out, &fail);
         }
         let (Some(secret), Some(at)) = (secret, at) else {

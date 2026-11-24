@@ -11,7 +11,7 @@
 //! refused verdict is answered in that verdict's own words.
 //!
 //! A callback the set verb registers is held in this instance's [`Book`] for the task's agent, with the caller's
-//! credential, until the task ends or the config is deleted. Busbar registers its OWN callback with the agent,
+//! credential, until the task ends, the config is deleted or [`HELD_TTL_NS`] (24 hours) pass. Busbar registers its OWN callback with the agent,
 //! `<public_url>/a2a/push`, under a per-task token ([`token`]) in the config's own `token` member: 256 bits from
 //! the host's CSPRNG, as 64 lower-case hex digits after the agent's task id. Nothing is signed: core is asked for
 //! no signature. The plane holds only the secret's SHA-256, and a replacement registration rotates it. When the
@@ -68,6 +68,12 @@ pub(crate) const NONCE_LEN: usize = 32;
 const MAC_LEN: usize = 32;
 /// The most registrations one instance holds (docs/a2a.md: at most 4096 tokens per instance).
 pub(crate) const HELD_MAX: usize = 4096;
+/// How long a registration lives after its set whatever its task does (docs/a2a.md: 24 hours on the instance's
+/// monotonic clock): a task that never reaches a terminal state keeps neither its token nor its slot forever.
+const HELD_TTL_NS: u64 = 86_400 * 1_000_000_000;
+/// The plane's counter of refused pushes at [`CALLBACK_PATH`] (every 401): `push_callbacks_refused_total`, with no
+/// label, so an operator sees refusals while no token, secret or hash is ever stated.
+pub(crate) const REFUSED_METRIC: u32 = 1;
 /// A task's push budget: at most [`WINDOW_PUSHES`] in each fixed window of 60 seconds (docs/a2a.md).
 const WINDOW_NS: u64 = 60_000_000_000;
 const WINDOW_PUSHES: u32 = 60;
@@ -592,7 +598,8 @@ impl Budgets {
 
 /// One task's registration: busbar's id for it, the SHA-256 of its token's secret (None: no token was minted, so
 /// the agent cannot push; the secret itself is never held), the caller's config and credential, the version it was
-/// set in, the state the task was last seen in. It is forgotten when the task ends or the config is deleted.
+/// set in, the state the task was last seen in, and the monotonic instant it was set. It is forgotten when the task
+/// ends, the config is deleted, or [`HELD_TTL_NS`] after it was set.
 pub(crate) struct Reg {
     ours: String,
     context: Option<String>,
@@ -602,11 +609,13 @@ pub(crate) struct Reg {
     credential: Option<Credential>,
     v1: bool,
     state: Option<&'static str>,
+    /// When it was set (monotonic ns); 0 until a valid clock sample is seen, which then stamps it.
+    born_ns: u64,
 }
 
 impl Reg {
     /// The registration a set verb makes for busbar's task `ours`, last seen in `state`, under the token minted from
-    /// `secret` (of which only its SHA-256 is kept).
+    /// `secret` (of which only its SHA-256 is kept). Its bound starts when it is held ([`Reservation::hold`]).
     pub(crate) fn new(
         ours: &str,
         secret: Option<[u8; NONCE_LEN]>,
@@ -627,7 +636,21 @@ impl Reg {
             credential: set.credential.clone(),
             v1,
             state,
+            born_ns: 0,
         }
+    }
+
+    /// Whether it has outlived [`HELD_TTL_NS`] at monotonic `now_ns`. A zero sample decides nothing; a registration
+    /// set without a valid sample is stamped by the first one, so it still expires a bounded time later.
+    fn lapsed(&mut self, now_ns: u64) -> bool {
+        if now_ns == 0 {
+            return false;
+        }
+        if self.born_ns == 0 {
+            self.born_ns = now_ns;
+            return false;
+        }
+        now_ns.saturating_sub(self.born_ns) >= HELD_TTL_NS
     }
 }
 
@@ -718,6 +741,14 @@ impl BookState {
             set.retired = true;
         }
     }
+
+    /// Forget the agent's task `far`'s registration if it has lapsed at `now_ns` (its task is not ended: no lookup
+    /// generation is retired, and a set underway may still install).
+    fn expire_at(&mut self, far: &str, now_ns: u64) {
+        if self.held.get_mut(far).is_some_and(|reg| reg.lapsed(now_ns)) {
+            self.held.remove(far);
+        }
+    }
 }
 
 impl fmt::Debug for Book {
@@ -734,9 +765,11 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    /// Install the config and its token if the task stayed live while the host prepared them.
-    /// The caller excludes other installers while checking instance capacity and holding the config.
-    pub(crate) fn hold(&self, mut reg: Reg, at_capacity: bool) -> Result<(), RpcFail> {
+    /// Install the config and its token if the task stayed live while the host prepared them, its bound starting at
+    /// monotonic `now_ns` (a replacement starts a new one). The caller excludes other installers while checking
+    /// instance capacity and holding the config, and has forgotten every lapsed registration first ([`Book::expire`]).
+    pub(crate) fn hold(&self, mut reg: Reg, at_capacity: bool, now_ns: u64) -> Result<(), RpcFail> {
+        reg.born_ns = now_ns;
         let mut state = self.book.lock();
         if state
             .pending
@@ -784,6 +817,17 @@ impl Book {
     /// How many registrations it holds.
     pub(crate) fn len(&self) -> usize {
         self.lock().held.len()
+    }
+
+    /// Forget every registration that has lapsed at monotonic `now_ns` ([`HELD_TTL_NS`] after its set). Swept only
+    /// when a set is installed (an authenticated verb), so instance capacity never counts a lapsed one.
+    pub(crate) fn expire(&self, now_ns: u64) {
+        self.lock().held.retain(|_, reg| !reg.lapsed(now_ns));
+    }
+
+    /// Forget the agent's task `far`'s registration if it has lapsed at monotonic `now_ns`.
+    pub(crate) fn expire_at(&self, far: &str, now_ns: u64) {
+        self.lock().expire_at(far, now_ns);
     }
 
     /// Whether there are any registrations or sets in progress to observe.
@@ -939,6 +983,8 @@ pub(crate) fn inbound<'b>(
     let mac = held_of(&secret);
     for book in books {
         let mut registrations = book.lock();
+        // A registration past its bound is forgotten here, so its token is refused like any unknown one.
+        registrations.expire_at(far, now_ns);
         let Some(reg) = registrations
             .held
             .get_mut(far)
@@ -1204,7 +1250,7 @@ mod budget_tests {
                 None,
                 None,
             );
-            reservation.hold(reg, false).expect("installed");
+            reservation.hold(reg, false, 0).expect("installed");
             format!("Bearer {}", token("far", &mac))
         };
         let send = |bearer: &str, now_ns| {

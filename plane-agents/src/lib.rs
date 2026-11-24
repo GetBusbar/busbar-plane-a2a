@@ -461,6 +461,13 @@ impl Open for A2a {
     /// the plane ends the stream and its task (`session::cut`).
     fn describe(d: &mut Describe<'_>) {
         content::describe(d);
+        d.metric(
+            push::REFUSED_METRIC,
+            busbar_plugin_abi::records::metric::MX_COUNTER,
+            "push_callbacks_refused_total",
+            "Pushes to busbar's callback endpoint refused 401: no held registration matches the presented token",
+            &[],
+        );
         d.formats(busbar_plugin_abi::records::FormatsRec {
             settings: 2,
             settings_oldest: 0,
