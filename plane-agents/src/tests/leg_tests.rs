@@ -1375,7 +1375,11 @@ fn output_gate_projects_an_agent_reported_invalid_response_as_an_error() {
     answer.screen_output();
     assert!(!answer.head(200, Some("application/json"), &[]));
     answer.body(input, &mut Vec::new());
-    assert!(matches!(answer.end(), End::Whole { status: 502, .. }));
+    let End::RpcError { status, body } = answer.end() else {
+        panic!("the screened upstream error keeps its JSON-RPC response");
+    };
+    assert_eq!(status, 200);
+    assert_eq!(body, input);
     let output = answer.take_output().expect("screened answer");
     assert!(!output.unread);
     let facts: serde_json::Value = serde_json::from_slice(&output.bytes).expect("output facts");
