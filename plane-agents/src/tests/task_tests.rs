@@ -221,7 +221,7 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
     // A get naming the minted id reaches the agent as "1", in every binding's shape.
     let get =
         format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{{"id":"{ours}"}}}}"#);
-    let sent = to_agent(true, get.as_bytes(), &ours, &far).expect("spliced");
+    let sent = to_agent(true, get.as_bytes(), &ours, far).expect("spliced");
     assert_eq!(text_at(&sent, &["params", "id"]).as_deref(), Some("1"));
     assert_eq!(
         crate::json::parse(&sent)
@@ -234,20 +234,20 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
     let named = format!(
         r#"{{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{{"name":"tasks/{ours}"}}}}"#
     );
-    let sent = to_agent(true, named.as_bytes(), &ours, &far).expect("spliced");
+    let sent = to_agent(true, named.as_bytes(), &ours, far).expect("spliced");
     assert_eq!(
         text_at(&sent, &["params", "name"]).as_deref(),
         Some("tasks/1")
     );
     let foreign = r#"{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"id":"1"}}"#;
     assert!(
-        to_agent(true, foreign.as_bytes(), &ours, &far).is_none(),
+        to_agent(true, foreign.as_bytes(), &ours, far).is_none(),
         "only busbar's id is spliced"
     );
     let more = format!(
         r#"{{"message":{{"messageId":"m2","taskId":"{ours}","contextId":"{ours}","referenceTaskIds":["{ours}","x"]}}}}"#
     );
-    let sent = to_agent(false, more.as_bytes(), &ours, &far).expect("spliced");
+    let sent = to_agent(false, more.as_bytes(), &ours, far).expect("spliced");
     assert_eq!(text_at(&sent, &["message", "taskId"]).as_deref(), Some("1"));
     assert_eq!(
         text_at(&sent, &["message", "contextId"]).as_deref(),
@@ -299,7 +299,7 @@ fn a_record_names_the_agents_id_or_none_to_send() {
     }
     let held = held(b"planner\n\nid\nwith\nbreaks").expect("record");
     assert_eq!(held.state, None);
-    assert_eq!(held.far.as_deref(), Some("id\nwith\nbreaks"));
+    assert_eq!(held.far, Some("id\nwith\nbreaks"));
 }
 
 #[test]
@@ -308,7 +308,7 @@ fn a_stream_event_and_a_continued_task_leave_under_busbars_id() {
     let mut ids = Ids::held(ours.clone(), "far-1".to_owned());
     let event = b"event: update\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"statusUpdate\":\r\ndata: {\"taskId\":\"far-1\",\"contextId\":\"ctx\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\r\n\r\n";
     let relayed = event_to_caller(event, &mut ids);
-    let text = String::from_utf8(relayed).expect("utf-8");
+    let text = std::str::from_utf8(&relayed).expect("utf-8");
     assert!(text.starts_with("event: update\n"), "{text}");
     assert!(text.ends_with("\n\n"), "{text}");
     let data = text
@@ -355,7 +355,7 @@ fn record_keeps_status_time_and_context_and_reads_the_old_form() {
         let held = held(&tail[key_len..]).expect("a record");
         assert_eq!(held.agent, "planner");
         assert_eq!(held.state, Some("working"));
-        assert_eq!(held.far.as_deref(), Some("far\nid"));
+        assert_eq!(held.far, Some("far\nid"));
         assert_eq!(held.at, Some(42));
         assert_eq!(
             held.context.as_deref(),

@@ -1876,11 +1876,11 @@ fn relay_withheld<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
     s.withheld_searched = 0;
     let relayed = match s.ids.as_mut() {
         Some(ids) => match task::to_caller(&held, ids) {
-            Some(json) => json,
+            Some(json) => Cow::Owned(json),
             None if s.op.streams() => task::event_to_caller(&held, ids),
-            None => held,
+            None => Cow::Borrowed(held.as_slice()),
         },
-        None => held,
+        None => Cow::Borrowed(held.as_slice()),
     };
     out.put(tag::BODY, &relayed)?;
     Ok(())
@@ -1964,7 +1964,7 @@ impl A2a {
             let fail = RpcFail::refused(status, &text);
             return s.refuse(out, &fail);
         }
-        let mut hit: Option<task::Held> = None;
+        let mut hit: Option<task::Held<'_>> = None;
         let mut granted: Option<bool> = None;
         for rec in Records::new(bytes).flatten() {
             match rec.tag {
@@ -1975,10 +1975,8 @@ impl A2a {
                             .ok()
                             .and_then(|n| tail.get(n..))
                             .and_then(task::held);
-                        if let Some(held) = held {
-                            s.held_state = held.state;
-                            s.held_context.clone_from(&held.context);
-                            hit = Some(held);
+                        if held.is_some() {
+                            hit = held;
                         }
                     }
                 }
@@ -1989,6 +1987,10 @@ impl A2a {
                 }
                 _ => {}
             }
+        }
+        if let Some(held) = &mut hit {
+            s.held_state = held.state;
+            s.held_context = held.context.take().map(Cow::into_owned);
         }
         match s.stage {
             // A record that names no agent's id holds a task nothing may be sent to the agent about: only a
@@ -2002,23 +2004,23 @@ impl A2a {
                     ..
                 }) if s.op == Op::GetTask
                     && task::is_terminal(state)
-                    && self.agents.contains_key(&agent)
+                    && self.agents.contains_key(agent)
                     && s.agent.as_deref().is_none_or(|hint| hint == agent) =>
                 {
-                    s.agent = Some(agent);
+                    s.agent = Some(agent.to_owned());
                     answer_unreached(s, state, out)
                 }
                 Some(held)
-                    if self.agents.contains_key(&held.agent)
+                    if self.agents.contains_key(held.agent)
                         && s.agent.as_deref().is_none_or(|hint| hint == held.agent)
                         && (held.far.is_some() || s.callback.is_some()) =>
                 {
                     s.ids = s
                         .task
-                        .clone()
+                        .as_deref()
                         .zip(held.far)
-                        .map(|(ours, far)| task::Ids::held(ours, far));
-                    s.agent = Some(held.agent);
+                        .map(|(ours, far)| task::Ids::held(ours.to_owned(), far.to_owned()));
+                    s.agent = Some(held.agent.to_owned());
                     if s.op.is_push_config() {
                         return self.push_held(s, out);
                     }
@@ -2207,16 +2209,6 @@ fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
         return refuse_list(s, out, &list::over_bound());
     }
     let page = list::page(&s.list, tasks);
-    let rpc_id = s.rpc_id_value();
-    let null = Value::default();
-    let body = match s.binding {
-        Binding::Rest => list::render(&page, s.list.v1, None),
-        Binding::JsonRpc | Binding::Grpc => {
-            list::render(&page, s.list.v1, Some(rpc_id.as_ref().unwrap_or(&null)))
-        }
-    };
-    // The gRPC line's message is built from the page itself, never read back from the JSON spelling.
-    let message = (s.binding == Binding::Grpc).then(|| list::message(&page));
     wire::audit(
         out,
         plane::AUDIT_APPLIED,
@@ -2225,9 +2217,12 @@ fn list_answer<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(),
     )?;
     s.stage = Stage::Answered;
     s.responded = true;
-    let Some(message) = message else {
+    if s.binding != Binding::Grpc {
+        let rpc_id = (s.binding == Binding::JsonRpc).then(|| s.rpc_id_value().unwrap_or_default());
+        let body = list::render(&page, s.list.v1, rpc_id.as_ref());
         return wire::respond(out, 200, "application/json", &body);
-    };
+    }
+    let message = list::message(page);
     out.put_pod(
         tag::RESPOND,
         &plane::Respond {
@@ -3328,6 +3323,25 @@ fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
         bytes,
     )
     .map_err(Fail::from)
+}
+
+/// Join an SSE event's data fields with a newline. A single field borrows its bytes from the input.
+pub(crate) fn event_data<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<Cow<'a, [u8]>> {
+    let mut parts = lines.filter_map(|line| {
+        let part = line.strip_prefix(b"data:")?;
+        Some(part.strip_prefix(b" ").unwrap_or(part))
+    });
+    let first = parts.next()?;
+    let Some(second) = parts.next() else {
+        return Some(Cow::Borrowed(first));
+    };
+    let mut joined = Vec::with_capacity(first.len() + second.len() + 1);
+    joined.extend_from_slice(first);
+    for part in std::iter::once(second).chain(parts) {
+        joined.push(b'\n');
+        joined.extend_from_slice(part);
+    }
+    Some(Cow::Owned(joined))
 }
 
 /// The length of the first whole SSE event of `bytes`, its blank line included: up to the first `\n\n` or, with

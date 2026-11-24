@@ -326,7 +326,7 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
                 id: id.to_owned(),
                 state: held.state,
                 at: held.at,
-                context: held.context,
+                context: held.context.map(std::borrow::Cow::into_owned),
             });
         }
     }
@@ -360,15 +360,15 @@ pub(crate) struct Page {
 
 /// The page as the gRPC line's one `lf.a2a.v1.ListTasksResponse` message, built from the records directly: each task
 /// its id and state (A2A 1.0's `TaskState`, the 1.0 spelling being the gRPC line's), nothing else.
-pub(crate) fn message(page: &Page) -> Vec<u8> {
+pub(crate) fn message(page: Page) -> Vec<u8> {
     use crate::grpc_model::pb;
     use prost::Message as _;
     let tasks = page
         .tasks
-        .iter()
+        .into_iter()
         .map(|t| pb::Task {
-            id: t.id.clone(),
-            context_id: t.context.clone().unwrap_or_default(),
+            id: t.id,
+            context_id: t.context.unwrap_or_default(),
             status: Some(pb::TaskStatus {
                 timestamp: stamp(t.at),
                 state: pb::TaskState::from_str_name(spelled(t.state, true))
@@ -380,7 +380,7 @@ pub(crate) fn message(page: &Page) -> Vec<u8> {
         .collect();
     pb::ListTasksResponse {
         tasks,
-        next_page_token: page.next_page_token.clone(),
+        next_page_token: page.next_page_token,
         page_size: i32::try_from(page.page_size).unwrap_or(i32::MAX),
         total_size: i32::try_from(page.total_size).unwrap_or(i32::MAX),
     }

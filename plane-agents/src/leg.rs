@@ -19,6 +19,8 @@
 //!
 //! Every map is pure and writes its members in a fixed order ([`J`]), so one call is always spelled the same bytes.
 
+use std::borrow::Cow;
+
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
@@ -1215,7 +1217,6 @@ impl Answer {
 
     /// One answer in the relay form: its status and body.
     fn render(&self, read: Result<&Value, RpcFail>) -> (u16, Vec<u8>) {
-        let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
         let fail = match read {
             Ok(payload) => {
                 let mapped = answer_payload(self.op, payload, self.to.v1);
@@ -1234,6 +1235,7 @@ impl Answer {
             Binding::Rest => Binding::Rest,
             Binding::JsonRpc | Binding::Grpc => Binding::JsonRpc,
         };
+        let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
         (
             fail.http,
             proto::error_body(binding, Some(&id_value), &fail),
@@ -1252,23 +1254,11 @@ impl Answer {
 }
 
 /// A server-sent event's data: its `data:` lines joined by line breaks; `None` when it has none.
-fn sse_data(event: &[u8]) -> Option<Vec<u8>> {
-    let mut data: Option<Vec<u8>> = None;
-    for line in event.split(|b| *b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(part) = line.strip_prefix(b"data:") else {
-            continue;
-        };
-        let part = part.strip_prefix(b" ").unwrap_or(part);
-        match data.as_mut() {
-            Some(all) => {
-                all.push(b'\n');
-                all.extend_from_slice(part);
-            }
-            None => data = Some(part.to_vec()),
-        }
-    }
-    data.filter(|data| !blank(data))
+fn sse_data(event: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let lines = event
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    crate::session::event_data(lines).filter(|data| !blank(data))
 }
 
 #[cfg(test)]

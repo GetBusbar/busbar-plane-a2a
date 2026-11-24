@@ -14,6 +14,8 @@
 //!   caller and a caller's id never reaches the agent. For an anonymous caller the id is the whole capability
 //!   to the task, so its entropy is the host's, never the agent's.
 
+use std::borrow::Cow;
+
 use sonic_rs::{JsonValueMutTrait, JsonValueTrait, Value};
 
 /// How long a terminal task stays readable after the plane saw it end (1.5.5's `TERMINAL_TTL_SECS`).
@@ -179,21 +181,21 @@ pub(crate) fn record_stamped(
 /// record that names no agent's id (`far` None) holds a task nothing may be sent to the agent about: a request
 /// that would reach the agent with it is `TASK_NOT_FOUND`, as for a missing record.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Held {
-    pub agent: String,
+pub(crate) struct Held<'a> {
+    pub agent: &'a str,
     pub state: Option<&'static str>,
-    pub far: Option<String>,
+    pub far: Option<&'a str>,
     /// When the state last moved, UNIX seconds (None: a record from before it was kept).
     pub at: Option<u64>,
     /// The task's context id as the agent named it, busbar's id where it is the task's own (None: none known).
-    pub context: Option<String>,
+    pub context: Option<Cow<'a, str>>,
 }
 
 /// The separator of the state field's parts ([`record_stamped`]).
 const UNIT: char = '\u{1f}';
 
 /// A task record's value ([`record`]). None for a value that names no agent.
-pub(crate) fn held(value: &[u8]) -> Option<Held> {
+pub(crate) fn held(value: &[u8]) -> Option<Held<'_>> {
     let text = std::str::from_utf8(value).ok()?;
     let mut fields = text.splitn(3, '\n');
     let agent = fields.next().filter(|agent| !agent.is_empty())?;
@@ -201,16 +203,19 @@ pub(crate) fn held(value: &[u8]) -> Option<Held> {
     let state = parts.next().and_then(state_word);
     let at = parts.next().and_then(|at| at.parse().ok());
     let context = parts.next().filter(|c| !c.is_empty()).map(|c| {
-        c.replace("%0A", "\n")
-            .replace("%1F", "\u{1f}")
-            .replace("%25", "%")
+        if c.contains('%') {
+            Cow::Owned(
+                c.replace("%0A", "\n")
+                    .replace("%1F", "\u{1f}")
+                    .replace("%25", "%"),
+            )
+        } else {
+            Cow::Borrowed(c)
+        }
     });
-    let far = fields
-        .next()
-        .filter(|far| !far.is_empty())
-        .map(str::to_owned);
+    let far = fields.next().filter(|far| !far.is_empty());
     Some(Held {
-        agent: agent.to_owned(),
+        agent,
         state,
         far,
         at,
@@ -321,27 +326,20 @@ pub(crate) fn to_caller(json: &[u8], ids: &mut Ids) -> Option<Vec<u8>> {
 /// One server-sent event of an agent's stream as the caller reads it: its data, read as one JSON text, is
 /// [`to_caller`]'s, stated on one `data:` line where its first data line stood; every other line is kept, and
 /// the event ends with its blank line. An event whose data is not JSON is relayed as it came.
-pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids) -> Vec<u8> {
+pub(crate) fn event_to_caller<'a>(event: &'a [u8], ids: &mut Ids) -> Cow<'a, [u8]> {
     let Ok(text) = std::str::from_utf8(event) else {
-        return event.to_vec();
+        return Cow::Borrowed(event);
     };
-    let mut data: Option<String> = None;
-    for line in text.lines() {
-        if let Some(part) = line.strip_prefix("data:") {
-            let part = part.strip_prefix(' ').unwrap_or(part);
-            match data.as_mut() {
-                Some(all) => {
-                    all.push('\n');
-                    all.push_str(part);
-                }
-                None => data = Some(part.to_owned()),
-            }
-        }
-    }
-    let Some(json) = data.and_then(|data| to_caller(data.as_bytes(), ids)) else {
-        return event.to_vec();
+    let Some(data) = crate::session::event_data(text.lines().map(str::as_bytes)) else {
+        return Cow::Borrowed(event);
     };
-    let mut out = Vec::with_capacity(event.len() + json.len());
+    let Some(json) = to_caller(&data, ids) else {
+        return Cow::Borrowed(event);
+    };
+    // Keep the framing and replace the data, allowing for the space and final line breaks.
+    let framing = event.len() - data.len();
+    drop(data);
+    let mut out = Vec::with_capacity(framing + json.len() + 3);
     let mut stated = false;
     for line in text.lines() {
         if line.starts_with("data:") {
@@ -357,7 +355,7 @@ pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids) -> Vec<u8> {
         }
     }
     out.push(b'\n');
-    out
+    Cow::Owned(out)
 }
 
 /// The payload of one answer or event, in the shapes `note` reads.
