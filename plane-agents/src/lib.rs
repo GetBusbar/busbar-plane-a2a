@@ -107,6 +107,11 @@ mod task_tests;
 /// lifecycle shape.
 pub const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
+/// The client head fields this plane reads (D_HEAD_READ). Core lends a plane no client head field it did not
+/// state, and never a credential carrier: `content-type` types the request, `a2a-version` and `a2a-extensions`
+/// are the protocol's own, and `origin` is the browser-origin check.
+pub const HEAD_READ: &[&str] = &["a2a-extensions", "a2a-version", "content-type", "origin"];
+
 /// The error numbers this plugin's refusals and log lines may carry (D_ERRORS), strictly ascending. Their docs
 /// are `docs/diagnostics.json`.
 pub const ERRORS: &[u16] = &[
@@ -472,6 +477,9 @@ impl Open for A2a {
             .public_url_path("/public_url")
             .errors(ERRORS);
         d.upstream_path("/agents/*");
+        for name in HEAD_READ {
+            plane::head_read(d, name);
+        }
         // Where this plane's member sets sit in its `agents:` block (`agents.pools.<name>.members`), and the
         // words it names them and its members by. Disjoint from the member path above.
         d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
