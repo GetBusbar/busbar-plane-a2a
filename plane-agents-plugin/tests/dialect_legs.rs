@@ -412,8 +412,8 @@ macro_rules! called {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "a2a",
-            model: "",
+            protocol: "a2a",
+            member: "",
             base_path: "/peer",
             upstream: "vendor",
             provider: "",

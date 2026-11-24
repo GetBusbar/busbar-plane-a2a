@@ -1508,7 +1508,11 @@ fn put_facts<W: Writer>(
 ) -> Result<(), Fail> {
     out.put_fact(fact::PJ_TOTAL_CHARS, total_chars)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, Projection::MESSAGES)?;
-    out.put_fact(fact::PJ_TOOL_COUNT, Projection::TOOLS)?;
+    out.put_pair(
+        busbar_plugin_abi::plane::tag::PROJECT_FIELD,
+        crate::content::TOOL_COUNT_KEY,
+        Projection::TOOLS.to_string().as_bytes(),
+    )?;
     out.put_fact(fact::PJ_SYSTEM_CHARS, Projection::SYSTEM_CHARS)?;
     out.put_fact(fact::PJ_STREAM, u64::from(stream))?;
     // The params as JSON text, read back whole by `projection::rewritten`: the conversation is lossless.

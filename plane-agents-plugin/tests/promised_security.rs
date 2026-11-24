@@ -282,8 +282,8 @@ fn target<'a>(upstream: &'a str, base_path: &'a str, flags: u32) -> TargetIn<'a>
     TargetIn {
         attempt: 0,
         flags,
-        dialect: "a2a",
-        model: "",
+        protocol: "a2a",
+        member: "",
         base_path,
         upstream,
         provider: "",

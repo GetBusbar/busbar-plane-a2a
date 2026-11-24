@@ -9,8 +9,11 @@ use busbar_plugin_abi::records::{metric, Writer};
 
 const MESSAGES: u32 = plane::FACT_KEY_FIRST;
 const PARTS: u32 = plane::FACT_KEY_FIRST + 1;
+/// The projection key under which this plane states how many tools a request names (`D_PROJECT_KEY`).
+pub(crate) const TOOL_COUNT_KEY: &str = "tool_count";
 
 pub(crate) fn describe(d: &mut Describe<'_>) {
+    d.item_text(plane::tag::D_PROJECT_KEY, TOOL_COUNT_KEY);
     for (key, name, counter, help) in [
         (
             MESSAGES,

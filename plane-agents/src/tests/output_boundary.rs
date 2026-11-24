@@ -260,8 +260,8 @@ fn gate_refusal_after_a_released_window_ends_send_and_resubscribe_in_dialect() {
         let target = plane::Target {
             attempt: 0,
             flags: 0,
-            dialect: Str::new("a2a"),
-            model: Str::EMPTY,
+            protocol: Str::new("a2a"),
+            member: Str::EMPTY,
             base_path: Str::new("/agent"),
             upstream: Str::new("vendor"),
             provider: Str::EMPTY,
