@@ -60,12 +60,9 @@ use crate::task;
 use crate::wire;
 use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
-/// The most of a response's head the plane holds to find the task it names.
-const CAPTURE_MAX: usize = 256 * 1024;
-/// The most finished tasks one instance keeps; past it the oldest goes first, whatever its age (docs/a2a.md).
+/// The most finished task records retained by an instance.
 const FINISHED_MAX: usize = 4096;
-/// The most of a long (streamed) response's tail the plane holds to find the task's last state.
-const TAIL_MAX: usize = 64 * 1024;
+
 /// `a2a-hook-rewrite-not-applied`: a hook's rewrite yields no params this request can carry.
 const ERR_REWRITE_NOT_APPLIED: u16 = 7045;
 /// `a2a-hook-rewrite-unreadable`: a hook's rewrite is not a conversation's messages list.
@@ -147,6 +144,8 @@ pub struct Call {
     /// The attempt in progress was classified RETRY or HARD: no client record may follow it.
     failed: bool,
     responded: bool,
+    /// Task and usage bookkeeping has been emitted for this response.
+    finalized: bool,
     /// A streamed answer's head (status, content type), held until its first bytes are relayed: the caller's
     /// answer is committed to a stream at the first event, so a hop that fails before it is still a failed
     /// attempt (docs/a2a.md "Delegating work").
@@ -160,11 +159,6 @@ pub struct Call {
     /// The id of a task this exchange just stored finished: the plane keeps at most [`FINISHED_MAX`] such
     /// records, so [`A2a::keep_finished`] takes it into the ledger once the piece is handled.
     ended_now: Option<String>,
-    /// The head of the answer (up to CAPTURE_MAX), read for the task it names.
-    captured: Vec<u8>,
-    /// The latest bytes past the head (TAIL_MAX of them are read, up to twice that held), for the task's last
-    /// state in a long stream.
-    seen_tail: Vec<u8>,
     /// The state the caller's record held for the task this request names (None = none recorded, or a create).
     held_state: Option<&'static str>,
     /// The context id the caller's record held for that task.
@@ -234,16 +228,6 @@ impl Call {
         self.rpc_id
             .as_deref()
             .and_then(|s| sonic_rs::from_str(s).ok())
-    }
-
-    /// The captured task state, skipping the partial first line of the bounded tail.
-    fn seen_task(&self) -> task::Seen {
-        let tail = &self.seen_tail[self.seen_tail.len().saturating_sub(TAIL_MAX)..];
-        let from = tail
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(tail.len(), |i| i + 1);
-        task::heard(&self.captured, &tail[from..])
     }
 
     /// The leg the caller spoke: its binding at its version (busbar's own callback registration at the version
@@ -886,7 +870,6 @@ impl Plane for A2a {
             plane::FROM_UPSTREAM => {
                 from_upstream(h, s, flags, bytes, out)?;
                 self.keep_finished(s, out)?;
-                // Every local observation can invalidate a pending set, even before a stream ends.
                 self.push_observe(s);
                 Ok(())
             }
@@ -1141,7 +1124,12 @@ fn encode_call<W: Writer>(
             s.extensions.as_deref(),
         )?;
         s.sent_bytes = s.sent_bytes.saturating_add(sent.body.len() as u64);
-        s.answer = Some(leg::Answer::new(s.op, to, s.relay(), s.rpc_id.as_deref()));
+        s.answer = Some(leg::Answer::new(
+            s.op,
+            to,
+            s.caller_leg(),
+            s.rpc_id.as_deref(),
+        ));
         return Ok(());
     }
     if let Some(mirror) = &s.mirror {
@@ -1451,6 +1439,9 @@ fn translated(
     bytes: &[u8],
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
+    if s.finalized {
+        return Ok(());
+    }
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
             return relayed(h, s, flags, bytes, out);
@@ -1485,12 +1476,24 @@ fn translated(
     }
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
         s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
-        let mut events = Vec::new();
-        if let Some(answer) = s.answer.as_mut() {
-            answer.body(bytes, &mut events);
-        }
-        for event in &events {
-            relayed(h, s, plane::P_BODY, event, out)?;
+        // Bound temporary rendered events independently of the host's piece size.
+        for prefix in bytes.chunks(64 * 1024) {
+            let mut events = Vec::new();
+            if let Some(answer) = s.answer.as_mut() {
+                answer.body(prefix, &mut events);
+            }
+            for event in &events {
+                relayed(h, s, plane::P_BODY, event, out)?;
+                if s.grpc_ended || s.cut {
+                    return Ok(());
+                }
+            }
+            if s.answer.as_ref().is_some_and(leg::Answer::stopped) {
+                s.cut = true;
+                out.put(tag::END, &[])?;
+                let ended = s.op.creates_task().then_some("failed");
+                return finalize(h.now_s(), s, out, task::Seen::default(), ended);
+            }
         }
     }
     if flags & plane::P_END != 0 {
@@ -1498,6 +1501,15 @@ fn translated(
             return Ok(());
         };
         match end {
+            leg::End::GrpcFailure(fail) => {
+                if !s.responded {
+                    head_ok(s, 200, "application/grpc", out)?;
+                }
+                grpc::trailers(out, &fail)?;
+                out.put(tag::END, &[])?;
+                s.grpc_ended = true;
+                return cut(h.now_s(), s, &[], out);
+            }
             leg::End::Events(events) => {
                 for event in &events {
                     relayed(h, s, plane::P_BODY, event, out)?;
@@ -1508,7 +1520,7 @@ fn translated(
                 content_type,
                 body,
             } => {
-                if s.op.streams() && (s.binding == Binding::Grpc || (200..300).contains(&status)) {
+                if s.op.streams() && (200..300).contains(&status) {
                     // A stream verb the agent answered whole: one event, the stream's only.
                     let mut event = Vec::with_capacity(body.len() + 8);
                     event.extend_from_slice(b"data: ");
@@ -1517,11 +1529,6 @@ fn translated(
                     head_ok(s, 200, "text/event-stream", out)?;
                     relayed(h, s, plane::P_BODY, &event, out)?;
                 } else {
-                    let status = if s.binding == Binding::Grpc {
-                        200
-                    } else {
-                        status
-                    };
                     head_ok(s, status, content_type, out)?;
                     relayed(h, s, plane::P_BODY, &body, out)?;
                 }
@@ -1568,6 +1575,9 @@ fn relayed(
     bytes: &[u8],
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
+    if s.finalized {
+        return Ok(());
+    }
     if flags & plane::P_HEAD != 0 {
         let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
             s.failed = true;
@@ -1589,12 +1599,6 @@ fn relayed(
         let content_type = content_type.as_deref().unwrap_or("application/json");
         return head_ok(s, status, content_type, out);
     }
-    if s.binding == Binding::Grpc && flags & plane::P_ERROR != 0 && s.responded {
-        let (status, text) = refusal_of(bytes);
-        grpc::trailers(out, &RpcFail::refused(status, &text))?;
-        s.grpc_ended = true;
-        return out.put(tag::END, &[]).map_err(Fail::from);
-    }
     if flags & plane::P_ERROR != 0 && !s.responded {
         s.failed = true;
         s.held_head = None;
@@ -1612,57 +1616,44 @@ fn relayed(
         return Ok(());
     }
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
-        if s.binding == Binding::Grpc {
-            s.grpc_pending.extend_from_slice(bytes);
-            if s.op.streams() {
-                grpc_events(s, out)?;
-            }
-        } else if s.ids.is_some() {
-            // The answer names the task under the agent's id: it leaves under busbar's, an event or the whole
-            // answer at a time.
-            s.withheld.extend_from_slice(bytes);
-            if s.op.streams() {
-                relay_events(s, out)?;
-            }
-        } else {
-            commit(&mut s.held_head, &mut s.responded, out)?;
-            out.put(tag::BODY, bytes)?;
-        }
         if s.answer.is_none() {
-            // A translated answer is billed as the agent answered it, by [`translated`].
             s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
         }
-        if tracks(s.op) {
-            let room = CAPTURE_MAX.saturating_sub(s.captured.len());
-            let (head, rest) = bytes.split_at(bytes.len().min(room));
-            s.captured.extend_from_slice(head);
-            // Only a piece's last TAIL_MAX bytes can be in the tail, and the tail is cut back to that once it
-            // holds twice as much: one move per TAIL_MAX bytes relayed, not one per piece.
-            s.seen_tail
-                .extend_from_slice(&rest[rest.len().saturating_sub(TAIL_MAX)..]);
-            if s.seen_tail.len() > 2 * TAIL_MAX {
-                let over = s.seen_tail.len() - TAIL_MAX;
-                s.seen_tail.drain(..over);
-            }
-        }
-        // A fresh task streamed to its caller is recorded at the first event that names it: from then on the
-        // caller holds its id, so a GetTask (after a restart too) finds it in flight (docs/a2a.md "Task ids").
-        let named = s.ids.as_ref().is_some_and(|ids| ids.far.is_some());
-        if s.op.streams() && s.op.creates_task() && s.task.is_none() && !s.recorded && named {
-            record_task(h.now_s(), s, out, None)?;
+        let limit = if s.answer.is_some() {
+            usize::MAX
+        } else {
+            leg::HELD_MAX
+        };
+        if !relay_body(h.now_s(), s, bytes, limit, out)? {
+            return oversized(h.now_s(), s, out);
         }
     }
+    if s.grpc_ended {
+        return cut(h.now_s(), s, &[], out);
+    }
     if flags & plane::P_END != 0 {
+        let mut seen = task::Seen::default();
         if s.binding == Binding::Grpc && !s.grpc_ended {
             if !s.op.streams() {
+                let fresh_mapping = s.ids.as_ref().is_some_and(|ids| ids.far.is_none());
                 let named = s
                     .ids
                     .as_mut()
-                    .and_then(|ids| task::to_caller(&s.grpc_pending, ids));
-                let answer = named.as_deref().unwrap_or(s.grpc_pending.as_slice());
+                    .and_then(|ids| task::to_caller_seen(&s.grpc_pending, ids));
+                let answer = named
+                    .as_ref()
+                    .map_or(s.grpc_pending.as_slice(), |(body, _)| body.as_slice());
                 match grpc::answer(s.op, answer) {
-                    Ok(message) => grpc_message(out, &message)?,
+                    Ok(message) => {
+                        grpc_message(out, &message)?;
+                        seen = named.map_or_else(task::Seen::default, |(_, seen)| seen);
+                    }
                     Err(fail) => {
+                        if fresh_mapping {
+                            if let Some(ids) = s.ids.as_mut() {
+                                ids.far = None;
+                            }
+                        }
                         grpc::trailers(out, &fail)?;
                         out.put(tag::END, &[])?;
                         s.grpc_ended = true;
@@ -1683,15 +1674,66 @@ fn relayed(
         }
         if !s.grpc_ended {
             commit(&mut s.held_head, &mut s.responded, out)?;
-            relay_withheld(s, out)?;
+            let withheld_seen = relay_withheld(h.now_s(), s, out)?;
+            if s.binding != Binding::Grpc {
+                seen = withheld_seen;
+            }
             out.put(tag::END, &[])?;
         }
 
-        wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
-        wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
-        record_task(h.now_s(), s, out, None)?;
+        let ended = (s.grpc_ended && s.op.creates_task()).then_some("failed");
+        finalize(h.now_s(), s, out, seen, ended)?;
     }
     Ok(())
+}
+
+/// Drain complete events between bounded staging prefixes. False means the retained
+/// incomplete event (or unary body) exceeds the limit, regardless of host piece boundaries.
+fn relay_body<W: Writer>(
+    now_s: u64,
+    s: &mut Call,
+    mut bytes: &[u8],
+    limit: usize,
+    out: &mut W,
+) -> Result<bool, Fail> {
+    if s.binding != Binding::Grpc && s.ids.is_none() {
+        commit(&mut s.held_head, &mut s.responded, out)?;
+        out.put(tag::BODY, bytes)?;
+        return Ok(true);
+    }
+    while !bytes.is_empty() {
+        let pending = if s.binding == Binding::Grpc {
+            &mut s.grpc_pending
+        } else {
+            &mut s.withheld
+        };
+        let Some(rest) = leg::stage_prefix(pending, bytes, limit) else {
+            return Ok(false);
+        };
+        bytes = rest;
+        if s.op.streams() {
+            if s.binding == Binding::Grpc {
+                grpc_events(now_s, s, out)?;
+                if s.grpc_ended {
+                    break;
+                }
+            } else {
+                relay_events(now_s, s, out)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Stop an oversized response through the terminal bookkeeping path.
+fn oversized<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    let fail = grpc::invalid_answer("the agent answered more than busbar reads");
+    if !s.responded {
+        s.held_head = None;
+        s.refuse(out, &fail)?;
+        s.grpc_ended = true; // refuse already emitted the terminal response
+    }
+    cut_with_failure(now_s, s, &fail, out)
 }
 
 /// The operations whose answer names a task the plane keeps a record of: a create (or a message continuing a
@@ -1713,6 +1755,7 @@ fn record_task<W: Writer>(
     now_s: u64,
     s: &mut Call,
     out: &mut W,
+    seen: task::Seen,
     ended: Option<&'static str>,
 ) -> Result<(), Fail> {
     let (true, Some(agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
@@ -1724,7 +1767,6 @@ fn record_task<W: Writer>(
     let (id, Some(far)) = (ids.ours.as_str(), ids.far.as_deref()) else {
         return Ok(());
     };
-    let seen = s.seen_task();
     // A task the agent already ended keeps the agent's word; any other ends as `ended` says.
     let agent_said = seen.state.or(s.held_state);
     let seen_state = match ended {
@@ -1773,9 +1815,15 @@ fn record_task<W: Writer>(
     if let Some(moved) = moved {
         // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
         // that is the agent's task id is busbar's, as the caller read it.
-        let context = seen.context.as_deref().unwrap_or_default();
-        let context = if context == far { id } else { context };
-        chain(now_s, out, id, s.held_state, moved, context, agent)?;
+        chain(
+            now_s,
+            out,
+            id,
+            s.held_state,
+            moved,
+            context.as_deref().unwrap_or_default(),
+            agent,
+        )?;
     }
     s.held_state = state;
     s.held_context = context;
@@ -1831,63 +1879,116 @@ fn commit<W: Writer>(
 /// cut it at the plane's stream ceiling, [`task::STREAM_CEILING_S`]). What was held of an unfinished event is
 /// dropped; a stream ends with one event stating the failure in the binding's error shape; the answer ends; and a
 /// submission's task ends `failed` rather than being left in its last state (docs/a2a.md "Delegating work").
+fn finalize<W: Writer>(
+    now_s: u64,
+    s: &mut Call,
+    out: &mut W,
+    seen: task::Seen,
+    ended: Option<&'static str>,
+) -> Result<(), Fail> {
+    if s.finalized {
+        return Ok(());
+    }
+    wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
+    wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
+    record_task(now_s, s, out, seen, ended)?;
+    s.finalized = true;
+    Ok(())
+}
+
 fn cut<W: Writer>(now_s: u64, s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
-    if s.cut {
+    let (status, text) = refusal_of(bytes);
+    cut_with_failure(now_s, s, &RpcFail::refused(status, &text), out)
+}
+
+fn cut_with_failure<W: Writer>(
+    now_s: u64,
+    s: &mut Call,
+    fail: &RpcFail,
+    out: &mut W,
+) -> Result<(), Fail> {
+    if s.finalized {
         return Ok(());
     }
     s.cut = true;
     s.withheld.clear();
     s.withheld_searched = 0;
-    commit(&mut s.held_head, &mut s.responded, out)?;
-    if s.op.streams() {
-        let (status, text) = refusal_of(bytes);
-        let fail = RpcFail::refused(status, &text);
-        let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), &fail);
-        out.put_parts(tag::BODY, &[b"data: ", &body, b"\n\n"])?;
+    s.grpc_pending.clear();
+    s.grpc_searched = 0;
+    if !s.grpc_ended {
+        commit(&mut s.held_head, &mut s.responded, out)?;
+        if s.binding == Binding::Grpc {
+            grpc::trailers(out, fail)?;
+            s.grpc_ended = true;
+        } else if s.op.streams() {
+            let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), fail);
+            out.put_parts(tag::BODY, &[b"data: ", &body, b"\n\n"])?;
+        }
+        out.put(tag::END, &[])?;
     }
-    out.put(tag::END, &[])?;
-    wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
-    wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
     let ended = s.op.creates_task().then_some("failed");
-    record_task(now_s, s, out, ended)
+    finalize(now_s, s, out, task::Seen::default(), ended)
 }
 
 /// Relay every whole event of the agent's stream held so far, each under busbar's task id
-/// ([`task::event_to_caller`]); what follows them waits for more, and is searched for its end only from where the
+/// ([`task::event_to_caller_seen`]); what follows them waits for more, and is searched for its end only from where the
 /// last search stopped.
-fn relay_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
-    let Some(ids) = s.ids.as_mut() else {
-        return Ok(());
-    };
+fn relay_events<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    // Keep the buffer outside Call while observing each event so its writes can update the session.
+    let mut held = std::mem::take(&mut s.withheld);
     let mut done = 0;
-    for event in complete_events(&s.withheld, s.withheld_searched) {
+    for event in complete_events(&held, s.withheld_searched) {
+        let Some(ids) = s.ids.as_mut() else {
+            break;
+        };
+        let (body, seen) = task::event_to_caller_seen(event, ids);
         commit(&mut s.held_head, &mut s.responded, out)?;
-        out.put(tag::BODY, &task::event_to_caller(event, ids))?;
+        out.put(tag::BODY, &body)?;
+        record_event(now_s, s, out, seen)?;
         done += event.len();
     }
-    s.withheld.drain(..done);
-    s.withheld_searched = s.withheld.len();
+    held.drain(..done);
+    s.withheld_searched = held.len();
+    s.withheld = held;
     Ok(())
 }
 
-/// At the answer's end, what was held back of it, under busbar's task id: a whole JSON answer, or a stream's last
-/// event that no blank line ended.
-fn relay_withheld<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
-    if s.withheld.is_empty() {
+/// Persist metadata only after the corresponding event was emitted, and only for the selected task.
+fn record_event<W: Writer>(
+    now_s: u64,
+    s: &mut Call,
+    out: &mut W,
+    seen: task::Seen,
+) -> Result<(), Fail> {
+    let Some(far) = s.ids.as_ref().and_then(|ids| ids.far.as_deref()) else {
         return Ok(());
+    };
+    if seen.id.as_deref().is_some_and(|id| id != far) {
+        return Ok(());
+    }
+    record_task(now_s, s, out, seen, None)
+}
+
+/// Finish a whole answer or the stream's final event, using all of the JSON for task metadata.
+fn relay_withheld<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<task::Seen, Fail> {
+    if s.withheld.is_empty() {
+        return Ok(task::Seen::default());
     }
     let held = std::mem::take(&mut s.withheld);
     s.withheld_searched = 0;
-    let relayed = match s.ids.as_mut() {
-        Some(ids) => match task::to_caller(&held, ids) {
-            Some(json) => Cow::Owned(json),
-            None if s.op.streams() => task::event_to_caller(&held, ids),
-            None => Cow::Borrowed(held.as_slice()),
+    let (body, seen) = match s.ids.as_mut() {
+        Some(ids) => match task::to_caller_seen(&held, ids) {
+            Some((body, seen)) => (Cow::Owned(body), seen),
+            None if s.op.streams() => task::event_to_caller_seen(&held, ids),
+            None => (Cow::Borrowed(held.as_slice()), task::Seen::default()),
         },
-        None => Cow::Borrowed(held.as_slice()),
+        None => (Cow::Borrowed(held.as_slice()), task::Seen::default()),
     };
-    out.put(tag::BODY, &relayed)?;
-    Ok(())
+    out.put(tag::BODY, &body)?;
+    if s.op.streams() {
+        record_event(now_s, s, out, seen.clone())?;
+    }
+    Ok(seen)
 }
 
 /// HANDLE: the task id this session acts on, the anonymous caller's caller reference (core keys its
@@ -2516,11 +2617,7 @@ impl A2a {
             return;
         };
         if self.push_lookups.watching(&ids.ours) || !agent.pushes.is_idle() {
-            if let Some(state) = s
-                .held_state
-                .filter(|state| task::is_terminal(state))
-                .or_else(|| s.seen_task().state)
-            {
+            if let Some(state) = s.held_state {
                 agent
                     .pushes
                     .observe(&self.push_lookups, far, &ids.ours, state);
@@ -3384,31 +3481,29 @@ pub(crate) fn event_data<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<Co
     Some(Cow::Owned(joined))
 }
 
-/// Complete SSE events in one buffer. The existing framing gives LF blank lines precedence over CRLF.
+/// Complete LF or CRLF-framed SSE events in wire order, scanning each new byte once.
 pub(crate) fn complete_events(
     mut bytes: &[u8],
     mut searched: usize,
 ) -> impl Iterator<Item = &[u8]> {
-    let mut crlf_only = false;
     std::iter::from_fn(move || {
-        let find = |end: &[u8]| {
-            // A delimiter can overlap the bytes already searched on the previous call.
-            let from = searched.saturating_sub(end.len() - 1);
-            let at = bytes
-                .get(from..)?
-                .windows(end.len())
-                .position(|w| w == end)?;
-            Some(from + at + end.len())
-        };
-        let len = match (!crlf_only).then(|| find(b"\n\n")).flatten() {
-            Some(len) => len,
-            None => {
-                // No LF blank line remains in this buffer. Only search its suffixes for CRLF.
-                crlf_only = true;
-                find(b"\r\n\r\n")?
+        // A blank line can overlap a previously searched piece by up to three bytes.
+        let from = searched.saturating_sub(3);
+        let mut end = None;
+        for i in from..bytes.len() {
+            if bytes[i] != b'\n' {
+                continue;
             }
-        };
-        let (event, rest) = bytes.split_at(len);
+            if bytes.get(i + 1) == Some(&b'\n') {
+                end = Some(i + 2);
+                break;
+            }
+            if bytes.get(i + 1..i + 3) == Some(b"\r\n") {
+                end = Some(i + 3);
+                break;
+            }
+        }
+        let (event, rest) = bytes.split_at(end?);
         bytes = rest;
         searched = 0;
         Some(event)
@@ -3417,39 +3512,43 @@ pub(crate) fn complete_events(
 
 /// Relay every whole event the agent's stream holds so far as one gRPC message; what follows them waits for
 /// more, and is searched for its end only from where the last search stopped.
-fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+fn grpc_events<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<(), Fail> {
     let mut done = 0;
-    for event in complete_events(&s.grpc_pending, s.grpc_searched) {
-        let text = String::from_utf8_lossy(event);
+    let mut pending = std::mem::take(&mut s.grpc_pending);
+    for event in complete_events(&pending, s.grpc_searched) {
         done += event.len();
-        // The event's data lines, joined by line breaks: one line is lent, not copied.
-        let mut lines = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(str::trim_start);
-        let data = match (lines.next(), lines.next()) {
-            (None, _) => continue,
-            (Some(only), None) => Cow::Borrowed(only),
-            (Some(first), Some(second)) => {
-                let mut data = [first, second].join("\n");
-                for line in lines {
-                    data.push('\n');
-                    data.push_str(line);
-                }
-                Cow::Owned(data)
-            }
+        let Some(data) = event_data(
+            event
+                .split(|b| *b == b'\n')
+                .map(|line| line.strip_suffix(b"\r").unwrap_or(line)),
+        ) else {
+            continue;
         };
         if data.is_empty() {
             continue;
         }
         // The event leaves under busbar's task id (docs/a2a.md "Task ids").
+        let fresh_mapping = s.ids.as_ref().is_some_and(|ids| ids.far.is_none());
         let named = s
             .ids
             .as_mut()
-            .and_then(|ids| task::to_caller(data.as_bytes(), ids));
-        match grpc::answer(s.op, named.as_deref().unwrap_or(data.as_bytes())) {
-            Ok(message) => grpc_message(out, &message)?,
+            .and_then(|ids| task::to_caller_seen(&data, ids));
+        let answer = named
+            .as_ref()
+            .map_or(data.as_ref(), |(body, _)| body.as_slice());
+        match grpc::answer(s.op, answer) {
+            Ok(message) => {
+                grpc_message(out, &message)?;
+                if let Some((_, seen)) = named {
+                    record_event(now_s, s, out, seen)?;
+                }
+            }
             Err(fail) => {
+                if fresh_mapping {
+                    if let Some(ids) = s.ids.as_mut() {
+                        ids.far = None;
+                    }
+                }
                 grpc::trailers(out, &fail)?;
                 out.put(tag::END, &[])?;
                 s.grpc_ended = true;
@@ -3457,7 +3556,8 @@ fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
             }
         }
     }
-    s.grpc_pending.drain(..done);
+    pending.drain(..done);
+    s.grpc_pending = pending;
     s.grpc_searched = if s.grpc_ended {
         0
     } else {
@@ -3485,7 +3585,7 @@ mod grpc_conformance {
             b"data: {\"error\":{\"code\":-32001,\"message\":\"task missing\"}}\n\n",
         );
         let mut out = Reply::new();
-        grpc_events(&mut call, &mut out).expect("stream");
+        grpc_events(0, &mut call, &mut out).expect("stream");
         let records: Vec<_> = Records::new(out.as_bytes())
             .map(|r| r.expect("record"))
             .collect();
@@ -3519,10 +3619,10 @@ mod grpc_conformance {
         let mut out = Reply::new();
         call.grpc_pending
             .extend_from_slice(b"data: {\"result\":{\"task\":{\"id\":\"t\"}}}");
-        grpc_events(&mut call, &mut out).expect("partial");
+        grpc_events(0, &mut call, &mut out).expect("partial");
         assert!(out.as_bytes().is_empty());
         call.grpc_pending.extend_from_slice(b"\r\n\r\n");
-        grpc_events(&mut call, &mut out).expect("complete");
+        grpc_events(0, &mut call, &mut out).expect("complete");
         assert_eq!(
             Records::new(out.as_bytes())
                 .next()
@@ -3604,7 +3704,7 @@ mod interrupted_bookkeeping {
         call.grpc_pending
             .extend_from_slice(b"data: {\"error\":{\"code\":-32001,\"message\":\"missing\"}}\n\n");
         let mut out = Reply::new();
-        grpc_events(&mut call, &mut out).expect("event error");
+        grpc_events(42, &mut call, &mut out).expect("event error");
         cut(42, &mut call, &[], &mut out).expect("bookkeeping");
         assert_finished(&call, &out, 0, 1);
     }

@@ -423,28 +423,7 @@ pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcF
         crate::json::Unread::Invalid(_) => RpcFail::refused(500, "the agent answered invalid JSON"),
     })?;
     if let Some(error) = root.get("error").filter(|v| !v.is_null()) {
-        let mut fail = RpcFail::refused(
-            500,
-            error
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("the request was refused"),
-        );
-        fail.code = error.get("code").and_then(|v| v.as_i64()).unwrap_or(-32603);
-        // The reason token is protocol-defined; never accept backend-provided free text as a reason.
-        fail.reason = match fail.code {
-            -32001 => "TASK_NOT_FOUND",
-            -32002 => "TASK_NOT_CANCELABLE",
-            -32003 => "PUSH_NOTIFICATION_NOT_SUPPORTED",
-            -32004 => "UNSUPPORTED_OPERATION",
-            -32006 => "INVALID_AGENT_RESPONSE",
-            -32600 => "INVALID_REQUEST",
-            -32601 => "METHOD_NOT_FOUND",
-            -32602 => "INVALID_PARAMS",
-            -32700 => "PARSE_ERROR",
-            _ => "INTERNAL",
-        };
-        return Err(fail);
+        return Err(crate::leg::rpc_error(error));
     }
     let value = root.get("result").unwrap_or(&root);
     match op {

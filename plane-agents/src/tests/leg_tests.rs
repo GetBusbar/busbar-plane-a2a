@@ -221,7 +221,7 @@ fn whole(op: Op, from: Leg, to: Leg, status: u16, body: &[u8]) -> (u16, serde_js
             status,
             serde_json::from_slice(&body).expect("the relayed answer is JSON"),
         ),
-        End::Events(_) => panic!("a whole answer"),
+        End::Events(_) | End::GrpcFailure(_) => panic!("a whole JSON answer"),
     }
 }
 

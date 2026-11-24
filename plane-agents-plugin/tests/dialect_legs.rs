@@ -932,6 +932,16 @@ fn translated_http_refusals_keep_the_grpc_status_classification() {
                 &[(plane::P_BODY, &br#"{"error":{"message":"denied"}}"#[..])],
             );
             port.end(session, &mut |item| seen.take(item)).expect("end");
+            let attempt = match http {
+                401 | 403 => Some(plane::ATT_HARD),
+                429 | 503 => Some(plane::ATT_RETRY),
+                _ => None,
+            };
+            if let Some(verdict) = attempt {
+                assert!(seen.attempts.iter().any(|entry| entry.0 == verdict));
+                assert!(seen.statuses.is_empty() && seen.trailers.is_empty());
+                continue;
+            }
             let statuses: Vec<_> = seen
                 .trailers
                 .iter()

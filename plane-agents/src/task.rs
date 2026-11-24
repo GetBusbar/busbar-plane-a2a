@@ -10,7 +10,7 @@
 //!   task in. Core frames, links, seals and verifies it (host_chains); the plane computes no hash (I12).
 //! - A task's id is busbar's own (docs/a2a.md "Task ids"): [`mint`]ed from the host's randomness for a fresh
 //!   task, the agent's own id held in the task's record. Every message that names the task is translated both
-//!   ways ([`to_agent`], [`tail_to_agent`], [`to_caller`], [`event_to_caller`]): the agent's id never reaches a
+//!   ways ([`to_agent`], [`tail_to_agent`], [`to_caller_seen`], [`event_to_caller`]): the agent's id never reaches a
 //!   caller and a caller's id never reaches the agent. For an anonymous caller the id is the whole capability
 //!   to the task, so its entropy is the host's, never the agent's.
 
@@ -299,28 +299,42 @@ pub(crate) fn tail_to_agent(tail: &str, ours: &str, far: &str) -> Option<String>
 /// agent's task id is too, and a task reference other than this task is not relayed. The first task id the
 /// answer states is the agent's, held in `ids.far` when it was not known. The JSON-RPC envelope's `id`, an error
 /// and a part's content are left as the agent wrote them. None: not JSON, nothing to rewrite.
+#[cfg(test)]
 pub(crate) fn to_caller(json: &[u8], ids: &mut Ids) -> Option<Vec<u8>> {
+    to_caller_seen(json, ids).map(|(body, _)| body)
+}
+
+/// Rewrite and observe the same complete JSON value, before its agent ids are replaced.
+pub(crate) fn to_caller_seen(json: &[u8], ids: &mut Ids) -> Option<(Vec<u8>, Seen)> {
     let mut root = crate::json::parse(json).ok()?;
+    let mut seen = Seen::default();
+    note(&root, &mut seen);
     if root.get("jsonrpc").is_some() {
         payload(root.get_mut("result")?, ids);
     } else {
         payload(&mut root, ids);
     }
-    sonic_rs::to_vec(&root).ok()
+    Some((sonic_rs::to_vec(&root).ok()?, seen))
 }
 
 /// One server-sent event of an agent's stream as the caller reads it: its data, read as one JSON text, is
-/// [`to_caller`]'s, stated on one `data:` line where its first data line stood; every other line is kept, and
+/// [`to_caller_seen`]'s, stated on one `data:` line where its first data line stood; every other line is kept, and
 /// the event ends with its blank line. An event whose data is not JSON is relayed as it came.
+#[cfg(test)]
 pub(crate) fn event_to_caller<'a>(event: &'a [u8], ids: &mut Ids) -> Cow<'a, [u8]> {
+    event_to_caller_seen(event, ids).0
+}
+
+/// Rewrite one complete event and return the metadata read from its joined data fields.
+pub(crate) fn event_to_caller_seen<'a>(event: &'a [u8], ids: &mut Ids) -> (Cow<'a, [u8]>, Seen) {
     let Ok(text) = std::str::from_utf8(event) else {
-        return Cow::Borrowed(event);
+        return (Cow::Borrowed(event), Seen::default());
     };
     let Some(data) = crate::session::event_data(text.lines().map(str::as_bytes)) else {
-        return Cow::Borrowed(event);
+        return (Cow::Borrowed(event), Seen::default());
     };
-    let Some(json) = to_caller(&data, ids) else {
-        return Cow::Borrowed(event);
+    let Some((json, seen)) = to_caller_seen(&data, ids) else {
+        return (Cow::Borrowed(event), Seen::default());
     };
     // Keep the framing and replace the data, allowing for the space and final line breaks.
     let framing = event.len() - data.len();
@@ -341,7 +355,7 @@ pub(crate) fn event_to_caller<'a>(event: &'a [u8], ids: &mut Ids) -> Cow<'a, [u8
         }
     }
     out.push(b'\n');
-    Cow::Owned(out)
+    (Cow::Owned(out), seen)
 }
 
 /// The payload of one answer or event, in the shapes `note` reads.
@@ -537,7 +551,7 @@ impl Seen {
 /// status-update`), or the events of an SSE stream, where the last event to state a value is the one that stands.
 /// A message result names no task. `head` is the answer from its start and `tail` the end of a long one. The
 /// task's id is read from the answer as the agent sent it: the agent's own (the caller reads busbar's,
-/// [`to_caller`]).
+/// [`to_caller_seen`]).
 pub(crate) fn heard(head: &[u8], tail: &[u8]) -> Seen {
     let mut seen = Seen::default();
     read(tail, &mut seen);
@@ -545,9 +559,8 @@ pub(crate) fn heard(head: &[u8], tail: &[u8]) -> Seen {
     seen
 }
 
-/// Fill what `seen` lacks from `body`. A stream's events are read last first and only until nothing is lacking,
-/// so a long stream costs its last event, not every one. Lines are split as bytes: a stream cut at a byte bound
-/// loses the line it was cut in, never the lines before it.
+/// Fill what `seen` lacks from `body`. SSE events are assembled from byte lines and scanned once,
+/// then read newest first until each field is known. A partial or invalid event contributes no fields.
 fn read(body: &[u8], seen: &mut Seen) {
     if body.is_empty() || seen.complete() {
         return;
@@ -555,18 +568,31 @@ fn read(body: &[u8], seen: &mut Seen) {
     if let Ok(root) = crate::json::parse(body) {
         return note(&root, seen);
     }
-    for line in body.split(|b| *b == b'\n').rev() {
+    // Find frame boundaries once, then parse newest first and stop once every field is
+    // known. An unfinished final frame contributes nothing, even if its first data
+    // line happens to be valid JSON: later data lines can still change that payload.
+    let events: Vec<_> = crate::session::complete_events(body, 0).collect();
+    for event in events.into_iter().rev() {
+        note_event(event, seen);
         if seen.complete() {
-            return;
-        }
-        let event = line
-            .strip_prefix(b"data:")
-            .and_then(|data| std::str::from_utf8(data).ok())
-            .and_then(|data| crate::json::parse(data.trim().as_bytes()).ok());
-        if let Some(event) = event {
-            note(&event, seen);
+            break;
         }
     }
+}
+
+/// One SSE event's data fields form one JSON document; only one optional space is removed.
+fn note_event(event: &[u8], seen: &mut Seen) {
+    let Some(data) = crate::session::event_data(
+        event
+            .split(|b| *b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line)),
+    ) else {
+        return;
+    };
+    let Ok(root) = crate::json::parse(&data) else {
+        return;
+    };
+    note(&root, seen);
 }
 
 fn text(value: Option<&Value>) -> Option<&str> {

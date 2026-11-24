@@ -574,12 +574,10 @@ fn pending_push_set(a2a: &A2a, ours: &str, far: &str) -> Call {
 }
 
 fn observe_completed(a2a: &A2a, ours: &str, far: &str) {
-    let captured = format!(r#"{{"id":"{far}","status":{{"state":"completed"}}}}"#).into_bytes();
     a2a.push_observe(&Call {
         op: Op::GetTask,
         agent: Some("vendor".to_owned()),
         ids: Some(crate::task::Ids::held(ours.to_owned(), far.to_owned())),
-        captured,
         held_state: Some("completed"),
         ..Call::default()
     });

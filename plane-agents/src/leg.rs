@@ -528,6 +528,86 @@ fn payload_of(value: &Value) -> (Payload, &Value) {
     (payload, value)
 }
 
+/// Check task-bearing operations before translation can invent an empty task from an unread payload.
+/// Other operations (including a delete's empty response) have their own response shapes.
+fn valid_answer_payload(op: Op, from: Leg, value: &Value) -> Result<(), RpcFail> {
+    if !matches!(
+        op,
+        Op::Send | Op::Stream | Op::Subscribe | Op::GetTask | Op::CancelTask
+    ) {
+        return Ok(());
+    }
+    let invalid = || {
+        grpc::invalid_answer("the agent's answer does not carry the payload its operation requires")
+    };
+    if !value.is_object() {
+        return Err(invalid());
+    }
+    let mut arms = [
+        ("task", Payload::Task),
+        ("message", Payload::Message),
+        ("statusUpdate", Payload::StatusUpdate),
+        ("artifactUpdate", Payload::ArtifactUpdate),
+    ]
+    .into_iter()
+    .filter_map(|(name, kind)| value.get(name).map(|inner| (kind, inner)));
+    let arm = arms.next();
+    let tag = value.get("kind");
+    let legacy_kind = |tag: &Value| match tag.as_str() {
+        Some("task") => Some(Payload::Task),
+        Some("message") => Some(Payload::Message),
+        Some("status-update") => Some(Payload::StatusUpdate),
+        Some("artifact-update") => Some(Payload::ArtifactUpdate),
+        _ => None,
+    };
+    let (kind, inner) = if matches!(op, Op::GetTask | Op::CancelTask) {
+        // Both versions' REST and JSON-RPC methods return a bare task.
+        if arm.is_some() || tag.is_some_and(|tag| from.v1 || tag.as_str() != Some("task")) {
+            return Err(invalid());
+        }
+        (Payload::Task, value)
+    } else if let Some((kind, inner)) = arm {
+        // 0.3 REST uses proto oneof wrappers; legacy bare tagged objects remain accepted too.
+        if (!from.v1 && from.binding != Binding::Rest)
+            || tag.is_some()
+            || arms.next().is_some()
+            || !inner.is_object()
+            || (!from.v1
+                && inner
+                    .get("kind")
+                    .is_some_and(|tag| legacy_kind(tag) != Some(kind)))
+        {
+            return Err(invalid());
+        }
+        (kind, inner)
+    } else {
+        if from.v1 {
+            return Err(invalid());
+        }
+        (tag.and_then(legacy_kind).ok_or_else(invalid)?, value)
+    };
+    if !op.streams() && matches!(kind, Payload::StatusUpdate | Payload::ArtifactUpdate) {
+        return Err(invalid());
+    }
+    if matches!(kind, Payload::Task | Payload::StatusUpdate) {
+        let id = if kind == Payload::Task {
+            "id"
+        } else {
+            "taskId"
+        };
+        // Keep previously accepted default/partial task statuses. Identity alone distinguishes
+        // a task from the empty object that the old fallback silently manufactured.
+        if inner
+            .get(id)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 /// One answer's (or one event's) payload at the target version: `SendMessageResponse`/`StreamResponse` (A2A 1.0,
 /// wrapped) or the bare kind-tagged object (A2A 0.3); a `GetTask` or `CancelTask` answer is the task itself in both.
 fn answer_payload(op: Op, value: &Value, v1: bool) -> J<'_> {
@@ -899,6 +979,22 @@ pub(crate) fn mirror(to: Leg, far: &str, callback: &str, token: &str) -> Result<
 /// The most of one answer (or one gRPC message) the translation holds: past it the answer is no answer busbar reads.
 pub(crate) const HELD_MAX: usize = 16 * 1024 * 1024;
 
+/// Fill only the available staging space. Complete units must be drained before taking
+/// another prefix; no room with input remaining means the current unit exceeds its bound.
+pub(crate) fn stage_prefix<'a>(
+    held: &mut Vec<u8>,
+    bytes: &'a [u8],
+    limit: usize,
+) -> Option<&'a [u8]> {
+    let take = bytes.len().min(limit.saturating_sub(held.len()));
+    if take == 0 {
+        return None;
+    }
+    let (prefix, rest) = bytes.split_at(take);
+    held.extend_from_slice(prefix);
+    Some(rest)
+}
+
 /// The A2A error a JSON-RPC error code names (A2A 1.0 section 5.4), with the agent's message.
 fn fail_of(code: i64, message: &str) -> RpcFail {
     let (reason, http) = match code {
@@ -947,7 +1043,7 @@ fn code_of_reason(reason: &str) -> Option<i64> {
 }
 
 /// A JSON-RPC `error` member, as the A2A error it names.
-fn rpc_error(error: &Value) -> RpcFail {
+pub(crate) fn rpc_error(error: &Value) -> RpcFail {
     let code = error.get("code").as_i64().unwrap_or(-32603);
     let message = error
         .get("message")
@@ -1002,6 +1098,7 @@ pub(crate) fn grpc_status(bytes: &[u8]) -> Option<(u32, String)> {
 /// in the relay form.
 #[derive(Debug)]
 pub(crate) enum End {
+    GrpcFailure(RpcFail),
     Events(Vec<Vec<u8>>),
     Whole {
         status: u16,
@@ -1074,23 +1171,31 @@ impl Answer {
 
     /// One piece of the agent's answer; a stream's events it completes are pushed to `events`, each in the relay form.
     pub(crate) fn body(&mut self, bytes: &[u8], events: &mut Vec<Vec<u8>>) {
-        if self.over {
-            return;
-        }
-        if self.held.len() + bytes.len() > HELD_MAX {
-            self.over = true;
-            self.held = Vec::new();
+        let limit = if self.from.binding == Binding::Grpc {
+            HELD_MAX + 5 // The payload bound excludes gRPC's framing bytes.
+        } else {
+            HELD_MAX
+        };
+        let mut rest = bytes;
+        while !self.over && !rest.is_empty() {
+            let Some(next) = stage_prefix(&mut self.held, rest, limit) else {
+                self.over = true;
+                self.held = Vec::new();
+                if self.stream {
+                    events.push(self.event(Err(grpc::invalid_answer(
+                        "the agent answered an event larger than busbar reads",
+                    ))));
+                }
+                return;
+            };
+            rest = next;
             if self.stream {
-                events.push(self.event(Err(grpc::invalid_answer(
-                    "the agent answered an event larger than busbar reads",
-                ))));
+                self.read_events(events);
             }
-            return;
         }
-        self.held.extend_from_slice(bytes);
-        if !self.stream {
-            return;
-        }
+    }
+
+    fn read_events(&mut self, events: &mut Vec<Vec<u8>>) {
         let mut done = 0;
         if self.from.binding == Binding::Grpc {
             loop {
@@ -1123,6 +1228,11 @@ impl Answer {
         self.searched = self.held.len();
     }
 
+    /// A size or framing failure has already emitted a terminal error event.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stream && self.over
+    }
+
     /// The answer ended.
     pub(crate) fn end(&mut self) -> End {
         let held = std::mem::take(&mut self.held);
@@ -1134,6 +1244,9 @@ impl Answer {
                         "the agent ended its stream inside a gRPC message",
                     ))));
                 } else if let Some(fail) = self.grpc_fail() {
+                    if self.to.binding == Binding::Grpc {
+                        return End::GrpcFailure(fail);
+                    }
                     events.push(self.event(Err(fail)));
                 }
             } else if let Some(data) = sse_data(&held) {
@@ -1141,12 +1254,17 @@ impl Answer {
             }
             return End::Events(events);
         }
-        let (status, body) = if self.over {
+        let result = if self.over {
             self.render(Err(grpc::invalid_answer(
                 "the agent answered more than busbar reads",
             )))
         } else {
             self.whole(&held)
+        };
+        let (status, body) = match result {
+            Ok(body) => (200, body),
+            Err(fail) if self.to.binding == Binding::Grpc => return End::GrpcFailure(fail),
+            Err(fail) => (fail.http, self.error_body(&fail)),
         };
         End::Whole {
             status,
@@ -1156,12 +1274,24 @@ impl Answer {
     }
 
     fn grpc_fail(&self) -> Option<RpcFail> {
-        let (code, message) = self.grpc.as_ref()?;
-        grpc::status_fail(*code, message)
+        match &self.grpc {
+            Some((code, message)) => grpc::status_fail(*code, message),
+            None if !(200..300).contains(&self.status) => Some(RpcFail::refused(
+                if (400..600).contains(&self.status) {
+                    self.status
+                } else {
+                    502
+                },
+                "the agent refused the request",
+            )),
+            None => Some(grpc::invalid_answer(
+                "the agent's gRPC answer omitted grpc-status",
+            )),
+        }
     }
 
     /// A whole answer, in the relay form.
-    fn whole(&self, held: &[u8]) -> (u16, Vec<u8>) {
+    fn whole(&self, held: &[u8]) -> Result<Vec<u8>, RpcFail> {
         if self.from.binding == Binding::Grpc {
             if let Some(fail) = self.grpc_fail() {
                 return self.render(Err(fail));
@@ -1224,46 +1354,38 @@ impl Answer {
         }
     }
 
-    /// One answer in the relay form: its status and body.
-    fn render(&self, read: Result<&Value, RpcFail>) -> (u16, Vec<u8>) {
+    /// Preserve the classified failure until the caller binding renders it.
+    fn render(&self, read: Result<&Value, RpcFail>) -> Result<Vec<u8>, RpcFail> {
+        let payload = read?;
+        valid_answer_payload(self.op, self.from, payload)?;
+        let mapped = answer_payload(self.op, payload, self.to.v1);
         let mut body = Vec::new();
-        let status = self.write_answer(&mut body, read);
-        (status, body)
+        match self.to.binding {
+            Binding::JsonRpc | Binding::Grpc => {
+                write_envelope(&mut body, &self.id, "result", None, &mapped)?;
+            }
+            Binding::Rest => write_json(&mut body, &mapped)?,
+        }
+        Ok(body)
     }
 
-    fn write_answer(&self, out: &mut Vec<u8>, read: Result<&Value, RpcFail>) -> u16 {
-        let start = out.len();
-        let fail = match read {
-            Ok(payload) => {
-                let mapped = answer_payload(self.op, payload, self.to.v1);
-                let result = match self.to.binding {
-                    Binding::JsonRpc | Binding::Grpc => {
-                        write_envelope(out, &self.id, "result", None, &mapped)
-                    }
-                    Binding::Rest => write_json(out, &mapped),
-                };
-                match result {
-                    Ok(()) => return 200,
-                    Err(fail) => fail,
-                }
-            }
-            Err(fail) => fail,
-        };
-        out.truncate(start);
+    fn error_body(&self, fail: &RpcFail) -> Vec<u8> {
         let binding = match self.to.binding {
             Binding::Rest => Binding::Rest,
             Binding::JsonRpc | Binding::Grpc => Binding::JsonRpc,
         };
         let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
-        proto::write_error_body(out, binding, Some(&id_value), &fail);
-        fail.http
+        proto::error_body(binding, Some(&id_value), fail)
     }
 
     /// One event in the relay form: `data: <json>` and a blank line.
     fn event(&self, read: Result<&Value, RpcFail>) -> Vec<u8> {
-        let mut out = Vec::new();
+        let body = self
+            .render(read)
+            .unwrap_or_else(|fail| self.error_body(&fail));
+        let mut out = Vec::with_capacity(body.len() + 8);
         out.extend_from_slice(b"data: ");
-        self.write_answer(&mut out, read);
+        out.extend_from_slice(&body);
         out.extend_from_slice(b"\n\n");
         out
     }
