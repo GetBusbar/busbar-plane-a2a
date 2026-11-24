@@ -15,6 +15,9 @@
 
 mod support;
 
+#[path = "support/state_records.rs"]
+mod state_records;
+
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, TrustAns};
 use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, Writer};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
@@ -342,7 +345,8 @@ macro_rules! called {
         match held {
             None => {
                 assert_eq!(seen.grants, 1, "the caller's grant is asked");
-                port.piece(
+                crate::state_piece!(
+                    port,
                     &mut session,
                     plane::FROM_CORE,
                     0,
@@ -354,7 +358,8 @@ macro_rules! called {
             }
             Some((ours, value)) => {
                 assert_eq!(seen.lookups, 1, "the caller's record of the task is asked");
-                port.piece(
+                crate::state_piece!(
+                    port,
                     &mut session,
                     plane::FROM_CORE,
                     0,
@@ -366,7 +371,8 @@ macro_rules! called {
             }
         }
         assert_eq!(seen.asks, [GATE], "the trust book is asked before anything");
-        port.piece(
+        crate::state_piece!(
+            port,
             &mut session,
             plane::FROM_CORE,
             0,
@@ -397,7 +403,8 @@ macro_rules! called {
             Some("/peer/.well-known/agent-card.json"),
             "exchange 0 is the card look"
         );
-        port.piece(
+        crate::state_piece!(
+            port,
             &mut session,
             plane::FROM_UPSTREAM,
             0,
@@ -406,7 +413,8 @@ macro_rules! called {
             &mut |item| seen.take(item),
         )
         .expect("the card's head");
-        port.piece(
+        crate::state_piece!(
+            port,
             &mut session,
             plane::FROM_UPSTREAM,
             0,
@@ -417,7 +425,8 @@ macro_rules! called {
         .expect("the card");
         assert_eq!(seen.sights, 1, "the card is sighted");
         assert_eq!(seen.asks, [GATE, RESIGHT]);
-        port.piece(
+        crate::state_piece!(
+            port,
             &mut session,
             plane::FROM_CORE,
             0,
@@ -436,7 +445,8 @@ macro_rules! answer {
         let port = &$port;
         let head: &Reply = &$head;
         let pieces: &[(u32, &[u8])] = $pieces;
-        port.piece(
+        crate::state_piece!(
+            port,
             &mut $session,
             plane::FROM_UPSTREAM,
             CALL,
@@ -446,7 +456,8 @@ macro_rules! answer {
         )
         .expect("the agent's head");
         for (flags, bytes) in pieces {
-            port.piece(
+            crate::state_piece!(
+                port,
                 &mut $session,
                 plane::FROM_UPSTREAM,
                 CALL,
@@ -456,7 +467,8 @@ macro_rules! answer {
             )
             .expect("the agent's answer");
         }
-        port.piece(
+        crate::state_piece!(
+            port,
             &mut $session,
             plane::FROM_UPSTREAM,
             CALL,
@@ -472,9 +484,10 @@ macro_rules! answer {
 fn a_json_rpc_caller_reaches_an_http_json_only_agent_over_http_json() {
     // cells.tsv jsonrpc-v10 -> http_json-v10 SendMessage.
     let host = harness();
-    let port = host
-        .open_plane("legs-rpc-to-rest", CANONICAL)
-        .expect("open");
+    let port = state_records::with_records(
+        host.open_plane("legs-rpc-to-rest", CANONICAL)
+            .expect("open"),
+    );
     let req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
     let (mut session, mut seen) = called!(port, req, SEND_V10_RPC, None, CARD_HTTP_JSON_V10);
     let call = seen.call();
@@ -522,7 +535,8 @@ fn a_json_rpc_caller_reaches_an_http_json_only_agent_over_http_json() {
 fn an_a2a_0_3_caller_reaches_a_1_0_json_rpc_agent_in_1_0() {
     // cells.tsv jsonrpc-v03 -> jsonrpc-v10 SendMessage: the 0.3 <-> 1.0 mapping.
     let host = harness();
-    let port = host.open_plane("legs-v03-to-v10", CANONICAL).expect("open");
+    let port =
+        state_records::with_records(host.open_plane("legs-v03-to-v10", CANONICAL).expect("open"));
     let req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
     let (mut session, mut seen) = called!(port, req, SEND_V03_RPC, None, CARD_JSONRPC_V10);
     let call = seen.call();
@@ -560,9 +574,10 @@ fn an_a2a_0_3_caller_reaches_a_1_0_json_rpc_agent_in_1_0() {
 fn a_1_0_http_json_caller_reaches_an_a2a_0_3_json_rpc_agent_in_0_3() {
     // cells.tsv http_json-v10 -> jsonrpc-v03 SendMessage: binding and version both differ.
     let host = harness();
-    let port = host
-        .open_plane("legs-rest-to-v03", CANONICAL)
-        .expect("open");
+    let port = state_records::with_records(
+        host.open_plane("legs-rest-to-v03", CANONICAL)
+            .expect("open"),
+    );
     let headers = [pair("A2A-Version", b"1.0")];
     let mut req = request(AGENT_REST, "POST", "/a2a/agents/vendor/message:send");
     req.headers = &headers;
@@ -604,7 +619,8 @@ fn a_1_0_http_json_caller_reaches_an_a2a_0_3_json_rpc_agent_in_0_3() {
 fn the_a2a_0_3_http_json_paths_are_served_at_busbars_door() {
     // cells.tsv http_json-v03 -> http_json-v03 SendMessage and GetTask: A2A 0.3.0 section 3.2's `/v1/...` paths.
     let host = harness();
-    let port = host.open_plane("legs-v03-paths", CANONICAL).expect("open");
+    let port =
+        state_records::with_records(host.open_plane("legs-v03-paths", CANONICAL).expect("open"));
     let req = request(AGENT_REST, "POST", "/a2a/agents/vendor/v1/message:send");
     let (mut session, mut seen) = called!(port, req, SEND_V03_PARAMS, None, CARD_HTTP_JSON_V03);
     let call = seen.call();
@@ -659,9 +675,10 @@ fn the_a2a_0_3_http_json_paths_are_served_at_busbars_door() {
 fn a_grpc_only_agent_is_reached_over_grpc() {
     // cells.tsv http_json-v10 -> grpc-v10 GetTask: the call rides the gRPC carrier as lf.a2a.v1 protobuf.
     let host = harness();
-    let port = host
-        .open_plane("legs-rest-to-grpc", CANONICAL)
-        .expect("open");
+    let port = state_records::with_records(
+        host.open_plane("legs-rest-to-grpc", CANONICAL)
+            .expect("open"),
+    );
     let headers = [pair("A2A-Version", b"1.0")];
     let mut req = request(AGENT_REST, "GET", "/a2a/agents/vendor/tasks/t1");
     req.headers = &headers;
@@ -715,7 +732,8 @@ fn a_grpc_call_naming_a2a_0_3_is_refused_version_not_supported() {
     // cells.tsv grpc-v03 -> *: refused by design, `400 VERSION_NOT_SUPPORTED`, audited `agent.call`. Busbar serves
     // lf.a2a.v1 (A2A 1.0) only; A2A 0.3.0's own gRPC binding (package a2a.v1) is never translated.
     let host = harness();
-    let port = host.open_plane("legs-grpc-v03", CANONICAL).expect("open");
+    let port =
+        state_records::with_records(host.open_plane("legs-grpc-v03", CANONICAL).expect("open"));
     let headers = [pair("a2a-version", b"0.3")];
     let mut req = request(GRPC, "POST", "/lf.a2a.v1.A2AService/SendMessage");
     req.headers = &headers;
@@ -770,7 +788,8 @@ fn a_grpc_call_naming_a2a_0_3_is_refused_version_not_supported() {
 fn a_stream_from_an_a2a_0_3_http_json_agent_reaches_a_1_0_json_rpc_caller() {
     // cells.tsv jsonrpc-v10 -> http_json-v03 SendStreamingMessage: each event mapped as it arrives.
     let host = harness();
-    let port = host.open_plane("legs-stream", CANONICAL).expect("open");
+    let port =
+        state_records::with_records(host.open_plane("legs-stream", CANONICAL).expect("open"));
     let req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
     let body = br#"{"jsonrpc":"2.0","id":7,"method":"SendStreamingMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
     let (mut session, mut seen) = called!(port, req, body, None, CARD_HTTP_JSON_V03);
@@ -815,7 +834,7 @@ fn a_stream_from_an_a2a_0_3_http_json_agent_reaches_a_1_0_json_rpc_caller() {
 fn an_http_json_agents_error_reaches_a_json_rpc_caller_as_its_a2a_error() {
     // An HTTP+JSON agent's google.rpc.Status TASK_NOT_FOUND is the JSON-RPC caller's -32001 (A2A 1.0 section 5.4).
     let host = harness();
-    let port = host.open_plane("legs-error", CANONICAL).expect("open");
+    let port = state_records::with_records(host.open_plane("legs-error", CANONICAL).expect("open"));
     let req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
     let body = br#"{"jsonrpc":"2.0","id":7,"method":"GetTask","params":{"id":"t1"}}"#;
     let (mut session, mut seen) = called!(
@@ -850,7 +869,7 @@ fn an_http_json_agents_error_reaches_a_json_rpc_caller_as_its_a2a_error() {
 fn a_caller_whose_own_binding_the_card_declares_is_relayed_on_it_unchanged() {
     // The card declares gRPC first and JSON-RPC 1.0 too: a JSON-RPC 1.0 caller is relayed on JSON-RPC, as it came.
     let host = harness();
-    let port = host.open_plane("legs-own", CANONICAL).expect("open");
+    let port = state_records::with_records(host.open_plane("legs-own", CANONICAL).expect("open"));
     let req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
     let (session, seen) = called!(port, req, SEND_V10_RPC, None, CARD_GRPC_AND_JSONRPC_V10);
     let call = seen.call();
@@ -865,7 +884,8 @@ fn a_caller_whose_own_binding_the_card_declares_is_relayed_on_it_unchanged() {
 fn an_agent_whose_card_declares_no_binding_busbar_speaks_is_never_dialled() {
     // A card that declares only a binding busbar has no client for: the call is refused, nothing is sent for it.
     let host = harness();
-    let port = host.open_plane("legs-unknown", CANONICAL).expect("open");
+    let port =
+        state_records::with_records(host.open_plane("legs-unknown", CANONICAL).expect("open"));
     let req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
     let (session, mut seen) = called!(port, req, SEND_V10_RPC, None, CARD_UNKNOWN_ONLY);
     port.end(session, &mut |item| seen.take(item)).expect("end");
@@ -909,9 +929,10 @@ fn translated_http_refusals_keep_the_grpc_status_classification() {
             (503, "14"),
         ] {
             let host = harness();
-            let port = host
-                .open_plane("legs-grpc-policy", CANONICAL)
-                .expect("open");
+            let port = state_records::with_records(
+                host.open_plane("legs-grpc-policy", CANONICAL)
+                    .expect("open"),
+            );
             let headers = [pair("a2a-version", b"1.0")];
             let path = format!("/lf.a2a.v1.A2AService/{method}");
             let mut req = request(GRPC, "POST", &path);

@@ -117,14 +117,71 @@ impl CasCaller {
         }
     }
 }
+macro_rules! submitted {
+    ($port:expr, $rpc:expr, $stream:expr, $out:expr) => {{
+        let (port, rpc, stream, out) = (&$port, $rpc, $stream, &mut $out);
+        let req = match (rpc, stream) {
+            (true, _) => request(ROOT_RPC, "POST", "/a2a"),
+            (false, true) => request(ROOT_REST, "POST", "/a2a/message:stream"),
+            (false, false) => request(ROOT_REST, "POST", "/a2a/message:send"),
+        };
+        let body = match (rpc, stream) {
+            (true, true) => STREAM_RPC,
+            (true, false) => SEND_RPC,
+            (false, _) => MESSAGE,
+        };
+        let mut session = port
+            .request(&req, body, &mut |item| out.take(item))
+            .expect("request");
+        assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
+        out.grants.clear();
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_ENTITLE,
+            entitlement(1).as_bytes(),
+            &mut |item| out.take(item),
+        )
+        .expect("grant");
+        assert_eq!(
+            out.asks,
+            [ask(GATE)],
+            "the book is asked before any FORWARD"
+        );
+        out.asks.clear();
+        gate!(port, session, Book::Approved, &mut |item| out.take(item));
+        assert_eq!(out.forwards, [stream]);
+        session
+    }};
+}
+
 macro_rules! settled {
     ($port:expr, $session:expr, $out:expr, $flags:expr, $bytes:expr) => {{
-        agent!($port, $session, $out, $flags, $bytes);
+        $port
+            .piece(
+                &mut $session,
+                plane::FROM_UPSTREAM,
+                CALL_EXCHANGE,
+                $flags,
+                $bytes,
+                &mut |item| $out.take(item),
+            )
+            .expect("agent piece");
         let mut rounds = 0;
         while let Some((flags, bytes)) = $out.replies.pop_front() {
             rounds += 1;
             assert!(rounds <= 64, "production resolver bound");
-            from_core!($port, $session, $out, flags, &bytes);
+            $port
+                .piece(
+                    &mut $session,
+                    plane::FROM_CORE,
+                    0,
+                    flags,
+                    &bytes,
+                    &mut |item| $out.take(item),
+                )
+                .expect("core callback");
         }
     }};
 }

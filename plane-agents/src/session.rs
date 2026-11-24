@@ -161,6 +161,7 @@ pub struct Call {
     ended_now: Option<String>,
     /// The state the caller's record held for the task this request names (None = none recorded, or a create).
     held_state: Option<&'static str>,
+    state_writes: StateWrites,
     /// The context id the caller's record held for that task.
     held_context: Option<String>,
     /// The task's id on each side (docs/a2a.md "Task ids"): busbar's minted for a create, or the one the caller
@@ -869,13 +870,12 @@ impl Plane for A2a {
             }
             plane::FROM_UPSTREAM => {
                 from_upstream(h, s, flags, bytes, out)?;
-                self.keep_finished(s, out)?;
-                self.push_observe(s);
+                flush_states(s, out)?;
                 Ok(())
             }
             plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
                 reject(h, s, bytes, out)?;
-                self.keep_finished(s, out)
+                flush_states(s, out)
             }
             plane::FROM_CORE => self.core_answer(s, flags, bytes, out, &sha256),
             _ => Ok(()),
@@ -1307,22 +1307,16 @@ fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(),
     const REJECTED: &str = "rejected";
     let (status, text) = refusal_of(bytes);
     let fail = RpcFail::refused(status, &text);
-    let (Some(agent), Some(id)) = (s.agent.clone(), s.ids.as_ref().map(|ids| ids.ours.clone()))
+    let (Some(_agent), Some(id)) = (s.agent.clone(), s.ids.as_ref().map(|ids| ids.ours.clone()))
     else {
         return s.refuse(out, &fail);
     };
     handle(out, &id)?;
-    let (key_len, record) =
-        task::record_stamped(&id, &agent, Some(REJECTED), "", Some((h.now_s(), &id)));
-    store(
-        out,
-        plane::LK_CALLER,
-        key_len,
-        task::ttl_for(Some(REJECTED)),
-        &record,
-    )?;
-    chain(h.now_s(), out, &id, None, REJECTED, "", &agent)?;
-    s.ended_now = Some(id.clone());
+    s.state_writes.pending.push(StateObservation {
+        at: h.now_s(),
+        state: Some(REJECTED),
+        context: Some(id.clone()),
+    });
     out.put_fact_text(plane::F_TASK_ID, &id)?;
     s.recorded = true;
     s.held_state = Some(REJECTED);
@@ -1758,7 +1752,10 @@ fn record_task<W: Writer>(
     seen: task::Seen,
     ended: Option<&'static str>,
 ) -> Result<(), Fail> {
-    let (true, Some(agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
+    if s.state_writes.abandoned {
+        return Ok(());
+    }
+    let (true, Some(_agent), Some(ids)) = (tracks(s.op), s.agent.as_deref(), s.ids.as_ref()) else {
         return Ok(());
     };
     // The task is busbar's id: a create's minted one once its answer named the agent's (which the caller was
@@ -1768,6 +1765,9 @@ fn record_task<W: Writer>(
         return Ok(());
     };
     // A task the agent already ended keeps the agent's word; any other ends as `ended` says.
+    if s.held_state.is_some_and(task::is_terminal) {
+        return Ok(());
+    }
     let agent_said = seen.state.or(s.held_state);
     let seen_state = match ended {
         Some(_) if agent_said.is_some_and(task::is_terminal) => agent_said,
@@ -1788,42 +1788,15 @@ fn record_task<W: Writer>(
         .map(|c| if c == far { id } else { c })
         .map(str::to_owned)
         .or_else(|| s.held_context.clone());
-    if state.is_some_and(task::is_terminal) && (fresh || moved.is_some()) {
-        s.ended_now = Some(id.to_owned());
-    }
     if fresh || moved.is_some() {
-        // Which agent holds the task, the last state seen and the agent's own id for it, with ttl 0 while it is
-        // active and the terminal TTL once it has ended.
-        let (key_len, record) = task::record_stamped(
-            id,
-            agent,
+        s.state_writes.pending.push(StateObservation {
+            at: now_s,
             state,
-            far,
-            Some((now_s, context.as_deref().unwrap_or_default())),
-        );
-        store(
-            out,
-            plane::LK_CALLER,
-            key_len,
-            task::ttl_for(state),
-            &record,
-        )?;
+            context: context.clone(),
+        });
     }
     if fresh {
         out.put_fact_text(plane::F_TASK_ID, id)?;
-    }
-    if let Some(moved) = moved {
-        // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
-        // that is the agent's task id is busbar's, as the caller read it.
-        chain(
-            now_s,
-            out,
-            id,
-            s.held_state,
-            moved,
-            context.as_deref().unwrap_or_default(),
-            agent,
-        )?;
     }
     s.held_state = state;
     s.held_context = context;
@@ -1831,26 +1804,208 @@ fn record_task<W: Writer>(
     Ok(())
 }
 
-/// One entry of task `id`'s event chain: it moved `from` (None = first sight) to `state`.
-fn chain<W: Writer>(
-    now_s: u64,
-    out: &mut W,
-    id: &str,
-    from: Option<&str>,
-    state: &str,
-    context: &str,
-    agent: &str,
-) -> Result<(), Fail> {
-    let mut entry = task::chain_key(id).into_bytes();
-    let key_len = entry.len();
-    entry.extend_from_slice(&task::event_entry(
-        now_s,
-        task::event_kind(from, state),
-        context,
+/// The observations from one upstream piece form one conditional update. Core resolves it before
+/// delivering the next piece, including when this piece already ended the client response.
+#[derive(Debug, Default)]
+struct StateWrites {
+    expected: Option<Vec<u8>>,
+    pending: Vec<StateObservation>,
+    proposed: Option<Vec<u8>>,
+    reread: bool,
+    conflicts: u8,
+    abandoned: bool,
+}
+
+#[derive(Debug)]
+struct StateObservation {
+    at: u64,
+    state: Option<&'static str>,
+    context: Option<String>,
+}
+
+const CHECK_TASK_STATE: u32 = 5;
+
+fn flush_states<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    use busbar_plugin_abi::records::{commit as cas, RecPredRec, RecPutRec};
+    let Some(last) = s.state_writes.pending.last() else {
+        return Ok(());
+    };
+    if s.state_writes.proposed.is_some() || s.state_writes.reread {
+        return Err(Fail::unsupported());
+    }
+    let ids = s.ids.as_ref().ok_or_else(Fail::unsupported)?;
+    let agent = s.agent.as_deref().ok_or_else(Fail::unsupported)?;
+    let (key_len, record) = task::record_stamped(
+        &ids.ours,
         agent,
-        state,
-    ));
-    store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)
+        last.state,
+        ids.far.as_deref().unwrap_or_default(),
+        Some((last.at, last.context.as_deref().unwrap_or_default())),
+    );
+    handle(out, &ids.ours)?;
+    let mut pred = record[..key_len].to_vec();
+    if let Some(expected) = &s.state_writes.expected {
+        pred.extend_from_slice(expected);
+    }
+    let mut nested = Reply::new();
+    nested.put_pod_tail(
+        generic::REC_PRED,
+        &RecPredRec {
+            flags: cas::REC_CALLER
+                | if s.state_writes.expected.is_some() {
+                    cas::PRED_EQUALS
+                } else {
+                    cas::PRED_ABSENT
+                },
+            key_len: u32::try_from(key_len).map_err(|_| Fail::unsupported())?,
+        },
+        &pred,
+    )?;
+    nested.put_pod_tail(
+        generic::REC_PUT,
+        &RecPutRec {
+            flags: cas::REC_CALLER,
+            key_len: u32::try_from(key_len).map_err(|_| Fail::unsupported())?,
+            ttl_s: task::ttl_for(last.state),
+        },
+        &record,
+    )?;
+    out.put_pod_tail(
+        tag::COMMIT,
+        &plane::CommitRec {
+            check: CHECK_TASK_STATE,
+            _r: 0,
+        },
+        nested.as_bytes(),
+    )?;
+    s.state_writes.proposed = Some(record[key_len..].to_vec());
+    Ok(())
+}
+
+/// Only accepted observations enter the chain. These metadata records remain legal after END;
+/// no response is produced by either CAS callback.
+fn state_committed<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<bool, Fail> {
+    use busbar_plugin_abi::records::commit as cas;
+    let Some(answer) = Records::new(bytes)
+        .flatten()
+        .filter(|r| r.tag == tag::COMMITTED)
+        .filter_map(|r| r.pod::<plane::CommittedRec>().ok())
+        .find(|r| r.check == CHECK_TASK_STATE)
+    else {
+        return Ok(false);
+    };
+    let proposed = s
+        .state_writes
+        .proposed
+        .take()
+        .ok_or_else(Fail::unsupported)?;
+    let ids = s.ids.as_ref().ok_or_else(Fail::unsupported)?;
+    match answer.outcome {
+        cas::APPLIED => {
+            handle(out, &ids.ours)?;
+            let mut from = s
+                .state_writes
+                .expected
+                .as_deref()
+                .and_then(task::held)
+                .and_then(|h| h.state);
+            for observed in &s.state_writes.pending {
+                if let Some(state) = observed.state.filter(|state| Some(*state) != from) {
+                    let mut entry = task::chain_key(&ids.ours).into_bytes();
+                    let key_len = entry.len();
+                    entry.extend_from_slice(&task::event_entry(
+                        observed.at,
+                        task::event_kind(from, state),
+                        observed.context.as_deref().unwrap_or_default(),
+                        s.agent.as_deref().unwrap_or_default(),
+                        state,
+                    ));
+                    store(out, plane::LK_CALLER | plane::LK_CHAIN, key_len, 0, &entry)?;
+                    from = Some(state);
+                }
+            }
+            if let Some(last) = s.state_writes.pending.last() {
+                s.held_state = last.state;
+                s.held_context = last.context.clone();
+                if last.state.is_some_and(task::is_terminal) {
+                    s.ended_now = Some(ids.ours.clone());
+                }
+            }
+            s.state_writes.expected = Some(proposed);
+            s.state_writes.pending.clear();
+            s.state_writes.conflicts = 0;
+            Ok(true)
+        }
+        cas::CONFLICT => {
+            // A fresh id collision is not permission to mutate the record that already owns it.
+            if s.state_writes.expected.is_none() || s.state_writes.conflicts >= 24 {
+                return Err(Fail::refused_because(
+                    refused::R_INVALID,
+                    "the task state could not be committed",
+                ));
+            }
+            s.state_writes.conflicts += 1;
+            s.state_writes.reread = true;
+            handle(out, &ids.ours)?;
+            out.put_pod_tail(
+                tag::LOOKUP,
+                &LookupRec {
+                    flags: plane::LK_CALLER,
+                    limit: 1,
+                },
+                task::record_key(&ids.ours).as_bytes(),
+            )?;
+            Ok(false)
+        }
+        _ => Err(Fail::refused_because(
+            refused::R_INVALID,
+            "the task state could not be committed",
+        )),
+    }
+}
+
+fn state_reread<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
+    s.state_writes.reread = false;
+    let ids = s.ids.as_ref().ok_or_else(Fail::unsupported)?;
+    let key = task::record_key(&ids.ours);
+    let value = Records::new(bytes)
+        .flatten()
+        .filter(|r| r.tag == tag::LOOKUP_HIT)
+        .filter_map(|r| r.pod_tail::<LookupHit>().ok())
+        .find_map(|(head, tail)| {
+            let n = usize::try_from(head.key_len).ok()?;
+            (head.lookup == 0 && tail.get(..n)? == key.as_bytes())
+                .then(|| tail.get(n..))
+                .flatten()
+        });
+    let held = value.and_then(task::held);
+    let Some(held) =
+        held.filter(|h| Some(h.agent) == s.agent.as_deref() && h.far == ids.far.as_deref())
+    else {
+        // Expiry/deletion is not an invitation to recreate a task from an old call.
+        s.state_writes.pending.clear();
+        s.state_writes.expected = None;
+        s.state_writes.abandoned = true;
+        return Ok(());
+    };
+    s.held_state = held.state;
+    s.held_context = held.context.map(Cow::into_owned);
+    s.state_writes.expected = value.map(<[u8]>::to_vec);
+    if s.held_state.is_some_and(task::is_terminal) {
+        s.state_writes.pending.clear();
+        return Ok(());
+    }
+    // Rebase the observed sequence on the actual record, dropping repeated states. The queue
+    // already stops at its first terminal observation, so the final mutation cannot reopen it.
+    let mut state = s.held_state;
+    s.state_writes.pending.retain(|observation| {
+        if observation.state == state {
+            return false;
+        }
+        state = observation.state;
+        true
+    });
+    flush_states(s, out)
 }
 
 /// The held head of a streamed answer, written as the caller's once the stream's first bytes are relayed (or it
@@ -2060,6 +2215,20 @@ impl A2a {
         out: &mut W,
         sha256: Sha256<'_>,
     ) -> Result<(), Fail> {
+        if flags & plane::P_COMMITTED != 0 {
+            if state_committed(s, bytes, out)? {
+                self.keep_finished(s, out)?;
+                self.push_observe(s);
+            }
+            return Ok(());
+        }
+        if s.state_writes.reread && flags & plane::P_LOOKUP != 0 {
+            state_reread(s, bytes, out)?;
+            if !s.state_writes.abandoned {
+                self.push_observe(s);
+            }
+            return Ok(());
+        }
         if flags & plane::P_EXHAUSTED != 0 {
             if s.mirror.is_some() {
                 // Busbar's own registration with the agent is best effort: the caller's set stands.
@@ -2082,6 +2251,10 @@ impl A2a {
                             .and_then(|n| tail.get(n..))
                             .and_then(task::held);
                         if held.is_some() {
+                            if s.stage == Stage::Looking {
+                                s.state_writes.expected =
+                                    tail.get(head.key_len as usize..).map(<[u8]>::to_vec);
+                            }
                             hit = held;
                         }
                     }
@@ -3645,6 +3818,10 @@ mod interrupted_bookkeeping {
             agent: Some("planner".into()),
             ids: Some(task::Ids::held("ours".into(), "far".into())),
             held_state: Some("working"),
+            state_writes: StateWrites {
+                expected: Some(b"planner\nworking\nfar".to_vec()),
+                ..StateWrites::default()
+            },
             recorded: true,
             responded: true,
             sent_bytes: 17,
@@ -3653,7 +3830,55 @@ mod interrupted_bookkeeping {
         }
     }
 
-    fn assert_finished(call: &Call, out: &Reply, bodies: usize, trailers: usize) {
+    fn assert_finished(call: &mut Call, out: &mut Reply, bodies: usize, trailers: usize) {
+        use busbar_plugin_abi::records::{commit as cas, RecPredRec, RecPutRec};
+        flush_states(call, out).expect("flush task state");
+        let (commit, nested) = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == tag::COMMIT)
+            .expect("conditional task update")
+            .pod_tail::<plane::CommitRec>()
+            .expect("commit header");
+        let (predicate, expected) = Records::new(nested)
+            .flatten()
+            .find(|r| r.tag == generic::REC_PRED)
+            .expect("predicate")
+            .pod_tail::<RecPredRec>()
+            .expect("predicate header");
+        assert_eq!(predicate.flags, cas::REC_CALLER | cas::PRED_EQUALS);
+        assert_eq!(&expected[..predicate.key_len as usize], b"task/ours");
+        assert_eq!(
+            &expected[predicate.key_len as usize..],
+            b"planner\nworking\nfar"
+        );
+        let (put, value) = Records::new(nested)
+            .flatten()
+            .find(|r| r.tag == generic::REC_PUT)
+            .expect("mutation")
+            .pod_tail::<RecPutRec>()
+            .expect("put header");
+        assert_eq!(put.flags, cas::REC_CALLER);
+        assert_eq!(put.ttl_s, task::TERMINAL_TTL_S);
+        assert_eq!(
+            task::held(&value[put.key_len as usize..])
+                .expect("task")
+                .state,
+            Some("failed")
+        );
+        let check = commit.check;
+        let mut response = Reply::new();
+        response
+            .put_pod(
+                tag::COMMITTED,
+                &plane::CommittedRec {
+                    check,
+                    outcome: cas::APPLIED,
+                    failed: 0,
+                    status: 0,
+                },
+            )
+            .expect("host commit answer");
+        assert!(state_committed(call, response.as_bytes(), out).expect("commit callback"));
         let records: Vec<_> = Records::new(out.as_bytes()).flatten().collect();
         assert_eq!(records.iter().filter(|r| r.tag == tag::END).count(), 1);
         assert_eq!(
@@ -3665,18 +3890,22 @@ mod interrupted_bookkeeping {
             trailers
         );
         assert_eq!(records.iter().filter(|r| r.tag == tag::USAGE).count(), 2);
-        let (head, tail) = records
+        let chains: Vec<_> = records
             .iter()
             .filter(|r| r.tag == tag::STORE)
             .filter_map(|r| r.pod_tail::<StoreRec>().ok())
-            .find(|(h, _)| h.flags & plane::LK_CHAIN == 0)
-            .expect("task stored");
-        assert_eq!(head.ttl_s, task::TERMINAL_TTL_S);
+            .collect();
         assert_eq!(
-            task::held(&tail[head.key_len as usize..])
-                .expect("task")
-                .state,
-            Some("failed")
+            chains.len(),
+            1,
+            "accepted transition appends one chain entry"
+        );
+        let (head, tail) = chains[0];
+        assert_eq!(head.flags, plane::LK_CALLER | plane::LK_CHAIN);
+        assert_eq!(&tail[..head.key_len as usize], b"task_event/ours");
+        assert_eq!(
+            &tail[head.key_len as usize..],
+            task::event_entry(42, "task.terminal", "", "planner", "failed")
         );
         assert_eq!(call.held_state, Some("failed"));
     }
@@ -3687,7 +3916,7 @@ mod interrupted_bookkeeping {
         let mut out = Reply::new();
         cut(42, &mut call, &[], &mut out).expect("cut");
         cut(43, &mut call, &[], &mut out).expect("duplicate cut");
-        assert_finished(&call, &out, 0, 1);
+        assert_finished(&mut call, &mut out, 0, 1);
     }
 
     #[test]
@@ -3695,7 +3924,7 @@ mod interrupted_bookkeeping {
         let mut call = working(Binding::JsonRpc);
         let mut out = Reply::new();
         cut(42, &mut call, &[], &mut out).expect("cut");
-        assert_finished(&call, &out, 1, 0);
+        assert_finished(&mut call, &mut out, 1, 0);
     }
 
     #[test]
@@ -3706,6 +3935,6 @@ mod interrupted_bookkeeping {
         let mut out = Reply::new();
         grpc_events(42, &mut call, &mut out).expect("event error");
         cut(42, &mut call, &[], &mut out).expect("bookkeeping");
-        assert_finished(&call, &out, 0, 1);
+        assert_finished(&mut call, &mut out, 0, 1);
     }
 }

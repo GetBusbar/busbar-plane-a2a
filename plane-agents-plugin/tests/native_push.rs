@@ -19,6 +19,9 @@
 //!   token, or the token of a task that has ended is refused 401 and costs nothing further (no judge, no push);
 //! - Busbar's card says `pushNotifications: true` only with an `https` `public_url`.
 
+#[path = "support/state_records.rs"]
+mod state_records;
+
 use base64::Engine as _;
 use busbar_plugin_abi::plane::{
     self, tag, JudgeAns, LookupHit, SignedRec, TrustAns, SIGN_JWS_DETACHED,
@@ -359,11 +362,16 @@ fn head(status: u32) -> Reply {
 /// One `piece` into the session, its effects into the log.
 macro_rules! piece {
     ($port:expr, $session:ident, $from:expr, $exchange:expr, $flags:expr, $bytes:expr, $log:ident) => {
-        $port
-            .piece(&mut $session, $from, $exchange, $flags, $bytes, &mut |o| {
-                $log.take(o)
-            })
-            .expect("the plane takes the piece")
+        crate::state_piece!(
+            $port,
+            &mut $session,
+            $from,
+            $exchange,
+            $flags,
+            $bytes,
+            &mut |o| { $log.take(o) }
+        )
+        .expect("the plane takes the piece")
     };
 }
 
@@ -548,7 +556,8 @@ impl Push {
 #[test]
 fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_callers_webhook() {
     let host = harness();
-    let port = host.open_plane("push-deliver", PUBLISHED).expect("open");
+    let port =
+        state_records::with_records(host.open_plane("push-deliver", PUBLISHED).expect("open"));
     let log = register!(port, "t1", "far-1", 7);
 
     let to_agent = log.to_agent();
@@ -642,7 +651,7 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
 #[test]
 fn native_push_an_http_callback_is_refused_by_scheme_whatever_the_judge_answers() {
     let host = harness();
-    let port = host.open_plane("push-http", PUBLISHED).expect("open");
+    let port = state_records::with_records(host.open_plane("push-http", PUBLISHED).expect("open"));
     for verdict in [
         plane::DEST_ALLOWED,
         plane::DEST_PLAINTEXT,
@@ -705,9 +714,10 @@ fn native_push_an_http_callback_is_refused_by_scheme_whatever_the_judge_answers(
 #[test]
 fn native_push_a_private_callback_is_refused_at_registration() {
     let host = harness();
-    let port = host
-        .open_plane("push-private-set", PUBLISHED)
-        .expect("open");
+    let port = state_records::with_records(
+        host.open_plane("push-private-set", PUBLISHED)
+            .expect("open"),
+    );
     let mut log = Log::default();
     let body = set_body(HOOK);
     let mut session = port
@@ -756,9 +766,10 @@ fn native_push_a_private_callback_is_refused_at_registration() {
 #[test]
 fn native_push_a_callback_turned_private_is_refused_at_delivery() {
     let host = harness();
-    let port = host
-        .open_plane("push-private-deliver", PUBLISHED)
-        .expect("open");
+    let port = state_records::with_records(
+        host.open_plane("push-private-deliver", PUBLISHED)
+            .expect("open"),
+    );
     register!(port, "t1", "far-1", 7);
     let event = br#"{"id":"far-1","kind":"task","status":{"state":"input-required"}}"#;
     let push = push_event!(port, &token_of("far-1", 7), event, plane::DEST_INTERNAL);
@@ -781,7 +792,7 @@ fn native_push_a_callback_turned_private_is_refused_at_delivery() {
 #[test]
 fn native_push_an_event_is_pushed_once_and_never_again_by_the_plane() {
     let host = harness();
-    let port = host.open_plane("push-once", PUBLISHED).expect("open");
+    let port = state_records::with_records(host.open_plane("push-once", PUBLISHED).expect("open"));
     register!(port, "t1", "far-1", 7);
     let token = token_of("far-1", 7);
     let interrupted = br#"{"id":"far-1","kind":"task","status":{"state":"input-required"}}"#;
@@ -804,7 +815,7 @@ fn native_push_an_event_is_pushed_once_and_never_again_by_the_plane() {
 #[test]
 fn native_push_a_token_is_bound_to_its_task_and_dies_with_it() {
     let host = harness();
-    let port = host.open_plane("push-token", PUBLISHED).expect("open");
+    let port = state_records::with_records(host.open_plane("push-token", PUBLISHED).expect("open"));
     register!(port, "t1", "far-1", 7);
     register!(port, "t2", "far-2", 9);
     let event = |far: &str, state: &str| {
@@ -879,7 +890,8 @@ fn native_push_a_token_is_bound_to_its_task_and_dies_with_it() {
 #[test]
 fn native_push_the_push_endpoint_bounds_size_shape_and_volume() {
     let host = harness();
-    let port = host.open_plane("push-bounds", PUBLISHED).expect("open");
+    let port =
+        state_records::with_records(host.open_plane("push-bounds", PUBLISHED).expect("open"));
     register!(port, "t1", "far-1", 7);
     let token = token_of("far-1", 7);
     push_event!(
@@ -912,7 +924,7 @@ fn native_push_the_push_endpoint_bounds_size_shape_and_volume() {
 #[test]
 fn native_push_get_list_and_delete_answer_from_busbar_and_never_echo_the_credential() {
     let host = harness();
-    let port = host.open_plane("push-read", PUBLISHED).expect("open");
+    let port = state_records::with_records(host.open_plane("push-read", PUBLISHED).expect("open"));
     register!(port, "t1", "far-1", 7);
     for (method, path) in [
         ("GET", "/a2a/tasks/t1/pushNotificationConfigs"),
@@ -966,7 +978,7 @@ fn native_push_get_list_and_delete_answer_from_busbar_and_never_echo_the_credent
 #[test]
 fn native_push_the_json_rpc_set_never_hands_the_agent_the_callers_callback() {
     let host = harness();
-    let port = host.open_plane("push-rpc", PUBLISHED).expect("open");
+    let port = state_records::with_records(host.open_plane("push-rpc", PUBLISHED).expect("open"));
     let body = format!(
         r#"{{"jsonrpc":"2.0","id":3,"method":"CreateTaskPushNotificationConfig","params":{{"taskId":"t1","id":"cb-1","url":"{HOOK}","authentication":{{"scheme":"Bearer","credentials":"{}"}}}}}}"#,
         String::from_utf8_lossy(SECRET)
@@ -1101,7 +1113,7 @@ fn native_push_the_json_rpc_set_never_hands_the_agent_the_callers_callback() {
 fn native_push_the_card_states_push_notifications_only_with_an_https_public_url() {
     let host = harness();
     for (config, expected) in [(PUBLISHED, true), (PLAIN, false)] {
-        let port = host.open_plane("push-card", config).expect("open");
+        let port = state_records::with_records(host.open_plane("push-card", config).expect("open"));
         let mut log = Log::default();
         let session = port
             .request(

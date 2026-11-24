@@ -59,6 +59,9 @@
 //! (each hop re-guarded) is ignored because `next_hop` has no production caller: FALSE at the engine head. The plane's
 //! half is green here: [`c31_the_plane_never_follows_a_card_redirect_itself`].
 
+#[path = "support/state_records.rs"]
+mod state_records;
+
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_abi::need::egress;
 use busbar_plugin_abi::plane::{
@@ -368,11 +371,16 @@ fn head(status: u32, pairs: &[(&str, &[u8])]) -> Reply {
 /// One `piece` into the session, its effects into the log.
 macro_rules! piece {
     ($port:expr, $session:ident, $from:expr, $exchange:expr, $flags:expr, $bytes:expr, $log:ident) => {
-        $port
-            .piece(&mut $session, $from, $exchange, $flags, $bytes, &mut |o| {
-                $log.take(o)
-            })
-            .expect("the plane takes the piece")
+        crate::state_piece!(
+            $port,
+            &mut $session,
+            $from,
+            $exchange,
+            $flags,
+            $bytes,
+            &mut |o| { $log.take(o) }
+        )
+        .expect("the plane takes the piece")
     };
 }
 
@@ -440,7 +448,8 @@ fn c15_a_fronted_agents_card_is_served_rewritten() {
     const VENDOR_SIGNATURE: &[u8] = b"VENDOR-SIGNATURE-BYTES";
     const VENDOR_CARD: &[u8] = br#"{"name":"Vendor","version":"1.0","url":"https://backend.vendor.example/a2a","supportedInterfaces":[{"url":"https://backend.vendor.example/a2a","protocolBinding":"JSONRPC"}],"securitySchemes":{"vendorOAuth":{"oauth2SecurityScheme":{"flows":{"clientCredentials":{"tokenUrl":"https://backend.vendor.example/token","scopes":{}}}}}},"security":[{"vendorOAuth":[]}],"signatures":[{"protected":"eyJhbGciOiJFZERTQSJ9","signature":"VENDOR-SIGNATURE-BYTES"}]}"#;
     let host = harness();
-    let port = host.open_plane("promised-c15", PUBLISHED).expect("open");
+    let port =
+        state_records::with_records(host.open_plane("promised-c15", PUBLISHED).expect("open"));
     let mut log = Log::default();
     let mut session = port
         .request(
@@ -661,9 +670,10 @@ fn c16_an_http_callback_is_refused_whatever_core_answers() {
         plane::DEST_ALLOWED,
     ] {
         let host = harness();
-        let port = host
-            .open_plane("promised-c16-http", CANONICAL)
-            .expect("open");
+        let port = state_records::with_records(
+            host.open_plane("promised-c16-http", CANONICAL)
+                .expect("open"),
+        );
         let mut log = Log::default();
         let mut session = port
             .request(
@@ -723,9 +733,10 @@ fn c16_an_http_callback_is_refused_whatever_core_answers() {
 fn c16_an_allowed_https_callback_is_taken_for_delivery() {
     const SET: &[u8] = br#"{"url":"https://hooks.example.com/cb","authentication":{"schemes":["Bearer"],"credentials":"caller-secret"}}"#;
     let host = harness();
-    let port = host
-        .open_plane("promised-c16-deliver", CANONICAL)
-        .expect("open");
+    let port = state_records::with_records(
+        host.open_plane("promised-c16-deliver", CANONICAL)
+            .expect("open"),
+    );
     let mut log = Log::default();
     let mut session = port
         .request(
@@ -788,7 +799,8 @@ fn c53_an_over_budget_call_never_starts_a_task() {
         (ROOT_RPC, "/a2a", SEND_RPC),
     ] {
         let host = harness();
-        let port = host.open_plane("promised-c53", CANONICAL).expect("open");
+        let port =
+            state_records::with_records(host.open_plane("promised-c53", CANONICAL).expect("open"));
 
         // Core's admission refuses before any session: the plane only renders it.
         let mut log = Log::default();
@@ -897,7 +909,8 @@ fn c74_an_unapproved_member_gets_nothing_and_a_held_task_stays_with_its_member()
         plane::FC_NONE
     );
     let host = harness();
-    let port = host.open_plane("promised-c74", TWO_MEMBERS).expect("open");
+    let port =
+        state_records::with_records(host.open_plane("promised-c74", TWO_MEMBERS).expect("open"));
 
     for verdict in [
         plane::DISTRUST_CHANGED,
@@ -1070,7 +1083,8 @@ fn c31_the_plane_never_follows_a_card_redirect_itself() {
     const PRIVATE: &[u8] = b"https://10.0.0.5/.well-known/agent-card.json";
     for status in [301u32, 302, 303, 307, 308] {
         let host = harness();
-        let port = host.open_plane("promised-c31", CANONICAL).expect("open");
+        let port =
+            state_records::with_records(host.open_plane("promised-c31", CANONICAL).expect("open"));
         let redirect = head(status, &[("location", PRIVATE)]);
 
         // The call's look at the card.

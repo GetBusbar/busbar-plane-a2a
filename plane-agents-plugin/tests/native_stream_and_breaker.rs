@@ -27,6 +27,9 @@ mod support;
 #[path = "support/unstamped.rs"]
 mod unstamped;
 
+#[path = "support/state_records.rs"]
+mod state_records;
+
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
 use busbar_plugin_abi::records::{Reply, Writer};
@@ -277,7 +280,8 @@ macro_rules! submitted {
             .expect("request");
         assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
         out.grants.clear();
-        port.piece(
+        crate::state_piece!(
+            port,
             &mut session,
             plane::FROM_CORE,
             0,
@@ -311,32 +315,32 @@ macro_rules! dialled {
 /// One piece of the agent's answer on the call exchange.
 macro_rules! agent {
     ($port:expr, $session:expr, $out:expr, $flags:expr, $bytes:expr) => {
-        $port
-            .piece(
-                &mut $session,
-                plane::FROM_UPSTREAM,
-                CALL_EXCHANGE,
-                $flags,
-                $bytes,
-                &mut |item| $out.take(item),
-            )
-            .expect("the agent's piece")
+        crate::state_piece!(
+            $port,
+            &mut $session,
+            plane::FROM_UPSTREAM,
+            CALL_EXCHANGE,
+            $flags,
+            $bytes,
+            &mut |item| $out.take(item),
+        )
+        .expect("the agent's piece")
     };
 }
 
 /// One answer of core's.
 macro_rules! from_core {
     ($port:expr, $session:expr, $out:expr, $flags:expr, $bytes:expr) => {
-        $port
-            .piece(
-                &mut $session,
-                plane::FROM_CORE,
-                0,
-                $flags,
-                $bytes,
-                &mut |item| $out.take(item),
-            )
-            .expect("core's answer")
+        crate::state_piece!(
+            $port,
+            &mut $session,
+            plane::FROM_CORE,
+            0,
+            $flags,
+            $bytes,
+            &mut |item| $out.take(item),
+        )
+        .expect("core's answer")
     };
 }
 
@@ -346,7 +350,8 @@ macro_rules! from_core {
 fn a_stream_reaches_its_caller_event_by_event_before_the_agent_sends_the_next() {
     for rpc in [false, true] {
         let host = harness();
-        let port = host.open_plane("ps8-live", CANONICAL).expect("open");
+        let port =
+            state_records::with_records(host.open_plane("ps8-live", CANONICAL).expect("open"));
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, true, out);
         let _far = dialled!(port, session);
@@ -398,7 +403,8 @@ fn a_stream_reaches_its_caller_event_by_event_before_the_agent_sends_the_next() 
 fn a_hop_failing_before_the_first_event_answers_502() {
     for rpc in [false, true] {
         let host = harness();
-        let port = host.open_plane("ps8-early", CANONICAL).expect("open");
+        let port =
+            state_records::with_records(host.open_plane("ps8-early", CANONICAL).expect("open"));
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, true, out);
         let _far = dialled!(port, session);
@@ -438,7 +444,8 @@ fn a_hop_failing_before_the_first_event_answers_502() {
 fn a_hop_failing_after_the_first_event_ends_the_stream_and_the_task_failed() {
     for rpc in [false, true] {
         let host = harness();
-        let port = host.open_plane("ps8-late", CANONICAL).expect("open");
+        let port =
+            state_records::with_records(host.open_plane("ps8-late", CANONICAL).expect("open"));
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, true, out);
         let _far = dialled!(port, session);
@@ -503,7 +510,8 @@ fn a_hop_failing_after_the_first_event_ends_the_stream_and_the_task_failed() {
 #[test]
 fn the_plane_states_a_600_second_stream_ceiling_to_core() {
     let host = harness();
-    let port = host.open_plane("ps8-ceiling", CANONICAL).expect("open");
+    let port =
+        state_records::with_records(host.open_plane("ps8-ceiling", CANONICAL).expect("open"));
     // Core bounds the stream by exactly this (its unit deadline for a streamed answer); unstated, core would
     // use the deployment's upstream request timeout instead, a number that is not the plane's.
     assert_eq!(port.session_ceiling_s(), Some(600));
@@ -513,7 +521,8 @@ fn the_plane_states_a_600_second_stream_ceiling_to_core() {
 fn a_stream_cut_at_its_ceiling_is_closed_with_its_task_never_left_submitted() {
     for rpc in [false, true] {
         let host = harness();
-        let port = host.open_plane("ps8-cut", CANONICAL).expect("open");
+        let port =
+            state_records::with_records(host.open_plane("ps8-cut", CANONICAL).expect("open"));
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, true, out);
         let _far = dialled!(port, session);
@@ -561,7 +570,8 @@ fn a_stream_cut_at_its_ceiling_is_closed_with_its_task_never_left_submitted() {
 fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
     // The first instance: a stream whose task is still working when the process goes away.
     let first = harness();
-    let port = first.open_plane("ps8-before", CANONICAL).expect("open");
+    let port =
+        state_records::with_records(first.open_plane("ps8-before", CANONICAL).expect("open"));
     let mut out = Caller::default();
     let mut session = submitted!(port, false, true, out);
     let _far = dialled!(port, session);
@@ -598,7 +608,8 @@ fn an_in_flight_task_is_recorded_and_a_restarted_instance_picks_it_up() {
 
     // The next instance holds no memory of it: only the durable record core reads back.
     let second = harness();
-    let port = second.open_plane("ps8-after", CANONICAL).expect("open");
+    let port =
+        state_records::with_records(second.open_plane("ps8-after", CANONICAL).expect("open"));
     let mut out = Caller::default();
     let path = format!("/a2a/tasks/{ours}");
     let mut session = port
@@ -680,7 +691,7 @@ macro_rules! sent {
 #[test]
 fn a_finished_task_is_kept_300_seconds_and_an_active_one_never_expires() {
     let host = harness();
-    let port = host.open_plane("ps8-ttl", CANONICAL).expect("open");
+    let port = state_records::with_records(host.open_plane("ps8-ttl", CANONICAL).expect("open"));
     for (state, word, ttl) in [
         ("TASK_STATE_COMPLETED", "completed", 300),
         ("TASK_STATE_FAILED", "failed", 300),
@@ -702,7 +713,7 @@ fn a_finished_task_is_kept_300_seconds_and_an_active_one_never_expires() {
 #[test]
 fn at_most_4096_finished_tasks_are_kept_and_the_oldest_goes_first() {
     let host = harness();
-    let port = host.open_plane("ps8-cap", CANONICAL).expect("open");
+    let port = state_records::with_records(host.open_plane("ps8-cap", CANONICAL).expect("open"));
     let mut minted = Vec::with_capacity(4097);
     let mut deleted = Vec::new();
     for _ in 0..4097 {
@@ -727,7 +738,8 @@ fn at_most_4096_finished_tasks_are_kept_and_the_oldest_goes_first() {
 fn an_agent_the_book_does_not_serve_is_refused_before_any_forward_and_makes_no_task() {
     for book in Book::refused() {
         let host = harness();
-        let port = host.open_plane("ps8-unserved", CANONICAL).expect("open");
+        let port =
+            state_records::with_records(host.open_plane("ps8-unserved", CANONICAL).expect("open"));
         let mut out = Caller::default();
         let mut session = port
             .request(
@@ -759,7 +771,8 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
     const TEXT: &str = "no upstream is available for this request";
     for rpc in [false, true] {
         let host = harness();
-        let port = host.open_plane("ps8-tripped", CANONICAL).expect("open");
+        let port =
+            state_records::with_records(host.open_plane("ps8-tripped", CANONICAL).expect("open"));
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, false, out);
         out.audits.clear();
@@ -862,7 +875,8 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
 fn every_delivered_stream_state_is_persisted_before_the_next_piece() {
     for rpc in [false, true] {
         let host = harness();
-        let port = host.open_plane("event-states", CANONICAL).expect("open");
+        let port =
+            state_records::with_records(host.open_plane("event-states", CANONICAL).expect("open"));
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, true, out);
         let _far = dialled!(port, session);
@@ -917,9 +931,10 @@ fn every_delivered_stream_state_is_persisted_before_the_next_piece() {
 fn unary_task_metadata_after_a_large_artifact_is_persisted() {
     for rpc in [false, true] {
         let host = harness();
-        let port = host
-            .open_plane("whole-unary-state", CANONICAL)
-            .expect("open");
+        let port = state_records::with_records(
+            host.open_plane("whole-unary-state", CANONICAL)
+                .expect("open"),
+        );
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, false, out);
         let _far = dialled!(port, session);
@@ -955,9 +970,10 @@ fn unary_task_metadata_after_a_large_artifact_is_persisted() {
 #[test]
 fn an_incomplete_final_event_cannot_erase_the_last_complete_state() {
     let host = harness();
-    let port = host
-        .open_plane("partial-event-state", CANONICAL)
-        .expect("open");
+    let port = state_records::with_records(
+        host.open_plane("partial-event-state", CANONICAL)
+            .expect("open"),
+    );
     let mut out = Caller::default();
     let mut session = submitted!(port, true, true, out);
     let _far = dialled!(port, session);
@@ -1003,7 +1019,9 @@ fn an_unfinished_same_binding_event_cannot_grow_past_the_response_limit() {
     const MAX: usize = 16 * 1024 * 1024;
     for rpc in [false, true] {
         let host = harness();
-        let port = host.open_plane("bounded-stream", CANONICAL).expect("open");
+        let port = state_records::with_records(
+            host.open_plane("bounded-stream", CANONICAL).expect("open"),
+        );
         let mut out = Caller::default();
         let mut session = submitted!(port, rpc, true, out);
         let _far = dialled!(port, session);
