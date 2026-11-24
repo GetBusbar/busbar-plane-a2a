@@ -637,9 +637,35 @@ fn answer_payload(op: Op, value: &Value, to: Leg) -> J<'_> {
 
 /// A send's `configuration`: A2A 0.3's `blocking` is A2A 1.0's `returnImmediately` negated. A push config set
 /// inline is never forwarded (the request is refused before), so none is carried.
-fn configuration(value: &Value, v1: bool, default_blocking: Option<bool>) -> J<'_> {
+fn configuration(
+    value: &Value,
+    v1: bool,
+    default_blocking: Option<bool>,
+    source_v1: bool,
+) -> J<'_> {
+    let preferred = if source_v1 {
+        "returnImmediately"
+    } else {
+        "blocking"
+    };
+    // Keep the tolerated alternate spelling only when the caller's own field is absent.
+    // Select before writing, so mixed shapes cannot produce duplicate target members.
+    let selected = if value.get(preferred).is_some() {
+        preferred
+    } else if source_v1 {
+        "blocking"
+    } else {
+        "returnImmediately"
+    };
     let mut out = Vec::new();
+    let mut flag_seen = false;
     for (name, member) in members(value) {
+        if matches!(name, "blocking" | "returnImmediately") {
+            if name != selected || flag_seen {
+                continue;
+            }
+            flag_seen = true;
+        }
         match (name, v1) {
             ("acceptedOutputModes" | "historyLength", _) => out.push((name, J::Raw(member))),
             ("blocking", true) => {
@@ -652,13 +678,15 @@ fn configuration(value: &Value, v1: bool, default_blocking: Option<bool>) -> J<'
                     out.push(("blocking", J::Bool(!b)));
                 }
             }
-            ("blocking", false) | ("returnImmediately", true) => out.push((name, J::Raw(member))),
+            ("blocking", false) | ("returnImmediately", true) => {
+                if !member.is_null() || default_blocking.is_none() {
+                    out.push((name, J::Raw(member)));
+                }
+            }
             _ => {}
         }
     }
-    if value.get("blocking").is_none_or(Value::is_null)
-        && value.get("returnImmediately").is_none_or(Value::is_null)
-    {
+    if value.get(selected).is_none_or(Value::is_null) {
         if let Some(blocking) = default_blocking {
             out.push(if v1 {
                 ("returnImmediately", J::Bool(!blocking))
@@ -696,7 +724,10 @@ fn params(op: Op, value: &Value, from: Leg, to: Leg) -> J<'_> {
         match name {
             "message" if op.creates_task() => out.push(("message", message(member, v1))),
             "configuration" if op.creates_task() => {
-                out.push(("configuration", configuration(member, v1, default_blocking)));
+                out.push((
+                    "configuration",
+                    configuration(member, v1, default_blocking, from.v1),
+                ));
             }
             "tenant" if !v1 => {}
             _ if keep.contains(&name) => out.push((name, J::Raw(member))),
