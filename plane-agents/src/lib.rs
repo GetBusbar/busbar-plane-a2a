@@ -315,13 +315,6 @@ pub(crate) struct Agent {
     /// The pin mechanism: what the card must prove before it is sighted.
     pub(crate) pin: migrate::Mechanism,
     /// The protocol the agent speaks (the registration's lent `protocol` word).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the AG-UI browser line in session.rs (FINISH-g5-agui T4); remove then"
-        )
-    )]
     pub(crate) protocol: migrate::Protocol,
     /// `reverify_ttl` in nanoseconds; 0 = the card is looked at before every call.
     pub(crate) reverify_ns: u64,
