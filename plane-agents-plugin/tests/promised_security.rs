@@ -61,9 +61,7 @@
 //! half is green here: [`c31_the_plane_never_follows_a_card_redirect_itself`].
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{
-    self, tag, EntitleAns, JudgeAns, LookupHit, RefusalRec, SignedRec, TrustAns,
-};
+use busbar_plugin_abi::plane::{self, tag, EntitleAns, JudgeAns, LookupHit, RefusalRec, TrustAns};
 use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, Writer};
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::suites::PlaneIn;
@@ -432,7 +430,7 @@ fn urls<'v>(value: &'v serde_json::Value, out: &mut Vec<&'v str>) {
 /// is Busbar's, the one scheme is `busbarA2aInbound`, and nothing of the backend's address, schemes or signature is
 /// left, byte-searched. Core is played as far as such a request may need it: every grant held, every trust question
 /// answered as an approved card that verifies, a task lookup a miss, every exchange the plane opens answered by the
-/// backend's own card, and the host holding a signing key.
+/// backend's own card. Core is never asked to sign: the card is served unsigned (SIGN is not in the plane ABI).
 #[test]
 fn c15_a_fronted_agents_card_is_served_rewritten() {
     const BACKEND: &[u8] = b"backend.vendor.example";
@@ -453,10 +451,7 @@ fn c15_a_fronted_agents_card_is_served_rewritten() {
             &mut |o| log.take(o),
         )
         .expect("the card request");
-    const BUSBAR_PROTECTED: &str = "eyJhbGciOiJFZERTQSIsImtpZCI6ImJ1c2Jhci1hMmEtY2FyZC0xIn0";
-    const BUSBAR_SIGNATURE: &str = "BUSBAR-SIGNATURE";
     let card_head = head(200, &[("content-type", b"application/json")]);
-    let mut signed = 0usize;
     let mut asked = [0usize; 4];
     let mut fed: Vec<u32> = Vec::new();
     for _ in 0..16 {
@@ -528,40 +523,6 @@ fn c15_a_fronted_agents_card_is_served_rewritten() {
             );
             continue;
         }
-        // The host holds a signing key: each SIGN is answered with Busbar's signature.
-        if log.count("sign") > signed {
-            let mut answer = Reply::new();
-            for detail in log.of("sign").skip(signed) {
-                let mut nested = Reply::new();
-                nested
-                    .put_text(tag::SG_PROTECTED, BUSBAR_PROTECTED)
-                    .expect("protected");
-                nested
-                    .put_text(tag::SG_SIGNATURE, BUSBAR_SIGNATURE)
-                    .expect("signature");
-                answer
-                    .put_pod_tail(
-                        tag::SIGNED,
-                        &SignedRec {
-                            check: check_of(detail),
-                            status: 0,
-                        },
-                        nested.as_bytes(),
-                    )
-                    .expect("signed");
-            }
-            signed = log.count("sign");
-            piece!(
-                port,
-                session,
-                plane::FROM_CORE,
-                0,
-                plane::P_SIGNED,
-                answer.as_bytes(),
-                log
-            );
-            continue;
-        }
         if log.count("forward") > 0 && fed.is_empty() {
             fed.push(0);
             port.upstream(&mut session, &target("vendor", "/backend", 0), &mut |o| {
@@ -587,6 +548,12 @@ fn c15_a_fronted_agents_card_is_served_rewritten() {
     }
     port.end(session, &mut |o| log.take(o)).expect("end");
 
+    // SIGN left the plane ABI (INTERFACE-MOVE row 8, PLANE-SIGN ruling): core is asked to sign nothing.
+    assert_eq!(
+        log.count("sign"),
+        0,
+        "no SIGN is asked for a fronted agent's card"
+    );
     // What leaves for the client never names the backend, its schemes or its signature.
     let served = log.to_client();
     for leak in [BACKEND, BACKEND_SCHEME, VENDOR_SIGNATURE] {
@@ -620,27 +587,10 @@ fn c15_a_fronted_agents_card_is_served_rewritten() {
             "an endpoint is not Busbar's: {endpoint}"
         );
     }
-    // The vendor's signature is removed and Busbar's replaces it, over exactly the document served.
-    assert_eq!(
-        card["signatures"],
-        serde_json::json!([{"protected": BUSBAR_PROTECTED, "signature": BUSBAR_SIGNATURE}]),
-        "Busbar's signature, and no other"
-    );
-    let asked_to_sign: Vec<&[u8]> = log.of("sign").collect();
-    assert_eq!(asked_to_sign.len(), 1, "one signature asked");
-    let payload = &asked_to_sign[0][asked_to_sign[0]
-        .iter()
-        .position(|b| *b == b' ')
-        .map_or(0, |at| at + 1)..];
-    let mut unsigned = card.clone();
-    if let Some(members) = unsigned.as_object_mut() {
-        members.remove("signatures");
-    }
-    let payload: serde_json::Value =
-        serde_json::from_slice(payload).expect("the signed payload is JSON");
-    assert_eq!(
-        payload, unsigned,
-        "what is signed is the card served, without its signatures"
+    // The vendor's signature is removed and none replaces it: the card is served unsigned, with no `signatures`.
+    assert!(
+        card.get("signatures").is_none(),
+        "the served card is unsigned: {card}"
     );
 }
 
