@@ -351,10 +351,12 @@ fn every_grpc_case_bills_exactly_its_pinned_protobuf_frames() {
             "{} answer",
             case.id
         );
+        // The plane declares no per-request unit (USAGE_CLASSES: request bytes, response bytes, tasks), so a case
+        // never expects one: core counts none for this plane.
         assert_eq!(
             units.get("per_request"),
-            Some(&1),
-            "{} request unit",
+            None,
+            "{} bills no per_request unit",
             case.id
         );
     }
