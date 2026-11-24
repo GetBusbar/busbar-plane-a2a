@@ -4440,8 +4440,14 @@ mod grpc_conformance {
                     ..Call::default()
                 };
                 let mut head = Reply::new();
-                head.put_pod(generic::H_STATUS, &U32Rec { value: status })
-                    .expect("head status");
+                head.put_pod(
+                    generic::H_STATUS,
+                    &busbar_plugin_abi::records::U32Rec {
+                        value: status,
+                        _r: 0,
+                    },
+                )
+                .expect("head status");
                 head.put_pair(generic::PAIR, "content-type", b"application/json")
                     .expect("head MIME type");
                 let mut out = Reply::new();

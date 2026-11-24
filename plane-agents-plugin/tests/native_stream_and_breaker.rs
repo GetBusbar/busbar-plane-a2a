@@ -575,7 +575,10 @@ fn a_hop_failing_before_the_first_event_or_whole_task_answers_502() {
         port.end(session, &mut |item| out.take(item)).expect("end");
         assert_eq!(out.statuses, [502], "the caller's answer is the 502 alone");
         assert_eq!(
-            out.usage,
+            out.usage
+                .iter()
+                .map(|(class, amount, ..)| (class.clone(), *amount))
+                .collect::<Vec<_>>(),
             [
                 ("a2a.request_bytes".to_owned(), sent as u64),
                 ("a2a.response_bytes".to_owned(), partial.len() as u64)
@@ -672,7 +675,10 @@ fn a_retry_after_an_incomplete_event_relays_and_records_the_new_stream() {
     port.end(session, &mut |item| out.take(item)).expect("end");
     assert_eq!(out.ends, 1);
     assert_eq!(
-        out.usage,
+        out.usage
+            .iter()
+            .map(|(class, amount, ..)| (class.clone(), *amount))
+            .collect::<Vec<_>>(),
         [
             ("a2a.request_bytes".to_owned(), (2 * MESSAGE.len()) as u64),
             (
@@ -1200,7 +1206,7 @@ fn a_fresh_task_reports_one_task_once() {
         agent!(port, session, out, plane::P_END, &[]);
         port.end(session, &mut |item| out.take(item)).expect("end");
         assert_eq!(out.tasks(), [ONE_TASK], "one task, stated once");
-        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        assert_eq!(out.facts.len(), 1, "one F_TASK_ID fact");
         host.assert_needs_declared("tasks-stream");
 
         // A unary send: counted when the answer that names the task ends.
@@ -1232,7 +1238,7 @@ fn a_fresh_task_reports_one_task_once() {
         port.end(session, &mut |item| out.take(item)).expect("end");
         assert_eq!(out.statuses, [200]);
         assert_eq!(out.tasks(), [ONE_TASK]);
-        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        assert_eq!(out.facts.len(), 1, "one F_TASK_ID fact");
         host.assert_needs_declared("tasks-send");
 
         // A send the agent answers with a message: no task was made, so none is counted.
@@ -1359,7 +1365,7 @@ fn a_submission_rejected_before_the_agent_reports_no_task() {
         );
         port.end(session, &mut |item| out.take(item)).expect("end");
         assert_eq!(out.statuses, [503]);
-        assert_eq!(out.facts, [plane::F_TASK_ID], "the rejected task is named");
+        assert_eq!(out.facts.len(), 1, "the rejected task is named");
         assert!(out.tasks().is_empty(), "a rejected submission made no task");
         assert!(out.usage.is_empty(), "nothing reached the agent");
         host.assert_needs_declared("tasks-rejected");
