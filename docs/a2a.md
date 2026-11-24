@@ -49,9 +49,41 @@ A caller needs a grant for the agent. The agents plane maps A2A message parts th
 
 ### Caller dialects: A2A and AG-UI
 
-The agents plane serves two caller dialects: `a2a` and `ag-ui`. AG-UI is a served dialect beside A2A, not an unserved protocol. A browser run in the AG-UI dialect is decoded into the same typed agents representation as an A2A message, so grants and gates apply identically.
+Each registered agent speaks one protocol: `a2a` or `ag-ui`. An A2A agent is reached on the A2A routes. An AG-UI agent is reached only from a browser, on the two browser routes in [Browser callers addressing an agent](#browser-callers-addressing-an-agent). Busbar does not translate between the two: it never speaks A2A to an AG-UI agent, and never serves an A2A agent on a browser route.
 
-An inline registration that states no protocol is an A2A agent: `a2a` is the default dialect. A named registration takes the `protocol` of its provider, so a `providers:` entry declaring `protocol: ag-ui` registers an AG-UI agent and one declaring `protocol: a2a` registers an A2A agent.
+An inline registration that states no protocol is an A2A agent: `a2a` is the default. A named registration takes the `protocol` of its provider, so a `providers:` entry declaring `protocol: ag-ui` registers an AG-UI agent and one declaring `protocol: a2a` registers an A2A agent. Any other word is refused at load, naming the agent.
+
+An AG-UI agent publishes no card, so nothing is fetched, verified or sighted for it. Its trust comes from two things the operator writes:
+
+- **A pinned connection.** Its `pin` must be `cert_spki`, with the key pin on the provider (`tls.pin_spki`), or `mtls`. `jws_issuer_key` (there is no card to sign) and `unpinned` are refused at load.
+- **An approval in config.** Approve the agent under `trust.agents.<name>.items`, with the item `run`. `POST /api/v1/admin/agents/{name}/connect` and `/approve` do not apply: there is nothing to sight.
+
+```yaml
+providers:
+  helper-agui:
+    protocol: ag-ui
+    url: https://helper.vendor.example/agent
+    tls: { pin_spki: ["sha256:<64 lowercase hex>"] }
+    auth: helper-outbound
+
+agents:
+  format: 2
+  agents:
+    helper:
+      provider: helper-agui
+      pin: cert_spki
+      browser_origins: ["https://app.example"]
+
+trust:
+  agents:
+    helper:
+      items:
+        run: "sha256:<64 lowercase hex>"
+```
+
+Core checks the pin when it dials, before any request byte is sent, and checks the approval on every call. An AG-UI agent that is not approved is refused by core and is never dialled.
+
+An AG-UI agent named on an A2A route (JSON-RPC, HTTP+JSON, gRPC or its card) is refused with HTTP 400 and the message ``agent `<name>` speaks ag-ui; call /a2a/ag-ui/<name>``. It is never dialled as A2A. The operator's `connect` reports that the agent has no card.
 
 ## Configuration
 
@@ -91,7 +123,7 @@ Unstamped 1.5 registrations used a `pin` object and `upstream_credential`. Durin
 
 A registration states where the agent is in one of two forms. Both are judged by core's one connection resolver, and the plane's own bag holds the same thing either way: this plane's keys, never a url, `auth` or `tls`.
 
-The library form names an entry of the top-level `providers:` library. The entry belongs to this plane when its `protocol` is `a2a` (the one upstream dialect word this plane declares) or when it states no protocol, since this is a single-word plane. It carries the connection (`url`, `tls`, `auth`, `upstream_credentials`, `allow_private`, `insecure_transport`); core refuses a reference to an entry whose protocol is another plane's, naming the entry, its protocol and both blocks. The entry says only that the endpoint is an A2A agent: which of the three bindings is used is negotiated from the agent's card.
+The library form names an entry of the top-level `providers:` library. The entry belongs to this plane when its `protocol` is `a2a` or `ag-ui`, the two words this plane declares. It carries the connection (`url`, `tls`, `auth`, `upstream_credentials`, `allow_private`, `insecure_transport`); core refuses a reference to an entry whose protocol is another plane's, naming the entry, its protocol and both blocks. An `a2a` entry says only that the endpoint is an A2A agent: which of the three bindings is used is negotiated from the agent's card. An `ag-ui` entry registers an AG-UI agent; see [Caller dialects: A2A and AG-UI](#caller-dialects-a2a-and-ag-ui).
 
 ```yaml
 providers:
@@ -461,19 +493,49 @@ The subject is booted on loopback rather than against a deployed URL, with a sig
 
 The suite covers delegation through the cases it drives. For fronted-agent card discovery and mounted bindings, see [What Busbar publishes](#what-busbar-publishes).
 
-### Browser callers addressing an A2A agent
+### Browser callers addressing an agent
 
-A browser can address a named agent on either of these POST routes.
+A browser reaches an AG-UI agent on either of these POST routes. Both answer with a server-sent event (SSE) stream.
 
-| Caller | Path |
-|---|---|
-| AG-UI | `/a2a/ag-ui/{agent_id}` |
-| Vercel AI SDK useChat | `/a2a/ui-message-stream/{agent_id}` |
+| Caller | Path | Request body | Response |
+|---|---|---|---|
+| AG-UI client | `/a2a/ag-ui/{agent_id}` | an AG-UI `RunAgentInput` | the agent's AG-UI events |
+| Vercel AI SDK `useChat` | `/a2a/ui-message-stream/{agent_id}` | the `useChat` request (`id`, `messages`) | a UI message stream |
 
-Set `browser_origins` on the agent registration to list exact origins, for example
+The agent must be registered with `protocol: ag-ui`, pinned and approved (see [Caller dialects: A2A and AG-UI](#caller-dialects-a2a-and-ag-ui)).
+
+**Origins.** Set `browser_origins` on the agent registration to list exact origins, for example
 `browser_origins: ["https://app.example"]`. An omitted or empty list admits only requests
-without an Origin header. An unlisted origin, including localhost, or multiple Origin headers
-gets HTTP 403. Core still authenticates the caller. The plane checks the caller's
-`agent:<agent_id>` grant and answers HTTP 400 naming `a2a` for a browser run addressed to
-an A2A backend. An agent registered with `protocol: ag-ui` is the AG-UI dialect's own backend;
-see "Caller dialects: A2A and AG-UI".
+without an Origin header. An unlisted origin, including localhost, or more than one Origin header
+gets HTTP 403. The plane adds no CORS headers itself: the preflight and the response's CORS headers come from a
+`cors` responder on core's auth chain (see [Configuration: Browser origins and auth responders](/docs/configuration/#browser-origins-and-auth-responders)).
+Core still authenticates the caller.
+
+**The order of checks.** A browser call is checked in this order. The first check that fails answers, and nothing after it runs. Every refusal is a JSON error body, never an SSE stream.
+
+| Step | Refusal | HTTP |
+|---|---|---|
+| 1. The path names a registered agent. | `no such agent` | 404 |
+| 2. The Origin is one of the agent's `browser_origins`. | `origin is not allowed for this agent` | 403 |
+| 3. The body is a valid `RunAgentInput` (AG-UI route) or a valid `useChat` request with only text parts (`useChat` route). | names what is wrong | 400 |
+| 4. The caller holds the `agent:<agent_id>` grant. | core's grant refusal | 403 |
+| 5. The agent speaks `ag-ui`. An A2A agent is refused here, naming `a2a`. | names the protocol | 400 |
+| 6. Core verifies the destination: the approval under `trust.agents.<name>.items` and, at dial, the pinned connection. | core's trust refusal, audited `destination_unverified` | core's status |
+
+Steps 1 to 4 run before the agent is contacted, and a caller without the grant learns nothing about the agent's protocol. A refusal at step 6 means the agent was never sent the request.
+
+**The AG-UI route.** The agent's AG-UI events are relayed to the browser one at a time, each one checked before it is sent: the events must come in a valid order and carry the run's own thread and run ids, and each event is at most 512 KiB. An error text the agent sends in `RUN_ERROR` is replaced by a fixed message; the agent's own text never reaches the browser. If the agent fails before its first valid event, the browser gets a JSON error. After that, a failure ends the stream with a fixed `RUN_ERROR` event.
+
+**The `useChat` route.** Busbar turns the `useChat` request into an AG-UI run: the request's `id` becomes the thread id, and Busbar picks a fresh run id. Only text parts are accepted; a message with any other part (a file, an image, a tool call) is refused with HTTP 400 and is not sent. The answer is a UI message stream with the response header `x-vercel-ai-ui-message-stream: v1`. The agent's events are mapped as follows:
+
+| AG-UI event | UI message stream part |
+|---|---|
+| `RUN_STARTED` | `start` |
+| `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTENT`, `TEXT_MESSAGE_END` | `text-start`, `text-delta`, `text-end` |
+| `REASONING_*` | `reasoning-start`, `reasoning-delta`, `reasoning-end` |
+| `RUN_FINISHED` | `finish`, then `data: [DONE]` |
+| `RUN_ERROR` | `error` with the fixed text `agent run failed` |
+
+Tool-call, state and other events are dropped from the browser's stream: they are not mapped. Output hooks judge each checked AG-UI event as the agent sent it, so they see at least what the browser receives.
+
+**Billing.** A browser run is billed in the same usage classes as an A2A call: `a2a.request_bytes` for the bytes sent to the agent and `a2a.response_bytes` for the bytes received from it, each stated once per run. An AG-UI run is not an A2A task, so it counts no `tasks` and keeps no task record. If the browser goes away mid-stream, Busbar closes the connection to the agent (AG-UI has no cancel call) and still bills the bytes the agent sent up to that point. Core's session time limit still caps a long stream.
