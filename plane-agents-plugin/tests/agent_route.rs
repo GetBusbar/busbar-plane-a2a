@@ -373,3 +373,249 @@ fn posting_a_browser_submission_to_an_a2a_send_endpoint_names_the_protocol() {
         }
     }
 }
+
+/// A call that names no agent (no `/a2a/agents/{agent_id}`, no `?agent=`) in a deployment of more than one: the
+/// gRPC line (whose path a client cannot choose) and the mount's JSON-RPC endpoint. docs/a2a.md "Resolving an
+/// agent at the plane endpoint": the caller's grants decide, and only when they name exactly one agent.
+mod unnamed {
+    use busbar_plugin_abi::plane::{self, tag, EntitleAns};
+    use busbar_plugin_abi::records::{Reply, Writer};
+    use busbar_plugin_abi::types::{Bytes, Pair, Str};
+    use busbar_plugin_test::PlaneOut;
+
+    use super::{declared, harness, request, route_of, POST, TWO};
+
+    /// What the plane said: its ENTITLE asks, the parties it asks the trust book about, its answer.
+    #[derive(Default)]
+    struct Said {
+        grants: Vec<(u32, String)>,
+        trusted: Vec<String>,
+        lookups: usize,
+        statuses: Vec<u16>,
+        trailing: bool,
+        trailers: Vec<(String, Vec<u8>)>,
+        body: Vec<u8>,
+    }
+
+    impl Said {
+        fn take(&mut self, out: PlaneOut<'_>) {
+            match out {
+                PlaneOut::Entitle { check, grant } => self.grants.push((check, grant.to_owned())),
+                PlaneOut::Trust { party, .. } => self.trusted.push(party.to_owned()),
+                PlaneOut::Lookup { .. } => self.lookups += 1,
+                PlaneOut::Respond { status } => self.statuses.push(status),
+                PlaneOut::Trailers => self.trailing = true,
+                PlaneOut::Header(name, value) if self.trailing => {
+                    self.trailers.push((name.to_owned(), value.to_vec()));
+                }
+                PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
+                _ => {}
+            }
+        }
+
+        fn trailer(&self, name: &str) -> Option<String> {
+            self.trailers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        }
+    }
+
+    /// One gRPC length-prefixed message (uncompressed).
+    fn framed(message: &[u8]) -> Vec<u8> {
+        let mut out = vec![0];
+        out.extend_from_slice(&u32::try_from(message.len()).expect("small").to_be_bytes());
+        out.extend_from_slice(message);
+        out
+    }
+
+    /// One length-delimited protobuf field.
+    fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![number << 3 | 2, u8::try_from(bytes.len()).expect("short")];
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    /// `SendMessageRequest { message: Message { message_id "m-1", role USER, parts [text hello] } }`, framed.
+    fn grpc_send() -> Vec<u8> {
+        let mut message = field(1, b"m-1");
+        message.extend([0x20, 1]);
+        message.extend(field(5, &field(1, b"hello")));
+        framed(&field(2, &message))
+    }
+
+    const RPC_SEND: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hi"}]}}}"#;
+    const RPC_LIST: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"ListTasks","params":{}}"#;
+
+    /// Core's ENTITLE_ANS for each `(check, granted)`, in one answer.
+    fn answers(granted: &[(u32, bool)]) -> Reply {
+        let mut answer = Reply::new();
+        for &(check, granted) in granted {
+            answer
+                .put_pod(
+                    tag::ENTITLE_ANS,
+                    &EntitleAns {
+                        check,
+                        granted: u32::from(granted),
+                    },
+                )
+                .expect("grant answer");
+        }
+        answer
+    }
+
+    /// Sends `body` on `path` (TWO: `billing` and `travel` registered, neither named), checks the plane asked core
+    /// about each registered agent's grant in one answer, then answers those asks with `granted` (billing's, then
+    /// travel's) and returns what the plane said after.
+    fn unnamed(path: &str, body: &[u8], granted: [bool; 2]) -> Said {
+        let table = declared();
+        let route = route_of(&table, POST, path).expect("mounted");
+        let host = harness();
+        let port = host.open_plane("agent-from-grant", TWO).expect("open");
+        let content_type = [Pair {
+            name: Str::new("content-type"),
+            value: Bytes::new(if path.starts_with("/lf.") {
+                b"application/grpc"
+            } else {
+                b"application/json"
+            }),
+        }];
+        let mut req = request(route, "POST", path);
+        req.headers = &content_type;
+        let mut asked = Said::default();
+        let mut session = port
+            .request(&req, body, &mut |item| asked.take(item))
+            .expect("request");
+        assert!(
+            asked.statuses.is_empty(),
+            "{path}: answered {:?} before any grant: {}",
+            asked.statuses,
+            String::from_utf8_lossy(&asked.body)
+        );
+        assert_eq!(
+            asked.grants,
+            [
+                (1, "agent:billing".to_owned()),
+                (2, "agent:travel".to_owned())
+            ],
+            "{path}: every registered agent's grant is asked, once, in one answer"
+        );
+        let mut said = Said::default();
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_ENTITLE,
+            answers(&[(1, granted[0]), (2, granted[1])]).as_bytes(),
+            &mut |item| said.take(item),
+        )
+        .expect("entitlement");
+        said
+    }
+
+    /// One grant and no name: that agent is the call's target, on the gRPC line as on JSON-RPC, and the call goes
+    /// on to the trust book for it, as a call that named it does.
+    #[test]
+    fn a_call_naming_no_agent_goes_to_the_one_agent_the_caller_is_granted() {
+        for (path, body) in [
+            ("/lf.a2a.v1.A2AService/SendMessage", grpc_send()),
+            ("/a2a", RPC_SEND.to_vec()),
+        ] {
+            for (granted, agent) in [([false, true], "travel"), ([true, false], "billing")] {
+                let said = unnamed(path, &body, granted);
+                assert!(
+                    said.statuses.is_empty(),
+                    "{path}: refused {:?}: {}",
+                    said.statuses,
+                    String::from_utf8_lossy(&said.body)
+                );
+                assert!(said.grants.is_empty(), "{path}: the grant is asked once");
+                assert_eq!(said.trusted, [agent], "{path}");
+            }
+        }
+    }
+
+    /// One grant and no name on a `ListTasks`: the list is the granted agent's (core's LOOKUP of the caller's
+    /// records is asked, nothing refused).
+    #[test]
+    fn a_list_naming_no_agent_lists_the_one_agent_the_caller_is_granted() {
+        let said = unnamed("/a2a", RPC_LIST, [false, true]);
+        assert!(
+            said.statuses.is_empty(),
+            "refused {:?}: {}",
+            said.statuses,
+            String::from_utf8_lossy(&said.body)
+        );
+        assert_eq!(said.lookups, 1);
+    }
+
+    /// Two grants and no name: never one picked among several. Refused INVALID_PARAMS (gRPC INVALID_ARGUMENT)
+    /// with the remedy naming how to choose; no grant at all is refused the same way, as before.
+    #[test]
+    fn a_call_naming_no_agent_with_several_grants_or_none_is_refused_with_how_to_choose() {
+        for granted in [[true, true], [false, false]] {
+            let said = unnamed("/lf.a2a.v1.A2AService/SendMessage", &grpc_send(), granted);
+            assert!(said.trusted.is_empty(), "{granted:?}: no agent is chosen");
+            assert_eq!(said.statuses, [200], "gRPC states its refusal in trailers");
+            assert_eq!(
+                said.trailer("grpc-status").as_deref(),
+                Some("3"),
+                "{granted:?}"
+            );
+            let words = said.trailer("grpc-message").unwrap_or_default();
+            assert!(words.contains("agents"), "{granted:?}: {words}");
+            assert!(words.contains("agent="), "{granted:?}: {words}");
+
+            let said = unnamed("/a2a", RPC_SEND, granted);
+            assert!(said.trusted.is_empty(), "{granted:?}: no agent is chosen");
+            assert_eq!(said.statuses, [400], "{granted:?}");
+            let body: serde_json::Value = serde_json::from_slice(&said.body).expect("JSON");
+            assert_eq!(body["error"]["code"], -32602, "{body}");
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("/a2a/agents/{agent}"), "{body}");
+            assert!(message.contains("?agent="), "{body}");
+            if granted == [true, true] {
+                assert!(message.contains("more than one agent"), "{body}");
+                assert!(
+                    !message.contains("billing") && !message.contains("travel"),
+                    "the refusal names no agent: {body}"
+                );
+            }
+        }
+    }
+
+    /// A named agent the caller is not granted is refused as before: its grant alone is asked, and a refused grant
+    /// is the 403, whatever else the caller holds.
+    #[test]
+    fn a_named_agent_outside_the_grants_is_refused_as_before() {
+        let table = declared();
+        let path = "/a2a/agents/billing";
+        let route = route_of(&table, POST, path).expect("mounted");
+        let host = harness();
+        let port = host
+            .open_plane("agent-from-grant-named", TWO)
+            .expect("open");
+        let mut asked = Said::default();
+        let mut session = port
+            .request(&request(route, "POST", path), RPC_SEND, &mut |item| {
+                asked.take(item)
+            })
+            .expect("request");
+        assert_eq!(asked.grants, [(1, "agent:billing".to_owned())]);
+        let mut said = Said::default();
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_ENTITLE,
+            answers(&[(1, false)]).as_bytes(),
+            &mut |item| said.take(item),
+        )
+        .expect("entitlement");
+        assert!(said.trusted.is_empty());
+        assert_eq!(said.statuses, [403]);
+        let body: serde_json::Value = serde_json::from_slice(&said.body).expect("JSON");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("agent:billing"), "{body}");
+    }
+}
