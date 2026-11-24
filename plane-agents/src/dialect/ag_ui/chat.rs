@@ -9,11 +9,9 @@ use busbar_contract::protocol::sse_lines;
 use serde::Serialize;
 use sonic_rs::{JsonValueTrait, Value};
 
-use super::stream::StreamError;
+use super::stream::{fits_id, StreamError};
 use crate::json;
 
-/// Longest chat or message id carried into the agent's run input.
-const MAX_ID: usize = 256;
 const DONE: &[u8] = b"data: [DONE]\n\n";
 const RUN_FAILED: &str = "agent run failed";
 
@@ -52,11 +50,10 @@ fn text<'a>(value: &'a Value, key: &'a str) -> Result<&'a str, StreamError> {
     one(value, key)?.as_str().ok_or(StreamError::InvalidRequest)
 }
 
-/// A caller-chosen id: printable ASCII without spaces, at most [`MAX_ID`] bytes.
+/// A caller-chosen id under the id rule ([`fits_id`]).
 fn id(value: &Value) -> Result<&str, StreamError> {
     let id = text(value, "id")?;
-    let fits = !id.is_empty() && id.len() <= MAX_ID && id.bytes().all(|b| b.is_ascii_graphic());
-    fits.then_some(id).ok_or(StreamError::InvalidRequest)
+    fits_id(id).then_some(id).ok_or(StreamError::InvalidRequest)
 }
 
 /// Render a useChat submission `{id, messages: [{id, role, parts}]}` as the RunAgentInput for run

@@ -517,7 +517,7 @@ Core still authenticates the caller.
 |---|---|---|
 | 1. The path names a registered agent. | `no such agent` | 404 |
 | 2. The Origin is one of the agent's `browser_origins`. | `origin is not allowed for this agent` | 403 |
-| 3. The body is a valid `RunAgentInput` (AG-UI route) or a valid `useChat` request with only text parts (`useChat` route). | names what is wrong | 400 |
+| 3. The body is a valid `RunAgentInput` (AG-UI route) or a valid `useChat` request with only text parts (`useChat` route). Every id the browser names (thread, run, chat and message ids) is 1 to 256 printable ASCII characters without spaces. | names what is wrong | 400 |
 | 4. The caller holds the `agent:<agent_id>` grant. | core's grant refusal | 403 |
 | 5. The agent speaks `ag-ui`. An A2A agent is refused here, naming `a2a`. | names the protocol | 400 |
 | 6. Core verifies the destination: the approval under `trust.agents.<name>.items` and, at dial, the pinned connection. | core's trust refusal, audited `destination_unverified` | core's status |
