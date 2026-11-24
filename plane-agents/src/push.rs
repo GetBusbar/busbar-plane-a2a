@@ -13,10 +13,11 @@
 //! A callback the set verb registers is held in this instance's [`Book`] for the task's agent, with the caller's
 //! credential, until the task ends or the config is deleted. Busbar registers its OWN callback with the agent,
 //! `<public_url>/a2a/push`, under a per-task token ([`ask_token`], [`token`]): the first 32 bytes of the host
-//! signing service's signature over [`TOKEN_DOMAIN`] and busbar's task id, as 64 lower-case hex digits after the
-//! agent's task id. The plane holds no key. When the agent pushes an event to that endpoint ([`inbound`]), the
-//! token is checked in constant time against the one this instance minted, the push is bounded (a fixed 60-second
-//! window of 60, 64 KiB), the reported state goes through the transition rule, and a move is delivered onward
+//! signing service's signature over [`TOKEN_DOMAIN`], busbar's task id and a fresh 32-byte host nonce. The
+//! token is 64 lower-case hex digits after the agent's task id. A replacement registration rotates it. When the
+//! agent pushes an event to that endpoint ([`inbound`]), the token is checked in constant time against the held
+//! registration. The push is bounded (a fixed 60-second window of 60, 64 KiB), the reported state goes through
+//! the transition rule, and a move is delivered onward
 //! ([`Onward`]): judged again by core, then one PUSH intent to the caller's webhook, composed from busbar's own ids
 //! and never from the pushed body. Core's push queue dials it through its guard (judging every connection again),
 //! retries and drops it; the plane opens no socket and states each event once.
@@ -24,9 +25,9 @@
 //! A config set inline on a message (`configuration.pushNotificationConfig`) is never taken: a message carrying
 //! one is never relayed, and the caller is told to set it with the push-config verb once the task exists.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::need::egress;
@@ -55,16 +56,18 @@ const INLINE_KEYS: &[&str] = &["pushNotificationConfig", "taskPushNotificationCo
 
 /// Busbar's own callback endpoint under `public_url`'s origin (the plane's [`crate::route::PUSH_IN`] route).
 pub(crate) const CALLBACK_PATH: &str = "/a2a/push";
-/// The domain a token's signature covers ahead of busbar's task id (docs/a2a.md "The callback token").
-const TOKEN_DOMAIN: &[u8] = b"busbar-a2a-push-token\0";
+/// The versioned domain a token's signature covers ahead of busbar's task id and the registration nonce.
+const TOKEN_DOMAIN: &[u8] = b"busbar-a2a-push-token/v1\0";
+/// The host's random bytes per token mint.
+pub(crate) const NONCE_LEN: usize = 32;
 /// The SIGN check number of a token (one per request).
 const CHECK_SIGN: u32 = 1;
 /// The bytes of the host's signature a token carries (docs/a2a.md: the first 32, as 64 lower-case hex digits).
 const MAC_LEN: usize = 32;
 /// The most registrations one instance holds (docs/a2a.md: at most 4096 tokens per instance).
 pub(crate) const HELD_MAX: usize = 4096;
-/// A task's push budget: at most [`WINDOW_PUSHES`] in each fixed window of [`WINDOW_S`] seconds (docs/a2a.md).
-const WINDOW_S: u64 = 60;
+/// A task's push budget: at most [`WINDOW_PUSHES`] in each fixed window of 60 seconds (docs/a2a.md).
+const WINDOW_NS: u64 = 60_000_000_000;
 const WINDOW_PUSHES: u32 = 60;
 /// The `Retry-After` of a spent budget: the window (docs/a2a.md).
 pub(crate) const RETRY_AFTER: &str = "60";
@@ -73,14 +76,6 @@ const BODY_MAX: usize = 64 * 1024;
 /// The one sentence of every 401 at the callback endpoint (docs/a2a.md): existence is never revealed.
 const UNADDRESSED: &str =
     "this endpoint is addressed by the push token busbar registered with the agent";
-/// The v1.0 spellings of the push-config verbs (a request spelling one is answered in v1.0's shapes).
-const V1_METHODS: [&str; 5] = [
-    "CreateTaskPushNotificationConfig",
-    "GetTaskPushNotificationConfig",
-    "ListTaskPushNotificationConfigs",
-    "ListTaskPushNotificationConfig",
-    "DeleteTaskPushNotificationConfig",
-];
 
 /// Why a config set inline on a message is not taken, whatever the judge says.
 const NOT_INLINE: &str = "a push notification config is not taken inline on a message: busbar never hands a \
@@ -196,11 +191,15 @@ impl Callback {
     /// The refusal text: a URL with a userinfo, no scheme, no host, a control byte, a space or a backslash, or
     /// longer than core judges.
     pub(crate) fn read(url: &str) -> Result<Callback, String> {
+        if url.len() > DEST_MAX {
+            return Err(format!(
+                "push callback URL is malformed: exceeds {DEST_MAX} bytes"
+            ));
+        }
         let malformed = || format!("push callback URL is malformed: `{}`", redacted(url));
-        if url.len() > DEST_MAX
-            || url
-                .bytes()
-                .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+        if url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
         {
             return Err(malformed());
         }
@@ -277,15 +276,21 @@ impl Callback {
         self.scheme == "https"
     }
 
-    /// Why a callback is refused once core has answered `verdict`: its scheme first, then the verdict's words;
-    /// None for an `https` callback core allows.
+    /// The local refusal for a disallowed callback scheme, before any destination judgment.
+    pub(crate) fn scheme_refused(&self) -> Option<RpcFail> {
+        if self.https() {
+            return None;
+        }
+        self.refusal(plane::DEST_SCHEME)
+            .map(|text| RpcFail::invalid_params(&text))
+    }
+
+    /// Why a callback is refused once core has answered `verdict`. Its scheme remains mandatory.
     pub(crate) fn refused(&self, verdict: u32) -> Option<RpcFail> {
-        let text = if self.https() {
-            self.refusal(verdict)?
-        } else {
-            self.refusal(plane::DEST_SCHEME)?
-        };
-        Some(RpcFail::invalid_params(&text))
+        self.scheme_refused().or_else(|| {
+            self.refusal(verdict)
+                .map(|text| RpcFail::invalid_params(&text))
+        })
     }
 
     /// The answer to a config set inline on a message once core has answered: the refusal, or
@@ -336,14 +341,6 @@ pub(crate) fn callback_at(public_url: &str) -> Option<String> {
         return None;
     }
     Some(format!("https://{authority}{CALLBACK_PATH}"))
-}
-
-/// A request spelled in A2A v1.0: the gRPC line, a 1.x `A2A-Version`, or a v1.0 method name. Its push configs are
-/// answered in v1.0's shapes (and its mirror sent in them); any other is v0.3.
-pub(crate) fn v1(binding: Binding, version: Option<&[u8]>, method: Option<&str>) -> bool {
-    binding == Binding::Grpc
-        || version.is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
-        || method.is_some_and(|m| V1_METHODS.contains(&m))
 }
 
 /// The caller's credential for its webhook, as the `Authorization` value a delivery carries
@@ -413,35 +410,85 @@ pub(crate) fn set_fields(
     })
 }
 
-/// The config id a get or delete names: the REST path's last segment, or `params.id` beside a `taskId` (v1.0),
-/// else `params.pushNotificationConfigId` (v0.3). None names no particular config.
-pub(crate) fn named_config(binding: Binding, read: Option<&Value>, tail: &str) -> Option<String> {
-    match binding {
-        Binding::Rest => {
-            let path = tail.split_once('?').map_or(tail, |(path, _)| path);
-            let (_, id) = path.rsplit_once("/pushNotificationConfigs/")?;
-            (!id.is_empty()).then(|| id.to_owned())
+/// A missing selector is supported only by the legacy get operation. Keep malformed and required
+/// selectors distinct until the task lookup has established ownership.
+pub(crate) fn named_config(
+    op: Op,
+    v1: bool,
+    binding: Binding,
+    read: Option<&Value>,
+    tail: &str,
+    task: Option<&str>,
+) -> Option<Result<String, RpcFail>> {
+    if !matches!(op, Op::PushGet | Op::PushDelete) {
+        return None;
+    }
+    let invalid =
+        || RpcFail::invalid_params("the request must name a nonempty push notification config id");
+    if binding == Binding::Rest {
+        let path = tail.split_once('?').map_or(tail, |(path, _)| path);
+        let id = path
+            .rsplit_once("/pushNotificationConfigs/")
+            .map(|(_, id)| id)
+            .filter(|id| !id.is_empty());
+        return Some(id.map(str::to_owned).ok_or_else(invalid));
+    }
+    let params = read.and_then(|root| root.get("params"));
+    let optional = !v1 && op == Op::PushGet;
+    let mut child = None;
+    let name = params.and_then(|p| p.get("name"));
+    if let Some(name) = name {
+        let Some(path) = name.as_str().and_then(|name| name.strip_prefix("tasks/")) else {
+            return Some(Err(invalid()));
+        };
+        let (parent, suffix) = path
+            .split_once('/')
+            .map_or((path, None), |(parent, suffix)| (parent, Some(suffix)));
+        if parent.is_empty() || Some(parent) != task {
+            return Some(Err(invalid()));
         }
-        Binding::JsonRpc | Binding::Grpc => {
-            let params = read?.get("params")?;
-            let id = if params.get("taskId").is_some() {
-                params.get("id")
-            } else {
-                params.get("pushNotificationConfigId")
-            };
-            id.and_then(|id| id.as_str())
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
+        if let Some(suffix) = suffix {
+            child = suffix
+                .strip_prefix("pushNotificationConfigs/")
+                .filter(|id| !id.is_empty() && !id.contains('/'));
+            if child.is_none() {
+                return Some(Err(invalid()));
+            }
         }
+    }
+    let canonical_parent = if v1 { "taskId" } else { "id" };
+    if let Some(parent) = params.and_then(|p| p.get(canonical_parent)) {
+        if parent.as_str() != task {
+            return Some(Err(invalid()));
+        }
+    } else if name.is_none() {
+        return Some(Err(invalid()));
+    }
+    let field = if v1 { "id" } else { "pushNotificationConfigId" };
+    if let Some(value) = params.and_then(|p| p.get(field)) {
+        let id = value
+            .as_str()
+            .filter(|id| !id.is_empty() && child.is_none_or(|named| named == *id));
+        return Some(id.map(str::to_owned).ok_or_else(invalid));
+    }
+    match child {
+        Some(id) => Some(Ok(id.to_owned())),
+        None if optional => None,
+        None => Some(Err(invalid())),
     }
 }
 
-/// SIGN the token of busbar's task `ours`: a detached signature by the host's key over [`TOKEN_DOMAIN`] and the
-/// task id (core picks the key; the plane never holds one).
-pub(crate) fn ask_token<W: Writer>(out: &mut W, ours: &str) -> Result<(), Fail> {
-    let mut payload = Vec::with_capacity(TOKEN_DOMAIN.len() + ours.len());
+/// SIGN the registration token for busbar's task `ours`: a detached signature over [`TOKEN_DOMAIN`], the task
+/// id and a fresh, fixed-length host nonce (core picks the key and keeps custody of it).
+pub(crate) fn ask_token<W: Writer>(
+    out: &mut W,
+    ours: &str,
+    nonce: &[u8; NONCE_LEN],
+) -> Result<(), Fail> {
+    let mut payload = Vec::with_capacity(TOKEN_DOMAIN.len() + ours.len() + nonce.len());
     payload.extend_from_slice(TOKEN_DOMAIN);
     payload.extend_from_slice(ours.as_bytes());
+    payload.extend_from_slice(nonce);
     out.put_pod_tail(
         tag::SIGN,
         &SignRec {
@@ -541,19 +588,76 @@ pub(crate) fn bearer(value: &[u8]) -> Option<&str> {
         .then_some(token.trim_start())
 }
 
+/// The instance retains each authenticated task's count for the whole fixed window, even after
+/// its token is revoked. The expiry queue and the counts share one task id allocation per window.
+#[derive(Debug, Default)]
+pub(crate) struct Budgets {
+    counts: BTreeMap<Arc<str>, u32>,
+    starts: VecDeque<(u64, Arc<str>)>,
+    latest_ns: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BudgetRefusal {
+    Spent,
+    Capacity,
+}
+
+impl Budgets {
+    /// Advance only on a valid monotonic sample. Windows opened without one occupy the tail
+    /// with a zero start. Their first reliable sample starts the clock with their counts intact.
+    fn advance(&mut self, now_ns: u64) -> u64 {
+        if now_ns == 0 || now_ns < self.latest_ns {
+            return 0;
+        }
+        self.latest_ns = now_ns;
+        while let Some((start, task)) = self.starts.front() {
+            if *start == 0 || now_ns.saturating_sub(*start) < WINDOW_NS {
+                break;
+            }
+            self.counts.remove(task);
+            self.starts.pop_front();
+        }
+        for (start, _) in self.starts.iter_mut().rev() {
+            if *start != 0 {
+                break;
+            }
+            *start = now_ns;
+        }
+        now_ns
+    }
+
+    fn spend(&mut self, ours: &str, now_ns: u64) -> Result<(), BudgetRefusal> {
+        let start = self.advance(now_ns);
+        if let Some(count) = self.counts.get_mut(ours) {
+            if *count >= WINDOW_PUSHES {
+                return Err(BudgetRefusal::Spent);
+            }
+            *count += 1;
+        } else {
+            if self.counts.len() >= HELD_MAX {
+                return Err(BudgetRefusal::Capacity);
+            }
+            let task: Arc<str> = ours.into();
+            self.starts.push_back((start, Arc::clone(&task)));
+            self.counts.insert(task, 1);
+        }
+        Ok(())
+    }
+}
+
 /// One task's registration: busbar's id for it, the token's signature bytes (None: no token was minted, so the
 /// agent cannot push), the caller's config and credential, the version it was set in, the state the task was
-/// last seen in, and its push window.
+/// last seen in.
 pub(crate) struct Reg {
     ours: String,
+    context: Option<String>,
     mac: Option<[u8; MAC_LEN]>,
     id: String,
     url: Callback,
     credential: Option<Credential>,
     v1: bool,
     state: Option<&'static str>,
-    window_at: u64,
-    window_n: u32,
 }
 
 impl Reg {
@@ -565,33 +669,158 @@ impl Reg {
         url: &Callback,
         v1: bool,
         state: Option<&'static str>,
+        context: Option<&str>,
     ) -> Reg {
         Reg {
             ours: ours.to_owned(),
+            context: context
+                .filter(|context| !context.is_empty())
+                .map(str::to_owned),
             mac,
             id: set.id.clone().unwrap_or_else(|| ours.to_owned()),
             url: url.clone(),
             credential: set.credential.clone(),
             v1,
             state,
-            window_at: 0,
-            window_n: 0,
+        }
+    }
+}
+
+/// Sets awaiting a caller-scoped lookup share a generation for Busbar's globally minted task id.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lookups {
+    tasks: Arc<Mutex<BTreeMap<String, Generation>>>,
+}
+
+#[derive(Debug, Default)]
+struct Generation {
+    version: Arc<()>,
+    readers: usize,
+}
+
+impl Lookups {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Generation>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin(&self, ours: &str) -> Lookup {
+        let mut tasks = self.lock();
+        let generation = tasks.entry(ours.to_owned()).or_default();
+        generation.readers += 1;
+        Lookup {
+            lookups: self.clone(),
+            ours: ours.to_owned(),
+            version: generation.version.clone(),
+        }
+    }
+
+    pub(crate) fn retire(&self, ours: &str) {
+        if let Some(generation) = self.lock().get_mut(ours) {
+            generation.version = Arc::new(());
+        }
+    }
+
+    pub(crate) fn watching(&self, ours: &str) -> bool {
+        self.lock().contains_key(ours)
+    }
+}
+
+/// This watcher does not reserve a task or reveal its existence before the scoped lookup succeeds.
+#[derive(Debug)]
+pub(crate) struct Lookup {
+    lookups: Lookups,
+    ours: String,
+    version: Arc<()>,
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        let mut tasks = self.lookups.lock();
+        if let Some(generation) = tasks.get_mut(&self.ours) {
+            generation.readers -= 1;
+            if generation.readers == 0 {
+                tasks.remove(&self.ours);
+            }
         }
     }
 }
 
 /// One agent's registrations in this instance, keyed by the agent's own task id. Plane memory: a restart or a
 /// reload forgets every one (and refuses every earlier token); another replica holds its own.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Book {
-    held: Mutex<BTreeMap<String, Reg>>,
+    state: Arc<Mutex<BookState>>,
+}
+
+#[derive(Default)]
+struct BookState {
+    held: BTreeMap<String, Reg>,
+    pending: BTreeMap<String, Pending>,
+}
+
+struct Pending {
+    ours: String,
+    retired: bool,
+}
+
+impl BookState {
+    fn retire(&mut self, lookups: &Lookups, far: &str, ours: &str) {
+        lookups.retire(ours);
+        if self.held.get(far).is_some_and(|reg| reg.ours == ours) {
+            self.held.remove(far);
+        }
+        if let Some(set) = self.pending.get_mut(far).filter(|set| set.ours == ours) {
+            set.retired = true;
+        }
+    }
 }
 
 impl fmt::Debug for Book {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Book")
-            .field("held", &self.lock().len())
-            .finish()
+        f.debug_struct("Book").field("held", &self.len()).finish()
+    }
+}
+
+/// A set owns the slot after its scoped lookup through its mirror. Dropping the call releases the slot on cancellation.
+#[derive(Debug)]
+pub(crate) struct Reservation {
+    book: Book,
+    far: String,
+}
+
+impl Reservation {
+    /// Install the config and its token if the task stayed live while the host prepared them.
+    /// The caller excludes other installers while checking instance capacity and holding the config.
+    pub(crate) fn hold(&self, mut reg: Reg, at_capacity: bool) -> Result<(), RpcFail> {
+        let mut state = self.book.lock();
+        if state
+            .pending
+            .get(&self.far)
+            .is_none_or(|set| set.retired || set.ours != reg.ours)
+        {
+            return Err(task_ended());
+        }
+        if let Some(old) = state.held.get(&self.far).filter(|old| old.ours == reg.ours) {
+            // The held state includes pushes and relay observations made while preparing the new config.
+            reg.state = old.state;
+            if reg.context.is_none() {
+                reg.context.clone_from(&old.context);
+            }
+        } else if at_capacity {
+            return Err(RpcFail::refused(
+                503,
+                "this instance holds as many push notification configs as it may (4096); try again once a task \
+                 has ended",
+            ));
+        }
+        state.held.insert(self.far.clone(), reg);
+        Ok(())
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.book.lock().pending.remove(&self.far);
     }
 }
 
@@ -602,39 +831,62 @@ pub(crate) struct View {
     pub(crate) url: String,
 }
 
-/// Whether a task last seen in `from` may be recorded in `to` (the transition rule every observation of a task
-/// goes through): a terminal state is left by nothing, a state is never re-entered, and nothing goes back to
-/// `submitted`.
-fn moves(from: Option<&str>, to: &str) -> bool {
-    match from {
-        None => true,
-        Some(from) => from != to && !task::is_terminal(from) && to != "submitted",
-    }
-}
-
 impl Book {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Reg>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, BookState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How many registrations it holds.
     pub(crate) fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().held.len()
     }
 
-    /// Whether it holds none.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+    /// Whether there are any registrations or sets in progress to observe.
+    pub(crate) fn is_idle(&self) -> bool {
+        let state = self.lock();
+        state.held.is_empty() && state.pending.is_empty()
     }
 
-    /// Hold `reg` for the agent's task `far`, replacing any earlier one (and its token).
-    pub(crate) fn hold(&self, far: &str, reg: Reg) {
-        self.lock().insert(far.to_owned(), reg);
+    /// Reserve the agent's task for one set. Its current config remains live while the new one is prepared.
+    pub(crate) fn reserve(&self, far: &str, lookup: &Lookup) -> Result<Reservation, RpcFail> {
+        let mut state = self.lock();
+        // Both retirement and promotion hold the agent book before examining the lookup generation.
+        if !lookup
+            .lookups
+            .lock()
+            .get(&lookup.ours)
+            .is_some_and(|generation| Arc::ptr_eq(&generation.version, &lookup.version))
+        {
+            return Err(task_ended());
+        }
+        if state.pending.contains_key(far)
+            || state
+                .held
+                .get(far)
+                .is_some_and(|reg| reg.ours != lookup.ours)
+        {
+            return Err(RpcFail::refused(
+                503,
+                "a push notification config cannot be set for this task right now; try again later",
+            ));
+        }
+        state.pending.insert(
+            far.to_owned(),
+            Pending {
+                ours: lookup.ours.clone(),
+                retired: false,
+            },
+        );
+        Ok(Reservation {
+            book: self.clone(),
+            far: far.to_owned(),
+        })
     }
 
     /// The registration of busbar's task `ours` (the agent's `far`), as a read verb answers it.
     pub(crate) fn view(&self, far: &str, ours: &str) -> Option<View> {
         self.lock()
+            .held
             .get(far)
             .filter(|reg| reg.ours == ours)
             .map(|reg| View {
@@ -643,30 +895,52 @@ impl Book {
             })
     }
 
-    /// Forget the registration of busbar's task `ours` (the agent's `far`), and so its token. Whether one was held.
-    pub(crate) fn forget(&self, far: &str, ours: &str) -> bool {
-        let mut held = self.lock();
-        if held.get(far).is_some_and(|reg| reg.ours == ours) {
-            held.remove(far);
-            return true;
+    /// Delete the task's matching registration and token unless that task has a set underway.
+    pub(crate) fn delete(
+        &self,
+        far: &str,
+        ours: &str,
+        named: Option<&str>,
+    ) -> Result<bool, RpcFail> {
+        let mut state = self.lock();
+        if state.pending.get(far).is_some_and(|set| set.ours == ours) {
+            return Err(set_in_progress());
         }
-        false
+        let matches = state
+            .held
+            .get(far)
+            .is_some_and(|reg| reg.ours == ours && named.is_none_or(|id| reg.id == id));
+        if matches {
+            state.held.remove(far);
+        }
+        Ok(matches)
     }
 
     /// A relayed answer saw busbar's task `ours` (the agent's `far`) in `state`: the registration follows it, and
     /// a terminal state forgets it (the token dies with the task).
-    pub(crate) fn observe(&self, far: &str, ours: &str, state: &'static str) {
-        let mut held = self.lock();
-        let Some(reg) = held.get_mut(far).filter(|reg| reg.ours == ours) else {
-            return;
-        };
-        if moves(reg.state, state) {
+    pub(crate) fn observe(&self, lookups: &Lookups, far: &str, ours: &str, state: &'static str) {
+        let mut book = self.lock();
+        if task::is_terminal(state) {
+            book.retire(lookups, far, ours);
+        } else if let Some(reg) = book
+            .held
+            .get_mut(far)
+            .filter(|reg| reg.ours == ours && task::moves(reg.state, state))
+        {
             reg.state = Some(state);
         }
-        if task::is_terminal(state) {
-            held.remove(far);
-        }
     }
+}
+
+pub(crate) fn task_ended() -> RpcFail {
+    RpcFail::invalid_params("the task has ended: no push notification can follow it")
+}
+
+fn set_in_progress() -> RpcFail {
+    RpcFail::refused(
+        503,
+        "a push notification config is being set for this task; try again when it finishes",
+    )
 }
 
 /// What the callback endpoint answers the agent.
@@ -693,48 +967,59 @@ impl Inbound {
 }
 
 /// One push the agent made to busbar's callback endpoint (docs/a2a.md "Busbar's callback endpoint"), judged in
-/// order, each refusal costing nothing further: a token this instance did not mint (none, malformed, another
-/// task's, a forged signature, or a task that has ended) is 401; a spent budget 429; a body over 64 KiB 413; a body
-/// that is not JSON 400. Otherwise 202, and a reported state the transition rule admits becomes the [`Onward`]
-/// delivery (a terminal one forgets the registration once composed). `authorization` is the header's value;
-/// `now_s` is the operation's one clock reading.
+/// order. A missing or malformed token, or one that fails to match a held registration, is 401. A spent budget
+/// is 429, a new budget at instance capacity is 503, a body over 64 KiB is 413, and invalid JSON is 400.
+/// Otherwise 202, with an [`Onward`] delivery for each admitted transition. A terminal transition revokes
+/// the registration. `now_ns` is monotonic for admission and `now_s` dates the onward webhook.
 pub(crate) fn inbound<'b>(
     books: impl Iterator<Item = &'b Book>,
+    lookups: &Lookups,
+    budgets: &Mutex<Budgets>,
     authorization: Option<&[u8]>,
     body: &[u8],
+    now_ns: u64,
     now_s: u64,
 ) -> Inbound {
     let Some((far, mac)) = authorization.and_then(bearer).and_then(read_token) else {
         return Inbound::refused(401, UNADDRESSED);
     };
     for book in books {
-        let mut held = book.lock();
-        let Some(reg) = held
+        let mut registrations = book.lock();
+        let Some(reg) = registrations
+            .held
             .get_mut(far)
             .filter(|reg| reg.mac.as_ref().is_some_and(|m| same(m, &mac)))
         else {
             continue;
         };
-        if now_s < reg.window_at || now_s - reg.window_at >= WINDOW_S {
-            reg.window_at = now_s;
-            reg.window_n = 0;
-        }
-        reg.window_n = reg.window_n.saturating_add(1);
-        if reg.window_n > WINDOW_PUSHES {
-            return Inbound::Refused {
-                status: 429,
-                text:
+        if let Err(refusal) = budgets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spend(&reg.ours, now_ns)
+        {
+            let (status, text) = match refusal {
+                BudgetRefusal::Spent => (
+                    429,
                     "this task's push budget is spent: at most 60 pushes in each 60-second window",
+                ),
+                BudgetRefusal::Capacity => (
+                    503,
+                    "this instance is tracking 4096 active push windows; retry after a window expires",
+                ),
+            };
+            return Inbound::Refused {
+                status,
+                text,
                 retry_after: true,
             };
         }
         if body.len() > BODY_MAX {
             return Inbound::refused(413, "a push body is at most 64 KiB");
         }
-        if crate::json::parse(body).is_err() {
+        let Ok(root) = crate::json::parse(body) else {
             return Inbound::refused(400, "a push body is one JSON value");
-        }
-        let (seen, _) = task::heard(body, &[]);
+        };
+        let seen = task::seen(&root);
         // A push about another task than the token's, or with no state this build reads, moves nothing.
         let Some(state) = seen
             .state
@@ -742,7 +1027,7 @@ pub(crate) fn inbound<'b>(
         else {
             return Inbound::Taken(None);
         };
-        if !moves(reg.state, state) {
+        if !task::moves(reg.state, state) {
             return Inbound::Taken(None);
         }
         reg.state = Some(state);
@@ -750,12 +1035,13 @@ pub(crate) fn inbound<'b>(
             url: reg.url.clone(),
             credential: reg.credential.clone(),
             ours: reg.ours.clone(),
+            context: reg.context.clone(),
             state,
             v1: reg.v1,
             at_s: now_s,
         };
         if task::is_terminal(state) {
-            held.remove(far);
+            registrations.retire(lookups, far, &onward.ours);
         }
         return Inbound::Taken(Some(onward));
     }
@@ -765,6 +1051,7 @@ pub(crate) fn inbound<'b>(
 /// One delivery to the caller's webhook: its callback (judged again before anything is queued), the caller's
 /// credential, and the notification busbar composes from its own ids and the reported state.
 pub(crate) struct Onward {
+    context: Option<String>,
     url: Callback,
     credential: Option<Credential>,
     ours: String,
@@ -850,6 +1137,8 @@ impl Onward {
         #[derive(Serialize)]
         struct TaskV03<'a> {
             id: &'a str,
+            #[serde(rename = "contextId")]
+            context: &'a str,
             kind: &'static str,
             status: Status<'a>,
         }
@@ -867,6 +1156,8 @@ impl Onward {
         } else {
             sonic_rs::to_vec(&TaskV03 {
                 id: &self.ours,
+                // Records predating context storage use the caller's task as its own context.
+                context: self.context.as_deref().unwrap_or(&self.ours),
                 kind: "task",
                 status: Status {
                     state: self.state,
@@ -932,4 +1223,89 @@ pub(crate) fn render(answer: &Answer<'_>, rpc_id: Option<&Value>) -> Vec<u8> {
         None => sonic_rs::to_vec(answer),
     };
     rendered.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{
+        inbound, token, Book, BudgetRefusal, Budgets, Callback, Inbound, Lookups, Mutex, Reg,
+        SetCfg, HELD_MAX, MAC_LEN, WINDOW_NS, WINDOW_PUSHES,
+    };
+
+    #[test]
+    fn delete_and_reinstall_preserve_the_task_window() {
+        let book = Book::default();
+        let lookups = Lookups::default();
+        let budgets = Mutex::default();
+        let url = Callback::read("https://example.org/hook").expect("callback");
+        let register = |mac| {
+            let lookup = lookups.begin("ours");
+            let reservation = book.reserve("far", &lookup).expect("reserved");
+            let reg = Reg::new(
+                "ours",
+                Some(mac),
+                &SetCfg::default(),
+                &url,
+                false,
+                None,
+                None,
+            );
+            reservation.hold(reg, false).expect("installed");
+            format!("Bearer {}", token("far", &mac))
+        };
+        let send = |bearer: &str, now_ns| {
+            inbound(
+                std::iter::once(&book),
+                &lookups,
+                &budgets,
+                Some(bearer.as_bytes()),
+                b"{}",
+                now_ns,
+                0,
+            )
+        };
+        let first = register([1; MAC_LEN]);
+        assert!(matches!(send(&first, 0), Inbound::Taken(None)));
+        for _ in 1..WINDOW_PUSHES {
+            assert!(matches!(send(&first, WINDOW_NS), Inbound::Taken(None)));
+        }
+        let replacement = register([2; MAC_LEN]);
+        assert!(matches!(
+            send(&replacement, WINDOW_NS),
+            Inbound::Refused { status: 429, .. }
+        ));
+        assert!(book.delete("far", "ours", None).expect("deleted"));
+        let next = register([3; MAC_LEN]);
+        assert!(matches!(
+            send(&replacement, WINDOW_NS),
+            Inbound::Refused { status: 401, .. }
+        ));
+        for earlier in [0, WINDOW_NS - 1, 2 * WINDOW_NS - 1] {
+            assert!(matches!(
+                send(&next, earlier),
+                Inbound::Refused {
+                    status: 429,
+                    retry_after: true,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(send(&next, 2 * WINDOW_NS), Inbound::Taken(None)));
+    }
+
+    #[test]
+    fn full_instance_preserves_active_windows_until_their_monotonic_expiry() {
+        let mut budgets = Budgets::default();
+        for n in 0..HELD_MAX {
+            budgets.spend(&n.to_string(), 0).expect("space");
+        }
+        for now in [0, WINDOW_NS, WINDOW_NS - 1, 2 * WINDOW_NS - 1] {
+            assert_eq!(budgets.spend("new", now), Err(BudgetRefusal::Capacity));
+            assert!(budgets.spend("0", now).is_ok());
+            assert_eq!(budgets.counts.len(), HELD_MAX);
+        }
+        budgets.spend("new", 2 * WINDOW_NS).expect("expired slots");
+        assert_eq!(budgets.counts.len(), 1);
+        assert_eq!(budgets.starts.len(), 1);
+    }
 }

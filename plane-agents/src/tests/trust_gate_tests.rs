@@ -8,17 +8,15 @@
 //! every call), exchange 0 is the card fetch: verified by the pin, sighted, the book asked again, and only then is
 //! the call sent. The plane is driven here with canned core answers.
 
-use std::sync::atomic::Ordering;
-
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::plane::{
-    self, tag, AuditRec, EntitleAns, TrustAns, TrustItemState, TrustRec, UpNew,
+    self, tag, AuditRec, EntitleAns, LookupHit, TrustAns, TrustItemState, TrustRec, UpNew,
 };
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
 
 use super::{
-    exchange_zero, Call, Look, Stage, Step, CALL_EXCHANGE, CHECK_GATE, CHECK_RESIGHTED,
-    CHECK_VERIFY,
+    exchange_zero, rewrite_submission, Call, Look, Stage, Step, CALL_EXCHANGE, CHECK_GATE,
+    CHECK_RESIGHTED, CHECK_VERIFY, ERR_REWRITE_NOT_APPLIED, TASK_REWRITE_REFUSAL,
 };
 use crate::connect::Connect;
 use crate::migrate::Mechanism;
@@ -38,7 +36,7 @@ const SIGNED: &[u8] =
     br#"{"name":"Vendor","version":"1.0","signatures":[{"protected":"e30","signature":"c2ln"}]}"#;
 
 /// The plane with one registration, `vendor`, pinned by `pin` and re-verified every `reverify_ttl`.
-fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
+pub(super) fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
     let bag = format!(
         r#"{{"format": 2, "public_url": null, "agents": {{"vendor": {{"pin": "{pin}", "reverify_ttl": "{reverify_ttl}"}}}}}}"#
     );
@@ -49,12 +47,33 @@ fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
         resource_metadata: None,
         converted: None,
         push_ca: None,
+        push_lookups: Default::default(),
+        push_budgets: Default::default(),
+        push_installs: Default::default(),
     }
 }
 
 /// When the plane last verified `vendor`'s card (0 = never).
 fn verified(a2a: &A2a) -> u64 {
-    a2a.agents["vendor"].verified.load(Ordering::Acquire)
+    a2a.agents["vendor"]
+        .verified
+        .lock()
+        .expect("verified card")
+        .at
+}
+
+#[test]
+fn delayed_equal_or_failed_readings_preserve_the_newest_verified_interfaces() {
+    let a2a = a2a("cert_spki", "5s");
+    let agent = &a2a.agents["vendor"];
+    agent.passed(NOW, 1);
+    agent.passed(NOW + SECOND, 2);
+    agent.passed(NOW, 3);
+    agent.passed(NOW + SECOND, 4);
+    agent.passed(0, 5);
+    assert_eq!(agent.cached_legs(NOW + SECOND), Some(2));
+    assert_eq!(agent.cached_legs(NOW), None);
+    assert_eq!(agent.cached_legs(NOW + 6 * SECOND), None);
 }
 
 /// A JSON-RPC `message/send` to `vendor`, taken at the reading `now`, waiting on core's ENTITLE answer.
@@ -134,6 +153,111 @@ fn answered(out: &Reply) -> String {
         .expect("the caller is answered")
 }
 
+#[test]
+fn cancel_answers_locally_for_a_terminal_task_in_the_callers_scope() {
+    let a2a = a2a("cert_spki", "0s");
+    let request = |op, binding, v1, agent: Option<&str>, row: Option<&str>| {
+        let mut s = Call {
+            binding,
+            v1,
+            op,
+            rpc_id: Some("7".to_owned()),
+            agent: agent.map(str::to_owned),
+            task: Some("t1".to_owned()),
+            stage: Stage::Looking,
+            ..Call::default()
+        };
+        let mut lookup = Reply::new();
+        if let Some(row) = row {
+            lookup
+                .put_pod_tail(
+                    tag::LOOKUP_HIT,
+                    &LookupHit {
+                        lookup: 0,
+                        key_len: 7,
+                    },
+                    format!("task/t1{row}").as_bytes(),
+                )
+                .expect("a scoped lookup result");
+        }
+        let mut out = Reply::new();
+        a2a.core_answer(
+            &mut s,
+            plane::P_LOOKUP,
+            lookup.as_bytes(),
+            &mut out,
+            &not_hashed,
+            super::unexpected_push_nonce,
+        )
+        .expect("answered");
+        out
+    };
+    let cancel = |binding, v1, agent, row| request(Op::CancelTask, binding, v1, agent, row);
+    let status = |out: &Reply| {
+        Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == tag::RESPOND)
+            .and_then(|r| r.pod::<plane::Respond>().ok())
+            .expect("a local response")
+            .status
+    };
+    for row in ["vendor\ncompleted\nfar-1", "vendor\nTASK_STATE_CANCELED"] {
+        for (binding, v1) in [
+            (Binding::JsonRpc, false),
+            (Binding::JsonRpc, true),
+            (Binding::Rest, true),
+        ] {
+            let out = cancel(binding, v1, Some("vendor"), Some(row));
+            assert_eq!(status(&out), 409);
+            assert_eq!(count(&out, tag::TRUST), 0);
+            assert_eq!(count(&out, tag::FORWARD), 0);
+            let body: serde_json::Value = serde_json::from_str(&answered(&out)).expect("JSON");
+            match binding {
+                Binding::JsonRpc => {
+                    assert_eq!(body["id"], 7);
+                    assert_eq!(body["error"]["code"], -32002);
+                    assert_eq!(body["error"]["data"][0]["reason"], "TASK_NOT_CANCELABLE");
+                }
+                Binding::Rest => {
+                    assert_eq!(body["error"]["code"], 409);
+                    assert_eq!(body["error"]["status"], "FAILED_PRECONDITION");
+                    assert_eq!(body["error"]["details"][0]["reason"], "TASK_NOT_CANCELABLE");
+                }
+                Binding::Grpc => unreachable!(),
+            }
+        }
+    }
+    for row in ["vendor\nrejected", "vendor\ncompleted\nfar"] {
+        let out = request(
+            Op::Subscribe,
+            Binding::JsonRpc,
+            true,
+            Some("vendor"),
+            Some(row),
+        );
+        let body: serde_json::Value = serde_json::from_str(&answered(&out)).expect("JSON");
+        assert_eq!(body["error"]["code"], -32004);
+        assert_eq!(count(&out, tag::TRUST), 0);
+        assert_eq!(count(&out, tag::FORWARD), 0);
+    }
+    let missing = cancel(Binding::JsonRpc, true, Some("vendor"), None);
+    assert_eq!(status(&missing), 404);
+    for (agent, row) in [
+        (Some("another"), "vendor\ncompleted\nfar-1"),
+        (None, "unregistered\ncompleted\nfar-1"),
+    ] {
+        let out = cancel(Binding::JsonRpc, true, agent, Some(row));
+        assert_eq!(out.as_bytes(), missing.as_bytes());
+    }
+    let live = cancel(
+        Binding::JsonRpc,
+        true,
+        Some("vendor"),
+        Some("vendor\nworking\nfar-1"),
+    );
+    assert_eq!(tags(&live), vec![tag::TRUST]);
+}
+
 /// The verdicts of the AUDIT rows in `out`.
 fn audits(out: &Reply) -> Vec<u32> {
     Records::new(out.as_bytes())
@@ -157,8 +281,15 @@ fn reference(card: &[u8]) -> Result<[u8; 32], Fail> {
 /// The call granted and the trust book asked: returns what the grant's answer wrote.
 fn gate(a2a: &A2a, s: &mut Call) -> Reply {
     let mut out = Reply::new();
-    a2a.core_answer(s, plane::P_ENTITLE, &granted(), &mut out, &not_hashed)
-        .expect("answered");
+    a2a.core_answer(
+        s,
+        plane::P_ENTITLE,
+        &granted(),
+        &mut out,
+        &not_hashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("answered");
     out
 }
 
@@ -171,6 +302,7 @@ fn gate_answer(a2a: &A2a, s: &mut Call, verdict: u32) -> Reply {
         &trust(CHECK_GATE, verdict),
         &mut out,
         &not_hashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     out
@@ -232,6 +364,7 @@ fn looked(a2a: &A2a, now: u64, resighted: u32) -> (Call, Reply) {
         &trust(CHECK_RESIGHTED, resighted),
         &mut out,
         &not_hashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     (s, out)
@@ -341,9 +474,7 @@ fn every_verdict_but_none_refuses_the_call_and_forwards_nothing() {
 #[test]
 fn none_on_a_fresh_verification_states_the_forward() {
     let a2a = a2a("cert_spki", "5s");
-    a2a.agents["vendor"]
-        .verified
-        .store(NOW - SECOND, Ordering::Release);
+    a2a.agents["vendor"].passed(NOW - SECOND, 0);
     let mut s = entitling(NOW);
     gate(&a2a, &mut s);
     let out = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
@@ -361,6 +492,202 @@ fn none_on_a_fresh_verification_states_the_forward() {
     assert_eq!(text_of(&call, generic::H_PATH).as_deref(), Some("/a2a"));
 }
 
+const HELD_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"taskId":"t1","role":"user"}}}"#;
+const PREPARED_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"taskId":"agent task","role":"user"}}}"#;
+
+fn held_at_trust_gate(binding: Binding, body: &[u8], limit: usize) -> Call {
+    Call {
+        binding,
+        body: body.to_vec(),
+        task: Some("t1".to_owned()),
+        ids: Some(crate::task::Ids::held(
+            "t1".to_owned(),
+            "agent task".to_owned(),
+        )),
+        stage: Stage::Trusting,
+        test_rewrite_limit: Some(limit),
+        ..entitling(NOW)
+    }
+}
+
+#[test]
+fn a_noncanonical_selector_in_a_hook_candidate_keeps_the_admitted_bodies() {
+    let candidate = br#"{"messages":[{"content":{"message":{"taskId":"t1","task_id":null}}}]}"#;
+    for (binding, held) in [
+        (Binding::JsonRpc, HELD_RPC),
+        (Binding::Rest, br#"{"message":{"taskId":"t1"}}"#.as_slice()),
+        (
+            Binding::Grpc,
+            br#"{"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"taskId":"t1"}}}"#,
+        ),
+    ] {
+        let mut call = held_at_trust_gate(binding, held, 1024);
+        let prepared = call.prepare_body(held, None).expect("admitted body");
+        assert!(prepared.is_some());
+        call.upstream_body = prepared.clone();
+        call.stage = Stage::Forwarded;
+
+        let mut out = Reply::new();
+        let fail = rewrite_submission(&mut call, candidate, &mut out).expect_err("not applied");
+        assert_eq!(fail.error(), ERR_REWRITE_NOT_APPLIED);
+        assert!(out.as_bytes().is_empty());
+        assert_eq!(call.body, held);
+        assert_eq!(call.upstream_body, prepared);
+    }
+}
+
+#[test]
+fn the_trust_gate_refuses_over_budget_rewrites_before_forward_or_card_fetch() {
+    for cached in [false, true] {
+        let a2a = a2a("cert_spki", "5s");
+        if cached {
+            a2a.agents["vendor"].passed(NOW - SECOND, 0);
+        }
+        for (binding, body) in [
+            (Binding::JsonRpc, HELD_RPC),
+            (Binding::Rest, br#"{"message":{"taskId":"t1","role":"user"}}"#.as_slice()),
+            (Binding::Grpc, br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"taskId":"t1","role":"ROLE_USER"}}}"#.as_slice()),
+        ] {
+            let mut s = held_at_trust_gate(binding, body, body.len());
+            let out = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
+            assert_eq!(count(&out, tag::RESPOND), 1);
+            assert_eq!(count(&out, tag::FORWARD), 0);
+            assert_eq!(count(&out, tag::UP_NEW), 0);
+            assert_eq!(count(&out, tag::UP_BODY), 0);
+            assert_eq!(audits(&out), vec![plane::AUDIT_REJECTED]);
+            assert_eq!(s.stage, Stage::Answered);
+            assert!(!s.dialled);
+            assert_eq!(s.sent_bytes, 0);
+            assert!(s.look.is_none());
+            assert!(s.upstream_body.is_none());
+
+            let status = Records::new(out.as_bytes())
+                .flatten()
+                .find(|r| r.tag == tag::RESPOND)
+                .expect("refusal")
+                .pod::<plane::Respond>()
+                .expect("response status")
+                .status;
+            if binding == Binding::Grpc {
+                assert_eq!(status, 200);
+                let grpc_status = Records::new(out.as_bytes())
+                    .flatten()
+                    .filter(|r| r.tag == generic::PAIR)
+                    .filter_map(|r| r.pair().ok())
+                    .find(|(name, _)| *name == "grpc-status");
+                assert_eq!(grpc_status, Some(("grpc-status", b"3".as_slice())));
+            } else {
+                assert_eq!(status, 400);
+                let text = answered(&out);
+                assert!(text.contains(TASK_REWRITE_REFUSAL));
+                assert!(!text.contains("agent task"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_hook_rewrite_keeps_the_accepted_request_for_both_exchanges() {
+    let over = br#"{"messages":[{"content":{"message":{"taskId":"t1","role":"user","referenceTaskIds":["t1","t1"]}}}]}"#;
+    let conflicted =
+        br#"{"messages":[{"content":{"message":{"taskId":"t1","taskId":"t2","role":"user"}}}]}"#;
+    let card = br#"{"name":"Vendor","supportedInterfaces":[{"protocolBinding":"HTTP+JSON","protocolVersion":"1.0"}]}"#;
+    for cached in [false, true] {
+        let a2a = a2a("cert_spki", "5s");
+        if cached {
+            a2a.agents["vendor"].passed(NOW - SECOND, 0);
+        }
+        let mut s = held_at_trust_gate(Binding::JsonRpc, HELD_RPC, PREPARED_RPC.len());
+        let admitted = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
+        assert_eq!(count(&admitted, tag::FORWARD), 1);
+        assert_eq!(s.body, HELD_RPC);
+        assert_eq!(s.upstream_body.as_deref(), Some(PREPARED_RPC));
+
+        for candidate in [over.as_slice(), conflicted.as_slice()] {
+            let mut hook = Reply::new();
+            let fail = rewrite_submission(&mut s, candidate, &mut hook).expect_err("not applied");
+            assert_eq!(fail.error(), ERR_REWRITE_NOT_APPLIED);
+            assert_eq!(s.body, HELD_RPC);
+            assert_eq!(s.upstream_body.as_deref(), Some(PREPARED_RPC));
+        }
+
+        let out = encode(&mut s);
+        if cached {
+            assert_eq!(
+                text_of(&out, tag::UP_BODY).as_deref(),
+                std::str::from_utf8(PREPARED_RPC).ok()
+            );
+            let retry = encode(&mut s);
+            assert_eq!(text_of(&retry, tag::UP_BODY), text_of(&out, tag::UP_BODY));
+        } else {
+            assert_eq!(text_of(&out, tag::UP_BODY).as_deref(), Some(""));
+            assert!(!s.dialled);
+            card_arrives(&a2a, &mut s, 200, card, &reference);
+            let mut out = Reply::new();
+            a2a.core_answer(
+                &mut s,
+                plane::P_TRUST,
+                &trust(CHECK_RESIGHTED, plane::DISTRUST_NONE),
+                &mut out,
+                &not_hashed,
+                super::unexpected_push_nonce,
+            )
+            .expect("encode the call on exchange 1");
+            assert_eq!(count(&out, tag::UP_NEW), 1);
+            assert_eq!(
+                text_of(&out, generic::H_PATH).as_deref(),
+                Some("/a2a/message:send")
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(&text_of(&out, tag::UP_BODY).expect("translated body"))
+                    .expect("JSON");
+            assert_eq!(body["message"]["taskId"], "agent task");
+            assert!(body["message"].get("referenceTaskIds").is_none());
+        }
+    }
+}
+
+#[test]
+fn an_applied_hook_clears_a_prepared_copy_when_the_candidate_needs_no_rewrite() {
+    let a2a = a2a("cert_spki", "5s");
+    a2a.agents["vendor"].passed(NOW - SECOND, 0);
+    let mut s = entitling(NOW);
+    s.body = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"referenceTaskIds":["t1"]}}}"#.to_vec();
+    gate(&a2a, &mut s);
+    let out = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
+    assert_eq!(count(&out, tag::FORWARD), 1);
+    assert!(s.upstream_body.is_some());
+
+    let candidate = br#"{"messages":[{"content":{"message":{"role":"user"}}}]}"#;
+    rewrite_submission(&mut s, candidate, &mut Reply::new()).expect("applied");
+    assert_eq!(s.body, BODY);
+    assert!(s.upstream_body.is_none());
+    let out = encode(&mut s);
+    assert_eq!(
+        text_of(&out, tag::UP_BODY).as_deref(),
+        std::str::from_utf8(BODY).ok()
+    );
+}
+
+#[test]
+fn a_bodyless_rest_call_preserves_its_suffix_and_query_when_the_task_is_encoded() {
+    let a2a = a2a("cert_spki", "5s");
+    a2a.agents["vendor"].passed(NOW - SECOND, 0);
+    let mut s = held_at_trust_gate(Binding::Rest, b"", 0);
+    s.op = Op::Subscribe;
+    s.http_method = "POST";
+    s.tail = "/v1/tasks/t1:subscribe?historyLength=2".to_owned();
+    let out = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
+    assert_eq!(count(&out, tag::FORWARD), 1);
+    assert!(s.upstream_body.is_none());
+    let out = encode(&mut s);
+    assert_eq!(text_of(&out, tag::UP_BODY).as_deref(), Some(""));
+    assert_eq!(
+        text_of(&out, generic::H_PATH).as_deref(),
+        Some("/a2a/v1/tasks/agent%20task:subscribe?historyLength=2")
+    );
+}
+
 /// `reverify_ttl: 0s` fetches the card before every call: the look runs again on the next call even though the
 /// last one verified it.
 #[test]
@@ -370,6 +697,7 @@ fn a_zero_reverify_ttl_fetches_the_card_before_every_call() {
         let (s, out) = looked(&a2a, NOW + round, plane::DISTRUST_NONE);
         assert_call_sent(&out);
         assert_eq!(s.look.as_ref().map(|l| l.step), Some(Step::Passed));
+        assert_eq!(s.look.as_ref().map(|l| l.card.capacity()), Some(0));
         assert_eq!(verified(&a2a), NOW + round);
     }
 }
@@ -447,6 +775,7 @@ fn a_re_verification_that_does_not_verify_refuses_the_call() {
             &trust(CHECK_VERIFY, verdict),
             &mut out,
             &not_hashed,
+            super::unexpected_push_nonce,
         )
         .expect("answered");
         assert_eq!(
@@ -479,6 +808,7 @@ fn a_verified_card_is_sighted_and_judged_before_the_call() {
         &trust(CHECK_VERIFY, plane::SIGNED_VERIFIED),
         &mut sighted,
         &reference,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert_eq!(tags(&sighted), vec![tag::SIGHT, tag::TRUST]);
@@ -490,6 +820,7 @@ fn a_verified_card_is_sighted_and_judged_before_the_call() {
         &trust(CHECK_RESIGHTED, plane::DISTRUST_NONE),
         &mut out,
         &not_hashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert_call_sent(&out);
@@ -551,6 +882,7 @@ fn a_sighting_probe_verifies_and_sights_the_card() {
             &trust(CHECK_VERIFY, plane::SIGNED_VERIFIED),
             &mut out,
             &reference,
+            super::unexpected_push_nonce,
         )
         .expect("answered");
     assert_eq!(
@@ -573,6 +905,7 @@ fn a_sighting_probe_verifies_and_sights_the_card() {
             &trust(CHECK_VERIFY, plane::SIGNED_NOT_BY_ROOT),
             &mut out,
             &not_hashed,
+            super::unexpected_push_nonce,
         )
         .expect("answered");
     assert!(out.as_bytes().is_empty(), "{:?}", tags(&out));
@@ -612,6 +945,7 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
         &trust(2, plane::SIGNED_VERIFIED),
         &mut out,
         &reference,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert_eq!(tags(&out), vec![tag::SIGHT, tag::TRUST]);
@@ -652,6 +986,7 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
         state.as_bytes(),
         &mut report,
         &not_hashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert!(answered(&report).contains(r#""state":"pending""#));
@@ -665,6 +1000,7 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
         &trust(2, plane::SIGNED_NOT_BY_ROOT),
         &mut out,
         &not_hashed,
+        super::unexpected_push_nonce,
     )
     .expect("answered");
     assert_eq!(count(&out, tag::SIGHT), 0);

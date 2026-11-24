@@ -15,7 +15,8 @@
 
 mod support;
 
-use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, TrustAns};
+use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec, TrustAns};
 use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, Writer};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::{PlaneOut, TargetIn};
@@ -40,13 +41,13 @@ const CARD_JSONRPC_V03: &[u8] = br#"{"name":"vendor","description":"d","version"
 const CARD_HTTP_JSON_V03: &[u8] = br#"{"name":"vendor","description":"d","version":"1","protocolVersion":"0.3.0","url":"https://vendor.example/peer","preferredTransport":"HTTP+JSON","capabilities":{"streaming":true},"defaultInputModes":["text/plain"],"defaultOutputModes":["text/plain"],"skills":[]}"#;
 
 /// The XD-5 `send` case's message, in each version's own spelling (A2A 1.0 ProtoJSON; A2A 0.3.0 `kind`-tagged).
-const SEND_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+const SEND_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}}"#;
 const SEND_V10_PARAMS: &[u8] =
-    br#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
-const SEND_V03_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}}"#;
-const SEND_V03_PARAMS: &[u8] = br#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#;
-/// What a v1.0 JSON-RPC agent is sent for the `send` case, byte for byte (154 bytes, the case's request units).
-const SENT_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+    br#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}"#;
+const SEND_V03_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]},"configuration":{"blocking":false}}}"#;
+const SEND_V03_PARAMS: &[u8] = br#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]},"configuration":{"blocking":false}}"#;
+/// What a v1.0 JSON-RPC agent is sent for the `send` case, byte for byte (197 bytes, the case's request units).
+const SENT_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}}"#;
 
 /// The agent's completed task, in each version's spelling.
 const TASK_V10: &str = r#"{"id":"far-task-1","contextId":"ctx-1","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"a-1","parts":[{"text":"hi back"}]}]}"#;
@@ -177,7 +178,7 @@ struct Seen {
     lines: Lines,
     exchanges: Vec<Exchange>,
     grants: usize,
-    lookups: usize,
+    lookups: Vec<(u32, u32, Vec<u8>)>,
     asks: Vec<u32>,
     sights: usize,
     forwards: Vec<bool>,
@@ -204,7 +205,9 @@ impl Seen {
     fn take(&mut self, item: PlaneOut<'_>) {
         match item {
             PlaneOut::Entitle { .. } => self.grants += 1,
-            PlaneOut::Lookup { .. } => self.lookups += 1,
+            PlaneOut::Lookup { flags, limit, key } => {
+                self.lookups.push((flags, limit, key.to_vec()))
+            }
             PlaneOut::Trust { check, .. } => self.asks.push(check),
             PlaneOut::Sight { .. } => self.sights += 1,
             PlaneOut::Forward { stream } => self.forwards.push(stream),
@@ -327,11 +330,57 @@ impl Seen {
     }
 }
 
+/// Inputs between opening and ending a native session. The wire recorder observes the same
+/// borrowed bytes and selected target that the host delivers.
+enum SessionInput<'a> {
+    Piece {
+        from: u32,
+        exchange: u32,
+        flags: u32,
+        bytes: &'a [u8],
+    },
+    Upstream(TargetIn<'a>),
+}
+
+impl<'a> SessionInput<'a> {
+    fn core(flags: u32, reply: &'a Reply) -> Self {
+        Self::Piece {
+            from: plane::FROM_CORE,
+            exchange: 0,
+            flags,
+            bytes: reply.as_bytes(),
+        }
+    }
+
+    fn answer(exchange: u32, flags: u32, bytes: &'a [u8]) -> Self {
+        Self::Piece {
+            from: plane::FROM_UPSTREAM,
+            exchange,
+            flags,
+            bytes,
+        }
+    }
+}
+
+macro_rules! deliver {
+    ($port:expr, $session:expr, $seen:expr, $input:expr $(, $observe:expr)?) => {{
+        let input = $input;
+        $(($observe)(&input);)?
+        match input {
+            SessionInput::Piece { from, exchange, flags, bytes } => $port.piece(
+                &mut $session, from, exchange, flags, bytes, &mut |item| $seen.take(item),
+            ),
+            SessionInput::Upstream(target) =>
+                $port.upstream(&mut $session, &target, &mut |item| $seen.take(item)),
+        }
+    }};
+}
+
 /// One plane, one call: `$req` with `$body`, granted (or, naming a task, found in the caller's records as `$held`),
 /// served at the gate, its card `$card` fetched on exchange 0, sighted, served again, and the call sent on exchange
 /// 1. Evaluates to the session (the answer is fed next) and everything said so far.
 macro_rules! called {
-    ($port:expr, $req:expr, $body:expr, $held:expr, $card:expr $(,)?) => {{
+    ($port:expr, $req:expr, $body:expr, $held:expr, $card:expr $(, $observe:expr)? $(,)?) => {{
         let port = &$port;
         let held: Option<(&str, &str)> = $held;
         let card: &[u8] = $card;
@@ -339,93 +388,52 @@ macro_rules! called {
         let mut session = port
             .request(&$req, $body, &mut |item| seen.take(item))
             .expect("the request");
+        let mut feed = |seen: &mut Seen, input: SessionInput<'_>| {
+            deliver!(port, session, seen, input $(, $observe)?).expect("session input");
+        };
         match held {
             None => {
                 assert_eq!(seen.grants, 1, "the caller's grant is asked");
-                port.piece(
-                    &mut session,
-                    plane::FROM_CORE,
-                    0,
-                    plane::P_ENTITLE,
-                    granted().as_bytes(),
-                    &mut |item| seen.take(item),
-                )
-                .expect("granted");
+                feed(&mut seen, SessionInput::core(plane::P_ENTITLE, &granted()));
             }
             Some((ours, value)) => {
-                assert_eq!(seen.lookups, 1, "the caller's record of the task is asked");
-                port.piece(
-                    &mut session,
-                    plane::FROM_CORE,
-                    0,
-                    plane::P_LOOKUP,
-                    task_hit(ours, value).as_bytes(),
-                    &mut |item| seen.take(item),
-                )
-                .expect("found");
+                let key = format!("task/{ours}").into_bytes();
+                assert_eq!(seen.lookups, [(plane::LK_CALLER, 1, key)], "the caller's exact task");
+                feed(&mut seen, SessionInput::core(plane::P_LOOKUP, &task_hit(ours, value)));
             }
         }
         assert_eq!(seen.asks, [GATE], "the trust book is asked before anything");
-        port.piece(
-            &mut session,
-            plane::FROM_CORE,
-            0,
-            plane::P_TRUST,
-            trust(GATE, plane::DISTRUST_NONE).as_bytes(),
-            &mut |item| seen.take(item),
-        )
-        .expect("served at the gate");
+        let verdict = trust(GATE, plane::DISTRUST_NONE);
+        feed(&mut seen, SessionInput::core(plane::P_TRUST, &verdict));
         assert_eq!(seen.forwards.len(), 1, "forwarded once served");
-        port.upstream(
-            &mut session,
-            &TargetIn {
-                attempt: 0,
-                flags: 0,
-                dialect: "a2a",
-                model: "",
-                base_path: "/peer",
-                upstream: "vendor",
-                provider: "",
-                params: &[],
-                admission: &[],
-            },
-            &mut |item| seen.take(item),
-        )
-        .expect("exchange 0");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "a2a",
+            model: "",
+            base_path: "/peer",
+            upstream: "vendor",
+            provider: "",
+            params: &[],
+            admission: &[],
+        };
+        feed(&mut seen, SessionInput::Upstream(target));
+        let look = &seen.exchanges[0];
+        assert_eq!(look.number, 0);
+        assert_eq!(look.carrier, plane::CARRIER_DEFAULT);
+        assert_eq!(look.method.as_deref(), Some("GET"));
         assert_eq!(
-            seen.exchanges[0].path.as_deref(),
+            look.path.as_deref(),
             Some("/peer/.well-known/agent-card.json"),
             "exchange 0 is the card look"
         );
-        port.piece(
-            &mut session,
-            plane::FROM_UPSTREAM,
-            0,
-            plane::P_HEAD,
-            head(200, &[("content-type", "application/json")]).as_bytes(),
-            &mut |item| seen.take(item),
-        )
-        .expect("the card's head");
-        port.piece(
-            &mut session,
-            plane::FROM_UPSTREAM,
-            0,
-            plane::P_BODY | plane::P_END,
-            card,
-            &mut |item| seen.take(item),
-        )
-        .expect("the card");
+        let card_head = head(200, &[("content-type", "application/json")]);
+        feed(&mut seen, SessionInput::answer(0, plane::P_HEAD, card_head.as_bytes()));
+        feed(&mut seen, SessionInput::answer(0, plane::P_BODY | plane::P_END, card));
         assert_eq!(seen.sights, 1, "the card is sighted");
         assert_eq!(seen.asks, [GATE, RESIGHT]);
-        port.piece(
-            &mut session,
-            plane::FROM_CORE,
-            0,
-            plane::P_TRUST,
-            trust(RESIGHT, plane::DISTRUST_NONE).as_bytes(),
-            &mut |item| seen.take(item),
-        )
-        .expect("the sighted card is served");
+        let verdict = trust(RESIGHT, plane::DISTRUST_NONE);
+        feed(&mut seen, SessionInput::core(plane::P_TRUST, &verdict));
         (session, seen)
     }};
 }
@@ -545,7 +553,11 @@ fn an_a2a_0_3_caller_reaches_a_1_0_json_rpc_agent_in_1_0() {
     let ours = seen.minted();
     let answered = seen.json();
     assert_eq!(answered["id"], 1);
-    let task = &answered["result"];
+    assert!(
+        answered.get("error").is_none(),
+        "success has no error member"
+    );
+    let task = answered.get("result").expect("success carries a result");
     assert_eq!(task["kind"], "task", "the caller reads A2A 0.3");
     assert_eq!(task["id"], ours.as_str());
     assert_eq!(task["status"]["state"], "completed");
@@ -573,7 +585,7 @@ fn a_1_0_http_json_caller_reaches_an_a2a_0_3_json_rpc_agent_in_0_3() {
     assert_eq!(
         String::from_utf8_lossy(&call.body),
         String::from_utf8_lossy(SEND_V03_RPC),
-        "the agent is sent A2A 0.3 JSON-RPC (181 bytes, the case's request units)"
+        "the agent is sent A2A 0.3 JSON-RPC (216 bytes, the case's request units)"
     );
     let agent = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{TASK_V03}}}"#);
     answer!(
@@ -711,6 +723,283 @@ fn a_grpc_only_agent_is_reached_over_grpc() {
 }
 
 #[test]
+fn a_grpc_caller_receives_unavailable_from_a_grpc_agent() {
+    // GetTaskRequest and SubscribeToTaskRequest both carry the caller's task id in field 2.
+    let request_body = framed(&field(2, b"t1"));
+    let mut task = field(1, b"far-t1");
+    task.extend(field(2, b"c1"));
+    task.extend(field(3, &[0x08, 2])); // TaskStatus { state: TASK_STATE_WORKING }
+    let event = framed(&field(1, &task)); // StreamResponse { task }
+
+    for (method, send_event) in [
+        ("GetTask", false),
+        ("SubscribeToTask", false),
+        ("SubscribeToTask", true),
+    ] {
+        let host = harness();
+        let port = host
+            .open_plane("legs-grpc-unavailable", CANONICAL)
+            .expect("open");
+        let headers = [pair("content-type", b"application/grpc")];
+        let path = format!("/lf.a2a.v1.A2AService/{method}");
+        let mut req = request(GRPC, "POST", &path);
+        req.headers = &headers;
+        let (mut session, mut seen) = called!(
+            port,
+            req,
+            &request_body,
+            Some(("t1", "vendor\nworking\nfar-t1")),
+            CARD_GRPC_V10,
+        );
+        assert_eq!(seen.call().carrier, plane::CARRIER_GRPC);
+        assert_eq!(seen.call().body, framed(&field(2, b"far-t1")));
+
+        let trailers = grpc_trailers("14");
+        let mut pieces = Vec::new();
+        if send_event {
+            pieces.push((plane::P_BODY, event.as_slice()));
+        }
+        pieces.push((plane::P_TRAILERS, trailers.as_bytes()));
+        answer!(
+            port,
+            session,
+            seen,
+            &head(200, &[("content-type", "application/grpc")]),
+            &pieces,
+        );
+        port.end(session, &mut |item| seen.take(item)).expect("end");
+
+        assert_eq!(seen.statuses, [200]);
+        assert!(seen.body.is_empty());
+        assert_eq!(seen.msgs.len(), usize::from(send_event));
+        let statuses: Vec<_> = seen
+            .trailers
+            .iter()
+            .filter(|(name, _)| name == "grpc-status")
+            .map(|(_, value)| value.as_slice())
+            .collect();
+        assert_eq!(statuses, [b"14".as_slice()]);
+        assert_eq!(seen.ends, 1);
+        host.assert_needs_declared("legs-grpc-unavailable");
+    }
+}
+
+#[test]
+fn an_interrupted_unary_reply_only_retries_task_operations_after_acceptance() {
+    let get = br#"{"jsonrpc":"2.0","id":7,"method":"GetTask","params":{"id":"t1"}}"#;
+    let cancel = br#"{"jsonrpc":"2.0","id":7,"method":"CancelTask","params":{"id":"t1"}}"#;
+    let task = Some(("t1", "vendor\nworking\nfar-t1"));
+    for card in [CARD_JSONRPC_V10, CARD_HTTP_JSON_V10] {
+        for (request_body, held) in [
+            (get.as_slice(), task),
+            (cancel.as_slice(), task),
+            (SEND_V10_RPC, None),
+        ] {
+            let host = harness();
+            let port = host
+                .open_plane("legs-interrupted-unary", CANONICAL)
+                .expect("open");
+            let req = request(AGENT_RPC, "POST", "/a2a/agents/vendor");
+            let (mut session, mut seen) = called!(port, req, request_body, held, card);
+            answer!(
+                port,
+                session,
+                seen,
+                &head(202, &[("content-type", "application/json")]),
+                &[
+                    (plane::P_BODY, b"{"),
+                    (plane::P_ERROR, &[]),
+                    (plane::P_ERROR, &[])
+                ]
+            );
+            if held.is_some() {
+                assert_eq!(seen.attempts.len(), 1);
+                assert_eq!(seen.attempts[0].0, plane::ATT_RETRY);
+                assert!(seen.statuses.is_empty());
+                assert_eq!(seen.ends, 0);
+            } else {
+                assert!(seen.attempts.is_empty());
+                assert_eq!(seen.statuses, [502]);
+                assert_eq!(seen.json()["error"]["code"], -32006);
+                assert_eq!(seen.ends, 1);
+                assert_eq!(seen.response_bytes(), 1);
+            }
+            port.end(session, &mut |item| seen.take(item)).expect("end");
+            host.assert_needs_declared("legs-interrupted-unary");
+        }
+    }
+}
+
+#[test]
+fn grpc_streams_retry_before_data_and_bill_a_definitive_error_once() {
+    let headers = [pair("content-type", b"application/grpc")];
+    let mut req = request(GRPC, "POST", "/lf.a2a.v1.A2AService/SubscribeToTask");
+    req.headers = &headers;
+    let body = framed(&field(2, b"t1"));
+    let streaming = head(200, &[("content-type", "text/event-stream")]);
+    let comment = b": heartbeat\r\n\r\n";
+    for (card, event) in [
+        (CARD_JSONRPC_V10, &b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32001,\"message\":\"missing\"}}\n\n"[..]),
+        (CARD_HTTP_JSON_V10, &b"data: {\"error\":{\"message\":\"missing\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"domain\":\"a2a-protocol.org\",\"reason\":\"TASK_NOT_FOUND\"}]}}\n\n"[..]),
+    ] {
+        for transport_error in [true, false] {
+            let host = harness();
+            let port = host.open_plane("legs-grpc-first-event", CANONICAL).expect("open");
+            let (mut session, mut seen) = called!(port, req, &body, Some(("t1", "vendor\nworking\nfar-t1")), card);
+            let sent = seen.call().body.len() as u64;
+            let split = event.len() - 1;
+            for (flags, bytes) in [
+                (plane::P_HEAD, streaming.as_bytes()),
+                (plane::P_BODY, comment.as_slice()),
+                (plane::P_BODY, &event[..split]),
+            ] {
+                deliver!(port, session, seen, SessionInput::answer(CALL, flags, bytes)).expect("pre-event piece");
+            }
+            assert!(seen.statuses.is_empty());
+            assert!(seen.msgs.is_empty());
+            if transport_error {
+                deliver!(port, session, seen, SessionInput::answer(CALL, plane::P_ERROR, &[])).expect("transport failure");
+                assert_eq!(seen.attempts.len(), 1);
+                assert_eq!(seen.attempts[0].0, plane::ATT_RETRY);
+                assert!(seen.statuses.is_empty());
+                assert!(seen.trailers.is_empty());
+                assert_eq!(seen.ends, 0);
+            } else {
+                for (flags, bytes) in [
+                    (plane::P_BODY | plane::P_END, &event[split..]),
+                    (plane::P_END, &[][..]),
+                    (plane::P_ERROR, &[][..]),
+                ] {
+                    deliver!(port, session, seen, SessionInput::answer(CALL, flags, bytes)).expect("terminal piece");
+                }
+                assert_eq!(seen.statuses, [200]);
+                assert!(seen.msgs.is_empty());
+                assert!(seen.attempts.is_empty());
+                assert_eq!(seen.trailers[0], ("grpc-status".to_owned(), b"5".to_vec()));
+                assert_eq!(seen.ends, 1);
+                assert_eq!(seen.usage, [
+                    ("a2a.request_bytes".to_owned(), sent),
+                    ("a2a.response_bytes".to_owned(), (comment.len() + event.len()) as u64)
+                ]);
+            }
+            port.end(session, &mut |item| seen.take(item)).expect("end");
+            host.assert_needs_declared("legs-grpc-first-event");
+        }
+    }
+}
+
+#[test]
+fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
+    let headers = [pair("content-type", b"application/grpc")];
+    let mut req = request(GRPC, "POST", "/lf.a2a.v1.A2AService/SendStreamingMessage");
+    req.headers = &headers;
+    let mut message = field(1, b"m-1");
+    message.extend(field(2, b"ctx-1"));
+    message.extend([0x20, 1]);
+    message.extend(field(5, &field(1, b"hello")));
+    let body = framed(&field(2, &message));
+    let mut failure = Reply::new();
+    failure
+        .put_pod_tail(
+            tag::REFUSAL,
+            &RefusalRec {
+                status: 502,
+                code: refused::R_NO_ROUTE,
+            },
+            b"the upstream disconnected",
+        )
+        .expect("the upstream refusal");
+
+    let working = TASK_V10.replace("TASK_STATE_COMPLETED", "TASK_STATE_WORKING");
+    let rejected = TASK_V10.replace("TASK_STATE_COMPLETED", "TASK_STATE_REJECTED");
+    for (card, rpc) in [(CARD_JSONRPC_V10, true), (CARD_HTTP_JSON_V10, false)] {
+        let event = |task: &str| {
+            if rpc {
+                format!("data: {{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"task\":{task}}}}}\n\n")
+            } else {
+                format!("data: {{\"task\":{task}}}\n\n")
+            }
+        };
+        let first = event(&working);
+        let terminal = event(TASK_V10);
+        let later = event(&rejected);
+        // A complete JSON line in the same piece as a forwarded event still needs its blank line.
+        let unfinished = terminal.strip_suffix('\n').expect("the event's blank line");
+        let later = later.strip_suffix('\n').expect("the event's blank line");
+        for (initial, rest, state, messages) in [
+            (format!("{first}{unfinished}"), String::new(), "failed", 1),
+            (first, format!("{terminal}{later}"), "completed", 2),
+        ] {
+            let host = harness();
+            let port = host.open_plane("legs-grpc-cut", CANONICAL).expect("open");
+            let (mut session, mut seen) = called!(port, req, &body, None, card);
+            let sent = seen.call().body.len() as u64;
+            answer!(
+                port,
+                session,
+                seen,
+                &head(200, &[("content-type", "text/event-stream")]),
+                &[
+                    (plane::P_BODY, initial.as_bytes()),
+                    (plane::P_BODY, rest.as_bytes()),
+                    (plane::P_ERROR, failure.as_bytes()),
+                    (plane::P_ERROR, failure.as_bytes()),
+                ],
+            );
+            port.end(session, &mut |item| seen.take(item)).expect("end");
+            assert_eq!(seen.statuses, [200]);
+            assert_eq!(seen.msgs.len(), messages);
+            assert!(seen.body.is_empty());
+            assert!(seen.attempts.is_empty());
+            assert_eq!(seen.ends, 1);
+            assert_eq!(seen.trailers.len(), 3);
+            assert_eq!(seen.trailers[0], ("grpc-status".to_owned(), b"13".to_vec()));
+            assert_eq!(
+                seen.trailers[1],
+                (
+                    "grpc-message".to_owned(),
+                    b"the%20upstream%20disconnected".to_vec()
+                )
+            );
+            assert_eq!(
+                seen.usage,
+                [
+                    ("a2a.request_bytes".to_owned(), sent),
+                    (
+                        "a2a.response_bytes".to_owned(),
+                        (initial.len() + rest.len()) as u64
+                    )
+                ]
+            );
+
+            let ours = seen.minted();
+            let key = format!("task/{ours}");
+            let (flags, _, value) = seen
+                .stores
+                .iter()
+                .rev()
+                .find(|(_, stored, _)| stored == key.as_bytes())
+                .expect("the last task record");
+            assert_eq!(*flags, plane::LK_CALLER | plane::LK_RETAIN);
+            assert!(value.starts_with(format!("vendor\n{state}\x1f").as_bytes()));
+            let key = format!("task_event/{ours}");
+            let chain: Vec<_> = seen
+                .stores
+                .iter()
+                .filter(|(flags, stored, _)| {
+                    *flags == plane::LK_CALLER | plane::LK_CHAIN && stored == key.as_bytes()
+                })
+                .map(|(_, _, value)| value)
+                .collect();
+            assert_eq!(chain.len(), 2);
+            assert!(chain[0].ends_with(b"working"));
+            assert!(chain[1].ends_with(state.as_bytes()));
+            host.assert_needs_declared("legs-grpc-cut");
+        }
+    }
+}
+
+#[test]
 fn a_grpc_call_naming_a2a_0_3_is_refused_version_not_supported() {
     // cells.tsv grpc-v03 -> *: refused by design, `400 VERSION_NOT_SUPPORTED`, audited `agent.call`. Busbar serves
     // lf.a2a.v1 (A2A 1.0) only; A2A 0.3.0's own gRPC binding (package a2a.v1) is never translated.
@@ -777,18 +1066,43 @@ fn a_stream_from_an_a2a_0_3_http_json_agent_reaches_a_1_0_json_rpc_caller() {
     let call = seen.call();
     assert_eq!(call.path.as_deref(), Some("/peer/v1/message:stream"));
     assert_eq!(call.header("accept"), Some(&b"text/event-stream"[..]));
-    assert_eq!(call.body, SEND_V03_PARAMS, "the agent is sent A2A 0.3");
+    assert_eq!(call.body, br#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#);
     let first = "data: {\"kind\":\"task\",\"id\":\"far-task-1\",\"contextId\":\"ctx-1\",\"status\":{\"state\":\"working\"}}\n\n";
     let last = "data: {\"kind\":\"status-update\",\"taskId\":\"far-task-1\",\"contextId\":\"ctx-1\",\"status\":{\"state\":\"completed\"},\"final\":true}\n\n";
     let stream = format!("{first}{last}");
     let (a, b) = stream.as_bytes().split_at(first.len() + 9);
-    answer!(
-        port,
-        session,
-        seen,
-        &head(200, &[("content-type", "text/event-stream")]),
-        &[(plane::P_BODY, a), (plane::P_BODY, b)],
+    let reply_head = head(200, &[("content-type", "text/event-stream")]);
+    let mut piece = |seen: &mut Seen, flags, bytes: &[u8]| {
+        port.piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            CALL,
+            flags,
+            bytes,
+            &mut |item| seen.take(item),
+        )
+        .expect("the stream piece");
+    };
+    piece(&mut seen, plane::P_HEAD, reply_head.as_bytes());
+    piece(&mut seen, plane::P_BODY, a);
+    assert!(
+        seen.body.ends_with(b"\n\n"),
+        "the first event can be dispatched"
     );
+    let first_events = seen.events();
+    assert_eq!(first_events.len(), 1);
+    assert_eq!(
+        first_events[0]["result"]["task"]["status"]["state"],
+        "TASK_STATE_WORKING"
+    );
+    assert_eq!(seen.ends, 0);
+    piece(&mut seen, plane::P_BODY, b);
+    assert!(
+        seen.body.ends_with(b"\n\n"),
+        "the second event can be dispatched"
+    );
+    assert_eq!(seen.events().len(), 2);
+    piece(&mut seen, plane::P_END, &[]);
     port.end(session, &mut |item| seen.take(item)).expect("end");
     assert_eq!(seen.statuses, [200]);
     assert_eq!(

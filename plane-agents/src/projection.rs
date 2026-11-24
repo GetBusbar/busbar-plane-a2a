@@ -11,6 +11,7 @@
 //! of its path and query.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
@@ -112,24 +113,23 @@ pub(crate) fn bodyless(binding: Binding, body: &[u8]) -> bool {
 /// `None` when a name repeats (`id` included): the params would be ambiguous, so the request is not projected
 /// and a rewrite of it is REFUSED R_INVALID.
 pub(crate) fn path_params(task: &str, query: &str) -> Option<Params<'static>> {
-    let mut names: Vec<String> = vec!["id".to_owned()];
+    let mut names = BTreeSet::from(["id".to_owned()]);
     let mut text = String::from("{\"id\":");
     text.push_str(&sonic_rs::to_string(task).ok()?);
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = decoded(name)?;
-        if names.contains(&name) {
+        text.push(',');
+        text.push_str(&sonic_rs::to_string(name.as_str()).ok()?);
+        if !names.insert(name) {
             return None;
         }
         let value = decoded(value)?;
-        text.push(',');
-        text.push_str(&sonic_rs::to_string(name.as_str()).ok()?);
         text.push(':');
         match value.parse::<i64>() {
             Ok(number) => text.push_str(&number.to_string()),
             Err(_) => text.push_str(&sonic_rs::to_string(value.as_str()).ok()?),
         }
-        names.push(name);
     }
     text.push('}');
     Some(Params(Cow::Owned(text)))
@@ -224,41 +224,33 @@ pub(crate) enum Unfit {
 /// content itself.
 pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
     let reply = json::parse(conversation).map_err(|_| Unfit::Unreadable)?;
-    let count = reply
+    let messages = reply
         .get("messages")
         .and_then(|m| m.as_array())
-        .ok_or(Unfit::Unreadable)?
-        .len();
-    let messages = sonic_rs::get(conversation, ["messages"]).map_err(|_| Unfit::Unreadable)?;
-    let mut params: Option<Params<'static>> = None;
-    let mut seen = 0usize;
-    for message in sonic_rs::to_array_iter(messages.as_raw_str()) {
-        let message = message.map_err(|_| Unfit::Unreadable)?;
-        seen += 1;
-        let raw = message.as_raw_str();
-        let tree = json::parse(raw.as_bytes()).map_err(|_| Unfit::Unreadable)?;
-        let candidate = match tree.get("content") {
-            Some(_) => sonic_rs::get(raw, ["content"])
-                .map(|content| content.as_raw_str().to_owned())
-                .map_err(|_| Unfit::Unreadable)?,
-            None if tree.get("role").is_none() => raw.to_owned(),
-            None => {
-                params = None;
-                continue;
-            }
-        };
-        params = Params::from_text(&candidate)
-            .map(Params::owned)
-            .or_else(|| {
-                sonic_rs::from_str::<String>(&candidate)
-                    .ok()
-                    .and_then(|text| Params::from_text(&text).map(Params::owned))
-            });
-    }
-    if seen != count {
-        return Err(Unfit::Unreadable);
-    }
-    params.ok_or(Unfit::NoParams)
+        .ok_or(Unfit::Unreadable)?;
+    let index = messages.len().checked_sub(1).ok_or(Unfit::NoParams)?;
+    let last = &messages[index];
+    let array_text = sonic_rs::get(conversation, ["messages"]).map_err(|_| Unfit::Unreadable)?;
+    let last_text =
+        sonic_rs::get(array_text.as_raw_str(), [index]).map_err(|_| Unfit::Unreadable)?;
+    let content;
+    let candidate = if last.get("content").is_some() {
+        content =
+            sonic_rs::get(last_text.as_raw_str(), ["content"]).map_err(|_| Unfit::Unreadable)?;
+        content.as_raw_str()
+    } else if last.get("role").is_none() {
+        last_text.as_raw_str()
+    } else {
+        return Err(Unfit::NoParams);
+    };
+    Params::from_text(candidate)
+        .map(Params::owned)
+        .or_else(|| {
+            sonic_rs::from_str::<String>(candidate)
+                .ok()
+                .and_then(|text| Params::from_text(&text).map(Params::owned))
+        })
+        .ok_or(Unfit::NoParams)
 }
 
 /// `body` with its params replaced by `params`, every other member (and its order) as the caller wrote it; `None`

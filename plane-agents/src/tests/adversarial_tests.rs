@@ -19,10 +19,10 @@ fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
 
 /// The task an HTTP+JSON message body continues.
 fn rest_message_task(body: &[u8]) -> Option<String> {
-    crate::json::parse(body)
-        .ok()
-        .as_ref()
-        .and_then(message_task)
+    let root = crate::json::parse(body).ok()?;
+    message_task(&root, false)
+        .expect("valid selector")
+        .map(str::to_owned)
 }
 
 /// What one answer says about its task.

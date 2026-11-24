@@ -47,8 +47,8 @@ const HOOK_HOST: &[u8] = b"hooks.example.com";
 const SECRET: &[u8] = b"caller-secret-7f3a";
 /// The agent's address and its own task ids: what must never reach the caller's webhook.
 const BACKEND: &str = "/backend";
-/// The domain the token signs ahead of the task id (docs/a2a.md "The callback token").
-const DOMAIN: &[u8] = b"busbar-a2a-push-token\0";
+/// The domain the token signs ahead of the task id and registration nonce (docs/a2a.md "The callback token").
+const DOMAIN: &[u8] = b"busbar-a2a-push-token/v1\0";
 /// The agent card the look reads (pinned by the connection: any JSON card).
 const CARD: &[u8] = br#"{"name":"Vendor","version":"1.0"}"#;
 
@@ -63,6 +63,7 @@ struct Log {
     evs: Vec<(&'static str, Vec<u8>)>,
     /// Header pairs go to the agent between an upstream method and the client's answer.
     upstream: bool,
+    lookups: Vec<(u32, u32, Vec<u8>)>,
 }
 
 impl Log {
@@ -81,7 +82,12 @@ impl Log {
             PlaneOut::End => ("end", Vec::new()),
             PlaneOut::Forward { stream } => ("forward", stream.to_string().into_bytes()),
             PlaneOut::Entitle { grant, .. } => ("entitle", grant.as_bytes().to_vec()),
-            PlaneOut::Lookup { key, .. } => ("lookup", key.to_vec()),
+            PlaneOut::Lookup {
+                flags, limit, key, ..
+            } => {
+                self.lookups.push((flags, limit, key.to_vec()));
+                ("lookup", key.to_vec())
+            }
             PlaneOut::Store { key, value, .. } => {
                 let mut d = key.to_vec();
                 d.push(b'=');
@@ -125,7 +131,10 @@ impl Log {
                             d.extend_from_slice(b"ref ");
                             d.extend_from_slice(rec.text().expect("a reference").as_bytes());
                         }
-                        0x0166 => d.extend_from_slice(b"pinned"),
+                        0x0166 => {
+                            let trust = rec.pod::<U32Rec>().expect("PUSH_TRUST handle");
+                            d.extend_from_slice(format!("pinned {}", trust.value).as_bytes());
+                        }
                         other => panic!("a push carries record {other:#x}"),
                     }
                     d.push(b'\n');
@@ -293,7 +302,7 @@ fn judged(verdict: u32) -> Reply {
     r
 }
 
-/// The host's detached signature (64 bytes of `byte`) under SIGN check 1.
+/// The host's deterministic 64-byte detached signature under SIGN check 1.
 fn signed(byte: u8) -> Reply {
     let mut nested = Reply::new();
     nested
@@ -302,7 +311,9 @@ fn signed(byte: u8) -> Reply {
     nested
         .put_text(
             tag::SG_SIGNATURE,
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([byte; 64]),
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                std::array::from_fn::<_, 64, _>(|i| byte.wrapping_add(i as u8)),
+            ),
         )
         .expect("signature");
     let mut r = Reply::new();
@@ -318,11 +329,11 @@ fn signed(byte: u8) -> Reply {
     r
 }
 
-/// The token a signature of 64 `byte`s gives the agent's task `far`.
+/// The expected token carries the first 32 signature octets, in order.
 fn token_of(far: &str, byte: u8) -> String {
     let mut token = format!("{far}.");
-    for _ in 0..32 {
-        token.push_str(&format!("{byte:02x}"));
+    for offset in 0..32 {
+        token.push_str(&format!("{:02x}", byte.wrapping_add(offset)));
     }
     token
 }
@@ -379,7 +390,10 @@ fn set_body(url: &str) -> Vec<u8> {
 /// A whole set on `task` (the agent's id `far`), the host signing with `byte`, the agent accepting Busbar's
 /// callback: the log of every effect, ending with the caller's answer.
 macro_rules! register {
-    ($port:expr, $task:expr, $far:expr, $byte:expr) => {{
+    ($port:expr, $task:expr, $far:expr, $byte:expr) => {
+        register!($port, $task, $far, $byte, "working")
+    };
+    ($port:expr, $task:expr, $far:expr, $byte:expr, $state:expr) => {{
     let (port, task, far, byte): (&_, &str, &str, u8) = (&$port, $task, $far, $byte);
     let mut log = Log::default();
     let path = format!("/a2a/tasks/{task}/pushNotificationConfigs");
@@ -389,14 +403,14 @@ macro_rules! register {
             log.take(o)
         })
         .expect("request");
-    assert_eq!(log.count("lookup"), 1, "the caller's own task is found first");
+    assert_eq!(log.lookups, [(plane::LK_CALLER, 1, format!("task/{task}").into_bytes())]);
     piece!(
         port,
         session,
         plane::FROM_CORE,
         0,
         plane::P_LOOKUP,
-        held(task, "working", far).as_bytes(),
+        held(task, $state, far).as_bytes(),
         log
     );
     assert_eq!(log.texts("judge"), [HOOK], "the callback is judged once");
@@ -409,12 +423,13 @@ macro_rules! register {
         judged(plane::DEST_ALLOWED).as_bytes(),
         log
     );
-    let mut payload = DOMAIN.to_vec();
-    payload.extend_from_slice(task.as_bytes());
+    let payloads: Vec<_> = log.of("sign").collect();
+    assert_eq!(payloads.len(), 1, "the host signs once per registration");
+    let prefix = [DOMAIN, task.as_bytes()].concat();
     assert_eq!(
-        log.of("sign").collect::<Vec<_>>(),
-        [payload.as_slice()],
-        "the token is the host's signature over the domain and Busbar's task id"
+        payloads[0].strip_prefix(prefix.as_slice()).map(<[u8]>::len),
+        Some(32),
+        "the host signs the domain, Busbar's task id and a 32-byte nonce"
     );
     piece!(
         port,
@@ -630,6 +645,7 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
         .expect("a body");
     let note: serde_json::Value = serde_json::from_str(body).expect("a JSON notification");
     assert_eq!(note["id"], "t1", "Busbar's task id: {note}");
+    assert_eq!(note["contextId"], "t1", "a legacy task is its own context");
     assert_eq!(note["status"]["state"], "input-required", "{note}");
     assert!(note["status"]["timestamp"].is_string(), "{note}");
     for leak in [
@@ -646,17 +662,12 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
     }
 }
 
-/// C16: an `http` callback is refused by scheme whatever the destination judge answers (an operator allowance
-/// included): nothing is signed, registered, sent to the agent or queued.
+/// C16: a set on the caller's own task refuses HTTP before JUDGE, signing, registration or delivery.
 #[test]
-fn native_push_an_http_callback_is_refused_by_scheme_whatever_the_judge_answers() {
+fn native_push_an_http_callback_is_refused_after_lookup_before_judge() {
     let host = harness();
     let port = host.open_plane("push-http", PUBLISHED).expect("open");
-    for verdict in [
-        plane::DEST_ALLOWED,
-        plane::DEST_PLAINTEXT,
-        plane::DEST_SCHEME,
-    ] {
+    for (owned, status) in [(false, 404), (true, 400)] {
         let mut log = Log::default();
         let body = set_body("http://hooks.example.com/cb");
         let mut session = port
@@ -666,46 +677,34 @@ fn native_push_an_http_callback_is_refused_by_scheme_whatever_the_judge_answers(
                 &mut |o| log.take(o),
             )
             .expect("request");
+        assert_eq!(log.count("lookup"), 1);
+        assert!(log.statuses().is_empty());
+        let lookup = if owned {
+            held("t1", "working", "far-1")
+        } else {
+            Reply::new()
+        };
         piece!(
             port,
             session,
             plane::FROM_CORE,
             0,
             plane::P_LOOKUP,
-            held("t1", "working", "far-1").as_bytes(),
-            log
-        );
-        piece!(
-            port,
-            session,
-            plane::FROM_CORE,
-            0,
-            plane::P_JUDGED,
-            judged(verdict).as_bytes(),
+            lookup.as_bytes(),
             log
         );
         port.end(session, &mut |o| log.take(o)).expect("end");
-        let status = log.statuses();
-        assert!(
-            status.len() == 1 && (400..500).contains(&status[0]),
-            "verdict {verdict}: {status:?}"
-        );
-        assert!(
+        assert_eq!(log.statuses(), [status]);
+        assert_eq!(
             contains(&log.body(), b"must be https"),
-            "verdict {verdict}: refused by scheme: {}",
+            owned,
+            "{}",
             String::from_utf8_lossy(&log.body())
         );
-        for kind in ["sign", "forward", "up_method", "push", "store"] {
-            assert_eq!(
-                log.count(kind),
-                0,
-                "verdict {verdict}: the plane stated {kind}"
-            );
+        for kind in ["judge", "sign", "forward", "up_method", "push", "store"] {
+            assert_eq!(log.count(kind), 0, "the plane stated {kind}");
         }
-        assert!(
-            !log.holds(SECRET),
-            "verdict {verdict}: the credential went somewhere"
-        );
+        assert!(!log.holds(SECRET));
     }
 }
 
@@ -923,14 +922,42 @@ fn native_push_get_list_and_delete_answer_from_busbar_and_never_echo_the_credent
     let host = harness();
     let port = host.open_plane("push-read", PUBLISHED).expect("open");
     register!(port, "t1", "far-1", 7);
-    for (method, path) in [
-        ("GET", "/a2a/tasks/t1/pushNotificationConfigs"),
-        ("GET", "/a2a/tasks/t1/pushNotificationConfigs/cb-1"),
-        ("DELETE", "/a2a/tasks/t1/pushNotificationConfigs/cb-1"),
+    let headers = [Pair {
+        name: Str::new("A2A-Version"),
+        value: Bytes::new(b"1.0"),
+    }];
+    for (method, path, query, headers) in [
+        (
+            "GET",
+            "/a2a/tasks/t1/pushNotificationConfigs",
+            "A2A-Version=1.0",
+            &[][..],
+        ),
+        (
+            "GET",
+            "/a2a/v1/tasks/t1/pushNotificationConfigs",
+            "",
+            headers.as_slice(),
+        ),
+        (
+            "GET",
+            "/a2a/tasks/t1/pushNotificationConfigs/cb-1",
+            "",
+            &[][..],
+        ),
+        (
+            "DELETE",
+            "/a2a/tasks/t1/pushNotificationConfigs/cb-1",
+            "",
+            &[][..],
+        ),
     ] {
         let mut log = Log::default();
+        let mut req = request(ROOT_REST, method, path);
+        req.query = query;
+        req.headers = headers;
         let mut session = port
-            .request(&request(ROOT_REST, method, path), &[], &mut |o| log.take(o))
+            .request(&req, &[], &mut |o| log.take(o))
             .expect("request");
         piece!(
             port,
@@ -965,6 +992,14 @@ fn native_push_get_list_and_delete_answer_from_busbar_and_never_echo_the_credent
                 "{method} {path}: {}",
                 String::from_utf8_lossy(&log.body())
             );
+        }
+        if path.ends_with("/pushNotificationConfigs") {
+            let response: serde_json::Value = serde_json::from_slice(&log.body()).expect("configs");
+            if query.is_empty() {
+                assert_eq!(response[0]["pushNotificationConfig"]["id"], "cb-1");
+            } else {
+                assert_eq!(response["configs"][0]["id"], "cb-1");
+            }
         }
     }
     let event = br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#;
@@ -1132,4 +1167,34 @@ fn native_push_the_card_states_push_notifications_only_with_an_https_public_url(
             String::from_utf8_lossy(config)
         );
     }
+}
+
+#[test]
+fn native_push_uses_the_configured_ca_and_the_registered_task_context() {
+    let mut bag: serde_json::Value = serde_json::from_slice(PUBLISHED).expect("published config");
+    // The native binder assigns handle 1 to the authored material at /push/ca.
+    bag["push"] = serde_json::json!({"ca": "fixture trust material"});
+    let bag = serde_json::to_vec(&bag).expect("encode config");
+    let host = harness();
+    let port = host.open_plane("push-trust-context", &bag).expect("open");
+    register!(port, "t1", "far-1", 7, "working\x1f80\x1fconversation-2");
+    let event = br#"{"id":"far-1","contextId":"backend-only","kind":"task","status":{"state":"input-required"}}"#;
+    let pushed = push_event!(port, &token_of("far-1", 7), event, plane::DEST_ALLOWED);
+    let queued = pushed.log.texts("push");
+    let [delivery] = queued.as_slice() else {
+        panic!("one delivery");
+    };
+    assert_eq!(
+        delivery
+            .lines()
+            .filter(|line| line.starts_with("pinned "))
+            .collect::<Vec<_>>(),
+        ["pinned 1"]
+    );
+    let body = delivery
+        .lines()
+        .find_map(|line| line.strip_prefix("body "))
+        .expect("body");
+    let task: serde_json::Value = serde_json::from_str(body).expect("notification");
+    assert_eq!(task["contextId"], "conversation-2");
 }

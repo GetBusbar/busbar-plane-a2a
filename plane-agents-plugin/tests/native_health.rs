@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! C-PLANE-CHAIN through the admitted image and native plane port. The core replies carry global
-//! CHAIN_STATE; page limits restrict hits only. Every existing health report/cursor assertion is retained.
+//! C-PLANE-CHAIN through the admitted image and native plane port. Core replies carry one indexed
+//! CHAIN_STATE per successful chain lookup and no chain entries.
 
 #[path = "support/observed.rs"]
 mod observed;
 mod support;
 
-use busbar_plugin_abi::plane::{self, tag, ChainState, LookupHit, LookupRec};
+use busbar_plugin_abi::plane::{self, tag, ChainState, LookupHit};
 use busbar_plugin_abi::records::{Reply, Writer};
 use observed::Observed;
 use std::collections::BTreeMap;
 use support::{harness, request, ADMIN_HEALTH, CANONICAL};
 
-const PAGE: u32 = 100;
+const CORE_ROUND_LIMIT: usize = 64;
 
 /// How one chain stands in the fake core's store.
 #[derive(Clone, Copy)]
@@ -27,8 +27,8 @@ struct Chain {
 #[derive(Default)]
 struct Core {
     chains: BTreeMap<String, Chain>,
-    /// Every chain LOOKUP's `after`, in order.
-    afters: Vec<u64>,
+    /// The number of lookups in each round, starting with the task listing.
+    rounds: Vec<usize>,
     /// Chains for which core states no CHAIN_STATE.
     silent: Vec<String>,
 }
@@ -43,15 +43,15 @@ impl Core {
     /// Answer every LOOKUP in `out` (the plane's last answer) the way core does.
     fn answer(&mut self, out: &mut Observed) -> Reply {
         let mut ans = Reply::new();
-        let mut asked = 0;
-        for (flags, limit, key) in out.lookups.drain(..) {
-            asked += 1;
-            let head = LookupRec { flags, limit };
-            let key = key.as_slice();
-            if head.flags & plane::LK_PREFIX != 0 {
-                assert_eq!(head.flags, plane::LK_PREFIX | plane::LK_CALLER);
-                assert_eq!(key, b"task/");
-                for task in self.chains.keys() {
+        let mut states = Vec::new();
+        let asked = out.lookups.len();
+        for (lookup, (flags, limit, key)) in out.lookups.drain(..).enumerate() {
+            if flags & plane::LK_PREFIX != 0 {
+                assert_eq!(flags, plane::LK_PREFIX | plane::LK_CALLER);
+                assert_eq!(key.as_slice(), b"task/");
+                assert_eq!(limit, 257, "256 tasks plus the truncation sentinel");
+                assert_eq!(asked, 1, "one task listing before the chain reads");
+                for task in self.chains.keys().take(limit as usize) {
                     let key = format!("task/{task}");
                     let mut tail = key.clone().into_bytes();
                     tail.extend_from_slice(b"vendor\nworking");
@@ -67,53 +67,29 @@ impl Core {
                 }
                 continue;
             }
-            assert_eq!(head.flags, plane::LK_CALLER | plane::LK_CHAIN);
-            assert_eq!(head.limit, PAGE);
+            assert_eq!(flags, plane::LK_CALLER | plane::LK_CHAIN);
+            assert_eq!(limit, 0);
             let (chain_key, after) = key.split_at(key.len() - 8);
             let after = u64::from_le_bytes(after.try_into().expect("eight bytes"));
-            self.afters.push(after);
+            assert_eq!(after, 0);
             let task = std::str::from_utf8(chain_key)
                 .expect("text")
                 .strip_prefix("task_event/")
-                .expect("the task_event chain")
-                .to_owned();
-            let chain = self.chains[&task];
-            // Hits stop before the first entry that fails or is missing.
-            let stop = if chain.broken_at == 0 {
-                chain.len
-            } else {
-                chain.broken_at - 1
-            };
-            let last = stop.min(after + u64::from(head.limit));
-            for seq in after + 1..=last {
-                let mut key = chain_key.to_vec();
-                key.extend_from_slice(&seq.to_be_bytes());
-                let mut tail = key.clone();
-                tail.extend_from_slice(b"entry");
-                ans.put_pod_tail(
-                    tag::LOOKUP_HIT,
-                    &LookupHit {
-                        lookup: 0,
-                        key_len: u32::try_from(key.len()).expect("short"),
-                    },
-                    &tail,
-                )
-                .expect("fits");
-            }
-            if !self.silent.contains(&task) {
-                ans.put_pod(
-                    tag::CHAIN_STATE,
-                    &ChainState {
-                        lookup: 0,
-                        _r: 0,
-                        len: chain.len,
-                        broken_at: chain.broken_at,
-                    },
-                )
-                .expect("fits");
+                .expect("the task_event chain");
+            let chain = self.chains[task];
+            if !self.silent.iter().any(|id| id.as_str() == task) {
+                states.push(ChainState {
+                    lookup: u32::try_from(lookup).expect("short batch"),
+                    _r: 0,
+                    len: chain.len,
+                    broken_at: chain.broken_at,
+                });
             }
         }
-        assert_eq!(asked, 1, "one LOOKUP per turn");
+        for state in states.iter().rev() {
+            ans.put_pod(tag::CHAIN_STATE, state).expect("fits");
+        }
+        self.rounds.push(asked);
         ans
     }
 }
@@ -128,7 +104,7 @@ fn run(core: &mut Core) -> serde_json::Value {
             out.take(item)
         })
         .expect("health request");
-    for _ in 0..10_000 {
+    for _ in 0..CORE_ROUND_LIMIT {
         let ans = core.answer(&mut out);
         port.piece(
             &mut session,
@@ -138,7 +114,7 @@ fn run(core: &mut Core) -> serde_json::Value {
             ans.as_bytes(),
             &mut |item| out.take(item),
         )
-        .expect("health page");
+        .expect("health lookup answer");
         if out.ends != 0 {
             assert!(out.lookups.is_empty(), "the last step asks nothing");
             assert_eq!(
@@ -158,47 +134,48 @@ fn run(core: &mut Core) -> serde_json::Value {
     panic!("the health read did not end");
 }
 
-/// 1,000 appends read back in pages of 100: every entry reached, CHAIN_STATE `broken_at == 0`, reported intact.
 #[test]
-fn an_intact_chain_is_paged_through_and_reported_healthy() {
-    let mut core = Core::default().with("t1", 1000, 0);
+fn a_long_intact_chain_takes_one_state_lookup() {
+    let mut core = Core::default().with("t1", 1_000_000, 0);
     let report = run(&mut core);
-    assert_eq!(core.afters, (0..10).map(|p| p * 100).collect::<Vec<u64>>());
+    assert_eq!(core.rounds, [1, 1]);
     assert_eq!(report["healthy"], true);
     assert_eq!(report["tasks"], 1);
     assert_eq!(report["intact"], 1);
     assert_eq!(report["chain_breaks"], serde_json::json!([]));
 }
 
-/// One byte of entry 500 flipped: core's hits stop at 499 and CHAIN_STATE says `broken_at == 500`; health reports
-/// that, with the chain's length, and not as a missing tail.
 #[test]
 fn a_planted_break_is_reported_from_chain_state() {
-    let mut core = Core::default().with("t1", 1000, 500);
+    let mut core = Core::default().with("t1", 1_000_000, 500_000);
     let report = run(&mut core);
     assert_eq!(report["healthy"], false);
     assert_eq!(report["intact"], 0);
     assert_eq!(
         report["chain_breaks"],
-        serde_json::json!([{"task": "t1", "len": 1000, "broken_at": 500, "missing_tail": false}])
+        serde_json::json!([{"task": "t1", "len": 1_000_000, "broken_at": 500_000, "break_at_tail": false, "missing_tail": false}])
     );
-    // CHAIN_STATE describes the whole chain, so the first page already reports the break.
-    assert_eq!(core.afters, vec![0]);
+    assert_eq!(core.rounds, [1, 1]);
 }
 
-/// The tail entry deleted: `broken_at == len`, reported as a missing tail.
 #[test]
-fn a_missing_tail_is_reported() {
-    let mut core = Core::default().with("t1", 1000, 1000);
+fn each_health_request_reads_the_current_chain_snapshot() {
+    let mut core = Core::default().with("a", 1_000_000, 0).with("b", 9, 0);
+    assert_eq!(run(&mut core)["intact"], 2);
+    let chain = core.chains.get_mut("a").expect("chain");
+    chain.len += 1;
+    chain.broken_at = chain.len;
     let report = run(&mut core);
+    assert_eq!(core.rounds, [1, 2, 1, 2]);
     assert_eq!(report["healthy"], false);
+    assert_eq!(report["intact"], 1);
     assert_eq!(
         report["chain_breaks"],
-        serde_json::json!([{"task": "t1", "len": 1000, "broken_at": 1000, "missing_tail": true}])
+        serde_json::json!([{"task": "a", "len": 1_000_001, "broken_at": 1_000_001, "break_at_tail": true, "missing_tail": true}])
     );
 }
 
-/// Every task is read; only the broken one is named, the others counted intact; a short chain takes one page.
+/// Every task is read and only the broken one is named.
 #[test]
 fn only_the_broken_chain_among_several_is_named() {
     let mut core = Core::default()
@@ -227,10 +204,36 @@ fn a_chain_with_no_state_is_unread_not_intact() {
     assert_eq!(report["unread"], serde_json::json!(["a"]));
 }
 
+#[test]
+fn mixed_indexed_states_are_reported_in_task_order() {
+    let mut core = Core::default()
+        .with("a", 1, 1)
+        .with("b", 7, 0)
+        .with("c", 0, 0)
+        .with("d", 1, 2)
+        .with("e", 300, 299);
+    core.silent.push("b".to_owned());
+    let report = run(&mut core);
+    assert_eq!(core.rounds, [1, 5]);
+    assert_eq!(report["healthy"], false);
+    assert_eq!(report["tasks"], 5);
+    assert_eq!(report["intact"], 1);
+    assert_eq!(report["unread"], serde_json::json!(["b", "d"]));
+    assert_eq!(
+        report["chain_breaks"],
+        serde_json::json!([
+            {"task": "a", "len": 1, "broken_at": 1, "break_at_tail": true, "missing_tail": true},
+            {"task": "e", "len": 300, "broken_at": 299, "break_at_tail": false, "missing_tail": false}
+        ])
+    );
+}
+
 /// No task held: healthy, nothing read.
 #[test]
 fn no_tasks_is_healthy() {
-    let report = run(&mut Core::default());
+    let mut core = Core::default();
+    let report = run(&mut core);
+    assert_eq!(core.rounds, [1]);
     assert_eq!(report["healthy"], true);
     assert_eq!(report["tasks"], 0);
 }
@@ -299,7 +302,7 @@ fn health_never_consults_the_trust_book_or_dials_an_agent() {
             out.take(item)
         })
         .expect("health request");
-    for _ in 0..10_000 {
+    for _ in 0..CORE_ROUND_LIMIT {
         let ans = core.answer(&mut out);
         port.piece(
             &mut session,
@@ -320,7 +323,7 @@ fn health_never_consults_the_trust_book_or_dials_an_agent() {
                 other => out.take(other),
             },
         )
-        .expect("health page");
+        .expect("health lookup answer");
         if out.ends != 0 {
             break;
         }
@@ -332,4 +335,32 @@ fn health_never_consults_the_trust_book_or_dials_an_agent() {
     );
     assert_eq!(out.json(200)["healthy"], true);
     host.assert_needs_declared("native-health-no-dial");
+}
+
+#[test]
+fn health_batches_every_sampled_task_and_reports_truncation() {
+    for (count, rounds) in [
+        (16, vec![1, 16]),
+        (17, vec![1, 16, 1]),
+        (CORE_ROUND_LIMIT + 6, vec![1, 16, 16, 16, 16, 6]),
+        (256, [vec![1], vec![16; 16]].concat()),
+        (257, [vec![1], vec![16; 16]].concat()),
+    ] {
+        let mut core = Core::default();
+        let sampled = count.min(256);
+        let last = format!("task-{:03}", sampled - 1);
+        for i in 0..sampled - 1 {
+            core = core.with(&format!("task-{i:03}"), 0, 0);
+        }
+        core = core.with(&last, 1, 1);
+        if count > sampled {
+            core = core.with("zz-overflow", 1, 1);
+        }
+        let report = run(&mut core);
+        assert_eq!(core.rounds, rounds);
+        assert_eq!(report["tasks"], sampled);
+        assert_eq!(report["intact"], sampled - 1);
+        assert_eq!(report["chain_breaks"][0]["task"], last);
+        assert_eq!(report["truncated"], count > 256);
+    }
 }

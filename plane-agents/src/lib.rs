@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE A2A PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_abi`,
-//! IF section 8.6): the agent-to-agent protocol, spelled two ways (v0.3 and v1.0) over its JSON-RPC and HTTP+JSON
-//! bindings.
+//! IF section 8.6): A2A 0.3 and 1.0 over JSON-RPC and HTTP+JSON, and A2A 1.0 over gRPC.
 //!
 //! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
 //! dials a push, owns a socket or keeps state across replicas: core does. The one secret it holds is a caller's
@@ -20,7 +19,7 @@
 #![deny(missing_docs)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::Mutex;
 
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::host::Host;
@@ -75,6 +74,9 @@ mod describe_terms;
 #[cfg(test)]
 #[path = "tests/fronted_tests.rs"]
 mod fronted_tests;
+#[cfg(test)]
+#[path = "../../testing/settings/integer_token.rs"]
+mod integer_token;
 #[cfg(test)]
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
@@ -133,6 +135,7 @@ pub(crate) mod route {
 
     pub(crate) const GET: u32 = 1;
     pub(crate) const POST: u32 = 1 << 2;
+    pub(crate) const DELETE: u32 = 1 << 5;
 
     /// The root card, for a deployment with one agent.
     pub(crate) const CARD_ROOT: u32 = 1;
@@ -273,7 +276,7 @@ pub(crate) mod route {
         ),
         (
             AGENT_REST,
-            GET | POST,
+            GET | POST | DELETE,
             super::plane::AUTH_PRINCIPAL,
             "/a2a/agents/{agent_id}/{*rest}",
         ),
@@ -286,7 +289,7 @@ pub(crate) mod route {
         ),
         (
             ROOT_REST,
-            GET | POST,
+            GET | POST | DELETE,
             super::plane::AUTH_PRINCIPAL,
             "/a2a/{*rest}",
         ),
@@ -302,6 +305,13 @@ pub(crate) mod route {
 /// `reverify_ttl` when a registration names none (docs/a2a.md: default `5s`), in nanoseconds.
 const REVERIFY_DEFAULT_NS: u64 = 5_000_000_000;
 
+/// The monotonic clock reading and the declared interfaces from one verified card.
+#[derive(Debug, Default)]
+struct VerifiedCard {
+    at: u64,
+    legs: u64,
+}
+
 /// One registration as the plane serves it: what its card must prove, how long one verification of the card is
 /// reused on the delegation path, and when this instance last verified it. Its url, pin key and credential are
 /// core's.
@@ -312,12 +322,8 @@ pub(crate) struct Agent {
     pub(crate) pin: migrate::Mechanism,
     /// `reverify_ttl` in nanoseconds; 0 = the card is looked at before every call.
     pub(crate) reverify_ns: u64,
-    /// The monotonic reading (`h.mono_ns`) of the call or probe whose look last verified the card and was
-    /// served; 0 = never (a reading of 0 is a failed clock read and is never recorded).
-    pub(crate) verified: AtomicU64,
-    /// The interfaces the card the last look verified declares (`leg::declared`; 0 = no card read yet): the leg a
-    /// call that reuses that verification goes out on.
-    pub(crate) legs: AtomicU64,
+    /// Last verified card, published together so later calls reuse the interfaces from that sighting.
+    verified: Mutex<VerifiedCard>,
     /// The push callbacks callers registered for this agent's tasks, in this instance's memory ([`push::Book`]).
     pub(crate) pushes: push::Book,
 }
@@ -340,8 +346,7 @@ impl Agent {
             browser_origins: cfg.browser_origins.clone(),
             pin: cfg.pin,
             reverify_ns,
-            verified: AtomicU64::new(0),
-            legs: AtomicU64::new(0),
+            verified: Mutex::default(),
             pushes: push::Book::default(),
         })
     }
@@ -393,6 +398,11 @@ pub(crate) struct Published {
 #[derive(Debug)]
 pub struct A2a {
     pub(crate) agents: BTreeMap<String, Agent>,
+    push_lookups: push::Lookups,
+    /// Authenticated per-task push windows, shared across this instance's agent books.
+    push_budgets: Mutex<push::Budgets>,
+    /// Serializes registration installation across the instance's agent books.
+    push_installs: Mutex<()>,
     /// What busbar publishes at core's `public_url`: its own agent card and, for an `https` one, its push callback;
     /// `None` when core bound no usable `public_url` (the card route then stays 404).
     pub(crate) card: Option<Published>,
@@ -425,6 +435,9 @@ impl Open for A2a {
         });
         Ok(A2a {
             agents: registrations(&s.agents)?,
+            push_lookups: push::Lookups::default(),
+            push_budgets: Mutex::default(),
+            push_installs: Mutex::default(),
             card: s.public_url.as_deref().and_then(|url| {
                 Some(Published {
                     card: card::own(url)?,

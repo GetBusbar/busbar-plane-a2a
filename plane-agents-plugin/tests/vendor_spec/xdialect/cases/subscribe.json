@@ -146,7 +146,7 @@
         },
         "messages": [
           {
-            "id": "far-task-1"
+            "id": "{task}"
           }
         ],
         "content_type": "application/grpc",
@@ -265,8 +265,8 @@
                 "jsonrpc": "2.0",
                 "id": 1,
                 "result": {
-                  "statusUpdate": {
-                    "taskId": "far-task-1",
+                  "task": {
+                    "id": "far-task-1",
                     "contextId": "ctx-1",
                     "status": {
                       "state": "TASK_STATE_WORKING"
@@ -376,8 +376,8 @@
           "events": [
             {
               "data": {
-                "statusUpdate": {
-                  "taskId": "far-task-1",
+                "task": {
+                  "id": "far-task-1",
                   "contextId": "ctx-1",
                   "status": {
                     "state": "TASK_STATE_WORKING"
@@ -428,8 +428,8 @@
           "events": [
             {
               "data": {
-                "statusUpdate": {
-                  "taskId": "far-task-1",
+                "task": {
+                  "id": "far-task-1",
                   "contextId": "ctx-1",
                   "status": {
                     "state": "TASK_STATE_WORKING"
@@ -554,7 +554,7 @@
     },
     "jsonrpc-v10": {
       "a2a.request_bytes": 80,
-      "a2a.response_bytes": 451
+      "a2a.response_bytes": 439
     },
     "http_json-v03": {
       "a2a.request_bytes": 0,
@@ -562,7 +562,7 @@
     },
     "http_json-v10": {
       "a2a.request_bytes": 0,
-      "a2a.response_bytes": 349
+      "a2a.response_bytes": 337
     },
     "grpc-v10": {
       "a2a.request_bytes": 17,

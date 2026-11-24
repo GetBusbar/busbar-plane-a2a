@@ -18,7 +18,7 @@ fn raw_validator() -> jsonschema::Validator {
         .to_owned();
     document.as_object_mut().unwrap().remove("anyOf");
     document["$ref"] = json!(reference);
-    jsonschema::validator_for(&document).expect("raw schema compiles")
+    crate::integer_token::validator(&document).expect("raw schema compiles")
 }
 
 fn authored() -> Value {
@@ -52,6 +52,32 @@ fn raw_entry_names_the_native_alias_and_current_registration_shape() {
         !validator.is_valid(&old_pin),
         "legacy pin objects require migration"
     );
+}
+
+#[test]
+fn authored_endpoint_policy_and_format_tokens_match_the_native_contract() {
+    let validator = raw_validator();
+    let mut input = authored();
+    let registration = &mut input["a2a"]["agents"]["vendor"];
+    registration["insecure_transport"] =
+        json!({"accept":"plaintext", "reason":"local test service"});
+    assert!(validator.is_valid(&input));
+    input["a2a"]["agents"]["vendor"]["provider"] = json!("catalog");
+    assert!(!validator.is_valid(&input));
+    input["a2a"]["agents"]["vendor"] = json!({"pin":"unpinned", "provider":"catalog"});
+    assert!(validator.is_valid(&input));
+    for resource in [Value::Null, json!("route")] {
+        input["a2a"]["agents"]["vendor"]["resource"] = resource;
+        assert!(!validator.is_valid(&input));
+    }
+    input["a2a"]["agents"]["vendor"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resource");
+    for literal in ["2.0", "2e0"] {
+        input["a2a"]["format"] = serde_json::from_str(literal).expect("JSON number");
+        assert!(!validator.is_valid(&input), "{literal}");
+    }
 }
 
 #[test]
@@ -104,7 +130,7 @@ fn authored_resource_shape_is_nullable_bounded_and_closed() {
 
 #[test]
 fn resource_never_enters_the_native_lifecycle_settings() {
-    let validator = jsonschema::validator_for(&schema()).expect("lifecycle schema");
+    let validator = crate::integer_token::validator(&schema()).expect("lifecycle schema");
     let visible = json!({"format":2,"agents":{"vendor":{"pin":"unpinned","hooks":["audit"]}}});
     assert!(validator.is_valid(&visible));
     let bytes = serde_json::to_vec(&visible).unwrap();

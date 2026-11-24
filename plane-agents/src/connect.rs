@@ -15,7 +15,7 @@
 //!    HTTP request and reply. Without `W_SIGHT` an unapproved agent is refused, like any call to it.
 //! 2. `upstream`: exchange 0 is `GET <base>/.well-known/agent-card.json`.
 //! 3. `piece(FROM_UPSTREAM)`: the card is held (up to [`CARD_MAX`]); nothing is relayed.
-//! 4. at the end of the card, by the agent's pin (docs/a2a.md "What Busbar verifies"):
+//! 4. after checking that the card is a JSON object, proceed by the agent's pin (docs/a2a.md "What Busbar verifies"):
 //!    - `jws_issuer_key`: TRUST(TRUST_VERIFY) and nothing else ([`crate::card_verify`]); only a
 //!      `SIGNED_VERIFIED` answer goes on to step 5. Any other verdict, or a card with no
 //!      signatures, is a failed sighting: nothing is sighted and the report is `error` with its
@@ -30,6 +30,7 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, SightRec, TrustAns, TrustItemState, TrustRec};
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
+use sonic_rs::JsonValueTrait;
 
 use crate::card_verify::{self, Asked};
 use crate::migrate::Mechanism;
@@ -67,6 +68,8 @@ pub(crate) struct Connect {
     agent: String,
     status: u16,
     card: Vec<u8>,
+    /// The discovery fields displayed in the eventual report.
+    report_card: sonic_rs::Value,
     /// The card ran past [`CARD_MAX`].
     over: bool,
     /// The card's fingerprint, taken only once it may be sighted.
@@ -200,8 +203,12 @@ impl Connect {
         &self.agent
     }
 
-    /// Exchange 0: the card fetch. `base` is the agent's configured base path.
-    pub(crate) fn encode<W: Writer>(&self, base: &str, out: &mut W) -> Result<(), Fail> {
+    /// Exchange 0: fetch the card afresh. `base` is the agent's configured base path.
+    pub(crate) fn encode<W: Writer>(&mut self, base: &str, out: &mut W) -> Result<(), Fail> {
+        self.status = 0;
+        self.card.clear();
+        self.report_card = sonic_rs::Value::default();
+        self.over = false;
         let mut path = String::with_capacity(base.len() + CARD_PATH.len());
         path.push_str(base.trim_end_matches('/'));
         path.push_str(CARD_PATH);
@@ -226,7 +233,7 @@ impl Connect {
         self.card.extend_from_slice(&bytes[..bytes.len().min(room)]);
     }
 
-    /// The card has ended. A card that was fetched whole and is JSON is put to core by the
+    /// The card has ended. A card that was fetched whole and is a JSON object is put to core by the
     /// agent's pin (`Ok(None)`: the report follows core's answer, [`Connect::answer`]); anything
     /// else is reported now (`Ok(Some(status, body))`). `sha256` hashes the card (the host's,
     /// [`sha256`]); it is called only for a card that is sighted or unpinned, and when it fails
@@ -248,9 +255,18 @@ impl Connect {
                 self.failure("the agent's card is larger than a card may be"),
             )));
         }
-        if crate::json::parse(&self.card).is_err() {
-            return Ok(Some((502, self.failure(card_verify::NOT_JSON))));
-        }
+        let parsed = match crate::json::parse(&self.card) {
+            Ok(card) if card.is_object() => card,
+            Ok(_) => return Ok(Some((502, self.failure(card_verify::NOT_OBJECT)))),
+            Err(_) => return Ok(Some((502, self.failure(card_verify::NOT_JSON)))),
+        };
+        let field = |name: &str| parsed.get(name).and_then(|value| value.as_str());
+        self.report_card = sonic_rs::json!({
+            "name": field("name"),
+            "version": field("version"),
+            "protocolVersion": field("protocolVersion"),
+            "url": field("url"),
+        });
         match self.pin {
             // No root: nothing to approve, so nothing is sighted (core holds no sighting to
             // approve). The fingerprint is reported for the operator's information.
@@ -265,7 +281,7 @@ impl Connect {
             }
             // A signature against core's root, first and alone.
             Some(Mechanism::JwsIssuerKey) | None => {
-                match card_verify::ask(out, &self.agent, &self.card, CHECK_VERIFY)? {
+                match card_verify::ask(out, &self.agent, &self.card, &parsed, CHECK_VERIFY)? {
                     Asked::Put => {
                         self.stage = Stage::Verifying;
                         Ok(None)
@@ -372,17 +388,9 @@ impl Connect {
         Some(self.report(state, None))
     }
 
-    /// The report (docs/a2a.md A2aTrustView's words): `fingerprint` once the card may be
+    /// The agent connect report: `fingerprint` once the card may be
     /// fingerprinted, `approvable` only for a sighted card, `failure` for a failed sighting.
     fn report(&self, state: &str, failure: Option<&str>) -> Vec<u8> {
-        let card = crate::json::parse(&self.card).unwrap_or_default();
-        let field = |name: &str| -> sonic_rs::Value {
-            use sonic_rs::JsonValueTrait;
-            card.get(name)
-                .and_then(|value| value.as_str())
-                .map(sonic_rs::Value::from)
-                .unwrap_or_default()
-        };
         let body = sonic_rs::json!({
             "agent": self.agent,
             "fingerprint": self.digest.as_ref().map(hex),
@@ -390,12 +398,7 @@ impl Connect {
             "pin_mechanism": self.pin.map(pin_word),
             "approvable": self.stage == Stage::Sighted,
             "failure": failure,
-            "card": {
-                "name": field("name"),
-                "version": field("version"),
-                "protocolVersion": field("protocolVersion"),
-                "url": field("url"),
-            },
+            "card": self.report_card,
         });
         sonic_rs::to_vec(&body).unwrap_or_default()
     }
@@ -468,6 +471,38 @@ mod tests {
             out.as_bytes().is_empty(),
             "nothing is told to the trust book"
         );
+    }
+
+    #[test]
+    fn a_new_fetch_uses_only_the_new_card_after_an_incomplete_attempt() {
+        let oversized = vec![b' '; CARD_MAX + 1];
+        let card = br#"{"name":"Billing","version":"1.0"}"#;
+        let digest = reference(card).expect("card digest");
+        for abandoned in [&b"{\"name\":\"Abandoned"[..], oversized.as_slice()] {
+            let mut connect = Connect::start(&mut Reply::new(), "billing")
+                .expect("starts")
+                .pinned(Mechanism::CertSpki);
+            connect.encode("/a2a", &mut Reply::new()).expect("fetch");
+            connect.head(200);
+            connect.body(abandoned);
+
+            connect.encode("/a2a", &mut Reply::new()).expect("retry");
+            assert_eq!(connect.status, 0, "the new head has yet to arrive");
+            connect.head(200);
+            connect.body(card);
+            let mut out = Reply::new();
+            assert_eq!(connect.finish(&mut out, reference).expect("finished"), None);
+            assert_eq!(tags(out.as_bytes()), [tag::SIGHT, tag::TRUST]);
+            assert_eq!(trust_intent(out.as_bytes()).0, plane::TRUST_STATE);
+            let report = connect
+                .trust(&state_answer(plane::DISTRUST_NONE, Some(digest)))
+                .expect("the report");
+            let report = json(&report);
+            assert_eq!(text(&report, "agent"), Some("billing"));
+            assert_eq!(text(&report, "pin_mechanism"), Some("cert_spki"));
+            assert_eq!(text(&report, "fingerprint"), Some(hex(&digest).as_str()));
+            assert_eq!(text(&report, "state"), Some("approved"));
+        }
     }
 
     #[test]
@@ -555,8 +590,31 @@ mod tests {
     }
 
     fn text<'a>(report: &'a sonic_rs::Value, name: &str) -> Option<&'a str> {
-        use sonic_rs::JsonValueTrait;
         report.get(name).and_then(|value| value.as_str())
+    }
+
+    #[test]
+    fn an_invalid_card_is_rejected_before_hashing_or_sighting() {
+        for pin in [
+            None,
+            Some(Mechanism::Unpinned),
+            Some(Mechanism::CertSpki),
+            Some(Mechanism::Mtls),
+            Some(Mechanism::JwsIssuerKey),
+        ] {
+            for (card, expected) in [
+                (b"[".as_slice(), card_verify::NOT_JSON),
+                (b"[]".as_slice(), card_verify::NOT_OBJECT),
+                (br#""closed""#.as_slice(), card_verify::NOT_OBJECT),
+            ] {
+                let mut connect = fetched(pin, card);
+                let mut out = Reply::new();
+                let (status, body) = connect.finish(&mut out, not_hashed).unwrap().unwrap();
+                assert_eq!(status, 502);
+                assert_eq!(text(&json(&body)["error"], "message"), Some(expected));
+                assert!(out.as_bytes().is_empty());
+            }
+        }
     }
 
     #[test]

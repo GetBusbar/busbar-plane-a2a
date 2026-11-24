@@ -16,6 +16,7 @@ mod unstamped;
 
 use busbar_plugin_abi::plane::{self, tag, EntitleAns, LookupHit, RefusalRec};
 use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::PlaneOut;
 use gate::{ask, head, Ask, Book, FarEnd, CALL_EXCHANGE, GATE};
 use observed::Observed;
@@ -36,7 +37,7 @@ struct Relay {
     ends: usize,
     forwards: Vec<bool>,
     wants: Vec<u32>,
-    facts: Vec<u32>,
+    facts: Vec<String>,
     grants: Vec<(u32, String)>,
     lookups: Vec<(u32, u32, Vec<u8>)>,
     stores: Vec<(u32, u64, Vec<u8>, Vec<u8>)>,
@@ -71,9 +72,9 @@ impl Relay {
                 assert_eq!(key, plane::W_UPSTREAM);
                 self.wants.push(key);
             }
-            PlaneOut::Fact(key, _) => {
+            PlaneOut::Fact(key, value) => {
                 assert_eq!(key, plane::F_TASK_ID);
-                self.facts.push(key);
+                self.facts.push(format!("{value:?}"));
             }
             PlaneOut::Entitle { check, grant } => self.grants.push((check, grant.to_owned())),
             PlaneOut::Lookup { flags, limit, key } => {
@@ -151,10 +152,8 @@ impl Relay {
             [("content-type".to_owned(), content_type.as_bytes().to_vec())]
         );
         let relayed: serde_json::Value = serde_json::from_slice(&self.body).expect("JSON");
-        let expected: serde_json::Value =
-            serde_json::from_slice(&as_caller(agent, far, ours)).expect("JSON");
+        let expected = as_caller(serde_json::from_slice(agent).expect("JSON"), far, ours);
         assert_eq!(relayed, expected);
-        assert!(!contains(&self.body, format!("\"{far}\"").as_bytes()));
         assert_eq!(self.ends, 1);
         assert!(self.grants.is_empty());
         assert!(self.lookups.is_empty());
@@ -183,9 +182,11 @@ impl Relay {
         assert!(self.body.ends_with(b"\n\n"));
         assert_eq!(
             events(&self.body, "\n\n"),
-            events(&as_caller(agent, far, ours), "\r\n\r\n")
+            events(agent, "\r\n\r\n")
+                .into_iter()
+                .map(|event| as_caller(event, far, ours))
+                .collect::<Vec<_>>()
         );
-        assert!(!contains(&self.body, format!("\"{far}\"").as_bytes()));
         assert_eq!(self.ends, 1);
     }
 
@@ -285,13 +286,25 @@ impl Relay {
     }
 }
 
-/// The agent's answer as its caller reads it: the agent's own task id `far` is busbar's `ours` (docs/a2a.md
-/// "Task ids"); every other byte is as the agent wrote it.
-fn as_caller(answer: &[u8], far: &str, ours: &str) -> Vec<u8> {
-    String::from_utf8(answer.to_vec())
-        .expect("the answer is text")
-        .replace(&format!("\"{far}\""), &format!("\"{ours}\""))
-        .into_bytes()
+/// Task identities in these fixtures occur in the task itself or on a status/artifact update.
+fn as_caller(mut answer: serde_json::Value, far: &str, ours: &str) -> serde_json::Value {
+    let payload = if answer.get("result").is_some() {
+        &mut answer["result"]
+    } else {
+        &mut answer
+    };
+    let id = if payload.get("task").is_some() {
+        &mut payload["task"]["id"]
+    } else if payload.get("statusUpdate").is_some() {
+        &mut payload["statusUpdate"]["taskId"]
+    } else if payload.get("artifactUpdate").is_some() {
+        &mut payload["artifactUpdate"]["taskId"]
+    } else {
+        &mut payload["id"]
+    };
+    assert_eq!(id.as_str(), Some(far), "upstream fixture's task identity");
+    *id = serde_json::Value::from(ours);
+    answer
 }
 
 fn entitlement(granted: u32) -> Reply {
@@ -389,7 +402,7 @@ fn auth_required_task_and_its_explanation_survive_both_bindings() {
         )
         .expect("grant");
         gated!(port, session, out, false);
-        let task = serde_json::json!({"id":"task-auth", "contextId":"ctx-auth", "status":{"state":"TASK_STATE_AUTH_REQUIRED", "timestamp":"2026-11-16T12:00:00Z", "message":{"messageId":"auth-explanation", "role":"ROLE_AGENT", "parts":[{"text":"Authorize access to the calendar out of band."}]} }});
+        let task = serde_json::json!({"id":"task-auth", "contextId":"ctx-auth", "metadata":{"id":"task-auth"}, "status":{"state":"TASK_STATE_AUTH_REQUIRED", "timestamp":"2026-11-16T12:00:00Z", "message":{"messageId":"auth-explanation", "role":"ROLE_AGENT", "parts":[{"text":"Authorize access to the calendar out of band."}]} }});
         let payload = serde_json::json!({"task":task});
         let reply = if rpc {
             serde_json::json!({"jsonrpc":"2.0", "id":7, "result":payload})
@@ -430,16 +443,13 @@ fn auth_required_task_and_its_explanation_survive_both_bindings() {
         let ours = out.minted("task-auth");
         out.answered(200, "application/json", &bytes, "task-auth", &ours);
         out.task(&ours, "task-auth", "auth-required", 0);
-        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        assert_eq!(out.facts, [format!("Text({ours:?})")]);
         assert!(out.attempts.is_empty());
         let observed: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
         let task = &observed[if rpc { "result" } else { "task" }];
         let task = if rpc { &task["task"] } else { task };
         assert_eq!(task["id"], ours);
-        assert!(
-            !contains(&out.body, b"\"task-auth\""),
-            "the agent's own id never reaches the caller"
-        );
+        assert_eq!(task["metadata"]["id"], "task-auth");
         assert_eq!(task["status"]["state"], "TASK_STATE_AUTH_REQUIRED");
         assert!(!task["status"]["message"]["parts"][0]["text"]
             .as_str()
@@ -540,6 +550,64 @@ fn cancel_roundtrip_records_terminal_state_once_on_both_bindings() {
 }
 
 #[test]
+fn get_task_relays_outdated_states_without_rewriting_the_record() {
+    let host = harness();
+    let port = host
+        .open_plane("native-stale-task-state", CANONICAL)
+        .expect("open");
+    let req = request(ROOT_REST, "GET", "/a2a/tasks/t1");
+    for (held, reported) in [
+        ("completed", "TASK_STATE_WORKING"),
+        ("working", "TASK_STATE_SUBMITTED"),
+    ] {
+        let mut out = Relay::default();
+        let mut session = port
+            .request(&req, b"", &mut |item| out.take(item))
+            .expect("get task");
+        assert_eq!(out.lookups, [(plane::LK_CALLER, 1, b"task/t1".to_vec())]);
+        out.lookups.clear();
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_LOOKUP,
+            task_hit("t1", &format!("vendor\n{held}\nfar-t1")).as_bytes(),
+            &mut |item| out.take(item),
+        )
+        .expect("task owner");
+        gated!(port, session, out, false);
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"id":"far-t1", "status":{"state":reported}}))
+                .expect("task reply");
+        port.piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            CALL_EXCHANGE,
+            plane::P_HEAD,
+            head(200, "application/json").as_bytes(),
+            &mut |item| out.take(item),
+        )
+        .expect("head");
+        port.piece(
+            &mut session,
+            plane::FROM_UPSTREAM,
+            CALL_EXCHANGE,
+            plane::P_BODY | plane::P_END,
+            &bytes,
+            &mut |item| out.take(item),
+        )
+        .expect("task reply");
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        out.answered(200, "application/json", &bytes, "far-t1", "t1");
+        assert!(
+            out.stores.is_empty(),
+            "outdated observation wrote task records: {held} -> {reported}"
+        );
+    }
+    host.assert_needs_declared("native-stale-task-state");
+}
+
+#[test]
 fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
     // Historical streaming probes: the task opens the stream, artifact bytes survive and the
     // terminal state closes it. This supplements parser tests with the actual native piece path.
@@ -574,7 +642,7 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
         gated!(port, session, out, true);
         let frames = [
             serde_json::json!({"task":{"id":"stream-task", "contextId":"stream-context", "status":{"state":"TASK_STATE_WORKING"}}}),
-            serde_json::json!({"artifactUpdate":{"taskId":"stream-task", "contextId":"stream-context", "artifact":{"artifactId":"a1", "parts":[{"text":"artifact ☃\nfinal"}]}, "lastChunk":true}}),
+            serde_json::json!({"artifactUpdate":{"taskId":"stream-task", "contextId":"stream-context", "artifact":{"artifactId":"a1", "parts":[{"text":"artifact ☃\nfinal"},{"data":{"id":"stream-task"}}]}, "lastChunk":true}}),
             serde_json::json!({"statusUpdate":{"taskId":"stream-task", "contextId":"stream-context", "status":{"state":"TASK_STATE_COMPLETED", "timestamp":"2026-11-16T12:00:02Z"}, "final":true}}),
         ];
         let mut bytes = Vec::new();
@@ -628,7 +696,7 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
         let ours = out.minted("stream-task");
         out.answered_events(&bytes, "stream-task", &ours);
         out.streamed_task(&ours, "stream-task", "working", "completed");
-        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        assert_eq!(out.facts, [format!("Text({ours:?})")]);
         assert!(out.attempts.is_empty());
         assert_eq!(
             out.usage
@@ -689,6 +757,127 @@ fn denied_agent_grants_never_forward_send_or_list_on_either_binding() {
         assert!(out.lookups.is_empty());
         host.assert_needs_declared("native-denied-grant");
     }
+}
+
+#[test]
+fn list_tasks_uses_the_rest_request_dialect() {
+    let host = harness();
+    let port = host
+        .open_plane("native-list-dialect", CANONICAL)
+        .expect("open");
+    let v1_header = [Pair {
+        name: Str::new("A2A-Version"),
+        value: Bytes::new(b"1.0"),
+    }];
+    let empty_header = [Pair {
+        name: Str::new("A2A-Version"),
+        value: Bytes::new(b""),
+    }];
+    for (path, query, headers, state) in [
+        (
+            "/a2a/tasks",
+            "A2A-Version=1.0",
+            &[][..],
+            "TASK_STATE_WORKING",
+        ),
+        (
+            "/a2a/tasks",
+            "A2A%2dVersion=1%2E0",
+            &[][..],
+            "TASK_STATE_WORKING",
+        ),
+        ("/a2a/tasks", "", &[][..], "working"),
+        ("/a2a/tasks", "A2A-Version=", &[][..], "working"),
+        ("/a2a/tasks", "A2A-Version=0.3", &[][..], "working"),
+        (
+            "/a2a/tasks",
+            "A2A%2DVersion=1%2E0",
+            empty_header.as_slice(),
+            "working",
+        ),
+        (
+            "/a2a/tasks",
+            "A2A%2DVersion=10.0",
+            v1_header.as_slice(),
+            "TASK_STATE_WORKING",
+        ),
+        ("/a2a/v1/tasks", "", v1_header.as_slice(), "working"),
+        ("/a2a/v1/tasks", "A2A%2DVersion=10.0", &[][..], "working"),
+    ] {
+        let mut req = request(ROOT_REST, "GET", path);
+        req.query = query;
+        req.headers = headers;
+        let mut out = Observed::default();
+        let mut session = port
+            .request(&req, &[], &mut |item| out.take(item))
+            .expect("request");
+        assert_eq!(out.grants, [(1, "agent:vendor".to_owned())]);
+        out.grants.clear();
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_ENTITLE,
+            entitlement(1).as_bytes(),
+            &mut |item| out.take(item),
+        )
+        .expect("grant");
+        assert_eq!(
+            out.lookups,
+            [(plane::LK_CALLER | plane::LK_PREFIX, 257, b"task/".to_vec())]
+        );
+        out.lookups.clear();
+        port.piece(
+            &mut session,
+            plane::FROM_CORE,
+            0,
+            plane::P_LOOKUP,
+            task_hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+            &mut |item| out.take(item),
+        )
+        .expect("look up tasks");
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(
+            out.json(200)["tasks"][0]["status"]["state"],
+            state,
+            "{path}?{query}"
+        );
+    }
+    host.assert_needs_declared("native-list-dialect");
+}
+
+#[test]
+fn unversioned_rest_routes_refuse_an_unsupported_version() {
+    let host = harness();
+    let port = host
+        .open_plane("native-unsupported-rest-version", CANONICAL)
+        .expect("open");
+    for (version, query) in [
+        (Some(b"10.0".as_slice()), "A2A-Version=1.0"),
+        (None, "A2A-Version=10.0"),
+        (None, "A2A-Version=2.0"),
+        (None, "A2A-Version=1invalid"),
+        (None, "A2A%2DVersion=2%2E0"),
+        (None, "A2A-Version=1%252E0"),
+    ] {
+        let headers = version.map(|value| Pair {
+            name: Str::new("A2A-Version"),
+            value: Bytes::new(value),
+        });
+        let mut req = request(ROOT_REST, "GET", "/a2a/tasks");
+        req.query = query;
+        req.headers = headers.as_slice();
+        let mut out = Observed::default();
+        let session = port
+            .request(&req, &[], &mut |item| out.take(item))
+            .expect("request");
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(
+            out.json(400)["error"]["details"][0]["reason"],
+            "VERSION_NOT_SUPPORTED"
+        );
+    }
+    host.assert_needs_declared("native-unsupported-rest-version");
 }
 
 #[test]
@@ -1121,7 +1310,7 @@ fn hostile_peer_text_and_media_type_lies_are_relayed_as_sent_on_both_bindings() 
         let ours = out.minted("t-hostile");
         out.answered(200, "application/json", &bytes, "t-hostile", &ours);
         out.task(&ours, "t-hostile", "completed", 300);
-        assert_eq!(out.facts, [plane::F_TASK_ID]);
+        assert_eq!(out.facts, [format!("Text({ours:?})")]);
         assert!(out.attempts.is_empty());
         assert_eq!(out.audits.len(), 1, "only the agent.call audit row");
         for (_, _, key, value) in &out.stores {
@@ -1184,8 +1373,8 @@ fn a_peer_reusing_one_task_id_only_ever_writes_the_callers_own_record() {
         out.task(&ours, "dup", "working", 0);
         assert!(contains(&out.stores[1].3, context.as_bytes()));
         assert!(!minted.contains(&ours), "each task has an id of its own");
+        assert_eq!(out.facts, [format!("Text({ours:?})")]);
         minted.push(ours);
-        assert_eq!(out.facts, [plane::F_TASK_ID]);
         assert!(out.attempts.is_empty());
     }
     host.assert_needs_declared("native-duplicate-task");

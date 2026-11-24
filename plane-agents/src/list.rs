@@ -30,6 +30,9 @@ pub(crate) const PAGE_MAX: u32 = 100;
 const TOKEN_VERSION: u8 = 2;
 /// The longest task id listed (the bound of a task id as a caller reference, `HANDLE`).
 const ID_MAX: usize = 128;
+const TOKEN_TIME_BYTES: usize = std::mem::size_of::<u64>();
+/// One version byte, the timestamp, and the longest ID, at six bits per unpadded base64url character.
+const TOKEN_MAX: usize = ((1 + TOKEN_TIME_BYTES + ID_MAX) * 8).div_ceil(6);
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// A task id a list names and a page token carries: 1 to [`ID_MAX`] printable ASCII characters, as every id
@@ -51,8 +54,6 @@ pub(crate) struct Query {
     pub changed_after: Option<(i64, i32)>,
     /// Only tasks last seen in this state.
     pub status: Option<&'static str>,
-    /// The request is A2A v1.0 (states are spelled `TASK_STATE_*`); else v0.3 (lowercase words).
-    pub v1: bool,
 }
 
 impl Default for Query {
@@ -63,7 +64,6 @@ impl Default for Query {
             context: None,
             changed_after: None,
             status: None,
-            v1: false,
         }
     }
 }
@@ -139,7 +139,7 @@ pub(crate) fn query_rest(query: &str) -> Result<Query, RpcFail> {
 }
 
 /// A query component, percent-decoded (`+` is a space); a malformed escape stays as written.
-fn unquery(text: &str) -> String {
+pub(crate) fn unquery(text: &str) -> String {
     let bytes = text.as_bytes();
     let hex = |at: usize| {
         bytes
@@ -231,7 +231,6 @@ fn judge<'a>(get: impl Fn(&str) -> Option<Param<'a>>) -> Result<Query, RpcFail> 
         context,
         changed_after,
         status,
-        v1: false,
     })
 }
 
@@ -323,7 +322,7 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
             tasks.push(Listed {
                 id: id.to_owned(),
                 state: held.state,
-                at: held.at,
+                at: held.at.filter(|at| stamp(Some(*at)).is_some()),
                 context: held.context,
             });
         }
@@ -425,7 +424,7 @@ fn order(t: &Listed) -> (std::cmp::Reverse<u64>, &str) {
 /// A page token: the version byte, the last listed task's status time (8 bytes, big-endian) then its id, in
 /// unpadded base64url. It names a place in the caller's own list and grants nothing.
 fn token(at: u64, id: &str) -> String {
-    let mut raw = Vec::with_capacity(9 + id.len());
+    let mut raw = Vec::with_capacity(1 + TOKEN_TIME_BYTES + id.len());
     raw.push(TOKEN_VERSION);
     raw.extend_from_slice(&at.to_be_bytes());
     raw.extend_from_slice(id.as_bytes());
@@ -444,6 +443,9 @@ fn token(at: u64, id: &str) -> String {
 /// The id a page token this build issued names; None for any other text (not canonical unpadded base64url, a
 /// version this build does not write, or no id a task can have).
 fn token_id(text: &str) -> Option<(u64, String)> {
+    if text.len() > TOKEN_MAX {
+        return None;
+    }
     let mut raw = Vec::with_capacity(text.len() * 3 / 4);
     let mut bits = 0u32;
     let mut held = 0u32;
@@ -461,7 +463,7 @@ fn token_id(text: &str) -> Option<(u64, String)> {
         return None;
     }
     let (&version, rest) = raw.split_first()?;
-    let (at, id) = rest.split_at_checked(8)?;
+    let (at, id) = rest.split_at_checked(TOKEN_TIME_BYTES)?;
     if version != TOKEN_VERSION || !listable(id) {
         return None;
     }
@@ -521,6 +523,7 @@ struct StatusOut {
 /// A status time (UNIX seconds) as a protobuf timestamp.
 fn stamp(at: Option<u64>) -> Option<Timestamp> {
     at.and_then(|s| i64::try_from(s).ok())
+        .filter(|seconds| crate::wkt::representable(*seconds, 0))
         .map(|seconds| Timestamp { seconds, nanos: 0 })
 }
 
@@ -534,7 +537,7 @@ struct RpcAnswer<'a> {
 
 /// The answer's JSON: the JSON-RPC response echoing `rpc_id` (Some), or the bare `ListTasksResponse` (None, the
 /// HTTP+JSON body).
-pub(crate) fn render(page: &Page, v1: bool, rpc_id: Option<&Value>) -> Vec<u8> {
+pub(crate) fn render(page: &Page, v1: bool, rpc_id: Option<&Value>) -> Result<Vec<u8>, Fail> {
     let answer = Answer {
         tasks: page
             .tasks
@@ -560,12 +563,19 @@ pub(crate) fn render(page: &Page, v1: bool, rpc_id: Option<&Value>) -> Vec<u8> {
         }),
         None => sonic_rs::to_vec(&answer),
     };
-    rendered.unwrap_or_default()
+    rendered.map_err(|_| Fail::unsupported())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_timestamp_beyond_the_protobuf_calendar_is_omitted() {
+        assert!(stamp(Some(253_402_300_799)).is_some());
+        assert!(stamp(Some(253_402_300_800)).is_none());
+        assert!(stamp(Some(u64::MAX)).is_none());
+    }
 
     #[test]
     fn list_tasks_token_round_trips_and_refuses_what_it_did_not_issue() {
@@ -577,6 +587,7 @@ mod tests {
         assert_eq!(token_id(&id), None, "a bare id is no token");
         assert_eq!(token_id(""), None);
         assert_eq!(token_id("not base64!"), None);
+        assert_eq!(token_id("AQAAAAAAAAAFdGFzaw"), None, "version 1 is refused");
         let issued = token(5, &id);
         let mut other_version = issued.clone();
         other_version.replace_range(..1, "B");
@@ -588,5 +599,17 @@ mod tests {
         let mut cut = issued;
         cut.push_str("AA");
         assert_eq!(token_id(&cut), None, "no whole number of bytes");
+    }
+
+    #[test]
+    fn list_tasks_token_length_is_bounded_by_the_longest_id() {
+        let id = "x".repeat(ID_MAX);
+        let longest = token(5, &id);
+        assert_eq!(longest.len(), 183);
+        assert_eq!(token_id(&longest), Some((5, id.clone())));
+
+        let oversized = token(5, &(id + "x"));
+        assert_eq!(oversized.len(), longest.len() + 1);
+        assert_eq!(token_id(&oversized), None);
     }
 }

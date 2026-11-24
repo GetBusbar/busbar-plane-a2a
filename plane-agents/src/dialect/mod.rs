@@ -47,7 +47,9 @@ pub(crate) use jsonrpc::operation;
 /// bindings"): the line serves `lf.a2a.v1`, A2A 1.0, only. A call that names none is a 1.0 call.
 pub(crate) fn grpc_version(version: Option<&[u8]>) -> Option<RpcFail> {
     let version = version?.trim_ascii();
-    (!version.is_empty() && !version.starts_with(b"1")).then(|| grpc_v03::refusal(version))
+    (!version.is_empty()
+        && !crate::proto::version_major(version).is_some_and(|major| major == b"1"))
+    .then(|| grpc_v03::refusal(version))
 }
 
 enum Input {
@@ -71,11 +73,24 @@ pub(crate) fn translate(
     body: &[u8],
     tail: &str,
     id: &str,
+    resolved_task: Option<&str>,
 ) -> Result<Outbound, RpcFail> {
+    let (source, target) = (from, to);
     let from = codec(from)?;
     let to = codec(to)?;
     let input = (from.read)(op, body, tail)?;
-    (to.write)(Request::read(op, input.params())?, id)
+    let params = input.params();
+    let mut request = Request::read(op, params, source.v1, target.v1)?;
+    // Resource names may have child segments, so the opaque id from the task record is preferred to parsing the
+    // rewritten name.
+    if let Some(task) = resolved_task.or_else(|| params.and_then(crate::proto::task_reference)) {
+        request.resolve_id(task.to_owned());
+    }
+    if target.binding == Binding::Rest {
+        // Only an A2A 1.0 caller names a tenant an A2A 1.0 route can carry.
+        request.tenant_to_route(source.v1 && target.v1);
+    }
+    (to.write)(request, id)
 }
 
 /// Only the plane's own mirror enters the upstream registration writer.

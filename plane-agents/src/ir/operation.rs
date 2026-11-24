@@ -133,6 +133,14 @@ impl RpcFail {
             format!("task not found: {task}"),
         )
     }
+    pub(crate) fn task_not_cancelable() -> Self {
+        Self::new(
+            -32002,
+            "TASK_NOT_CANCELABLE",
+            409,
+            "the task has already ended",
+        )
+    }
     pub(crate) fn unsupported_operation(status: u16, message: impl Into<String>) -> Self {
         Self::new(-32004, "UNSUPPORTED_OPERATION", status, message)
     }

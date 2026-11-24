@@ -112,7 +112,7 @@
         },
         "messages": [
           {
-            "id": "far-task-1"
+            "id": "{task}"
           }
         ],
         "content_type": "application/grpc",

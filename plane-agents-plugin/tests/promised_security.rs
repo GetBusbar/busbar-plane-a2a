@@ -23,7 +23,8 @@
 //! Existing: `push_tests::each_verdict_is_refused_in_its_own_words`,
 //! `push_tests::a_granted_message_with_a_callback_is_judged_and_never_forwarded`,
 //! `push_tests::a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded`. Green here:
-//! [`c16_an_http_callback_is_refused_whatever_core_answers`]. The delivery half is FALSE at the head: the plane takes
+//! [`c16_an_inline_http_callback_is_refused_after_entitlement_before_judge`]. The delivery half is FALSE at the head:
+//! the plane takes
 //! no push config at all (`push.rs`: "Busbar-side delivery ... is not in this build", every config -32003, no PUSH
 //! intent), and core's push queue retries up to `PUSH_ATTEMPTS = 8` on a 1 s..60 s backoff (busbar-kernel
 //! `retry/mod.rs:66,72`), not three at 250/500 ms; busbar-plugin-test `c_a2a_push_url.rs` is still ignored. Red:
@@ -60,7 +61,6 @@
 //! half is green here: [`c31_the_plane_never_follows_a_card_redirect_itself`].
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::need::egress;
 use busbar_plugin_abi::plane::{
     self, tag, EntitleAns, JudgeAns, LookupHit, RefusalRec, SignedRec, TrustAns,
 };
@@ -81,7 +81,7 @@ const CANONICAL: &[u8] =
 const PUBLISHED: &[u8] =
     br#"{"format":2,"public_url":"https://gw.example","agents":{"vendor":{"pin":"cert_spki"}}}"#;
 /// The same agent registered twice (two regions of one deployment).
-const TWO_MEMBERS: &[u8] = br#"{"format":2,"public_url":null,"agents":{"planner-eu":{"pin":"cert_spki"},"planner-us":{"pin":"cert_spki"}}}"#;
+const TWO_MEMBERS: &[u8] = br#"{"format":2,"public_url":null,"agents":{"planner-eu":{"pin":"cert_spki","reverify_ttl":"0s"},"planner-us":{"pin":"cert_spki"}}}"#;
 
 const MESSAGE: &[u8] =
     br#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
@@ -644,22 +644,11 @@ fn c15_a_fronted_agents_card_is_served_rewritten() {
     );
 }
 
-/// C16, the set half: an `http://` callback is refused, never forwarded, never stored and never queued, whatever
-/// core's guard answers, an operator allowance included (no configuration relaxes it). The guard is asked once, for
-/// the URL as the caller wrote it, with private reach refused; the caller's credential reaches nothing.
+/// C16, the set half: an entitled caller's inline HTTP callback gets the local HTTPS refusal before JUDGE.
 #[test]
-fn c16_an_http_callback_is_refused_whatever_core_answers() {
+fn c16_an_inline_http_callback_is_refused_after_entitlement_before_judge() {
     const HTTP_PUSH: &[u8] = br#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"pushNotificationConfig":{"url":"http://hooks.example.com/cb","authentication":{"schemes":["Bearer"],"credentials":"caller-secret"}}}}"#;
-    let question = format!(
-        "1 {} {} http://hooks.example.com/cb",
-        egress::OPEN_WEB,
-        plane::JUDGE_RESOLVE | plane::JUDGE_REFUSE_PRIVATE
-    );
-    for verdict in [
-        plane::DEST_PLAINTEXT,
-        plane::DEST_SCHEME,
-        plane::DEST_ALLOWED,
-    ] {
+    for (entitled, status) in [(false, 403), (true, 400)] {
         let host = harness();
         let port = host
             .open_plane("promised-c16-http", CANONICAL)
@@ -673,45 +662,27 @@ fn c16_an_http_callback_is_refused_whatever_core_answers() {
             )
             .expect("request");
         assert_eq!(log.texts("entitle"), ["1 agent:vendor"]);
+        assert!(log.statuses().is_empty());
+        let grant = if entitled { granted() } else { Reply::new() };
         piece!(
             port,
             session,
             plane::FROM_CORE,
             0,
             plane::P_ENTITLE,
-            granted().as_bytes(),
-            log
-        );
-        assert_eq!(log.texts("judge"), [question.clone()], "one guard question");
-        piece!(
-            port,
-            session,
-            plane::FROM_CORE,
-            0,
-            plane::P_JUDGED,
-            judged(verdict).as_bytes(),
+            grant.as_bytes(),
             log
         );
         port.end(session, &mut |o| log.take(o)).expect("end");
-        let status = log.statuses();
-        assert!(
-            status.len() == 1 && (400..500).contains(&status[0]),
-            "verdict {verdict}: refused, got {status:?}"
-        );
+        assert_eq!(log.statuses(), [status]);
         let body: serde_json::Value = serde_json::from_slice(&log.body()).expect("JSON refusal");
-        assert!(body["error"].is_object(), "verdict {verdict}: {body}");
-        if verdict != plane::DEST_ALLOWED {
-            assert!(
-                contains(&log.body(), b"must be https"),
-                "verdict {verdict}: refused by scheme: {body}"
-            );
+        assert_eq!(contains(&log.body(), b"must be https"), entitled, "{body}");
+        if entitled {
+            assert_eq!(body["error"]["details"][0]["reason"], "INVALID_PARAMS");
         }
-        log.no_work(&format!("verdict {verdict}"));
-        assert_eq!(log.count("judge"), 1, "verdict {verdict}: asked once");
-        assert!(
-            !log.holds(b"caller-secret"),
-            "verdict {verdict}: the caller's credential went somewhere"
-        );
+        log.no_work("inline HTTP callback");
+        assert_eq!(log.count("judge"), 0);
+        assert!(!log.holds(b"caller-secret"));
     }
 }
 
@@ -851,7 +822,6 @@ fn c53_an_over_budget_call_never_starts_a_task() {
             log
         );
         assert_eq!(log.count("forward"), 1, "{path}: the agent is named");
-        let mut after = Log::default();
         piece!(
             port,
             session,
@@ -859,11 +829,11 @@ fn c53_an_over_budget_call_never_starts_a_task() {
             0,
             plane::P_EXHAUSTED,
             over().as_bytes(),
-            after
+            log
         );
-        port.end(session, &mut |o| after.take(o)).expect("end");
-        assert_eq!(after.statuses(), [402], "{path}: after the forward");
-        assert!(contains(&after.body(), BUDGET.as_bytes()), "{path}");
+        port.end(session, &mut |o| log.take(o)).expect("end");
+        assert_eq!(log.statuses(), [402], "{path}: after the forward");
+        assert!(contains(&log.body(), BUDGET.as_bytes()), "{path}");
         for kind in [
             "store",
             "fact",
@@ -876,7 +846,7 @@ fn c53_an_over_budget_call_never_starts_a_task() {
             "usage",
         ] {
             assert_eq!(
-                after.count(kind),
+                log.count(kind),
                 0,
                 "{path}: an over-budget call stated {kind}"
             );
@@ -955,110 +925,118 @@ fn c74_an_unapproved_member_gets_nothing_and_a_held_task_stays_with_its_member()
         );
     }
 
-    // A fresh submission: pinned to the member it names; another member core offers is declined undialled.
-    let mut log = Log::default();
-    let mut session = port
-        .request(
-            &request(AGENT_REST, "POST", "/a2a/agents/planner-eu/message:send"),
+    let card_head = head(200, &[("content-type", b"application/json")]);
+    let card = br#"{"name":"Planner EU","version":"1.0"}"#;
+    for (route, path, body, continuing) in [
+        (
+            AGENT_REST,
+            "/a2a/agents/planner-eu/message:send",
             MESSAGE,
-            &mut |o| log.take(o),
-        )
-        .expect("request");
-    piece!(
-        port,
-        session,
-        plane::FROM_CORE,
-        0,
-        plane::P_ENTITLE,
-        granted().as_bytes(),
-        log
-    );
-    piece!(
-        port,
-        session,
-        plane::FROM_CORE,
-        0,
-        plane::P_TRUST,
-        trusted(1, plane::DISTRUST_NONE).as_bytes(),
-        log
-    );
-    assert_eq!(log.texts("want"), [pinned.clone()], "fresh: pinned");
-    let mut other = Log::default();
-    port.upstream(&mut session, &target("planner-us", "/us", 0), &mut |o| {
-        other.take(o)
-    })
-    .expect("the other member");
-    assert_eq!(other.texts("attempt"), [declined.clone()], "fresh");
-    for kind in ["up_new", "up_method", "up_path", "up_body"] {
-        assert_eq!(other.count(kind), 0, "fresh: the other member got {kind}");
-    }
-    let mut own = Log::default();
-    port.upstream(&mut session, &target("planner-eu", "/eu", 0), &mut |o| {
-        own.take(o)
-    })
-    .expect("its member");
-    assert!(own.count("up_path") > 0, "fresh: its member is dialled");
-    for path in own.texts("up_path") {
-        assert!(path.starts_with("/eu/"), "fresh: {path}");
-    }
-    port.end(session, &mut |o| log.take(o)).expect("end");
+            false,
+        ),
+        (ROOT_REST, "/a2a/message:send", CONTINUE, true),
+    ] {
+        let mut log = Log::default();
+        let mut session = port
+            .request(&request(route, "POST", path), body, &mut |o| log.take(o))
+            .expect("request");
+        if continuing {
+            assert_eq!(
+                log.texts("lookup"),
+                [format!("{} task/t1", plane::LK_CALLER)]
+            );
+            piece!(
+                port,
+                session,
+                plane::FROM_CORE,
+                0,
+                plane::P_LOOKUP,
+                held("t1", "planner-eu\nworking\nfar-1").as_bytes(),
+                log
+            );
+        } else {
+            assert_eq!(log.texts("entitle"), ["1 agent:planner-eu"]);
+            piece!(
+                port,
+                session,
+                plane::FROM_CORE,
+                0,
+                plane::P_ENTITLE,
+                granted().as_bytes(),
+                log
+            );
+        }
+        assert_eq!(
+            log.texts("trust"),
+            [format!("1 {} planner-eu", plane::TRUST_SERVES)]
+        );
+        piece!(
+            port,
+            session,
+            plane::FROM_CORE,
+            0,
+            plane::P_TRUST,
+            trusted(1, plane::DISTRUST_NONE).as_bytes(),
+            log
+        );
+        assert_eq!(log.texts("want"), std::slice::from_ref(&pinned));
 
-    // A message on a held task: only the caller's record names the member; it stays there.
-    let mut log = Log::default();
-    let mut session = port
-        .request(
-            &request(ROOT_REST, "POST", "/a2a/message:send"),
-            CONTINUE,
-            &mut |o| log.take(o),
-        )
-        .expect("request");
-    assert_eq!(
-        log.texts("lookup"),
-        [format!("{} task/t1", plane::LK_CALLER)],
-        "held: the caller's own record"
-    );
-    piece!(
-        port,
-        session,
-        plane::FROM_CORE,
-        0,
-        plane::P_LOOKUP,
-        held("t1", "planner-eu\nworking\nfar-1").as_bytes(),
-        log
-    );
-    assert_eq!(
-        log.texts("trust"),
-        [format!("1 {} planner-eu", plane::TRUST_SERVES)]
-    );
-    piece!(
-        port,
-        session,
-        plane::FROM_CORE,
-        0,
-        plane::P_TRUST,
-        trusted(1, plane::DISTRUST_NONE).as_bytes(),
-        log
-    );
-    assert_eq!(log.texts("want"), [pinned], "held: pinned");
-    let mut other = Log::default();
-    port.upstream(&mut session, &target("planner-us", "/us", 0), &mut |o| {
-        other.take(o)
-    })
-    .expect("the healthier member");
-    assert_eq!(other.texts("attempt"), [declined], "held");
-    for kind in ["up_new", "up_method", "up_path", "up_body"] {
-        assert_eq!(other.count(kind), 0, "held: the other member got {kind}");
+        let mut other = Log::default();
+        port.upstream(&mut session, &target("planner-us", "/us", 0), &mut |o| {
+            other.take(o)
+        })
+        .expect("the other member");
+        assert_eq!(other.texts("attempt"), std::slice::from_ref(&declined));
+        for kind in ["up_new", "up_method", "up_path", "up_body"] {
+            assert_eq!(other.count(kind), 0, "{path}: the other member got {kind}");
+        }
+
+        let mut own = Log::default();
+        port.upstream(&mut session, &target("planner-eu", "/eu", 0), &mut |o| {
+            own.take(o)
+        })
+        .expect("its member");
+        assert_eq!(own.texts("up_method"), ["GET"]);
+        assert_eq!(own.texts("up_path"), ["/eu/.well-known/agent-card.json"]);
+        answer!(port, session, 0, card_head, card, own);
+        assert_eq!(own.texts("sight"), ["planner-eu"]);
+        assert_eq!(
+            own.texts("trust"),
+            [format!("3 {} planner-eu", plane::TRUST_SERVES)]
+        );
+        assert_eq!(
+            own.count("up_new"),
+            0,
+            "the member's card is awaiting approval"
+        );
+        let mut call = Log::default();
+        piece!(
+            port,
+            session,
+            plane::FROM_CORE,
+            0,
+            plane::P_TRUST,
+            trusted(3, plane::DISTRUST_NONE).as_bytes(),
+            call
+        );
+        assert_eq!(call.texts("up_new"), ["1"]);
+        assert_eq!(call.texts("up_method"), ["POST"]);
+        assert_eq!(call.texts("up_path"), ["/eu/message:send"]);
+        let bodies: Vec<_> = call.of("up_body").collect();
+        let [sent] = bodies.as_slice() else {
+            panic!("one upstream message body");
+        };
+        let sent: serde_json::Value = serde_json::from_slice(sent).expect("forwarded message");
+        let mut expected: serde_json::Value = serde_json::from_slice(body).expect("fixture");
+        if continuing {
+            expected["message"]["taskId"] = serde_json::Value::from("far-1");
+        }
+        assert_eq!(
+            sent, expected,
+            "{path}: the intended member receives the operation"
+        );
+        port.end(session, &mut |o| log.take(o)).expect("end");
     }
-    let mut own = Log::default();
-    port.upstream(&mut session, &target("planner-eu", "/eu", 0), &mut |o| {
-        own.take(o)
-    })
-    .expect("its member");
-    assert!(own.count("up_path") > 0, "held: its member is dialled");
-    for path in own.texts("up_path") {
-        assert!(path.starts_with("/eu/"), "held: {path}");
-    }
-    port.end(session, &mut |o| log.take(o)).expect("end");
 }
 
 /// C31, the plane's half: the plane never follows a redirect itself. A 3xx core hands it on the card fetch (one core

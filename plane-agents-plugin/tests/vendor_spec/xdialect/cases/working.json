@@ -26,6 +26,9 @@
                   "text": "hello"
                 }
               ]
+            },
+            "configuration": {
+              "blocking": false
             }
           }
         },
@@ -57,6 +60,9 @@
                   "text": "hello"
                 }
               ]
+            },
+            "configuration": {
+              "returnImmediately": true
             }
           }
         },
@@ -79,6 +85,9 @@
                 "text": "hello"
               }
             ]
+          },
+          "configuration": {
+            "blocking": false
           }
         },
         "content_type": "application/json",
@@ -101,6 +110,9 @@
                 "text": "hello"
               }
             ]
+          },
+          "configuration": {
+            "returnImmediately": true
           }
         },
         "content_type": "application/json",
@@ -125,6 +137,9 @@
                   "text": "hello"
                 }
               ]
+            },
+            "configuration": {
+              "returnImmediately": true
             }
           }
         ],
@@ -492,6 +507,9 @@
                 "text": "hello"
               }
             ]
+          },
+          "configuration": {
+            "blocking": false
           }
         },
         "jsonrpc-v10": {
@@ -504,6 +522,9 @@
                 "text": "hello"
               }
             ]
+          },
+          "configuration": {
+            "returnImmediately": true
           }
         },
         "http_json-v03": {
@@ -528,6 +549,24 @@
             }
           ]
         }
+      }
+    },
+    {
+      "id": "execution-mode",
+      "on": "request",
+      "at": {
+        "grpc-v10": "/body/configuration/returnImmediately",
+        "jsonrpc-v03": "/body/params/configuration/blocking",
+        "jsonrpc-v10": "/body/params/configuration/returnImmediately",
+        "http_json-v03": "/body/configuration/blocking",
+        "http_json-v10": "/body/configuration/returnImmediately"
+      },
+      "value": {
+        "grpc-v10": true,
+        "jsonrpc-v03": false,
+        "jsonrpc-v10": true,
+        "http_json-v03": false,
+        "http_json-v10": true
       }
     },
     {
@@ -576,23 +615,23 @@
   },
   "units_by_upstream": {
     "jsonrpc-v03": {
-      "a2a.request_bytes": 181,
+      "a2a.request_bytes": 216,
       "a2a.response_bytes": 194
     },
     "jsonrpc-v10": {
-      "a2a.request_bytes": 154,
+      "a2a.request_bytes": 197,
       "a2a.response_bytes": 186
     },
     "http_json-v03": {
-      "a2a.request_bytes": 123,
+      "a2a.request_bytes": 158,
       "a2a.response_bytes": 160
     },
     "http_json-v10": {
-      "a2a.request_bytes": 97,
+      "a2a.request_bytes": 140,
       "a2a.response_bytes": 152
     },
     "grpc-v10": {
-      "a2a.request_bytes": 30,
+      "a2a.request_bytes": 34,
       "a2a.response_bytes": 48
     }
   }

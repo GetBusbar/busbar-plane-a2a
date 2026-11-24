@@ -12,6 +12,8 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 pub(crate) struct Request<'a> {
     pub(crate) op: Op,
     params: Params<'a>,
+    /// The tenant an HTTP+JSON route names in its path rather than its body.
+    route_tenant: Option<&'a Value>,
 }
 
 enum Params<'a> {
@@ -23,13 +25,22 @@ enum Field<'a> {
     Message(Message<'a>),
     Configuration(Configuration<'a>),
     Id(&'a Value),
+    /// The agent's opaque task id, from the caller's task record or its resource name.
+    ResolvedId(String),
     HistoryLength(&'a Value),
     Metadata(&'a Value),
     Tenant(&'a Value),
 }
 
 impl<'a> Request<'a> {
-    pub(crate) fn read(op: Op, params: Option<&'a Value>) -> Result<Self, RpcFail> {
+    /// `source_v1` is the caller's version and `target_v1` the agent's: a unary send that changes version states
+    /// its execution mode explicitly, since the two versions default it differently.
+    pub(crate) fn read(
+        op: Op,
+        params: Option<&'a Value>,
+        source_v1: bool,
+        target_v1: bool,
+    ) -> Result<Self, RpcFail> {
         if op == Op::PushSet {
             return Ok(Self::registration(PushConfig::read(params)?));
         }
@@ -41,16 +52,18 @@ impl<'a> Request<'a> {
                 "this operation is never sent to an agent",
             ));
         }
-        let fields = params
+        // Only unary sends have binding-dependent defaults for the execution mode.
+        let include_default = op == Op::Send && source_v1 != target_v1;
+        let mut fields: Vec<Field<'a>> = params
             .and_then(Value::as_object)
             .into_iter()
             .flat_map(|o| o.iter())
             .filter_map(|(key, v)| {
                 Some(match key {
                     "message" if op.creates_task() => Field::Message(read_message(v)),
-                    "configuration" if op.creates_task() => {
-                        Field::Configuration(read_configuration(v))
-                    }
+                    "configuration" if op.creates_task() => Field::Configuration(
+                        read_configuration(Some(v), source_v1, include_default),
+                    ),
                     "metadata" if op.creates_task() || op == Op::CancelTask => Field::Metadata(v),
                     "id" if matches!(op, Op::GetTask | Op::CancelTask | Op::Subscribe) => {
                         Field::Id(v)
@@ -61,9 +74,15 @@ impl<'a> Request<'a> {
                 })
             })
             .collect();
+        if include_default && !fields.iter().any(|f| matches!(f, Field::Configuration(_))) {
+            fields.push(Field::Configuration(read_configuration(
+                None, source_v1, true,
+            )));
+        }
         Ok(Self {
             op,
             params: Params::Fields(fields),
+            route_tenant: None,
         })
     }
 
@@ -71,6 +90,7 @@ impl<'a> Request<'a> {
         Self {
             op: Op::PushSet,
             params: Params::Registration(config),
+            route_tenant: None,
         }
     }
 
@@ -81,17 +101,47 @@ impl<'a> Request<'a> {
         }
     }
 
-    pub(crate) fn id(&self) -> Option<&'a str> {
+    pub(crate) fn id(&self) -> Option<&str> {
         if let Params::Registration(config) = &self.params {
             return config.task_id;
         }
-        self.fields()
-            .iter()
-            .find_map(|f| match f {
-                Field::Id(v) => Some(*v),
-                _ => None,
-            })
-            .and_then(Value::as_str)
+        self.fields().iter().find_map(|f| match f {
+            Field::Id(v) => v.as_str(),
+            Field::ResolvedId(id) => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Name the task by `id` when the call's params carry no bare id (a resource name, or a path the caller's
+    /// task record resolved). Every target binding takes a bare id.
+    pub(crate) fn resolve_id(&mut self, id: String) {
+        if !matches!(self.op, Op::GetTask | Op::CancelTask | Op::Subscribe) || self.id().is_some() {
+            return;
+        }
+        if let Params::Fields(fields) = &mut self.params {
+            fields.retain(|f| !matches!(f, Field::Id(_)));
+            fields.push(Field::ResolvedId(id));
+        }
+    }
+
+    /// Move the body's tenant to the route (`keep`), or drop it: an HTTP+JSON agent takes it in its path only.
+    pub(crate) fn tenant_to_route(&mut self, keep: bool) {
+        if let Params::Fields(fields) = &mut self.params {
+            let mut tenant = None;
+            fields.retain(|f| match f {
+                Field::Tenant(v) => {
+                    tenant = Some(*v);
+                    false
+                }
+                _ => true,
+            });
+            self.route_tenant = tenant.filter(|_| keep);
+        }
+    }
+
+    /// The tenant the route names, if any.
+    pub(crate) fn route_tenant(&self) -> Option<&'a Value> {
+        self.route_tenant
     }
 
     pub(crate) fn history_length(&self) -> Option<u64> {
@@ -136,6 +186,7 @@ impl<'a> Request<'a> {
                     map.serialize_entry("configuration", &write_configuration(c, v1))?
                 }
                 Field::Id(v) => map.serialize_entry("id", v)?,
+                Field::ResolvedId(id) => map.serialize_entry("id", id)?,
                 Field::HistoryLength(v) => map.serialize_entry("historyLength", v)?,
                 Field::Metadata(v) => map.serialize_entry("metadata", v)?,
                 Field::Tenant(v) if v1 => map.serialize_entry("tenant", v)?,

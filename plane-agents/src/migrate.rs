@@ -12,7 +12,7 @@
 //! - the plane keeps member names, the pin mechanism word, the two cadence strings and attached hooks.
 //!
 //! The marker is `format`: absent = the 1.5.x shape (flat section, or wrapped in `agents:`); `2` = current (one
-//! read, nothing written); anything newer is refused R_VERSION, text starting NEWER, and nothing is written.
+//! read, the canonical bag returned to core as CONFIG); anything newer is refused R_VERSION, text starting NEWER.
 
 use std::collections::BTreeMap;
 
@@ -300,12 +300,15 @@ fn older(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
     let public_url = top
         .remove(PUBLIC_URL)
         .and_then(|v| v.as_str().map(str::to_owned));
-    // The 1.5.x bag is the section itself; a host that wrapped it in `agents:` is read the same way. An agent
-    // named `agents` is told apart by its required `pin` (core lifts `url` off the bag, so `url` cannot tell).
+    // Core may lift `url` out of either shape. A flat entry named `agents` has a pin with a `mechanism`.
+    // In a wrapped section an entry named `pin` has its own nested `pin`.
     let wrapped = top.len() == 1
-        && top
-            .get("agents")
-            .is_some_and(|inner| inner.is_object() && inner.get("pin").is_none());
+        && top.get("agents").is_some_and(|inner| {
+            inner.is_object()
+                && inner
+                    .get("pin")
+                    .is_none_or(|pin| pin.get("mechanism").is_none() && pin.get("pin").is_some())
+        });
     let section: BTreeMap<String, Value> = if wrapped {
         sonic_rs::from_value(&top["agents"])
             .map_err(|e| config_error(format!("agents: the section must be an object: {e}")))?
@@ -520,7 +523,7 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
         def.insert("tls".to_owned(), json!(&tls));
     }
     if let Some(credential) = &old.upstream_credential {
-        def.insert("auth".to_owned(), auth(credential));
+        def.insert("auth".to_owned(), auth(name, credential)?);
     }
     let approval = match (mechanism, key) {
         (Mechanism::JwsIssuerKey, Some(key)) => Some(to_bytes(&SignedApproval {
@@ -547,16 +550,22 @@ fn convert(name: &str, old: OldAgent) -> Result<Converted, Fail> {
 }
 
 /// IF 12.18 round 21: `upstreams.<a>.auth` in core's vocabulary; `cache_max_s` = ceil(lease_ttl_ms / 1000).
-fn auth(credential: &OldCredential) -> Value {
+fn auth(name: &str, credential: &OldCredential) -> Result<Value, Fail> {
     let cache = credential.lease_ttl_ms.div_ceil(1000);
-    match &credential.placement {
+    let value = match &credential.placement {
         Placement::Header { header } => {
             json!({"api_key": {"header": header, "secret": &credential.secret}, "cache_max_s": cache})
+        }
+        Placement::Word(word) if word != "bearer" => {
+            return Err(config_error(format!(
+                "agents.{name}.upstream_credential.placement: the string form must be `bearer`"
+            )));
         }
         Placement::Bearer { .. } | Placement::Word(_) | Placement::Absent => {
             json!({"bearer": &credential.secret, "cache_max_s": cache})
         }
-    }
+    };
+    Ok(value)
 }
 
 #[cfg(test)]

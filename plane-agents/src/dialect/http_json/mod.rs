@@ -20,12 +20,16 @@ fn blank(body: &[u8]) -> bool {
     body.iter().all(u8::is_ascii_whitespace)
 }
 
-/// `name`'s value in a `a=b&c=d` query.
-fn query_param<'q>(query: &'q str, name: &str) -> Option<&'q str> {
+/// `name`'s percent-decoded value in an `a=b&c=d` query.
+fn query_param(query: &str, name: &str) -> Option<String> {
     query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
-        .find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(v))
+        .find_map(|(key, value)| {
+            super::unpercent(key.as_bytes())
+                .eq_ignore_ascii_case(name)
+                .then(|| super::unpercent(value.as_bytes()))
+        })
 }
 
 /// An HTTP+JSON call's params, read from its path, query and body: the task its path names (`/tasks/<id>...`,
@@ -81,7 +85,21 @@ fn push_segment(out: &mut String, segment: &str) {
 /// body. The task is named by the path; a body is sent only where the route takes one.
 fn rest_outbound(request: Request<'_>, prefix: &str, v1: bool) -> Result<Outbound, RpcFail> {
     let mut path = String::from(prefix);
-    fn task<'a>(request: &Request<'a>) -> Result<&'a str, RpcFail> {
+    if let Some(tenant) = request.route_tenant().filter(|_| v1) {
+        let tenant = tenant
+            .as_str()
+            .ok_or_else(|| RpcFail::invalid_params("tenant must be a string"))?;
+        if matches!(tenant, "." | "..") {
+            return Err(RpcFail::invalid_params(
+                "tenant cannot be a dot path segment",
+            ));
+        }
+        if !tenant.is_empty() {
+            path.push('/');
+            push_segment(&mut path, tenant);
+        }
+    }
+    fn task<'r>(request: &'r Request<'_>) -> Result<&'r str, RpcFail> {
         request
             .id()
             .filter(|id| !id.is_empty())
@@ -172,8 +190,15 @@ fn rest_error(root: &Value, status: u16) -> RpcFail {
         .and_then(|details| details.as_array())
         .into_iter()
         .flat_map(|details| details.iter())
-        .find_map(|detail| detail.get("reason").and_then(|r| r.as_str()));
-    match reason.and_then(code_of_reason) {
+        .find_map(|detail| {
+            if detail.get("@type").as_str() != Some(crate::proto::ERROR_INFO_TYPE)
+                || detail.get("domain").as_str() != Some(crate::proto::ERROR_INFO_DOMAIN)
+            {
+                return None;
+            }
+            detail.get("reason").as_str().and_then(code_of_reason)
+        });
+    match reason {
         Some(code) => super::fail_of(code, message),
         None if (400..600).contains(&status) => RpcFail::refused(status, message),
         None => RpcFail::refused(502, message),

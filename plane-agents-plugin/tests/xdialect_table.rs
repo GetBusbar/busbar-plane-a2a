@@ -295,6 +295,10 @@ fn every_grpc_case_bills_exactly_its_pinned_protobuf_frames() {
         };
         let mut request = caller[mode]["messages"][0].clone();
         if let Some(before) = caller["before"].as_array() {
+            assert_eq!(
+                request["id"], "{task}",
+                "the caller uses the captured public task ID"
+            );
             let prerequisite = before[0]["case"].as_str().expect("a prerequisite case");
             let upstream: serde_json::Value =
                 serde_json::to_value(&table.cases[prerequisite].upstream["grpc-v10"])

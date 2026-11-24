@@ -372,21 +372,26 @@ where
 pub(crate) fn write_request(request: Request<'_>) -> Result<(&'static str, Vec<u8>), RpcFail> {
     let op = request.op;
     let json = sonic_rs::to_vec(&request.write(true)).map_err(RpcFail::invalid_params_detail)?;
+    request_json(op, &json)
+}
+
+/// The call's A2A 1.0 ProtoJSON params as the normalized protobuf request its method takes, and the method's name.
+pub(crate) fn request_json(op: Op, json: &[u8]) -> Result<(&'static str, Vec<u8>), RpcFail> {
     Ok(match op {
-        Op::Send => ("SendMessage", to_proto::<pb::SendMessageRequest>(&json)?),
+        Op::Send => ("SendMessage", to_proto::<pb::SendMessageRequest>(json)?),
         Op::Stream => (
             "SendStreamingMessage",
-            to_proto::<pb::SendMessageRequest>(&json)?,
+            to_proto::<pb::SendMessageRequest>(json)?,
         ),
-        Op::GetTask => ("GetTask", to_proto::<pb::GetTaskRequest>(&json)?),
-        Op::CancelTask => ("CancelTask", to_proto::<pb::CancelTaskRequest>(&json)?),
+        Op::GetTask => ("GetTask", to_proto::<pb::GetTaskRequest>(json)?),
+        Op::CancelTask => ("CancelTask", to_proto::<pb::CancelTaskRequest>(json)?),
         Op::Subscribe => (
             "SubscribeToTask",
-            to_proto::<pb::SubscribeToTaskRequest>(&json)?,
+            to_proto::<pb::SubscribeToTaskRequest>(json)?,
         ),
         Op::PushSet => (
             "CreateTaskPushNotificationConfig",
-            to_proto::<pb::TaskPushNotificationConfig>(&json)?,
+            to_proto::<pb::TaskPushNotificationConfig>(json)?,
         ),
         _ => {
             return Err(RpcFail::invalid_params(
