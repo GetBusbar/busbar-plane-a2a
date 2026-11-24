@@ -48,7 +48,7 @@ const SEND_V10_PARAMS: &[u8] =
     br#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
 const SEND_V03_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}}"#;
 const SEND_V03_PARAMS: &[u8] = br#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#;
-/// What a v1.0 JSON-RPC agent is sent for the `send` case, byte for byte (154 bytes, the case's request units).
+/// What a v1.0 JSON-RPC agent is sent for the `send` case, byte for byte (without an explicit configuration).
 const SENT_V10_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
 
 /// The agent's completed task, in each version's spelling.
@@ -596,8 +596,9 @@ fn a_1_0_http_json_caller_reaches_an_a2a_0_3_json_rpc_agent_in_0_3() {
     assert_eq!(call.path.as_deref(), Some("/peer"));
     assert_eq!(
         String::from_utf8_lossy(&call.body),
-        String::from_utf8_lossy(SEND_V03_RPC),
-        "the agent is sent A2A 0.3 JSON-RPC (181 bytes, the case's request units)"
+        String::from_utf8_lossy(SEND_V03_RPC)
+            .replace("}]}}}", "}]},\"configuration\":{\"blocking\":true}}}"),
+        "the 1.0 default remains blocking on the 0.3 agent"
     );
     let agent = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{TASK_V03}}}"#);
     answer!(

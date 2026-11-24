@@ -276,6 +276,8 @@ The gRPC binding is a typed parse, so a proto field the SDK's conversions do not
 
 The A2A plane's RFC 8707 resource indicator is **`<public_url>/a2a`**, derived rather than configured separately, so the audience a caller reads off the card and the one Busbar checks cannot be edited apart. The metadata document is at `<public_url>/.well-known/oauth-protected-resource/a2a` (`agents_snapshot_spec`). Both `/a2a` and `/lf.a2a.v1.A2AService` are claimed for the plane, so the gRPC leg's tokens are audience-checked too. An opaque bearer — one with no readable claims — is refused, for the reason given in [the MCP guide](/docs/mcp/#what-busbar-issues-and-what-it-does-not).
 
+For translated unary sends, the 1.0 default of waiting is written explicitly as 0.3 `blocking: true`. A 0.3 HTTP+JSON request follows its proto default of non-blocking, translated as `returnImmediately: true` in 1.0 and `blocking: false` on the 0.3 JSON-RPC binding. Omitted 0.3 JSON-RPC `blocking` has no default in its schema and is left unspecified. Explicit flags are inverted between versions.
+
 ### The scheme Busbar advertises
 
 Each rewritten fronted-agent card advertises **`busbarA2aInbound`**, a `Bearer` scheme on the `authorization` header, in that card's protocol-version shape. The backend's own security schemes and requirements are replaced. The public gateway card is served without authentication and advertises no security scheme; it names no fronted agents. See [card.rs](../plane-agents/src/card.rs) and [fronted.rs](../plane-agents/src/fronted.rs).
@@ -311,7 +313,7 @@ allowed_scopes:
 
 **The public card** at `/.well-known/agent-card.json` is unauthenticated and therefore carries **no enumeration of fronted agents** — it cannot ask who is asking.
 
-The public card declares `extendedAgentCard: false`. A2A 1.0 extended-card requests return `UnsupportedOperation` (`-32004`, HTTP 400, gRPC `UNIMPLEMENTED`), as required by §3.3.4. The legacy 0.3 method and `/v1/card` route retain `AuthenticatedExtendedCardNotConfigured` (`-32007`, HTTP 400). In 1.0, `ExtendedAgentCardNotConfigured` remains distinct: it describes an agent that advertises support but has no extended card configured.
+Fronted cards also publish extended-card support as false (1.0 `capabilities.extendedAgentCard`, 0.3 `supportsAuthenticatedExtendedCard`); other backend capability data is preserved. The public card declares `extendedAgentCard: false`. A2A 1.0 extended-card requests return `UnsupportedOperation` (`-32004`, HTTP 400, gRPC `UNIMPLEMENTED`), as required by §3.3.4. The legacy 0.3 method and `/v1/card` route retain `AuthenticatedExtendedCardNotConfigured` (`-32007`, HTTP 400). In 1.0, `ExtendedAgentCardNotConfigured` remains distinct: it describes an agent that advertises support but has no extended card configured.
 
 ### Resolving an agent at the plane endpoint
 

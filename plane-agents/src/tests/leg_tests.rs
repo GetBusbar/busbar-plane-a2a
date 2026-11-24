@@ -14,10 +14,10 @@ const REST_V03: Leg = Leg::new(Binding::Rest, false);
 const REST_V10: Leg = Leg::new(Binding::Rest, true);
 const GRPC_V10: Leg = Leg::new(Binding::Grpc, true);
 
-const SEND_V03_RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}}"#;
-const SEND_V10_RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
-const SEND_V03_REST: &str = r#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#;
-const SEND_V10_REST: &str = r#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
+const SEND_V03_RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]},"configuration":{"blocking":false}}}"#;
+const SEND_V10_RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}}"#;
+const SEND_V03_REST: &str = r#"{"message":{"kind":"message","messageId":"m-1","contextId":"ctx-1","role":"user","parts":[{"kind":"text","text":"hello"}]},"configuration":{"blocking":false}}"#;
+const SEND_V10_REST: &str = r#"{"message":{"messageId":"m-1","contextId":"ctx-1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}"#;
 
 fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("text")
@@ -83,21 +83,21 @@ fn a_send_is_spelled_on_every_leg_as_the_case_far_ends_take_it() {
         let sent = on(JSONRPC_V03);
         assert_eq!((sent.method, sent.path.as_str()), ("POST", ""));
         assert_eq!(text(&sent.body), SEND_V03_RPC);
-        assert_eq!(sent.body.len(), 181);
+        assert_eq!(sent.body.len(), 216);
         let sent = on(JSONRPC_V10);
         assert_eq!(text(&sent.body), SEND_V10_RPC);
-        assert_eq!(sent.body.len(), 154);
+        assert_eq!(sent.body.len(), 197);
         let sent = on(REST_V03);
         assert_eq!(
             (sent.method, sent.path.as_str()),
             ("POST", "/v1/message:send")
         );
         assert_eq!(text(&sent.body), SEND_V03_REST);
-        assert_eq!(sent.body.len(), 123);
+        assert_eq!(sent.body.len(), 158);
         let sent = on(REST_V10);
         assert_eq!((sent.method, sent.path.as_str()), ("POST", "/message:send"));
         assert_eq!(text(&sent.body), SEND_V10_REST);
-        assert_eq!(sent.body.len(), 97);
+        assert_eq!(sent.body.len(), 140);
         let sent = on(GRPC_V10);
         assert_eq!(sent.path, "/lf.a2a.v1.A2AService/SendMessage");
         assert_eq!(sent.content_type, Some("application/grpc"));
@@ -108,6 +108,7 @@ fn a_send_is_spelled_on_every_leg_as_the_case_far_ends_take_it() {
         message.extend_from_slice(b"ctx-1");
         message.extend_from_slice(&[0x20, 1, 0x2a, 7, 0x0a, 5]);
         message.extend_from_slice(b"hello");
+        message.extend_from_slice(&[0x1a, 2, 0x20, 1]); // Explicit non-blocking configuration.
         assert_eq!(sent.body, grpc::frame(&message));
     }
 }

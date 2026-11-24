@@ -30,7 +30,6 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::{fact, refused, Fail};
@@ -173,6 +172,8 @@ pub struct Call {
     withheld: Vec<u8>,
     /// How much of `withheld` was searched without finding an event's end.
     withheld_searched: usize,
+    /// Whether this attempt's SSE prefix has been decided.
+    sse_started: bool,
     /// The `health` read in progress.
     health: Option<Health>,
     /// The `connect` in progress.
@@ -402,11 +403,26 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         .find_map(|(k, v)| (k == name).then(|| v.to_owned()))
 }
 
+/// Unversioned HTTP+JSON defaults to 0.3; an explicit unsupported version never falls back.
+fn rest_version(version: Option<&[u8]>) -> Result<bool, RpcFail> {
+    let named = version.unwrap_or_default().trim_ascii();
+    if named.is_empty() {
+        return Ok(false);
+    }
+    match proto::version_parts(named) {
+        Some((b"1", _)) => Ok(true),
+        Some((b"0", b"3")) => Ok(false),
+        _ => Err(RpcFail::version_not_supported(
+            "the A2A version named is not served on the HTTP+JSON binding",
+        )),
+    }
+}
+
 /// The refusal of a gRPC call that names an A2A version other than 1.x in `a2a-version` (docs/a2a.md "The three
 /// bindings"): the line serves `lf.a2a.v1`, A2A 1.0, only. A call that names none is a 1.0 call.
 fn grpc_version(version: Option<&[u8]>) -> Option<RpcFail> {
     let named = version?.trim_ascii();
-    if named.is_empty() || named.starts_with(b"1") {
+    if named.is_empty() || proto::version_parts(named).is_some_and(|(major, _)| major == b"1") {
         return None;
     }
     // The version is the caller's own text: it is repeated only when it is a short `major.minor`.
@@ -673,19 +689,22 @@ impl Plane for A2a {
                 .and_then(|root| root.get("method"))
                 .and_then(|m| m.as_str())
                 .is_some_and(|m| !m.contains('/')),
+            Binding::Rest if proto::rest_v03(loc.rest) => false,
             Binding::Rest => {
-                !proto::rest_v03(loc.rest)
-                    && call
-                        .version
-                        .as_deref()
-                        .or_else(|| {
-                            query
-                                .split('&')
-                                .filter_map(|pair| pair.split_once('='))
-                                .find(|(k, _)| k.eq_ignore_ascii_case("a2a-version"))
-                                .map(|(_, v)| v.as_bytes())
-                        })
-                        .is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
+                let version = call.version.as_deref().or_else(|| {
+                    query
+                        .split('&')
+                        .filter_map(|pair| pair.split_once('='))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("a2a-version"))
+                        .map(|(_, v)| v.as_bytes())
+                });
+                match rest_version(version) {
+                    Ok(v1) => v1,
+                    Err(fail) => {
+                        call.refuse(out, &fail)?;
+                        return Ok(call);
+                    }
+                }
             }
         };
         if call.binding == Binding::Rest && !loc.rest.is_empty() {
@@ -1013,6 +1032,7 @@ fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(),
     // to the previous attempt; task identity, request bytes and cumulative usage survive.
     s.withheld.clear();
     s.withheld_searched = 0;
+    s.sse_started = false;
     s.grpc_pending.clear();
     s.grpc_searched = 0;
     if let Some(connect) = s.connect.as_mut() {
@@ -1722,7 +1742,7 @@ fn relay_body<W: Writer>(
             return Ok(false);
         };
         bytes = rest;
-        if s.op.streams() {
+        if s.op.streams() && sse_start(pending, &mut s.sse_started) {
             if s.binding == Binding::Grpc {
                 grpc_events(now_s, s, out)?;
                 if s.grpc_ended {
@@ -3035,22 +3055,31 @@ fn failed_look<W: Writer>(s: &mut Call, out: &mut W, why: &str) -> Result<(), Fa
 }
 
 impl crate::Agent {
-    /// Whether a call at the reading `now` must look at the card before it goes out: `reverify_ttl` 0, never
-    /// verified, a verification at least `reverify_ttl` old, or a clock that failed (0) or moved backwards.
-    fn due(&self, now: u64) -> bool {
-        let last = self.verified.load(Ordering::Acquire);
-        self.reverify_ns == 0
-            || now == 0
-            || last == 0
-            || now < last
-            || now - last >= self.reverify_ns
+    /// Copy the interfaces from the same snapshot whose timestamp passes the freshness check.
+    /// Zero, a backwards clock, and an expired or disabled TTL always require a fresh look.
+    fn cached_legs(&self, now: u64) -> Option<u64> {
+        let verified = *self
+            .verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (self.reverify_ns != 0
+            && now != 0
+            && verified.at_ns != 0
+            && now >= verified.at_ns
+            && now - verified.at_ns < self.reverify_ns)
+            .then_some(verified.legs)
     }
 
-    /// A look at the reading `now` verified the card (and, on a call, the book served it): later calls reuse it
-    /// while it is younger than `reverify_ttl`. A failed clock read (0) records nothing.
-    fn passed(&self, now: u64) {
-        if now != 0 {
-            self.verified.fetch_max(now, Ordering::AcqRel);
+    /// Publish both fields only when this look has a strictly newer nonzero reading.
+    /// The first successful look wins a clock tie; zero and rollback cannot refresh or
+    /// replace an existing snapshot. Each request still uses its own freshly verified card.
+    fn passed(&self, now: u64, legs: u64) {
+        let mut verified = self
+            .verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if now > verified.at_ns {
+            *verified = crate::VerifiedCard { at_ns: now, legs };
         }
     }
 }
@@ -3064,13 +3093,15 @@ impl A2a {
             let fail = RpcFail::refused(404, &format!("no such agent: {name}"));
             return s.refuse(out, &fail);
         };
-        // A card read always looks: what is served is the card fetched and verified now, never a remembered one.
-        if s.op == Op::Card || agent.due(s.now_ns) {
-            // The look reads the card's interfaces afresh ([`A2a::look_answer`]).
-            s.look = Some(Look::call(agent.pin));
-        } else if let Err(fail) = s.take_leg(agent.legs.load(Ordering::Acquire)) {
-            // The card the last look verified, still within `reverify_ttl`, names the leg.
-            return unreachable(s, out, &fail);
+        // A card read always looks. Every other call either takes one coherent cached
+        // snapshot or reads the interfaces afresh through the look's trust callbacks.
+        match (s.op, agent.cached_legs(s.now_ns)) {
+            (Op::Card, _) | (_, None) => s.look = Some(Look::call(agent.pin)),
+            (_, Some(word)) => {
+                if let Err(fail) = s.take_leg(word) {
+                    return unreachable(s, out, &fail);
+                }
+            }
         }
         wire::forward_as(out, name, s.op.streams(), action_of(s.op))?;
         s.stage = Stage::Forwarded;
@@ -3182,10 +3213,7 @@ impl A2a {
             if let Some(registered) = self.agents.get(agent) {
                 // The probe's sighting is this instance's verification: the calls that reuse it go out over the
                 // interfaces this card declares.
-                registered
-                    .legs
-                    .store(leg::declared(&look.card), Ordering::Release);
-                registered.passed(s.now_ns);
+                registered.passed(s.now_ns, leg::declared(&look.card));
             }
             return Ok(());
         }
@@ -3228,8 +3256,7 @@ impl A2a {
                 // agent over the binding its card declares"); it is kept for the calls that reuse this look.
                 let word = s.look.as_ref().map_or(0, |look| leg::declared(&look.card));
                 if let Some(agent) = s.agent.as_deref().and_then(|name| self.agents.get(name)) {
-                    agent.legs.store(word, Ordering::Release);
-                    agent.passed(s.now_ns);
+                    agent.passed(s.now_ns, word);
                 }
                 if s.op == Op::Card {
                     return self.serve_card(s, out);
@@ -3706,6 +3733,23 @@ pub(crate) fn event_data<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<Co
         joined.extend_from_slice(part);
     }
     Some(Cow::Owned(joined))
+}
+
+/// Remove one optional UTF-8 BOM at the start of an SSE stream. A possible split
+/// prefix stays staged until decided; later events and opaque payload bytes are untouched.
+pub(crate) fn sse_start(held: &mut Vec<u8>, started: &mut bool) -> bool {
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    if *started {
+        return true;
+    }
+    if held.len() < BOM.len() && BOM.starts_with(held) {
+        return false;
+    }
+    if held.starts_with(BOM) {
+        held.drain(..BOM.len());
+    }
+    *started = true;
+    true
 }
 
 /// SSE lines, accepting LF, CRLF and bare CR without changing field bytes.

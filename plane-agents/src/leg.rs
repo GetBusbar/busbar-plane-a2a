@@ -104,11 +104,12 @@ pub(crate) fn declared(card: &[u8]) -> u64 {
     let Ok(root) = json::parse(card) else {
         return word;
     };
-    let mut add = |binding: Option<&str>, v1: bool| {
+    let mut add = |binding: Option<&str>, v1: Option<bool>| {
         word |= ANY;
-        let Some(leg) = binding.and_then(binding_of).map(|b| Leg::new(b, v1)) else {
+        let Some((binding, v1)) = binding.and_then(binding_of).zip(v1) else {
             return;
         };
+        let leg = Leg::new(binding, v1);
         let held = legs(word).count() as u64;
         if leg.speakable() && held < SLOTS && legs(word).all(|have| have != leg) {
             word |= leg.code() << (4 * held);
@@ -122,14 +123,14 @@ pub(crate) fn declared(card: &[u8]) -> u64 {
         for interface in list.iter() {
             add(
                 interface.get("protocolBinding").as_str(),
-                version_v1(interface.get("protocolVersion").as_str(), true),
+                version_v1(interface.get("protocolVersion"), true),
             );
         }
     } else if ["url", "preferredTransport", "additionalInterfaces"]
         .iter()
         .any(|key| root.get(*key).is_some())
     {
-        let v1 = version_v1(root.get("protocolVersion").as_str(), false);
+        let v1 = version_v1(root.get("protocolVersion"), false);
         add(
             Some(root.get("preferredTransport").as_str().unwrap_or("JSONRPC")),
             v1,
@@ -158,12 +159,17 @@ fn binding_of(word: &str) -> Option<Binding> {
     }
 }
 
-/// A version text is 1.x (`true`) or 0.x (`false`); none, or another, is `default`.
-fn version_v1(version: Option<&str>, default: bool) -> bool {
-    match version.map(str::trim) {
-        Some(v) if v.starts_with('0') => false,
-        Some(v) if v.starts_with('1') => true,
-        _ => default,
+/// Only the supported major/minor pairs are selectable. Numeric patch versions do not
+/// affect compatibility (A2A 1.0 §3.6); only a genuinely absent field uses the legacy default.
+fn version_v1(version: Option<&Value>, default: bool) -> Option<bool> {
+    let Some(version) = version else {
+        return Some(default);
+    };
+    let pair = proto::version_parts(version.as_str()?.trim().as_bytes())?;
+    match pair {
+        (b"0", b"3") => Some(false),
+        (b"1", b"0") => Some(true),
+        _ => None,
     }
 }
 
@@ -631,7 +637,7 @@ fn answer_payload(op: Op, value: &Value, to: Leg) -> J<'_> {
 
 /// A send's `configuration`: A2A 0.3's `blocking` is A2A 1.0's `returnImmediately` negated. A push config set
 /// inline is never forwarded (the request is refused before), so none is carried.
-fn configuration(value: &Value, v1: bool) -> J<'_> {
+fn configuration(value: &Value, v1: bool, default_blocking: Option<bool>) -> J<'_> {
     let mut out = Vec::new();
     for (name, member) in members(value) {
         match (name, v1) {
@@ -650,11 +656,34 @@ fn configuration(value: &Value, v1: bool) -> J<'_> {
             _ => {}
         }
     }
+    if value.get("blocking").is_none_or(Value::is_null)
+        && value.get("returnImmediately").is_none_or(Value::is_null)
+    {
+        if let Some(blocking) = default_blocking {
+            out.push(if v1 {
+                ("returnImmediately", J::Bool(!blocking))
+            } else {
+                ("blocking", J::Bool(blocking))
+            });
+        }
+    }
     J::Obj(out)
 }
 
 /// A call's params at the target version, only the members the target's request carries.
-fn params(op: Op, value: &Value, v1: bool) -> J<'_> {
+fn params(op: Op, value: &Value, from: Leg, to: Leg) -> J<'_> {
+    let v1 = to.v1;
+    // 1.0 §3.2.2 defaults to waiting. The 0.3 REST proto defaults blocking to false;
+    // the 0.3 JSON-RPC schema assigns no default, so leave that omission unspecified.
+    let default_blocking = if op != Op::Send || from == to {
+        None
+    } else if from.v1 && !to.v1 {
+        Some(true)
+    } else if !from.v1 && from.binding == Binding::Rest {
+        Some(false)
+    } else {
+        None
+    };
     let keep: &[&str] = match op {
         Op::Send | Op::Stream => &["tenant", "metadata"],
         Op::GetTask => &["tenant", "id", "historyLength"],
@@ -667,11 +696,20 @@ fn params(op: Op, value: &Value, v1: bool) -> J<'_> {
         match name {
             "message" if op.creates_task() => out.push(("message", message(member, v1))),
             "configuration" if op.creates_task() => {
-                out.push(("configuration", configuration(member, v1)));
+                out.push(("configuration", configuration(member, v1, default_blocking)));
             }
             "tenant" if !v1 => {}
             _ if keep.contains(&name) => out.push((name, J::Raw(member))),
             _ => {}
+        }
+    }
+    if value.get("configuration").is_none() {
+        if let Some(blocking) = default_blocking {
+            let flag = if v1 { "returnImmediately" } else { "blocking" };
+            out.push((
+                "configuration",
+                J::Obj(vec![(flag, J::Bool(if v1 { !blocking } else { blocking }))]),
+            ));
         }
     }
     J::Obj(out)
@@ -803,7 +841,7 @@ pub(crate) fn request(
             &built
         }
     };
-    let mapped = params(op, held, to.v1);
+    let mapped = params(op, held, relay, to);
     match to.binding {
         Binding::JsonRpc => {
             let method = method_name(op, to.v1).ok_or_else(never)?;
@@ -1135,6 +1173,7 @@ pub(crate) struct Answer {
     stream: bool,
     held: Vec<u8>,
     searched: usize,
+    sse_started: bool,
     grpc: Option<GrpcStatus>,
     over: bool,
 }
@@ -1150,6 +1189,7 @@ impl Answer {
             stream: false,
             held: Vec::new(),
             searched: 0,
+            sse_started: false,
             grpc: None,
             over: false,
         }
@@ -1214,7 +1254,10 @@ impl Answer {
                 return;
             };
             rest = next;
-            if self.stream {
+            if self.stream
+                && (self.from.binding == Binding::Grpc
+                    || crate::session::sse_start(&mut self.held, &mut self.sse_started))
+            {
                 self.read_events(events, false);
             }
         }

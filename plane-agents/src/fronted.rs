@@ -125,6 +125,22 @@ pub(crate) fn rewrite(card: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
             members.insert("security", json!([required]));
         }
         members.insert("securitySchemes", schemes);
+        // Extended-card operations terminate at this gateway, never at the backend.
+        // Normalize both spellings on mixed cards without changing other capabilities.
+        if !modern || members.contains_key(&"supportsAuthenticatedExtendedCard") {
+            members.insert("supportsAuthenticatedExtendedCard", false);
+        }
+        if modern && !members.get(&"capabilities").is_some_and(Value::is_object) {
+            members.insert("capabilities", Object::new());
+        }
+        if let Some(capabilities) = members
+            .get_mut(&"capabilities")
+            .and_then(Value::as_object_mut)
+        {
+            if modern || capabilities.contains_key(&"extendedAgentCard") {
+                capabilities.insert("extendedAgentCard", false);
+            }
+        }
     }
 
     let text = sonic_rs::to_vec(&card).map_err(|_| card_verify::NOT_JSON)?;

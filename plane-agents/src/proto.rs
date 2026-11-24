@@ -204,6 +204,21 @@ impl RpcFail {
     }
 }
 
+/// Read Major.Minor and an optional numeric patch, which does not affect negotiation.
+pub(crate) fn version_parts(named: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut parts = named.split(|b| *b == b'.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let numeric = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    if !numeric(major) || !numeric(minor) {
+        return None;
+    }
+    if parts.next().is_some_and(|patch| !numeric(patch)) || parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor))
+}
+
 /// `method` (either spelling) to its operation.
 pub(crate) fn op_of(method: &str) -> Option<Op> {
     Some(match method {
