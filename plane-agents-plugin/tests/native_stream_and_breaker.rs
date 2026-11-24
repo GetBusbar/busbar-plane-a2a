@@ -1025,3 +1025,6 @@ fn an_unfinished_same_binding_event_cannot_grow_past_the_response_limit() {
         assert_eq!(out.body.len(), delivered);
     }
 }
+
+#[path = "support/state_cas.rs"]
+mod state_cas;
