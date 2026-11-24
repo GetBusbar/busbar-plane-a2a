@@ -468,6 +468,11 @@ mod unnamed {
     /// about each registered agent's grant in one answer, then answers those asks with `granted` (billing's, then
     /// travel's) and returns what the plane said after.
     fn unnamed(path: &str, body: &[u8], granted: [bool; 2]) -> Said {
+        answered(path, body, &[(1, granted[0]), (2, granted[1])])
+    }
+
+    /// As [`unnamed`], with core's answer stated whole: `answer` = the `(check, granted)` of each ENTITLE_ANS.
+    fn answered(path: &str, body: &[u8], answer: &[(u32, bool)]) -> Said {
         let table = declared();
         let route = route_of(&table, POST, path).expect("mounted");
         let host = harness();
@@ -506,7 +511,7 @@ mod unnamed {
             plane::FROM_CORE,
             0,
             plane::P_ENTITLE,
-            answers(&[(1, granted[0]), (2, granted[1])]).as_bytes(),
+            answers(answer).as_bytes(),
             &mut |item| said.take(item),
         )
         .expect("entitlement");
@@ -617,5 +622,138 @@ mod unnamed {
         let body: serde_json::Value = serde_json::from_slice(&said.body).expect("JSON");
         let message = body["error"]["message"].as_str().unwrap_or_default();
         assert!(message.contains("agent:billing"), "{body}");
+    }
+
+    /// Core's answer must carry one ENTITLE_ANS for each check asked, by its number. A short answer (a check with
+    /// no answer, a check never asked, a check answered twice) is never read as "not granted": the plane would then
+    /// choose among agents it has no answer for. It is refused as several grants are, and no agent is chosen.
+    #[test]
+    fn an_answer_missing_a_check_is_refused() {
+        for answer in [
+            &[(2, true)][..],
+            &[(1, true)][..],
+            &[(1, false), (3, true)][..],
+            &[(2, true), (2, true)][..],
+        ] {
+            let said = answered("/lf.a2a.v1.A2AService/SendMessage", &grpc_send(), answer);
+            assert!(said.trusted.is_empty(), "{answer:?}: no agent is chosen");
+            assert_eq!(said.statuses, [200], "gRPC states its refusal in trailers");
+            assert_eq!(
+                said.trailer("grpc-status").as_deref(),
+                Some("3"),
+                "{answer:?}"
+            );
+
+            let said = answered("/a2a", RPC_SEND, answer);
+            assert!(said.trusted.is_empty(), "{answer:?}: no agent is chosen");
+            assert_eq!(said.statuses, [400], "{answer:?}");
+            let body: serde_json::Value = serde_json::from_slice(&said.body).expect("JSON");
+            assert_eq!(body["error"]["code"], -32602, "{body}");
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("/a2a/agents/{agent}"), "{body}");
+            assert!(message.contains("?agent="), "{body}");
+            assert!(
+                !message.contains("billing") && !message.contains("travel"),
+                "the refusal names no agent: {body}"
+            );
+
+            let said = answered("/a2a", RPC_LIST, answer);
+            assert_eq!(said.lookups, 0, "{answer:?}: nothing is listed");
+            assert_eq!(said.statuses, [400], "{answer:?}");
+        }
+    }
+
+    /// The most agents a call that names no agent asks core about (docs/a2a.md "Resolving an agent at the plane
+    /// endpoint"): one grant check per registered agent, so a deployment over it asks none.
+    const UNNAMED_CAP: usize = 256;
+
+    /// A deployment registering `n` agents (`a000`, `a001`, ...).
+    fn deployment(n: usize) -> Vec<u8> {
+        let agents: Vec<String> = (0..n)
+            .map(|i| format!(r#""a{i:03}":{{"pin":"cert_spki","reverify_ttl":"0s"}}"#))
+            .collect();
+        format!(
+            r#"{{"format":2,"public_url":null,"agents":{{{}}}}}"#,
+            agents.join(",")
+        )
+        .into_bytes()
+    }
+
+    /// What the plane says on `path` to a call that names no agent, in a deployment of `n` agents, before core
+    /// answers anything.
+    fn asked_of(n: usize, path: &str, body: &[u8]) -> Said {
+        let table = declared();
+        let route = route_of(&table, POST, path).expect("mounted");
+        let host = harness();
+        let bag = deployment(n);
+        let port = host.open_plane("agent-from-grant-cap", &bag).expect("open");
+        let content_type = [Pair {
+            name: Str::new("content-type"),
+            value: Bytes::new(if path.starts_with("/lf.") {
+                b"application/grpc"
+            } else {
+                b"application/json"
+            }),
+        }];
+        let mut req = request(route, "POST", path);
+        req.headers = &content_type;
+        let mut asked = Said::default();
+        let _session = port
+            .request(&req, body, &mut |item| asked.take(item))
+            .expect("request");
+        asked
+    }
+
+    /// At the cap every registered agent's grant is asked, once each, in one answer.
+    #[test]
+    fn a_call_naming_no_agent_at_the_cap_asks_every_registered_agent() {
+        for (path, body) in [
+            ("/lf.a2a.v1.A2AService/SendMessage", grpc_send()),
+            ("/a2a", RPC_SEND.to_vec()),
+            ("/a2a", RPC_LIST.to_vec()),
+        ] {
+            let asked = asked_of(UNNAMED_CAP, path, &body);
+            assert!(
+                asked.statuses.is_empty(),
+                "{path}: answered {:?} before any grant: {}",
+                asked.statuses,
+                String::from_utf8_lossy(&asked.body)
+            );
+            let expected: Vec<(u32, String)> = (1..)
+                .zip(0..UNNAMED_CAP)
+                .map(|(check, i)| (check, format!("agent:a{i:03}")))
+                .collect();
+            assert_eq!(asked.grants, expected, "{path}");
+        }
+    }
+
+    /// One agent over the cap: the call that names no agent is refused with how to name one, before core is asked
+    /// any grant; a named agent is reached as always.
+    #[test]
+    fn a_call_naming_no_agent_over_the_cap_is_refused_before_asking_anything() {
+        let over = UNNAMED_CAP + 1;
+        let asked = asked_of(over, "/lf.a2a.v1.A2AService/SendMessage", &grpc_send());
+        assert!(asked.grants.is_empty(), "no grant is asked");
+        assert!(asked.trusted.is_empty());
+        assert_eq!(asked.statuses, [200], "gRPC states its refusal in trailers");
+        assert_eq!(asked.trailer("grpc-status").as_deref(), Some("3"));
+        let words = asked.trailer("grpc-message").unwrap_or_default();
+        assert!(words.contains("agent="), "{words}");
+
+        for body in [RPC_SEND, RPC_LIST] {
+            let asked = asked_of(over, "/a2a", body);
+            assert!(asked.grants.is_empty(), "no grant is asked");
+            assert_eq!(asked.lookups, 0);
+            assert_eq!(asked.statuses, [400]);
+            let body: serde_json::Value = serde_json::from_slice(&asked.body).expect("JSON");
+            assert_eq!(body["error"]["code"], -32602, "{body}");
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("/a2a/agents/{agent}"), "{body}");
+            assert!(message.contains("?agent="), "{body}");
+        }
+
+        let asked = asked_of(over, "/a2a/agents/a256", RPC_SEND);
+        assert_eq!(asked.grants, [(1, "agent:a256".to_owned())]);
+        assert!(asked.statuses.is_empty());
     }
 }
