@@ -862,7 +862,9 @@ impl Reg {
     ) -> Reg {
         Reg {
             ours: ours.to_owned(),
-            context: context.map(str::to_owned),
+            context: context
+                .filter(|context| !context.is_empty())
+                .map(str::to_owned),
             mac,
             id: set.id.clone().unwrap_or_else(|| ours.to_owned()),
             url: url.clone(),
@@ -968,7 +970,7 @@ impl fmt::Debug for Book {
     }
 }
 
-/// A set owns the slot from task lookup through its mirror. Dropping the call releases the slot on cancellation.
+/// A set owns the slot after its scoped lookup through its mirror. Dropping the call releases the slot on cancellation.
 #[derive(Debug)]
 pub(crate) struct Reservation {
     book: Book,
@@ -978,7 +980,7 @@ pub(crate) struct Reservation {
 impl Reservation {
     /// Install the config and its token if the task stayed live while the host prepared them.
     /// The caller excludes other installers while checking instance capacity and holding the config.
-    pub(crate) fn hold(&self, reg: Reg, at_capacity: bool) -> Result<(), RpcFail> {
+    pub(crate) fn hold(&self, mut reg: Reg, at_capacity: bool) -> Result<(), RpcFail> {
         let mut state = self.book.lock();
         if state
             .pending
@@ -987,12 +989,13 @@ impl Reservation {
         {
             return Err(task_ended());
         }
-        if at_capacity
-            && state
-                .held
-                .get(&self.far)
-                .is_none_or(|old| old.ours != reg.ours)
-        {
+        if let Some(old) = state.held.get(&self.far).filter(|old| old.ours == reg.ours) {
+            // The held state includes pushes and relay observations made while preparing the new config.
+            reg.state = old.state;
+            if reg.context.is_none() {
+                reg.context.clone_from(&old.context);
+            }
+        } else if at_capacity {
             return Err(RpcFail::refused(
                 503,
                 "this instance holds as many push notification configs as it may (4096); try again once a task \
@@ -1045,8 +1048,16 @@ impl Book {
         {
             return Err(task_ended());
         }
-        if state.pending.contains_key(far) {
-            return Err(set_in_progress());
+        if state.pending.contains_key(far)
+            || state
+                .held
+                .get(far)
+                .is_some_and(|reg| reg.ours != lookup.ours)
+        {
+            return Err(RpcFail::refused(
+                503,
+                "a push notification config cannot be set for this task right now; try again later",
+            ));
         }
         state.pending.insert(
             far.to_owned(),
@@ -1073,7 +1084,7 @@ impl Book {
             })
     }
 
-    /// Delete the task's matching registration and token if a set is not underway.
+    /// Delete the task's matching registration and token unless that task has a set underway.
     pub(crate) fn delete(
         &self,
         far: &str,
@@ -1081,7 +1092,7 @@ impl Book {
         named: Option<&str>,
     ) -> Result<bool, RpcFail> {
         let mut state = self.lock();
-        if state.pending.contains_key(far) {
+        if state.pending.get(far).is_some_and(|set| set.ours == ours) {
             return Err(set_in_progress());
         }
         let matches = state

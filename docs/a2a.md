@@ -308,7 +308,7 @@ Live task records have no TTL and stay outside this limit. Event chains use sepa
 
 ## Push notifications
 
-A caller registers a push-notification config with the push-config verbs (`tasks/pushNotificationConfig/set` and `CreateTaskPushNotificationConfig`, `POST /tasks/{id}/pushNotificationConfigs`, and the gRPC method) on a task Busbar holds as live, that the caller created, and whose agent has named it; it expects a callback when its task moves. Busbar holds exactly **one config per task**: a second set replaces the first, and its token. A config set inline on a message (`configuration.pushNotificationConfig`) is not taken: the message is refused with `PushNotificationNotSupported`, never relayed, and the caller sets the config once the task exists.
+A caller registers a push-notification config with the push-config verbs (`tasks/pushNotificationConfig/set` and `CreateTaskPushNotificationConfig`, `POST /tasks/{id}/pushNotificationConfigs`, and the gRPC method) on a task Busbar holds as live, that the caller created, and whose agent has named it; it expects a callback when its task moves. Busbar holds **one config per task**. A second set for the same task replaces the config and token while keeping the last state the instance observed for that registration. A config set inline on a message (`configuration.pushNotificationConfig`) is not taken: the message is refused with `PushNotificationNotSupported`, never relayed, and the caller sets the config once the task exists.
 
 **What Busbar holds.** The config — the callback URL, the A2A version it was registered under (which decides the notification's shape), and, if the caller gave one, its `authentication` credential — is held in the instance's memory for the task's agent, from the set until the task ends or the config is deleted. A read verb answers `id` and `url` only and never echoes the credential. Because it is memory, **a restart or a reload forgets every config and refuses every earlier token**, and another replica holds its own: the caller sets the config again. The credential type has no `Display` and a redacted `Debug`; it reaches no log line, error text, record or agent, only the delivery's `Authorization` header.
 
@@ -328,6 +328,8 @@ A config's `authentication` must name a `scheme` (an HTTP authentication scheme 
 
 Once a caller-scoped lookup succeeds, a set reserves the agent task through the end of Busbar's callback registration with the agent. While the task is reserved, another set or delete for that task returns `503` and can be retried when the set finishes. Get and list continue to read the held config. A terminal state also prevents a pending set from installing a config after the task ends.
 
+If the same agent assigns the same task id to two Busbar tasks, this instance accepts a config for only one of them. The other task's set returns `503` before Busbar contacts the agent. It can retry after any pending set finishes and the held config, if any, is deleted or its task reaches a terminal state.
+
 **Busbar's callback endpoint** (`POST /a2a/push`) takes no Busbar key. The backend presents the token as `Authorization: Bearer <token>`. In order, each step a refusal that costs nothing further:
 
 | Condition | Answer |
@@ -345,7 +347,7 @@ Every `401` carries the one sentence "this endpoint is addressed by the push tok
 
 **The token lasts for the current registration.** A backend can report `working`, then `input-required`, then `completed` with the same token. A replacement config rotates the token. Busbar also forgets the token when the task reaches a terminal state or the config is deleted. An idle task keeps its token while its registration is active.
 
-**What a push moves.** The reported state goes through the transition rule: a terminal state is left by nothing, a state is not re-entered, and nothing goes back to `submitted`. A push that reports no state this build can read, the state the task already holds, a move the rule refuses, or a task other than the token's is `202` and moves nothing, so the backend does not retry-loop. **Nothing from the pushed body reaches the caller's webhook**: the onward delivery is composed from Busbar's own task id and the state. A v0.3 notification carries the caller-visible context held at registration; for an older record without a context, it uses the caller's task id.
+**What a push moves.** The reported state goes through the transition rule: a terminal state is left by nothing, a state is not re-entered, and nothing goes back to `submitted`. A push that reports no state this build can read, the state the task already holds, a move the rule refuses, or a task other than the token's is `202` and moves nothing, so the backend does not retry-loop. **Nothing from the pushed body reaches the caller's webhook**: the onward delivery is composed from Busbar's own task id and the state. A v0.3 notification uses the caller-visible context from registration. A replacement uses the task record's context when present, or keeps the context already held. If neither supplies a context, the notification uses the caller's task id.
 
 **The onward delivery** is shaped by the version the config was registered under, always with Busbar's ids:
 
