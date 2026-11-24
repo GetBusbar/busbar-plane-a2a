@@ -918,6 +918,7 @@ fn translated_send_defaults_follow_the_source_binding_contract() {
         (REST_V03, REST_V10, Some(true)),
         (JSONRPC_V03, JSONRPC_V10, None),
         (JSONRPC_V03, REST_V10, None),
+        (REST_V03, JSONRPC_V03, Some(false)),
         (REST_V03, REST_V03, None),
         (JSONRPC_V10, REST_V10, None),
     ] {
