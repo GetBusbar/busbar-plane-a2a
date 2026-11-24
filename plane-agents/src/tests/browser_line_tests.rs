@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The AG-UI browser lines (docs/a2a.md "Browser callers addressing an agent"): a granted run to an `ag-ui` agent is
+//! forwarded and posted to it as its RunAgentInput over SSE; the useChat line posts the translated run; an A2A agent
+//! on a browser line, a bad body, an unlisted origin and an A2A route naming an `ag-ui` agent are refused with
+//! nothing dialled; the browser is answered in its own JSON error shape; and `end` bills a run the browser left.
+//! Driven through the linked plugin with canned core answers, as core drives it.
+
+use std::sync::Arc;
+
+use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::host_side::{entry, host_vt};
+use busbar_plugin_abi::plane::{
+    self, pack, slot, tag, AttemptRec, EntitleAns, PlaneReq, RefusalRec, Respond, UsageRec,
+};
+use busbar_plugin_abi::plugin::__rt::{
+    host::{OpenAnswer, OutLease, Session},
+    image::Admitted,
+    kind,
+};
+use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, Writer};
+use busbar_plugin_abi::types::{Bytes, Pair, Slice, Status, Str};
+use sonic_rs::{JsonValueTrait, Value};
+
+use crate::dialect::BrowserLine;
+use crate::route;
+use crate::{CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
+
+/// Two registrations: `ui` speaks ag-ui, `vendor` A2A. Both admit the one browser origin.
+const BAG: &[u8] = br#"{"format":2,"public_url":null,"agents":{"ui":{"pin":"cert_spki","protocol":"ag-ui","browser_origins":["https://app.example"]},"vendor":{"pin":"cert_spki","browser_origins":["https://app.example"]}}}"#;
+const ORIGIN: &str = "https://app.example";
+const RUN: &[u8] = include_bytes!("../dialect/ag_ui/fixtures/run.json");
+const CHAT: &[u8] = include_bytes!("../dialect/ag_ui/fixtures/use-chat.json");
+const CHAT_FILE: &[u8] = include_bytes!("../dialect/ag_ui/fixtures/use-chat-file.json");
+const EVENTS: &[u8] = include_bytes!("../dialect/ag_ui/fixtures/events.sse");
+
+type Plane = Session<kind::Plane>;
+
+/// One native entry's answer records: `call` runs inside the entry guard on a fresh lease.
+fn answer(entry_slot: usize, call: impl FnOnce(&mut OutLease<'_>) -> Status) -> Vec<u8> {
+    let mut backing = vec![0; 1 << 16];
+    entry::guard_fixed(1, entry_slot as u8, &mut backing, |out| {
+        assert_eq!(call(out), Status::OK);
+        out.with_answer(<[u8]>::to_vec)
+    })
+    .expect("native entry")
+}
+
+fn plane_req<'a>(route: u32, path: &'a str, flags: u32, headers: &'a [Pair<'a>]) -> PlaneReq<'a> {
+    PlaneReq {
+        route,
+        flags,
+        auth: plane::CALLER_HOLDER,
+        _r: 0,
+        method: Str::new("POST"),
+        path: Str::new(path),
+        query: Str::EMPTY,
+        headers: Slice::new(headers),
+        identity: Bytes::EMPTY,
+        request_id: 1,
+        carrier: 0,
+        work: Str::EMPTY,
+        ticket_record: Bytes::EMPTY,
+    }
+}
+
+fn origin(value: &str) -> [Pair<'_>; 1] {
+    [Pair {
+        name: Str::new("Origin"),
+        value: Bytes::new(value.as_bytes()),
+    }]
+}
+
+/// Open the plane on [`BAG`] and send it one request: the request's answer and its session.
+fn request(req: &PlaneReq<'_>, body: &[u8]) -> (Vec<u8>, Plane) {
+    let image = Admitted::linked(&crate::PLUGIN).expect("the linked plane");
+    let mut opened = OutLease::new(vec![0; 1 << 16], 1 << 16).expect("open lease");
+    let OpenAnswer::Done(Status::OK, Some(instance)) =
+        image.open::<kind::Plane>(&host_vt::HOST, BAG.to_vec(), 0, &mut opened)
+    else {
+        panic!("open the linked plane")
+    };
+    let instance = Arc::new(instance);
+    let mut session = None;
+    let records = answer(slot::request, |out| {
+        let (status, opened) = pack::request(0, req, Bytes::new(body), |call| {
+            instance.open_session(slot::request, call, out)
+        });
+        session = opened;
+        status
+    });
+    (records, session.expect("a session"))
+}
+
+/// The route and path of `line` naming `agent`.
+fn line_path(line: BrowserLine, agent: &str) -> (u32, String) {
+    match line {
+        BrowserLine::Run => (BrowserLine::RUN_ID, format!("/a2a/ag-ui/{agent}")),
+        BrowserLine::Chat => (
+            BrowserLine::CHAT_ID,
+            format!("/a2a/ui-message-stream/{agent}"),
+        ),
+    }
+}
+
+/// A browser request on `line` to `agent` from `from`.
+fn browser_from(
+    line: BrowserLine,
+    agent: &str,
+    from: &str,
+    flags: u32,
+    body: &[u8],
+) -> (Vec<u8>, Plane) {
+    let (route, path) = line_path(line, agent);
+    let headers = origin(from);
+    request(&plane_req(route, &path, flags, &headers), body)
+}
+
+/// A browser request on `line` to `agent` from the admitted origin.
+fn browser(line: BrowserLine, agent: &str, flags: u32, body: &[u8]) -> (Vec<u8>, Plane) {
+    browser_from(line, agent, ORIGIN, flags, body)
+}
+
+fn piece(s: &mut Plane, from: u32, flags: u32, bytes: &[u8]) -> Vec<u8> {
+    answer(slot::piece, |out| {
+        pack::piece(0, from, 0, flags, Bytes::new(bytes), |call| {
+            s.call(slot::piece, call, out)
+        })
+    })
+}
+
+/// Core's attempt naming `agent` under `protocol`.
+fn upstream(s: &mut Plane, protocol: &str, agent: &str) -> Vec<u8> {
+    let target = plane::Target {
+        attempt: 0,
+        flags: 0,
+        protocol: Str::new(protocol),
+        member: Str::EMPTY,
+        base_path: Str::new("/run"),
+        upstream: Str::new(agent),
+        provider: Str::EMPTY,
+        params: Slice::EMPTY,
+        admission: Bytes::EMPTY,
+    };
+    answer(slot::upstream, |out| {
+        pack::upstream(0, &target, |call| s.call(slot::upstream, call, out))
+    })
+}
+
+fn end(s: Plane) -> Vec<u8> {
+    answer(slot::end, |out| {
+        pack::end(0, |call| s.end(slot::end, call, out))
+    })
+}
+
+/// Core's ENTITLE_ANS for check 1.
+fn entitled(granted: u32) -> Vec<u8> {
+    let mut r = Reply::new();
+    r.put_pod(tag::ENTITLE_ANS, &EntitleAns { check: 1, granted })
+        .expect("fits");
+    r.as_bytes().to_vec()
+}
+
+/// A browser run granted by core: the grant's answer, and the session.
+fn granted(line: BrowserLine, agent: &str, body: &[u8]) -> (Vec<u8>, Plane) {
+    let (asked, mut s) = browser(line, agent, 0, body);
+    assert_eq!(count(&asked, tag::ENTITLE), 1, "the grant is asked");
+    let answered = piece(&mut s, plane::FROM_CORE, plane::P_ENTITLE, &entitled(1));
+    (answered, s)
+}
+
+fn head(media: &str) -> Vec<u8> {
+    let mut records = Reply::new();
+    records
+        .put_pod(generic::H_STATUS, &U32Rec { value: 200, _r: 0 })
+        .expect("fits");
+    records
+        .put_pair(generic::PAIR, "content-type", media.as_bytes())
+        .expect("fits");
+    records.as_bytes().to_vec()
+}
+
+fn count(records: &[u8], wanted: u16) -> usize {
+    Records::new(records)
+        .flatten()
+        .filter(|r| r.tag == wanted)
+        .count()
+}
+
+fn bodies(records: &[u8], wanted: u16) -> Vec<Vec<u8>> {
+    Records::new(records)
+        .flatten()
+        .filter(|r| r.tag == wanted)
+        .map(|r| r.body.to_vec())
+        .collect()
+}
+
+/// The HTTP status the browser was answered with.
+fn status(records: &[u8]) -> Option<u32> {
+    Records::new(records)
+        .flatten()
+        .find(|r| r.tag == tag::RESPOND)
+        .and_then(|r| r.pod::<Respond>().ok().map(|r| r.status))
+}
+
+/// The body the browser was answered with, read.
+fn answered_json(records: &[u8]) -> Value {
+    let body = bodies(records, tag::BODY).concat();
+    sonic_rs::from_slice(&body).expect("the body is JSON")
+}
+
+/// The string member `name` of `value`.
+fn text<'v>(value: &'v Value, name: &str) -> Option<&'v str> {
+    value.get(name).and_then(|v| v.as_str())
+}
+
+/// The browser error's `message` (empty when it has none).
+fn message(error: &Value) -> &str {
+    text(error, "message").unwrap_or_default()
+}
+
+/// The attempt verdicts stated.
+fn verdicts(records: &[u8]) -> Vec<u32> {
+    Records::new(records)
+        .flatten()
+        .filter(|r| r.tag == tag::ATTEMPT)
+        .filter_map(|r| r.pod_tail::<AttemptRec>().ok().map(|(a, _)| a.verdict))
+        .collect()
+}
+
+/// `(class, amount)` of every USAGE stated.
+fn usage(records: &[u8]) -> Vec<(String, u64)> {
+    Records::new(records)
+        .flatten()
+        .filter(|r| r.tag == tag::USAGE)
+        .filter_map(|r| {
+            r.pod_tail::<UsageRec>()
+                .ok()
+                .map(|(u, class)| (String::from_utf8_lossy(class).into_owned(), u.amount))
+        })
+        .collect()
+}
+
+fn has_pair(records: &[u8], name: &str, value: &[u8]) -> bool {
+    Records::new(records)
+        .flatten()
+        .filter(|r| r.tag == generic::PAIR)
+        .any(|r| {
+            r.pair()
+                .is_ok_and(|(n, v)| n.eq_ignore_ascii_case(name) && v == value)
+        })
+}
+
+const LINES: [(BrowserLine, &[u8]); 2] = [(BrowserLine::Run, RUN), (BrowserLine::Chat, CHAT)];
+
+/// B, C: a granted run to an `ag-ui` agent is forwarded to it (the `agent.call` FORWARD; core's Verify step is the
+/// trust gate): no card look, no TRUST_SERVES, and the browser is not answered.
+#[test]
+fn a_granted_ag_ui_run_is_forwarded_not_refused() {
+    for (line, input) in LINES {
+        let (answered, _s) = granted(line, "ui", input);
+        assert_eq!(count(&answered, tag::FORWARD), 1, "{line:?}");
+        assert_eq!(
+            status(&answered),
+            None,
+            "{line:?}: the browser is not answered"
+        );
+        assert_eq!(
+            count(&answered, tag::TRUST),
+            0,
+            "{line:?}: an ag-ui agent has no card"
+        );
+        assert_eq!(
+            count(&answered, tag::AUDIT),
+            1,
+            "{line:?}: the agent.call audit"
+        );
+    }
+}
+
+/// C: a browser line never speaks A2A. A granted run to an A2A agent is refused 400 naming its protocol (stated
+/// only after the grant), audited rejected, and nothing is forwarded.
+#[test]
+fn a_granted_run_to_an_a2a_agent_is_still_400() {
+    for (line, input) in LINES {
+        let (answered, _s) = granted(line, "vendor", input);
+        assert_eq!(status(&answered), Some(400), "{line:?}");
+        let refusal = answered_json(&answered);
+        assert!(message(&refusal).contains("a2a"), "{line:?}: {refusal}");
+        assert!(
+            refusal.get("jsonrpc").is_none(),
+            "{line:?}: the browser shape"
+        );
+        assert_eq!(count(&answered, tag::FORWARD), 0, "{line:?}");
+        assert_eq!(count(&answered, tag::TRUST), 0, "{line:?}");
+        assert_eq!(
+            count(&answered, tag::AUDIT),
+            1,
+            "{line:?}: audited rejected"
+        );
+    }
+}
+
+/// B: a body that is not a valid RunAgentInput (or a useChat request with text parts only) is refused 400, naming
+/// what is wrong, before anything is asked of core.
+#[test]
+fn an_invalid_run_input_is_refused_before_entitle() {
+    for (line, input) in [
+        (BrowserLine::Run, br#"{"threadId":"t"}"#.as_slice()),
+        (BrowserLine::Run, b"not json"),
+        (
+            BrowserLine::Run,
+            br#"{"threadId":"t","runId":"r","messages":"none"}"#,
+        ),
+        (BrowserLine::Run, CHAT),
+        (BrowserLine::Chat, CHAT_FILE),
+        (BrowserLine::Chat, RUN),
+        (BrowserLine::Chat, br#"{"id":"chat 1","messages":[]}"#),
+    ] {
+        let (asked, _s) = browser(line, "ui", 0, input);
+        let shown = String::from_utf8_lossy(input);
+        assert_eq!(status(&asked), Some(400), "{line:?} {shown}");
+        assert_eq!(count(&asked, tag::ENTITLE), 0, "{line:?} {shown}");
+        assert_eq!(count(&asked, tag::FORWARD), 0, "{line:?} {shown}");
+        let refusal = answered_json(&asked);
+        assert!(!message(&refusal).is_empty(), "{line:?} {shown}: {refusal}");
+    }
+}
+
+/// B: the origin check precedes everything: an unlisted origin is 403 and core is asked nothing.
+#[test]
+fn an_unlisted_origin_is_403_without_entitle() {
+    for (line, input) in LINES {
+        for hostile in ["https://evil.example", "https://app.example.evil.example"] {
+            let (asked, _s) = browser_from(line, "ui", hostile, 0, input);
+            assert_eq!(status(&asked), Some(403), "{line:?} {hostile}");
+            assert_eq!(count(&asked, tag::ENTITLE), 0, "{line:?} {hostile}");
+        }
+    }
+}
+
+/// D: only the ag-ui target of the agent the run names is dialled; any other attempt is declined unsent.
+#[test]
+fn an_attempt_whose_target_protocol_is_not_ag_ui_is_declined() {
+    for (protocol, agent) in [("a2a", "ui"), ("", "ui"), ("ag-ui", "vendor")] {
+        let (_, mut s) = granted(BrowserLine::Run, "ui", RUN);
+        let attempt = upstream(&mut s, protocol, agent);
+        assert_eq!(
+            verdicts(&attempt),
+            [plane::ATT_DECLINE],
+            "{protocol} {agent}"
+        );
+        assert_eq!(count(&attempt, tag::UP_BODY), 0, "{protocol} {agent}");
+    }
+}
+
+/// D: the attempt POSTs the browser's RunAgentInput, byte for byte, accepting an event stream.
+#[test]
+fn the_upstream_attempt_posts_the_run_input_as_sse() {
+    let (_, mut s) = granted(BrowserLine::Run, "ui", RUN);
+    let attempt = upstream(&mut s, "ag-ui", "ui");
+    assert!(verdicts(&attempt).is_empty());
+    assert_eq!(bodies(&attempt, tag::UP_BODY), [RUN.to_vec()]);
+    assert_eq!(bodies(&attempt, generic::H_METHOD), [b"POST".to_vec()]);
+    assert!(has_pair(&attempt, "accept", b"text/event-stream"));
+    assert!(has_pair(&attempt, "content-type", b"application/json"));
+    // Every attempt opens afresh with the same input.
+    let again = upstream(&mut s, "ag-ui", "ui");
+    assert_eq!(bodies(&again, tag::UP_BODY), [RUN.to_vec()]);
+}
+
+/// B, D: the useChat line posts the run it translates to: the chat id is the thread, the run id is fresh.
+#[test]
+fn a_use_chat_call_posts_a_translated_run_input() {
+    let (_, mut s) = granted(BrowserLine::Chat, "ui", CHAT);
+    let attempt = upstream(&mut s, "ag-ui", "ui");
+    let sent = bodies(&attempt, tag::UP_BODY);
+    assert_eq!(sent.len(), 1);
+    let input: Value = sonic_rs::from_slice(&sent[0]).expect("the run input is JSON");
+    assert_eq!(text(&input, "threadId"), Some("chat-1"));
+    let run_id = text(&input, "runId").expect("a run id");
+    let hex = run_id.strip_prefix("run-").expect("run-<hex>");
+    assert_eq!(hex.len(), 16, "{run_id}");
+    assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()), "{run_id}");
+    let messages = input.get("messages").expect("messages");
+    assert!(messages.is_array() && messages.get(1).is_none());
+    let first = messages.get(0).expect("one message");
+    assert_eq!(text(first, "role"), Some("user"));
+    assert_eq!(text(first, "content"), Some("Hello"));
+    assert!(crate::RunSubmission::parse(&sent[0]).is_ok());
+    assert!(has_pair(&attempt, "accept", b"text/event-stream"));
+}
+
+/// F: a browser that leaves mid-stream is still billed: `end` states the bytes sent and received so far.
+#[test]
+fn end_bills_a_cancelled_run() {
+    let (_, mut s) = granted(BrowserLine::Run, "ui", RUN);
+    upstream(&mut s, "ag-ui", "ui");
+    piece(
+        &mut s,
+        plane::FROM_UPSTREAM,
+        plane::P_HEAD,
+        &head("text/event-stream"),
+    );
+    let cut = EVENTS
+        .windows(b"TEXT_MESSAGE_END".len())
+        .position(|w| w == b"TEXT_MESSAGE_END")
+        .expect("a frame to cut before");
+    let part = &EVENTS[..cut];
+    assert!(!part.is_empty());
+    let relayed = piece(&mut s, plane::FROM_UPSTREAM, plane::P_BODY, part);
+    assert_eq!(
+        count(&relayed, tag::RESPOND),
+        1,
+        "the run is committed at its first frame"
+    );
+    let billed = usage(&end(s));
+    assert_eq!(billed.len(), 2, "{billed:?}");
+    assert!(
+        billed.contains(&(CLASS_REQUEST_BYTES.to_owned(), RUN.len() as u64)),
+        "{billed:?}"
+    );
+    assert!(
+        billed.contains(&(CLASS_RESPONSE_BYTES.to_owned(), part.len() as u64)),
+        "{billed:?}"
+    );
+}
+
+/// F: a run that finished stated its usage at its END; `end` never states it twice.
+#[test]
+fn end_never_bills_a_finished_run_twice() {
+    let (_, mut s) = granted(BrowserLine::Run, "ui", RUN);
+    upstream(&mut s, "ag-ui", "ui");
+    piece(
+        &mut s,
+        plane::FROM_UPSTREAM,
+        plane::P_HEAD,
+        &head("text/event-stream"),
+    );
+    let finished = piece(
+        &mut s,
+        plane::FROM_UPSTREAM,
+        plane::P_BODY | plane::P_END,
+        EVENTS,
+    );
+    assert_eq!(usage(&finished).len(), 2);
+    assert!(usage(&end(s)).is_empty());
+}
+
+/// D: core's walk gave up before the browser was answered: the browser gets its JSON error, never an A2A envelope,
+/// and no task record or chain is stated (an AG-UI run is not an A2A task).
+#[test]
+fn exhaustion_answers_the_browser_error_shape() {
+    let (_, mut s) = granted(BrowserLine::Run, "ui", RUN);
+    upstream(&mut s, "ag-ui", "ui");
+    let mut refusal = Reply::new();
+    refusal
+        .put_pod_tail(
+            tag::REFUSAL,
+            &RefusalRec {
+                code: refused::R_NO_ROUTE,
+                status: 503,
+            },
+            b"no upstream is available for this request",
+        )
+        .expect("fits");
+    let answered = piece(
+        &mut s,
+        plane::FROM_CORE,
+        plane::P_EXHAUSTED,
+        refusal.as_bytes(),
+    );
+    assert_eq!(status(&answered), Some(503));
+    let error = answered_json(&answered);
+    assert_eq!(message(&error), "no upstream is available for this request");
+    assert!(error.get("jsonrpc").is_none(), "{error}");
+    assert!(error.get("error").is_none(), "{error}");
+    assert_eq!(count(&answered, tag::STORE), 0);
+}
+
+/// C: an A2A route naming an `ag-ui` agent is refused 400 pointing at its browser line, and the agent is never
+/// dialled as A2A: no grant asked, no trust asked, no FORWARD. Its operator's `connect` reports it has no card.
+#[test]
+fn an_a2a_call_to_an_ag_ui_agent_is_refused_undialled() {
+    const SEND: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}"#;
+    const REST: &[u8] =
+        br#"{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]}}"#;
+    for (route, path, body) in [
+        (route::AGENT_RPC, "/a2a/agents/ui", SEND),
+        (route::AGENT_REST, "/a2a/agents/ui/message:send", REST),
+    ] {
+        let (asked, _s) = request(&plane_req(route, path, 0, &[]), body);
+        assert_eq!(status(&asked), Some(400), "{path}");
+        let refusal = String::from_utf8_lossy(&bodies(&asked, tag::BODY).concat()).into_owned();
+        assert!(
+            refusal.contains("speaks ag-ui") && refusal.contains("/a2a/ag-ui/ui"),
+            "{path}: {refusal}"
+        );
+        assert_eq!(count(&asked, tag::ENTITLE), 0, "{path}");
+        assert_eq!(count(&asked, tag::TRUST), 0, "{path}");
+        assert_eq!(count(&asked, tag::FORWARD), 0, "{path}");
+    }
+    let (connected, _s) = request(
+        &plane_req(route::ADMIN_CONNECT, "/agents/ui/connect", 0, &[]),
+        b"",
+    );
+    assert_eq!(status(&connected), Some(400));
+    assert_eq!(count(&connected, tag::FORWARD), 0);
+    let report = String::from_utf8_lossy(&bodies(&connected, tag::BODY).concat()).into_owned();
+    assert!(report.contains("no card"), "{report}");
+}
+
+/// B: with RQ_PROJECT the run states its conversation for the route's hooks.
+#[test]
+fn with_rq_project_the_run_states_a_conversation() {
+    for (line, input) in LINES {
+        let (asked, _s) = browser(line, "ui", plane::RQ_PROJECT, input);
+        assert_eq!(count(&asked, tag::ENTITLE), 1, "{line:?}");
+        let conversation = bodies(&asked, generic::CONVERSATION);
+        assert_eq!(conversation.len(), 1, "{line:?}");
+        let read: Value = sonic_rs::from_slice(&conversation[0]).expect("JSON");
+        let messages = read.get("messages").expect("messages");
+        assert!(messages.is_array() && messages.get(1).is_none(), "{line:?}");
+        let first = messages.get(0).expect("one message");
+        assert_eq!(text(first, "content"), Some("Hello"), "{line:?}");
+    }
+}

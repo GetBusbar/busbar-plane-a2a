@@ -3666,6 +3666,10 @@ mod trust_gate_tests;
 #[path = "tests/list_tasks_tests.rs"]
 mod list_tasks_tests;
 
+#[cfg(test)]
+#[path = "tests/browser_line_tests.rs"]
+mod browser_line_tests;
+
 /// The grant the plane asks core about is its own declared kind (docs/a2a.md "What a caller can see and call": one
 /// scope kind, `agent`), and every refusal it answers carries the HTTP status docs/a2a.md "The error vocabulary"
 /// binds to it, on JSON-RPC as on HTTP+JSON, never a `200`. The plane is driven here with canned core answers.
