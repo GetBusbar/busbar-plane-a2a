@@ -535,3 +535,230 @@ fn every_push_config_verb_is_not_supported_when_the_card_says_false() {
     assert!(http.push_unsupported(Op::GetTask).is_none());
     assert!(a2a().push_unsupported(Op::PushGet).is_none());
 }
+
+fn push_lifetime_gateway() -> A2a {
+    let mut gateway = a2a();
+    gateway.card = Some(crate::Published {
+        card: crate::card::own("https://gw.example.com").expect("card"),
+        callback: push::callback_at("https://gw.example.com"),
+        agents_at: crate::card::agents_at("https://gw.example.com").expect("agent address"),
+    });
+    gateway
+}
+
+// Interleave the host callbacks without threads: these callbacks may remain pending across other sessions.
+fn pending_push_set(a2a: &A2a, ours: &str, far: &str) -> Call {
+    let mut s = Call {
+        task: Some(ours.to_owned()),
+        ..with_callback(Op::PushSet, Stage::Looking)
+    };
+    a2a.core_answer(
+        &mut s,
+        plane::P_LOOKUP,
+        hit(ours, &format!("vendor\nworking\n{far}")).as_bytes(),
+        &mut Reply::new(),
+        &super::unhashed,
+    )
+    .expect("scoped task lookup");
+    if s.stage == Stage::Judging {
+        a2a.push_judged(&mut s, plane::DEST_ALLOWED, &mut Reply::new())
+            .expect("judge");
+    }
+    s
+}
+
+fn observe_completed(a2a: &A2a, ours: &str, far: &str) {
+    let captured = format!(r#"{{"id":"{far}","status":{{"state":"completed"}}}}"#).into_bytes();
+    a2a.push_observe(&Call {
+        op: Op::GetTask,
+        agent: Some("vendor".to_owned()),
+        ids: Some(crate::task::Ids::held(ours.to_owned(), far.to_owned())),
+        captured,
+        held_state: Some("completed"),
+        ..Call::default()
+    });
+}
+
+#[test]
+fn a_terminal_observation_retires_an_inflight_first_push_set() {
+    let a2a = push_lifetime_gateway();
+    let mut pending = pending_push_set(&a2a, "t1", "far-1");
+    observe_completed(&a2a, "t1", "far-1");
+    let mut out = Reply::new();
+    a2a.push_minted(&mut pending, Some([7; 32]), &mut out)
+        .expect("late signature");
+    assert!(a2a.agents["vendor"].pushes.view("far-1", "t1").is_none());
+    assert_eq!(client_error(&out)["details"][0]["reason"], "INVALID_PARAMS");
+}
+
+#[test]
+fn a_terminal_token_callback_retires_an_inflight_replacement() {
+    let a2a = push_lifetime_gateway();
+    let callback = Callback::read(CALLBACK).expect("callback");
+    a2a.agents["vendor"].pushes.hold(
+        "far-1",
+        push::Reg::new(
+            "t1",
+            Some([7; 32]),
+            &push::SetCfg::default(),
+            &callback,
+            false,
+            Some("working"),
+        ),
+    );
+    let mut pending = pending_push_set(&a2a, "t1", "far-1");
+    let authorization = format!("Bearer {}", push::token("far-1", &[7; 32]));
+    let answer = push::inbound(
+        a2a.agents.values().map(|agent| &agent.pushes),
+        Some(authorization.as_bytes()),
+        br#"{"id":"far-1","status":{"state":"completed"}}"#,
+        100,
+    );
+    assert!(matches!(answer, push::Inbound::Taken(Some(_))));
+    a2a.push_minted(&mut pending, Some([8; 32]), &mut Reply::new())
+        .expect("late signature");
+    assert!(a2a.agents["vendor"].pushes.view("far-1", "t1").is_none());
+}
+
+#[test]
+fn same_backend_task_id_cannot_replace_a_different_busbar_tasks_registration() {
+    let a2a = push_lifetime_gateway();
+    let mut first = pending_push_set(&a2a, "t1", "shared-far");
+    a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new())
+        .expect("first install");
+    drop(first);
+    let mut foreign = pending_push_set(&a2a, "t2", "shared-far");
+    if foreign.stage != Stage::Answered {
+        a2a.push_minted(&mut foreign, Some([8; 32]), &mut Reply::new())
+            .expect("foreign install");
+    }
+    assert!(a2a.agents["vendor"]
+        .pushes
+        .view("shared-far", "t1")
+        .is_some());
+    assert!(a2a.agents["vendor"]
+        .pushes
+        .view("shared-far", "t2")
+        .is_none());
+}
+
+#[test]
+fn overlapping_push_sets_serialize_and_abort_releases_the_slot() {
+    let a2a = push_lifetime_gateway();
+    let first = pending_push_set(&a2a, "t1", "far-1");
+    let second = pending_push_set(&a2a, "t1", "far-1");
+    assert_eq!(
+        second.stage,
+        Stage::Answered,
+        "one set owns the pending slot"
+    );
+    drop(first);
+    let mut retry = pending_push_set(&a2a, "t1", "far-1");
+    assert_ne!(retry.stage, Stage::Answered, "abort releases ownership");
+    a2a.push_minted(&mut retry, Some([8; 32]), &mut Reply::new())
+        .expect("retry install");
+    assert!(a2a.agents["vendor"].pushes.view("far-1", "t1").is_some());
+}
+
+#[test]
+fn an_owning_delete_cannot_race_a_pending_push_replacement() {
+    let a2a = push_lifetime_gateway();
+    let mut first = pending_push_set(&a2a, "t1", "far-1");
+    a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new())
+        .expect("first install");
+    drop(first);
+    let pending = pending_push_set(&a2a, "t1", "far-1");
+    let mut delete = Call {
+        op: Op::PushDelete,
+        task: Some("t1".to_owned()),
+        agent: Some("vendor".to_owned()),
+        ids: Some(crate::task::Ids::held("t1".to_owned(), "far-1".to_owned())),
+        ..Call::default()
+    };
+    let mut out = Reply::new();
+    a2a.push_held(&mut delete, &mut out)
+        .expect("delete answered");
+    assert!(a2a.agents["vendor"].pushes.view("far-1", "t1").is_some());
+    assert_eq!(client_error(&out)["details"][0]["reason"], "UNAVAILABLE");
+    drop(pending);
+    let mut out = Reply::new();
+    a2a.push_held(&mut delete, &mut out)
+        .expect("delete after abort");
+    assert!(a2a.agents["vendor"].pushes.view("far-1", "t1").is_none());
+}
+
+#[test]
+fn push_capacity_is_checked_when_tokens_finish_across_agent_books() {
+    let mut a2a = a2a();
+    let bag = crate::migrate::settle(
+        br#"{"format":2,"public_url":"https://gw.example.com","agents":{"vendor":{"pin":"cert_spki"},"travel":{"pin":"cert_spki"}}}"#,
+    ).expect("settings");
+    a2a.agents = crate::registrations(&bag.agents).expect("agents");
+    a2a.card = Some(crate::Published {
+        card: crate::card::own("https://gw.example.com").expect("card"),
+        callback: push::callback_at("https://gw.example.com"),
+        agents_at: crate::card::agents_at("https://gw.example.com").expect("agent address"),
+    });
+    let callback = Callback::read(CALLBACK).expect("callback");
+    for index in 0..push::HELD_MAX - 1 {
+        let ours = format!("ours-{index}");
+        a2a.agents["vendor"].pushes.hold(
+            &format!("far-{index}"),
+            push::Reg::new(
+                &ours,
+                None,
+                &push::SetCfg::default(),
+                &callback,
+                false,
+                None,
+            ),
+        );
+    }
+    let ready = |agent: &str, ours: &str, far: &str| {
+        let mut s = Call {
+            task: Some(ours.to_owned()),
+            agent: Some(agent.to_owned()),
+            ids: Some(crate::task::Ids::held(ours.to_owned(), far.to_owned())),
+            ..with_callback(Op::PushSet, Stage::Judging)
+        };
+        a2a.push_judged(&mut s, plane::DEST_ALLOWED, &mut Reply::new())
+            .expect("judged");
+        assert_eq!(s.stage, Stage::Minting);
+        s
+    };
+    let mut first = ready("vendor", "new-vendor", "new-far-vendor");
+    let mut second = ready("travel", "new-travel", "new-far-travel");
+    a2a.push_minted(&mut first, Some([1; 32]), &mut Reply::new())
+        .expect("first token");
+    let mut out = Reply::new();
+    a2a.push_minted(&mut second, Some([2; 32]), &mut out)
+        .expect("second token");
+    assert_eq!(a2a.pushes_held(), push::HELD_MAX);
+    assert!(a2a.agents["travel"].pushes.is_empty());
+    assert!(second.mirror.is_none());
+    assert!(!tags(&out).contains(&tag::TRUST));
+    let status = Records::new(out.as_bytes())
+        .flatten()
+        .find(|r| r.tag == tag::RESPOND)
+        .expect("response")
+        .pod::<plane::Respond>()
+        .expect("status")
+        .status;
+    assert_eq!(status, 503);
+
+    let mut replacement = ready("vendor", "ours-0", "far-0");
+    replacement.callback =
+        Some(Callback::read("https://hooks.example.com/replaced").expect("callback"));
+    a2a.push_minted(&mut replacement, Some([3; 32]), &mut Reply::new())
+        .expect("replacement");
+    assert_eq!(replacement.stage, Stage::Trusting);
+    assert_eq!(a2a.pushes_held(), push::HELD_MAX);
+    assert_eq!(
+        a2a.agents["vendor"]
+            .pushes
+            .view("far-0", "ours-0")
+            .expect("held")
+            .url,
+        "https://hooks.example.com/replaced"
+    );
+}
