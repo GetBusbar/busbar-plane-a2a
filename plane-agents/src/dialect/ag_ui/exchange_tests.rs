@@ -247,7 +247,8 @@ fn every_committed_piece_states_the_running_usage() {
         Some(STARTED.len() as u64)
     );
 
-    const TEXT: &[u8] = b"data: {\"type\":\"TEXT_MESSAGE_START\",\"messageId\":\"m1\",\"role\":\"assistant\"}\n\n";
+    const TEXT: &[u8] =
+        b"data: {\"type\":\"TEXT_MESSAGE_START\",\"messageId\":\"m1\",\"role\":\"assistant\"}\n\n";
     let mut second = Reply::new();
     exchange.piece(plane::P_BODY, TEXT, &mut second).unwrap();
     let second = usages(&second);
