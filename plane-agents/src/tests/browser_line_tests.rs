@@ -915,3 +915,31 @@ fn a_sighting_probe_of_an_ag_ui_agent_is_refused() {
     assert_eq!(count(&records, generic::H_PATH), 0, "nothing is fetched");
     assert_eq!(count(&records, tag::SIGHT), 0, "nothing is sighted");
 }
+
+/// Condition 3: the thread and run ids a browser names are untrusted text. On the run line, as on the useChat line,
+/// each is 1 to 256 printable ASCII bytes without spaces; any other is refused 400 before core is asked anything.
+#[test]
+fn a_run_whose_ids_break_the_id_rule_is_refused_before_entitle() {
+    let long = "t".repeat(257);
+    let fits = "t".repeat(256);
+    let run = |thread: &str, run: &str| {
+        format!(
+            r#"{{"threadId":"{thread}","runId":"{run}","messages":[{{"id":"m1","role":"user","content":"Hello"}}],"tools":[],"context":[],"state":{{}},"forwardedProps":{{}}}}"#
+        )
+    };
+    for body in [
+        run(&long, "run-1"),
+        run("thread-1", &long),
+        run("thread 1", "run-1"),
+        run("thread-1", "run\\u00001"),
+        run("thread-1", "run-\\u00e9"),
+        run("", "run-1"),
+    ] {
+        let (asked, _s) = browser(BrowserLine::Run, "ui", 0, body.as_bytes());
+        assert_eq!(status(&asked), Some(400), "{body}");
+        assert_eq!(count(&asked, tag::ENTITLE), 0, "{body}");
+    }
+    let (asked, _s) = browser(BrowserLine::Run, "ui", 0, run(&fits, &fits).as_bytes());
+    assert_eq!(status(&asked), None, "ids at the limit are served");
+    assert_eq!(count(&asked, tag::ENTITLE), 1);
+}
