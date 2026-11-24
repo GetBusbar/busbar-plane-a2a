@@ -1010,3 +1010,114 @@ fn translated_send_explicit_flags_override_defaults_in_both_directions() {
         }
     }
 }
+
+#[test]
+fn defaulted_null_flags_emit_one_member_and_leave_opaque_values_unchanged() {
+    for (flag, expected) in [
+        ("", false),
+        (",\"blocking\":null", false),
+        (",\"blocking\":false", false),
+        (",\"blocking\":true", true),
+    ] {
+        let body = format!(
+            r#"{{"message":{{"parts":[{{"kind":"data","data":{{"blocking":null,"returnImmediately":true}}}}]}},"metadata":{{"blocking":null}},"configuration":{{"acceptedOutputModes":["blocking:null"],"historyLength":2{flag}}}}}"#
+        );
+        let sent = request(
+            Op::Send,
+            REST_V03,
+            JSONRPC_V03,
+            body.as_bytes(),
+            "/v1/message:send",
+            Some("1"),
+        )
+        .expect("translated send");
+        let root = json::parse(&sent.body).expect("JSON-RPC");
+        let params = root.get("params").unwrap();
+        let config = params.get("configuration").unwrap();
+        assert_eq!(
+            config
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name == "blocking")
+                .count(),
+            1,
+            "{flag}"
+        );
+        assert_eq!(config.get("blocking").as_bool(), Some(expected), "{flag}");
+        assert_eq!(config.get("historyLength").as_u64(), Some(2));
+        assert_eq!(
+            config.get("acceptedOutputModes").get(0).as_str(),
+            Some("blocking:null")
+        );
+        assert!(params.get("metadata").get("blocking").is_null());
+        let data = params.get("message").get("parts").get(0).get("data");
+        assert!(data.get("blocking").is_null());
+        assert_eq!(data.get("returnImmediately").as_bool(), Some(true));
+    }
+    // No default is invented when the source JSON-RPC schema has none.
+    let sent = request(Op::Send, JSONRPC_V03, REST_V10, br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{},"configuration":{}}}"#, "", Some("1")).unwrap();
+    let root = json::parse(&sent.body).unwrap();
+    assert!(root.get("configuration").get("returnImmediately").is_none());
+}
+
+#[test]
+fn mixed_wait_flags_prefer_the_source_dialects_field() {
+    for (from, expected) in [(REST_V03, true), (REST_V10, false)] {
+        let body = br#"{"message":{},"configuration":{"historyLength":2,"blocking":true,"returnImmediately":true}}"#;
+        let sent = request(
+            Op::Send,
+            from,
+            JSONRPC_V03,
+            body,
+            "/message:send",
+            Some("1"),
+        )
+        .unwrap();
+        let root = json::parse(&sent.body).unwrap();
+        let config = root.get("params").get("configuration");
+        assert_eq!(
+            config
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name == "blocking")
+                .count(),
+            1
+        );
+        assert_eq!(config.get("blocking").as_bool(), Some(expected));
+        assert!(config.get("returnImmediately").is_none());
+        assert_eq!(config.get("historyLength").as_u64(), Some(2));
+    }
+}
+
+#[test]
+fn repeated_identical_selected_wait_flags_are_emitted_once() {
+    for (from, field, expected) in [
+        (REST_V03, "blocking", true),
+        (REST_V10, "returnImmediately", false),
+    ] {
+        let body = format!(
+            r#"{{"message":{{}},"configuration":{{"historyLength":2,"{field}":true,"{field}":true,"acceptedOutputModes":["text/plain"]}}}}"#
+        );
+        let sent = request(
+            Op::Send,
+            from,
+            JSONRPC_V03,
+            body.as_bytes(),
+            "/message:send",
+            Some("1"),
+        )
+        .unwrap();
+        let root = json::parse(&sent.body).unwrap();
+        let config = root.get("params").get("configuration");
+        let names: Vec<_> = config
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["historyLength", "blocking", "acceptedOutputModes"]);
+        assert_eq!(config.get("blocking").as_bool(), Some(expected));
+    }
+}
