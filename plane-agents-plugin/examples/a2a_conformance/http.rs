@@ -470,3 +470,37 @@ fn carry_h2(mut client: TcpStream, front: &Front, mut early: Vec<u8>) -> io::Res
     let _ = upstream.shutdown(Shutdown::Both);
     carried
 }
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::dechunk;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn normal_chunk_boundaries_are_decoded() {
+        assert_eq!(
+            dechunk(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n").unwrap(),
+            b"abcde"
+        );
+    }
+
+    #[test]
+    fn truncated_chunk_returns_invalid_data() {
+        assert_eq!(
+            dechunk(b"3\r\nab").unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            dechunk(b"3\r\nabc\r").unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn chunk_payload_requires_its_crlf() {
+        assert_eq!(
+            dechunk(b"3\r\nabcXX0\r\n\r\n").unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}

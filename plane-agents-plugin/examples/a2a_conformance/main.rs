@@ -234,14 +234,22 @@ const PORT_BASE: &str = "A2A_CONFORMANCE_PORT_BASE";
 /// How many ports past the base the run may use.
 const PORT_SPAN: u16 = 400;
 
-fn port_range() -> Option<&'static (u16, AtomicU16)> {
-    static RANGE: OnceLock<Option<(u16, AtomicU16)>> = OnceLock::new();
+type PortCounter = AtomicU16;
+
+fn port_range() -> Option<&'static (u16, PortCounter)> {
+    static RANGE: OnceLock<Option<(u16, PortCounter)>> = OnceLock::new();
     RANGE
         .get_or_init(|| {
             let base = std::env::var(PORT_BASE).ok()?.trim().parse::<u16>().ok()?;
-            Some((base, AtomicU16::new(base)))
+            Some((base, PortCounter::new(base)))
         })
         .as_ref()
+}
+
+/// Reserve one port from the configured range.
+fn take_port(base: u16, next: &PortCounter) -> Option<u16> {
+    let p = next.fetch_add(1, Ordering::SeqCst);
+    (p < base.saturating_add(PORT_SPAN)).then_some(p)
 }
 
 fn listener() -> Res<TcpListener> {
@@ -251,10 +259,8 @@ fn listener() -> Res<TcpListener> {
     };
     let end = base.saturating_add(PORT_SPAN);
     loop {
-        let p = next.fetch_add(1, Ordering::SeqCst);
-        if p >= end {
-            return Err(format!("no free loopback port in {base}..{end}"));
-        }
+        let p = take_port(*base, next)
+            .ok_or_else(|| format!("no free loopback port in {base}..{end}"))?;
         if let Ok(l) = TcpListener::bind((Ipv4Addr::LOCALHOST, p)) {
             return Ok(l);
         }
@@ -1462,3 +1468,31 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+
+#[cfg(test)]
+mod port_tests {
+    use super::{take_port, Ordering, PortCounter, PORT_SPAN};
+
+    #[test]
+    fn exhausted_port_ranges_remain_exhausted() {
+        let base = 65000;
+        let next = PortCounter::new(base.into());
+        for expected in base..base + PORT_SPAN {
+            assert_eq!(take_port(base, &next), Some(expected));
+        }
+        assert_eq!(take_port(base, &next), None);
+        assert_eq!(take_port(base, &next), None);
+    }
+
+    #[test]
+    fn maximum_port_exhaustion_does_not_wrap() {
+        let next = PortCounter::new(u16::MAX.into());
+        assert_eq!(take_port(u16::MAX, &next), Some(u16::MAX));
+        assert_eq!(take_port(u16::MAX, &next), None);
+        assert_eq!(take_port(u16::MAX, &next), None);
+        assert!(next.load(Ordering::SeqCst) > 0);
+    }
+}
+
+#[cfg(test)]
+mod tckcard_tests;

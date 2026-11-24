@@ -44,7 +44,7 @@ base64 = { workspace = true }
 [[example]]
 name = "a2a_conformance"
 path = "examples/a2a_conformance/main.rs"
-test = false
+test = true
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_A2A_CDYLIB"]

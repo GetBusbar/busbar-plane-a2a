@@ -75,18 +75,16 @@ fn the_websites_example_is_served_as_the_website_shows_it() {
     let bearer = card
         .get("securitySchemes")
         .and_then(|v| v.get(fronted::SCHEME))
-        .and_then(|v| v.get("httpAuthSecurityScheme"))
         .and_then(|v| v.get("scheme"))
         .and_then(|v| v.as_str());
     assert_eq!(bearer, Some("Bearer"));
     let required = card
-        .get("securityRequirements")
+        .get("security")
         .and_then(|v| v.get(0))
-        .and_then(|v| v.get("schemes"))
         .and_then(|v| v.get(fronted::SCHEME))
         .is_some();
     assert!(required, "{text}");
-    assert!(card.get("security").is_none(), "{text}");
+    assert!(card.get("securityRequirements").is_none(), "{text}");
     assert!(card.get("signatures").is_none(), "{text}");
     let mirror = card
         .get("x-vendor-extensions")
@@ -233,4 +231,87 @@ fn no_key_serves_unsigned_and_a_key_that_will_not_sign_refuses() {
         fronted::signature_in(&half, 4),
         Some(Signature::Refused(_))
     ));
+}
+
+#[test]
+fn fronted_security_matches_the_declared_protocol_version() {
+    for (version, modern_interfaces, modern) in [
+        ("0.3.0", false, false),
+        ("0.3.0", true, false),
+        ("1.0", true, true),
+        ("1.1", true, true),
+        ("", true, true),
+        ("", false, false),
+    ] {
+        let interfaces = if modern_interfaces {
+            r#", "supportedInterfaces": [{"url":"https://b.example/rpc","protocolBinding":"JSONRPC","protocolVersion":"1.0"}]"#
+        } else {
+            ""
+        };
+        let declared = if version.is_empty() {
+            String::new()
+        } else {
+            format!(r#""protocolVersion":"{version}","#)
+        };
+        let source = format!(
+            r#"{{{declared}"url":"https://b.example/rpc"{interfaces},"securitySchemes":{{"vendor":{{"type":"apiKey"}}}},"security":[{{"vendor":[]}}],"securityRequirements":[{{"schemes":{{"vendor":{{"list":[]}}}}}}]}}"#
+        );
+        let bytes = fronted::rewrite(source.as_bytes(), AT).expect("served");
+        let card: Value = sonic_rs::from_slice(&bytes).expect("JSON");
+        let scheme = card
+            .get("securitySchemes")
+            .unwrap()
+            .get(fronted::SCHEME)
+            .unwrap();
+        if modern {
+            assert_eq!(
+                scheme
+                    .get("httpAuthSecurityScheme")
+                    .unwrap()
+                    .get("scheme")
+                    .and_then(|v| v.as_str()),
+                Some("Bearer")
+            );
+            assert!(scheme.get("type").is_none());
+            assert!(card.get("security").is_none());
+            assert_eq!(
+                card.get("securityRequirements")
+                    .unwrap()
+                    .get(0)
+                    .unwrap()
+                    .get("schemes")
+                    .unwrap()
+                    .get(fronted::SCHEME)
+                    .unwrap()
+                    .get("list")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                0
+            );
+        } else {
+            assert_eq!(scheme.get("type").and_then(|v| v.as_str()), Some("http"));
+            assert_eq!(
+                scheme.get("scheme").and_then(|v| v.as_str()),
+                Some("Bearer")
+            );
+            assert!(scheme.get("httpAuthSecurityScheme").is_none());
+            assert!(card.get("securityRequirements").is_none());
+            assert_eq!(
+                card.get("security")
+                    .unwrap()
+                    .get(0)
+                    .unwrap()
+                    .get(fronted::SCHEME)
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                0
+            );
+        }
+        let signed = fronted::signed(&bytes, "P", "S").expect("signed");
+        assert_eq!(crate::card_verify::payload(&signed), Ok(bytes));
+    }
 }

@@ -329,3 +329,27 @@ fn the_push_ca_is_a_bound_trust_handle_and_a_reserved_key() {
     assert_eq!(canonical["push"], json!({"ca": {"$trust": 2}}));
     assert!(settle(br#"{"push": {"ca": "pem"}}"#).is_err());
 }
+
+#[test]
+fn legacy_credential_placement_words_must_name_bearer() {
+    for placement in ["", "basic", "Bearer", "query", "bearre"] {
+        let bag = json!({
+            "vendor": {
+                "pin": {"mechanism": "unpinned"},
+                "upstream_credential": {
+                    "secret": {"$secret": 1},
+                    "placement": placement,
+                    "lease_ttl_ms": 1000
+                }
+            }
+        });
+        for input in [bag.clone(), json!({"agents": bag})] {
+            let error = settle(&serde_json::to_vec(&input).expect("JSON"))
+                .expect_err("unsupported placement word");
+            assert_eq!(error.code(), refused::R_CONFIG);
+            assert!(error
+                .text()
+                .contains("agents.vendor.upstream_credential.placement"));
+        }
+    }
+}

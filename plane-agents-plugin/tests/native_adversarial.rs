@@ -218,6 +218,31 @@ fn deeply_nested_rpc_is_refused_on_a_two_mib_native_stack_and_the_next_request_s
 }
 
 #[test]
+fn invalid_rpc_envelopes_are_refused_before_caller_lookup() {
+    for (body, code) in [
+        (
+            br#"{"id":1,"method":"GetTask","params":{"id":"t1"}}"#.as_slice(),
+            -32600,
+        ),
+        (
+            br#"{"jsonrpc":"1.0","id":1,"method":"GetTask","params":{"id":"t1"}}"#.as_slice(),
+            -32600,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":true,"method":"GetTask","params":{"id":"t1"}}"#.as_slice(),
+            -32600,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":[]}"#.as_slice(),
+            -32602,
+        ),
+    ] {
+        let answer = error(body, 400);
+        assert_eq!(answer["error"]["code"], code);
+    }
+}
+
+#[test]
 fn accepted_envelopes_and_task_continuations_keep_the_caller_lookup() {
     let host = harness();
     let port = host.open_plane("native-envelope", CANONICAL).expect("open");

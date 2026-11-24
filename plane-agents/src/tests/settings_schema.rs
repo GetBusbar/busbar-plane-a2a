@@ -55,6 +55,60 @@ fn raw_entry_names_the_native_alias_and_current_registration_shape() {
 }
 
 #[test]
+fn authored_registration_accepts_provider_and_inline_connection_forms() {
+    let validator = raw_validator();
+    let mut input = authored();
+    input["a2a"]["agents"]["vendor"]["insecure_transport"] =
+        json!({"accept":"plaintext", "reason":"local test endpoint"});
+    assert!(validator.is_valid(&input), "inline connection policy");
+    input["a2a"]["agents"]["vendor"]["insecure_transport"]["accept"] =
+        json!(["plaintext", "unverified_tls"]);
+    assert!(validator.is_valid(&input), "multiple transport acceptances");
+    input["a2a"]["agents"]["vendor"] =
+        json!({"provider":"catalog", "pin":"unpinned", "hooks":["audit"], "reverify_ttl":"5s"});
+    assert!(
+        validator.is_valid(&input),
+        "provider connection resolved by core"
+    );
+    for (field, value) in [
+        ("url", json!("https://agent.example.com")),
+        ("tls", Value::Null),
+        ("auth", json!("outbound")),
+        ("upstream_credentials", json!("own")),
+        ("allow_private", json!(true)),
+        (
+            "insecure_transport",
+            json!({"accept":"plaintext", "reason":"local"}),
+        ),
+        ("resource", json!("route")),
+    ] {
+        let mut mixed = input.clone();
+        mixed["a2a"]["agents"]["vendor"][field] = value;
+        assert!(!validator.is_valid(&mixed), "provider plus {field}");
+    }
+    for provider in [json!(""), Value::Null, json!(3)] {
+        input["a2a"]["agents"]["vendor"]["provider"] = provider;
+        assert!(!validator.is_valid(&input), "invalid provider reference");
+    }
+    input["a2a"]["agents"]["vendor"] = json!({"pin":"unpinned"});
+    assert!(
+        !validator.is_valid(&input),
+        "one connection form is required"
+    );
+    for policy in [
+        json!({"accept":"plaintext"}),
+        json!({"accept":[], "reason":"local"}),
+        json!({"accept":"unknown", "reason":"local"}),
+        json!({"accept":"plaintext", "reason":""}),
+        json!({"accept":"plaintext", "reason":"local", "invented":true}),
+    ] {
+        let mut invalid = authored();
+        invalid["a2a"]["agents"]["vendor"]["insecure_transport"] = policy;
+        assert!(!validator.is_valid(&invalid), "{invalid}");
+    }
+}
+
+#[test]
 fn authored_resource_shape_is_nullable_bounded_and_closed() {
     let validator = raw_validator();
     for label in [
