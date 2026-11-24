@@ -1834,11 +1834,7 @@ fn cut(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fa
         let (status, text) = refusal_of(bytes);
         let fail = RpcFail::refused(status, &text);
         let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), &fail);
-        let mut event = Vec::with_capacity(body.len() + 8);
-        event.extend_from_slice(b"data: ");
-        event.extend_from_slice(&body);
-        event.extend_from_slice(b"\n\n");
-        out.put(tag::BODY, &event)?;
+        out.put_parts(tag::BODY, &[b"data: ", &body, b"\n\n"])?;
     }
     out.put(tag::END, &[])?;
     wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
@@ -1855,15 +1851,10 @@ fn relay_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
         return Ok(());
     };
     let mut done = 0;
-    let mut searched = s.withheld_searched;
-    while let Some(len) = event_len(&s.withheld[done..], searched) {
+    for event in complete_events(&s.withheld, s.withheld_searched) {
         commit(&mut s.held_head, &mut s.responded, out)?;
-        out.put(
-            tag::BODY,
-            &task::event_to_caller(&s.withheld[done..done + len], ids),
-        )?;
-        done += len;
-        searched = 0;
+        out.put(tag::BODY, &task::event_to_caller(event, ids))?;
+        done += event.len();
     }
     s.withheld.drain(..done);
     s.withheld_searched = s.withheld.len();
@@ -2696,8 +2687,8 @@ impl A2a {
     /// The book serves the agent's card: FORWARD pinned to the agent. When the card is due a look, exchange 0 is
     /// the look and the call follows it.
     fn go<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
-        let name = s.agent.clone().unwrap_or_default();
-        let Some(agent) = self.agents.get(&name) else {
+        let name = s.agent.as_deref().unwrap_or_default();
+        let Some((name, agent)) = self.agents.get_key_value(name) else {
             let fail = RpcFail::refused(404, &format!("no such agent: {name}"));
             return s.refuse(out, &fail);
         };
@@ -2709,7 +2700,7 @@ impl A2a {
             // The card the last look verified, still within `reverify_ttl`, names the leg.
             return unreachable(s, out, &fail);
         }
-        wire::forward_as(out, &name, s.op.streams(), action_of(s.op))?;
+        wire::forward_as(out, name, s.op.streams(), action_of(s.op))?;
         s.stage = Stage::Forwarded;
         Ok(())
     }
@@ -3343,29 +3334,44 @@ pub(crate) fn event_data<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<Co
     Some(Cow::Owned(joined))
 }
 
-/// The length of the first whole SSE event of `bytes`, its blank line included: up to the first `\n\n` or, with
-/// none, the first `\r\n\r\n`. The first `searched` bytes are known to hold neither.
-pub(crate) fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
-    let find = |end: &[u8]| {
-        let from = searched.saturating_sub(end.len() - 1);
-        let at = bytes
-            .get(from..)?
-            .windows(end.len())
-            .position(|w| w == end)?;
-        Some(from + at + end.len())
-    };
-    find(b"\n\n").or_else(|| find(b"\r\n\r\n"))
+/// Complete SSE events in one buffer. The existing framing gives LF blank lines precedence over CRLF.
+pub(crate) fn complete_events(
+    mut bytes: &[u8],
+    mut searched: usize,
+) -> impl Iterator<Item = &[u8]> {
+    let mut crlf_only = false;
+    std::iter::from_fn(move || {
+        let find = |end: &[u8]| {
+            // A delimiter can overlap the bytes already searched on the previous call.
+            let from = searched.saturating_sub(end.len() - 1);
+            let at = bytes
+                .get(from..)?
+                .windows(end.len())
+                .position(|w| w == end)?;
+            Some(from + at + end.len())
+        };
+        let len = match (!crlf_only).then(|| find(b"\n\n")).flatten() {
+            Some(len) => len,
+            None => {
+                // No LF blank line remains in this buffer. Only search its suffixes for CRLF.
+                crlf_only = true;
+                find(b"\r\n\r\n")?
+            }
+        };
+        let (event, rest) = bytes.split_at(len);
+        bytes = rest;
+        searched = 0;
+        Some(event)
+    })
 }
 
 /// Relay every whole event the agent's stream holds so far as one gRPC message; what follows them waits for
 /// more, and is searched for its end only from where the last search stopped.
 fn grpc_events<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
     let mut done = 0;
-    let mut searched = s.grpc_searched;
-    while let Some(len) = event_len(&s.grpc_pending[done..], searched) {
-        let text = String::from_utf8_lossy(&s.grpc_pending[done..done + len]);
-        done += len;
-        searched = 0;
+    for event in complete_events(&s.grpc_pending, s.grpc_searched) {
+        let text = String::from_utf8_lossy(event);
+        done += event.len();
         // The event's data lines, joined by line breaks: one line is lent, not copied.
         let mut lines = text
             .lines()

@@ -408,6 +408,19 @@ pub(crate) fn locate(path: &str) -> Located<'_> {
 /// same (a foreign task and an absent one, `AUTH-SCOPE-003`) would differ on the wire in member order alone.
 /// A struct serializes its fields in declaration order, every time.
 pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_error_body(&mut out, binding, id, fail);
+    out
+}
+
+/// Append the error in its binding's wire format, retaining the caller's framing on serialization failure.
+pub(crate) fn write_error_body(
+    out: &mut Vec<u8>,
+    binding: Binding,
+    id: Option<&Value>,
+    fail: &RpcFail,
+) {
+    let start = out.len();
     let detail = [ErrorInfo {
         kind: ERROR_INFO_TYPE,
         reason: fail.reason,
@@ -417,27 +430,35 @@ pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -
     let rendered = match binding {
         Binding::JsonRpc => {
             let null = Value::default();
-            sonic_rs::to_vec(&RpcErrorBody {
-                jsonrpc: "2.0",
-                id: id.unwrap_or(&null),
-                error: RpcError {
-                    code: fail.code,
-                    message,
-                    data: detail,
+            sonic_rs::to_writer(
+                &mut *out,
+                &RpcErrorBody {
+                    jsonrpc: "2.0",
+                    id: id.unwrap_or(&null),
+                    error: RpcError {
+                        code: fail.code,
+                        message,
+                        data: detail,
+                    },
                 },
-            })
+            )
         }
-        Binding::Grpc => return Vec::new(),
-        Binding::Rest => sonic_rs::to_vec(&RestErrorBody {
-            error: RestError {
-                code: fail.http,
-                status: status_word(fail.http),
-                message,
-                details: detail,
+        Binding::Grpc => return,
+        Binding::Rest => sonic_rs::to_writer(
+            &mut *out,
+            &RestErrorBody {
+                error: RestError {
+                    code: fail.http,
+                    status: status_word(fail.http),
+                    message,
+                    details: detail,
+                },
             },
-        }),
+        ),
     };
-    rendered.unwrap_or_default()
+    if rendered.is_err() {
+        out.truncate(start);
+    }
 }
 
 /// The `google.rpc.ErrorInfo` detail entry an A2A error carries.

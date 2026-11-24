@@ -237,6 +237,11 @@ fn bytes_of(j: &J<'_>) -> Result<Vec<u8>, RpcFail> {
     sonic_rs::to_vec(j).map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
 
+/// Append a mapped JSON value directly to its transport framing.
+fn write_json(out: &mut Vec<u8>, value: &J<'_>) -> Result<(), RpcFail> {
+    sonic_rs::to_writer(out, value).map_err(|e| RpcFail::invalid_params(&e.to_string()))
+}
+
 /// An object's members in their order; nothing for any other value.
 fn members(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
     value
@@ -721,11 +726,19 @@ pub(crate) fn request(
     match to.binding {
         Binding::JsonRpc => {
             let method = method_name(op, to.v1).ok_or_else(never)?;
+            let mut body = Vec::new();
+            write_envelope(
+                &mut body,
+                rpc_id.unwrap_or("1"),
+                "method",
+                Some(method),
+                &mapped,
+            )?;
             Ok(Outbound {
                 method: "POST",
                 path: String::new(),
                 content_type: Some("application/json"),
-                body: envelope(rpc_id.unwrap_or("1"), "method", Some(method), &mapped)?,
+                body,
             })
         }
         Binding::Rest => rest_outbound(op, to.v1, held, &mapped),
@@ -750,26 +763,25 @@ fn grpc_path(method: &str) -> String {
 
 /// `{"jsonrpc":"2.0","id":<id>,<member>:...}`: a request (`member` "method", then `params`) or a response (`member`
 /// "result", `method` None).
-fn envelope(
+fn write_envelope(
+    out: &mut Vec<u8>,
     id: &str,
     member: &str,
     method: Option<&str>,
     value: &J<'_>,
-) -> Result<Vec<u8>, RpcFail> {
-    let value = bytes_of(value)?;
-    let mut out = Vec::with_capacity(value.len() + id.len() + 64);
+) -> Result<(), RpcFail> {
     out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
     out.extend_from_slice(id.as_bytes());
     out.extend_from_slice(b",\"");
     out.extend_from_slice(member.as_bytes());
     out.extend_from_slice(b"\":");
     if let Some(method) = method {
-        out.extend_from_slice(&bytes_of(&J::Str(method))?);
+        write_json(out, &J::Str(method))?;
         out.extend_from_slice(br#","params":"#);
     }
-    out.extend_from_slice(&value);
+    write_json(out, value)?;
     out.push(b'}');
-    Ok(out)
+    Ok(())
 }
 
 /// The HTTP+JSON route of `op` (A2A 1.0 section 11.3; A2A 0.3.0 section 3.2, under `/v1`): its method, path and
@@ -1100,14 +1112,11 @@ impl Answer {
                 }
             }
         } else {
-            let mut searched = self.searched;
-            while let Some(len) = crate::session::event_len(&self.held[done..], searched) {
-                if let Some(data) = sse_data(&self.held[done..done + len]) {
-                    let event = self.read_event(&data);
-                    events.push(event);
+            for event in crate::session::complete_events(&self.held, self.searched) {
+                if let Some(data) = sse_data(event) {
+                    events.push(self.read_event(&data));
                 }
-                done += len;
-                searched = 0;
+                done += event.len();
             }
         }
         self.held.drain(..done);
@@ -1217,37 +1226,44 @@ impl Answer {
 
     /// One answer in the relay form: its status and body.
     fn render(&self, read: Result<&Value, RpcFail>) -> (u16, Vec<u8>) {
+        let mut body = Vec::new();
+        let status = self.write_answer(&mut body, read);
+        (status, body)
+    }
+
+    fn write_answer(&self, out: &mut Vec<u8>, read: Result<&Value, RpcFail>) -> u16 {
+        let start = out.len();
         let fail = match read {
             Ok(payload) => {
                 let mapped = answer_payload(self.op, payload, self.to.v1);
-                let body = match self.to.binding {
-                    Binding::JsonRpc | Binding::Grpc => envelope(&self.id, "result", None, &mapped),
-                    Binding::Rest => bytes_of(&mapped),
+                let result = match self.to.binding {
+                    Binding::JsonRpc | Binding::Grpc => {
+                        write_envelope(out, &self.id, "result", None, &mapped)
+                    }
+                    Binding::Rest => write_json(out, &mapped),
                 };
-                match body {
-                    Ok(body) => return (200, body),
+                match result {
+                    Ok(()) => return 200,
                     Err(fail) => fail,
                 }
             }
             Err(fail) => fail,
         };
+        out.truncate(start);
         let binding = match self.to.binding {
             Binding::Rest => Binding::Rest,
             Binding::JsonRpc | Binding::Grpc => Binding::JsonRpc,
         };
         let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
-        (
-            fail.http,
-            proto::error_body(binding, Some(&id_value), &fail),
-        )
+        proto::write_error_body(out, binding, Some(&id_value), &fail);
+        fail.http
     }
 
     /// One event in the relay form: `data: <json>` and a blank line.
     fn event(&self, read: Result<&Value, RpcFail>) -> Vec<u8> {
-        let (_, body) = self.render(read);
-        let mut out = Vec::with_capacity(body.len() + 8);
+        let mut out = Vec::new();
         out.extend_from_slice(b"data: ");
-        out.extend_from_slice(&body);
+        self.write_answer(&mut out, read);
         out.extend_from_slice(b"\n\n");
         out
     }

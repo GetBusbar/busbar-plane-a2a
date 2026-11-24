@@ -229,8 +229,8 @@ pub(crate) enum Unfit {
 /// the hook wrote it) or a JSON string that parses to one. A turn with no content and no role is read as the
 /// content itself.
 pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
-    let reply = json::parse(conversation).map_err(|_| Unfit::Unreadable)?;
-    let count = reply
+    let count = json::parse(conversation)
+        .map_err(|_| Unfit::Unreadable)?
         .get("messages")
         .and_then(|m| m.as_array())
         .ok_or(Unfit::Unreadable)?
@@ -243,23 +243,26 @@ pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
         seen += 1;
         let raw = message.as_raw_str();
         let tree = json::parse(raw.as_bytes()).map_err(|_| Unfit::Unreadable)?;
+        let content;
         let candidate = match tree.get("content") {
-            Some(_) => sonic_rs::get(raw, ["content"])
-                .map(|content| content.as_raw_str().to_owned())
-                .map_err(|_| Unfit::Unreadable)?,
-            None if tree.get("role").is_none() => raw.to_owned(),
-            None => {
-                params = None;
-                continue;
+            Some(_) => {
+                content = sonic_rs::get(raw, ["content"]).map_err(|_| Unfit::Unreadable)?;
+                content.as_raw_str()
             }
+            None if tree.get("role").is_none() => raw,
+            None => continue,
         };
-        params = Params::from_text(&candidate)
-            .map(Params::owned)
-            .or_else(|| {
-                sonic_rs::from_str::<String>(&candidate)
-                    .ok()
-                    .and_then(|text| Params::from_text(&text).map(Params::owned))
-            });
+        // Only the final turn supplies params. Earlier turns still undergo the same structural checks.
+        if seen == count {
+            params = match json::parse(candidate.as_bytes()) {
+                Ok(value) if value.is_object() => Some(Params(Cow::Owned(candidate.to_owned()))),
+                Ok(value) => value
+                    .as_str()
+                    .and_then(Params::from_text)
+                    .map(Params::owned),
+                Err(_) => None,
+            };
+        }
     }
     if seen != count {
         return Err(Unfit::Unreadable);
@@ -270,33 +273,39 @@ pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
 /// `body` with its params replaced by `params`, every other member (and its order) as the caller wrote it; `None`
 /// when `body` carries no params object to replace.
 pub(crate) fn with_params(binding: Binding, body: &[u8], params: &Params<'_>) -> Option<Vec<u8>> {
-    params_in(binding, body, &json::parse(body).ok()?)?;
-    match binding {
-        Binding::JsonRpc | Binding::Grpc => {
-            let mut out = Vec::with_capacity(body.len() + params.text().len());
-            match params_span(body) {
-                Some(span) => {
-                    out.extend_from_slice(&body[..span.start]);
-                    out.extend_from_slice(params.text().as_bytes());
-                    out.extend_from_slice(&body[span.end..]);
-                }
-                None => {
-                    // No `params` member (read as `{}`): it is added as the object's last member.
-                    let close = body.iter().rposition(|&b| b == b'}')?;
-                    let head = &body[..close];
-                    let empty = head.iter().rev().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
-                    out.extend_from_slice(head);
-                    out.extend_from_slice(if empty {
-                        b"\"params\":"
-                    } else {
-                        b",\"params\":"
-                    });
-                    out.extend_from_slice(params.text().as_bytes());
-                    out.extend_from_slice(&body[close..]);
-                }
-            }
-            Some(out)
-        }
-        Binding::Rest => Some(params.text().as_bytes().to_vec()),
+    let root = json::parse(body).ok()?;
+    if !root.is_object() {
+        return None;
     }
+    if binding == Binding::Rest {
+        drop(root);
+        std::str::from_utf8(body).ok()?;
+        return Some(params.text().as_bytes().to_vec());
+    }
+    let (span, prefix) = match root.get("params") {
+        Some(original) if original.is_object() => (params_span(body)?, b"".as_slice()),
+        Some(_) => return None,
+        None => {
+            // Missing params are an implicit object. Insert them as the envelope's last member.
+            let close = body.iter().rposition(|&b| b == b'}')?;
+            let empty = body[..close]
+                .iter()
+                .rev()
+                .find(|b| !b.is_ascii_whitespace())
+                == Some(&b'{');
+            let prefix = if empty {
+                b"\"params\":".as_slice()
+            } else {
+                b",\"params\":".as_slice()
+            };
+            (close..close, prefix)
+        }
+    };
+    drop(root);
+    let mut out = Vec::with_capacity(body.len() - span.len() + prefix.len() + params.text().len());
+    out.extend_from_slice(&body[..span.start]);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(params.text().as_bytes());
+    out.extend_from_slice(&body[span.end..]);
+    Some(out)
 }
