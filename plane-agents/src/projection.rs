@@ -33,7 +33,7 @@ pub(crate) struct Projection {
 impl Projection {
     /// `PJ_MESSAGE_COUNT`: one turn.
     pub(crate) const MESSAGES: u64 = 1;
-    /// `PJ_TOOL_COUNT`: the one method the request names.
+    /// `tool_count` (a PROJECT_FIELD this plane declares): the one method the request names.
     pub(crate) const TOOLS: u64 = 1;
     /// `PJ_SYSTEM_CHARS`: none, a request has no system prompt.
     pub(crate) const SYSTEM_CHARS: u64 = 0;

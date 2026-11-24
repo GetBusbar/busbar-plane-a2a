@@ -3,10 +3,9 @@
 
 //! The `health` admin verb: does every task's event chain hold up (IF 8.6 / 12.5, WBS P r12 (d), C-PLANE-CHAIN).
 //!
-//! 1.5.5 read the `task_event` chains of the tasks it held when an instance opened and reported a break or a chain
-//! cut short at its end (`tasks.rs` `restore`, BUSBAR-2030). A MIN-3 plane has no records at open, so the same
-//! read is an operator verb. It lists the tasks the request's subject holds (`LOOKUP` `LK_PREFIX`) and asks
-//! for indexed `CHAIN_STATE` in batches of `LK_CHAIN` lookups. Core verifies each chain up to its observed
+//! A MIN-3 plane has no records at open, so reading the task chains for a break or a chain cut short at its end
+//! (BUSBAR-2030) is an operator verb. It lists the tasks the request's subject holds (`LOOKUP` `LK_PREFIX`) and
+//! asks for indexed `CHAIN_STATE` in batches of `LK_CHAIN` lookups. Core verifies each chain up to its observed
 //! head or first break even with a zero hit limit. A nonzero `broken_at` gives the first missing or invalid
 //! entry. When it equals `len` the break is at the tail, with the cause unavailable through the ABI.
 

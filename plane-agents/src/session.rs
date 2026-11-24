@@ -62,7 +62,7 @@ use crate::proto::{self, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
 use crate::task;
 use crate::wire::{self, commit, upstream_head};
-use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
+use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES, CLASS_TASKS};
 
 /// `a2a-hook-rewrite-not-applied`: a hook's rewrite yields no params this request can carry.
 const ERR_REWRITE_NOT_APPLIED: u16 = 7045;
@@ -81,7 +81,7 @@ const CHECK_CARD_SIGN: u32 = 4;
 const CARD_ACTION: &str = "agent.card";
 /// The upstream exchange a call goes out on once a look at the agent's card took exchange 0.
 const CALL_EXCHANGE: u32 = 1;
-/// The status of a call to an agent that is not serving (1.5.5's `UNTRUSTED_STATUS`).
+/// The status of a call to an agent that is not serving.
 const NOT_SERVING: u16 = 403;
 /// The audit action of a call to an agent (`wire::forward`'s row).
 const CALL_ACTION: &str = "agent.call";
@@ -1248,8 +1248,13 @@ fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(),
     encode_call(s, base, out, true)
 }
 
+/// `T_PROTOCOL`: the protocol word a gRPC leg's exchange names (on CARRIER_DEFAULT); core dials it over the client
+/// transport whose `D_PROTOCOL` is this word.
+const GRPC_PROTOCOL: &str = "grpc";
+
 /// One call spelled on the agent's leg ([`leg::Outbound`]) to the agent at `base`. On the `opening` exchange (0) a
-/// gRPC leg names its carrier first; a call a look's UP_NEW opened named it there.
+/// gRPC leg names its protocol first ([`GRPC_PROTOCOL`] on the default carrier); a call a look's UP_NEW opened
+/// named it there.
 fn put_outbound<W: Writer>(
     out: &mut W,
     base: &str,
@@ -1263,10 +1268,11 @@ fn put_outbound<W: Writer>(
         out.put_pod(
             tag::UP_CARRIER,
             &plane::UpCarrier {
-                carrier: plane::CARRIER_GRPC,
+                carrier: plane::CARRIER_DEFAULT,
                 outbound: plane::OUTBOUND_DEFAULT,
             },
         )?;
+        out.put_text(tag::T_PROTOCOL, GRPC_PROTOCOL)?;
     }
     out.put_text(generic::H_METHOD, sent.method)?;
     if sent.path.is_empty() {
@@ -1502,7 +1508,11 @@ fn put_facts<W: Writer>(
 ) -> Result<(), Fail> {
     out.put_fact(fact::PJ_TOTAL_CHARS, total_chars)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, Projection::MESSAGES)?;
-    out.put_fact(fact::PJ_TOOL_COUNT, Projection::TOOLS)?;
+    out.put_pair(
+        busbar_plugin_abi::plane::tag::PROJECT_FIELD,
+        crate::content::TOOL_COUNT_KEY,
+        Projection::TOOLS.to_string().as_bytes(),
+    )?;
     out.put_fact(fact::PJ_SYSTEM_CHARS, Projection::SYSTEM_CHARS)?;
     out.put_fact(fact::PJ_STREAM, u64::from(stream))?;
     // The params as JSON text, read back whole by `projection::rewritten`: the conversation is lossless.
@@ -2095,6 +2105,9 @@ fn record_task<W: Writer>(
     s.held_at = at;
     if fresh {
         out.put_fact_text(plane::F_TASK_ID, id)?;
+        // The agent accepted a fresh task: the session's one task, stated once (`recorded` is set below, so a
+        // later record of the same task states no more). USAGE is the running total, and this is all of it.
+        wire::usage(out, CLASS_TASKS, 1)?;
     }
     if let Some(moved) = moved {
         // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
@@ -3435,15 +3448,15 @@ impl A2a {
                     tag::UP_NEW,
                     &UpNew {
                         exchange: CALL_EXCHANGE,
-                        carrier: if grpc {
-                            plane::CARRIER_GRPC
-                        } else {
-                            plane::CARRIER_DEFAULT
-                        },
+                        carrier: plane::CARRIER_DEFAULT,
                         outbound: plane::OUTBOUND_DEFAULT,
                         _r: 0,
                     },
                 )?;
+                // A gRPC leg names its protocol right after its opener: core picks the transport declaring it.
+                if grpc {
+                    out.put_text(tag::T_PROTOCOL, GRPC_PROTOCOL)?;
+                }
                 let base = std::mem::take(&mut s.base);
                 let sent = encode_call(s, &base, out, false);
                 s.base = base;

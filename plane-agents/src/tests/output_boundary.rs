@@ -61,7 +61,7 @@ fn request_and_lookup_refusals_state_one_output_only_when_screened() {
         let req = plane::PlaneReq {
             route: crate::route::ROOT_RPC,
             flags,
-            auth: plane::AUTH_PRINCIPAL,
+            auth: plane::CALLER_HOLDER,
             _r: 0,
             method: Str::new("POST"),
             path: Str::new("/a2a"),
@@ -172,7 +172,7 @@ fn gate_refusal_after_a_released_window_ends_send_and_resubscribe_in_dialect() {
     let req = plane::PlaneReq {
         route: crate::route::ROOT_RPC,
         flags: plane::RQ_OUTPUT,
-        auth: plane::AUTH_PRINCIPAL,
+        auth: plane::CALLER_HOLDER,
         _r: 0,
         method: Str::new("POST"),
         path: Str::new("/a2a"),
@@ -260,8 +260,8 @@ fn gate_refusal_after_a_released_window_ends_send_and_resubscribe_in_dialect() {
         let target = plane::Target {
             attempt: 0,
             flags: 0,
-            dialect: Str::new("a2a"),
-            model: Str::EMPTY,
+            protocol: Str::new("a2a"),
+            member: Str::EMPTY,
             base_path: Str::new("/agent"),
             upstream: Str::new("vendor"),
             provider: Str::EMPTY,

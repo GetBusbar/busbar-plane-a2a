@@ -149,6 +149,8 @@ fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
 struct Exchange {
     number: u32,
     carrier: u32,
+    /// The protocol word (T_PROTOCOL) the exchange named right after its opener, if it named one.
+    protocol: Option<String>,
     method: Option<String>,
     path: Option<String>,
     headers: Vec<(String, Vec<u8>)>,
@@ -229,6 +231,7 @@ impl Seen {
                     ..Exchange::default()
                 });
             }
+            PlaneOut::UpProtocol(word) => self.exchange().protocol = Some(word.to_owned()),
             PlaneOut::UpMethod(method) => {
                 self.lines = Lines::Upstream;
                 self.exchange().method = Some(method.to_owned());
@@ -409,8 +412,8 @@ macro_rules! called {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "a2a",
-            model: "",
+            protocol: "a2a",
+            member: "",
             base_path: "/peer",
             upstream: "vendor",
             provider: "",
@@ -487,6 +490,7 @@ fn a_json_rpc_caller_reaches_an_http_json_only_agent_over_http_json() {
     let (mut session, mut seen) = called!(port, req, SEND_V10_RPC, None, CARD_HTTP_JSON_V10);
     let call = seen.call();
     assert_eq!(call.carrier, plane::CARRIER_DEFAULT);
+    assert_eq!(call.protocol, None, "an HTTP leg names no protocol");
     assert_eq!(call.method.as_deref(), Some("POST"));
     assert_eq!(call.path.as_deref(), Some("/peer/message:send"));
     assert_eq!(
@@ -685,7 +689,18 @@ fn a_grpc_only_agent_is_reached_over_grpc() {
         CARD_GRPC_V10,
     );
     let call = seen.call();
-    assert_eq!(call.carrier, plane::CARRIER_GRPC, "the call rides gRPC");
+    // The gRPC leg names its protocol on the default carrier (T_PROTOCOL; the carrier number is retired): core
+    // dials it over the transport that declares `grpc`.
+    assert_eq!(
+        call.carrier,
+        plane::CARRIER_DEFAULT,
+        "no protocol carrier number"
+    );
+    assert_eq!(
+        call.protocol.as_deref(),
+        Some("grpc"),
+        "the call rides gRPC"
+    );
     assert_eq!(call.method.as_deref(), Some("POST"));
     assert_eq!(
         call.path.as_deref(),
@@ -751,7 +766,9 @@ fn a_grpc_caller_receives_unavailable_from_a_grpc_agent() {
             Some(("t1", "vendor\nworking\nfar-t1")),
             CARD_GRPC_V10,
         );
-        assert_eq!(seen.call().carrier, plane::CARRIER_GRPC);
+        // The gRPC leg names its protocol on the default carrier (T_PROTOCOL; CARRIER_GRPC is retired).
+        assert_eq!(seen.call().carrier, plane::CARRIER_DEFAULT);
+        assert_eq!(seen.call().protocol.as_deref(), Some("grpc"));
         assert_eq!(seen.call().body, framed(&field(2, b"far-t1")));
 
         let trailers = grpc_trailers("14");
@@ -1169,6 +1186,7 @@ fn a_caller_whose_own_binding_the_card_declares_is_relayed_on_it_unchanged() {
     let (session, seen) = called!(port, req, SEND_V10_RPC, None, CARD_GRPC_AND_JSONRPC_V10);
     let call = seen.call();
     assert_eq!(call.carrier, plane::CARRIER_DEFAULT);
+    assert_eq!(call.protocol, None, "an HTTP leg names no protocol");
     assert_eq!(call.path.as_deref(), Some("/peer"));
     assert_eq!(call.body, SEND_V10_RPC);
     drop(session);

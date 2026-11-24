@@ -50,7 +50,7 @@ fn raw_entry_names_the_native_alias_and_current_registration_shape() {
     old_pin["a2a"]["agents"]["vendor"]["pin"] = json!({"mechanism":"unpinned"});
     assert!(
         !validator.is_valid(&old_pin),
-        "legacy pin objects require migration"
+        "a pin object is not the format-2 pin word"
     );
 }
 
@@ -147,24 +147,6 @@ fn resource_never_enters_the_native_lifecycle_settings() {
         "core must split first"
     );
     assert!(crate::migrate::settle(&serde_json::to_vec(&authored()["a2a"]).unwrap()).is_err());
-}
-
-#[test]
-fn actual_native_migration_produces_the_authored_registration_shape() {
-    let old = br#"{"vendor":{"url":"https://agent.example.com/a2a","pin":{"mechanism":"unpinned"},"allow_private":false}}"#;
-    let settled = crate::migrate::settle(old).expect("native conversion");
-    assert!(
-        settled.upstreams.is_empty(),
-        "retired CORE_CFG UPSTREAM stays absent"
-    );
-    let config: Value = serde_json::from_slice(&settled.config.unwrap()).unwrap();
-    assert_eq!(
-        config["agents"]["vendor"]["url"],
-        "https://agent.example.com/a2a"
-    );
-    assert_eq!(config["agents"]["vendor"]["pin"], "unpinned");
-    assert_eq!(config["agents"]["vendor"]["allow_private"], false);
-    assert!(raw_validator().is_valid(&json!({"a2a":config})));
 }
 
 #[test]

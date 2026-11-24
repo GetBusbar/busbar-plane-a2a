@@ -15,8 +15,8 @@ use busbar_plugin_test::suites::{self, MigrateCase, MigrateExpect, PlaneCase, Pl
 const CANONICAL: &[u8] =
     br#"{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}"#;
 
-/// What an operator wrote in 1.5.x: `agents:` entries carrying url, pin and a leased credential.
-const OLDER: &[u8] = br#"{"vendor": {"url": "https://agent.example.com/a2a",
+/// An unmarked bag naming a registration: no busbar release wrote one, so it is refused, not converted.
+const UNMARKED: &[u8] = br#"{"vendor": {"url": "https://agent.example.com/a2a",
     "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}"#;
 
 #[test]
@@ -47,17 +47,12 @@ fn a_canonical_bag_opens_with_nothing_to_write_back() {
 }
 
 #[test]
-fn an_older_bag_converts_and_hands_its_urls_to_core() {
+fn an_unmarked_bag_naming_a_registration_is_refused() {
     suites::migrate(
         &busbar_plane_agents::PLUGIN,
-        OLDER,
+        UNMARKED,
         FakeNeeds::new(),
-        MigrateExpect::Settled {
-            config: Some(
-                br#"{"format": 2, "agents": {"vendor": {"pin": "cert_spki", "url": "https://agent.example.com/a2a", "tls": {"pin_spki": ["sha256:AAAA"]}}}}"#,
-            ),
-            core_cfg: &[],
-        },
+        MigrateExpect::Refused(refused::R_VERSION),
     );
 }
 
@@ -275,4 +270,53 @@ fn the_image_declares_only_its_own_registration_maps() {
         .map(|(_, bytes)| std::str::from_utf8(bytes).expect("pointer text"))
         .collect();
     assert_eq!(paths, ["/agents/*"]);
+}
+
+#[test]
+fn the_plane_states_its_member_sets_and_the_words_it_names_them_by() {
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_agents::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let groups: Vec<&str> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == busbar_plugin_abi::plane::tag::D_GROUP_PATH)
+        .map(|(_, bytes)| std::str::from_utf8(bytes).expect("pointer text"))
+        .collect();
+    assert_eq!(groups, ["/pools/*"]);
+    let words: Vec<(String, String)> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == busbar_plugin_abi::plane::tag::D_METRIC_LABEL)
+        .map(|(_, bytes)| {
+            let (mut slot, mut word) = (String::new(), String::new());
+            for rec in busbar_plugin_abi::records::Records::new(&bytes[..]).flatten() {
+                let text = String::from_utf8(rec.body.to_vec()).expect("text");
+                if rec.tag == busbar_plugin_abi::plane::tag::ML_SLOT {
+                    slot = text;
+                } else if rec.tag == busbar_plugin_abi::plane::tag::ML_WORD {
+                    word = text;
+                }
+            }
+            (slot, word)
+        })
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("member_set_label", "pool"),
+        ("member_label", "agent"),
+        ("noun.member_set", "pool"),
+        ("noun.member_sets", "pools"),
+        ("noun.member", "agent"),
+        ("noun.members", "agents"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(words, want);
 }

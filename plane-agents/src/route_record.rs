@@ -2,11 +2,12 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The record every route states (plane kind, route record): what the key is judged against,
-//! whether money moves, whether the route keeps state per caller, and the challenge its
-//! protocol's specification requires on a 401. Every field is stated for every route; nothing is
-//! a default. Core refuses a plane whose route leaves one out, so a route cannot be declared
-//! without its admission. Who may call and the credential header are the route's `D_ROUTE` auth
-//! mask and `D_ROUTE_CRED_HEADER`, unchanged.
+//! whether money moves and whether the route keeps state per caller. Every field is stated for
+//! every route; nothing is a default. Core refuses a plane whose route leaves one out, so a route
+//! cannot be declared without its admission. Who may call is the route's caller class
+//! (`D_ROUTE_CALLER`). A route states no challenge and no credential header: core answers its 401
+//! for the resource the plane's mount names (`D_MOUNT`, RFC 9728), and the credential a route
+//! reads is carried where its bound auth instances say (`D_CARRIER`).
 //!
 //! This file is the same in every plane: it is the wire layout, not the plane's choices. The
 //! choices are the plane's route table.
@@ -14,8 +15,6 @@
 /// `D_ROUTE_ADMISSION`: four little-endian words (route, scope, money, callers), then the walk
 /// kind as text (empty when the scope has no walk).
 pub(crate) const D_ROUTE_ADMISSION: u16 = 0x019A;
-/// `D_ROUTE_CHALLENGE`: two words (route, zero), then the challenge text.
-pub(crate) const D_ROUTE_CHALLENGE: u16 = 0x019B;
 
 const SCOPE_NONE: u32 = 1;
 const SCOPE_WALK: u32 = 2;
@@ -56,9 +55,6 @@ pub(crate) struct Admission {
     pub scope: Scope,
     pub money: Money,
     pub callers: Callers,
-    /// The fixed `WWW-Authenticate` text of this route's 401. `{public_url}` is replaced by core,
-    /// once, at mount, with this instance's configured public URL.
-    pub challenge: Option<&'static str>,
 }
 
 impl Admission {
@@ -68,7 +64,6 @@ impl Admission {
             scope: Scope::Walk(kind),
             money: Money::Unit,
             callers: Callers::Shared,
-            challenge: None,
         }
     }
 
@@ -79,7 +74,6 @@ impl Admission {
             scope: Scope::None,
             money: Money::None,
             callers: Callers::Shared,
-            challenge: None,
         }
     }
 
@@ -90,17 +84,11 @@ impl Admission {
             scope: Scope::Walk(kind),
             money: Money::None,
             callers: Callers::Shared,
-            challenge: None,
         }
     }
 
     pub(crate) const fn distinct(mut self) -> Self {
         self.callers = Callers::Distinct;
-        self
-    }
-
-    pub(crate) const fn challenged(mut self, challenge: &'static str) -> Self {
-        self.challenge = Some(challenge);
         self
     }
 
@@ -125,16 +113,6 @@ impl Admission {
         body.extend_from_slice(kind.as_bytes());
         body
     }
-
-    /// The body of this route's `D_ROUTE_CHALLENGE` item, when it declares one.
-    pub(crate) fn challenge_item(&self, route: u32) -> Option<Vec<u8>> {
-        let challenge = self.challenge?;
-        let mut body = Vec::with_capacity(8 + challenge.len());
-        body.extend_from_slice(&route.to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(challenge.as_bytes());
-        Some(body)
-    }
 }
 
 #[cfg(test)]
@@ -155,17 +133,5 @@ mod tests {
         assert_eq!(&free[8..12], &MONEY_NONE.to_le_bytes());
         let stateful = Admission::walk("mcp_server").distinct().item(2);
         assert_eq!(&stateful[12..16], &CALLERS_DISTINCT.to_le_bytes());
-    }
-
-    #[test]
-    fn a_challenge_item_only_where_one_is_declared() {
-        assert_eq!(Admission::free().challenge_item(3), None);
-        let body = Admission::free()
-            .challenged("Bearer")
-            .challenge_item(3)
-            .unwrap();
-        assert_eq!(&body[..4], &3u32.to_le_bytes());
-        assert_eq!(&body[4..8], &[0; 4]);
-        assert_eq!(&body[8..], b"Bearer");
     }
 }

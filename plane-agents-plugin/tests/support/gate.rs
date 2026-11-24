@@ -265,8 +265,8 @@ macro_rules! look_with {
                 &busbar_plugin_test::TargetIn {
                     attempt: 0,
                     flags: 0,
-                    dialect: "a2a",
-                    model: "",
+                    protocol: "a2a",
+                    member: "",
                     base_path: base,
                     upstream: "vendor",
                     provider: "",
