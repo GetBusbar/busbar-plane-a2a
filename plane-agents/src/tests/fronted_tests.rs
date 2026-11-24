@@ -4,12 +4,9 @@
 //! A fronted agent's card, rewritten on the way out (docs/a2a.md "What Busbar publishes", "The scheme Busbar
 //! advertises", "What Busbar signs"; website docs/a2a.mdx "What Busbar serves at /a2a/agents/planner").
 
-use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{tag, SignRec, SignedRec};
-use busbar_plugin_abi::records::{Records, Reply, Writer};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-use crate::fronted::{self, Signature};
+use crate::fronted;
 
 const AT: &str = "https://gateway.acme.example/a2a/agents/planner";
 
@@ -110,13 +107,13 @@ fn the_websites_example_is_served_as_the_website_shows_it() {
 }
 
 #[test]
-fn what_is_served_is_its_own_canonical_form_which_is_what_is_signed() {
+fn what_is_served_is_its_own_canonical_form() {
     let bytes = rewrite(PLANNER, AT).expect("served");
     assert_eq!(payload(&bytes), Ok(bytes.clone()));
 }
 
 #[test]
-fn skills_in_the_signed_card_inherit_the_gateway_security_requirement() {
+fn skills_in_the_served_card_inherit_the_gateway_security_requirement() {
     let backend = br#"{
       "url": "https://planner.example/rpc",
       "supportedInterfaces": [
@@ -132,17 +129,13 @@ fn skills_in_the_signed_card_inherit_the_gateway_security_requirement() {
       ]
     }"#;
     let bytes = rewrite(backend, AT).expect("served");
-    let mut out = Reply::new();
-    fronted::ask_signature(&mut out, &bytes, 42).expect("SIGN intent");
-    let intent = Records::new(out.as_bytes())
-        .flatten()
-        .find(|record| record.tag == tag::SIGN)
-        .expect("SIGN record");
-    let (_, signing_input) = intent.pod_tail::<SignRec>().expect("SIGN payload");
-    let signed = fronted::signed(&bytes, "PROT", "SIG").expect("signed card");
-    assert_eq!(payload(&signed).as_deref(), Ok(signing_input));
+    assert_eq!(
+        payload(&bytes),
+        Ok(bytes.clone()),
+        "served as its own canonical form"
+    );
 
-    let card: Value = sonic_rs::from_slice(signing_input).expect("card");
+    let card: Value = sonic_rs::from_slice(&bytes).expect("card");
     let expected_skills = sonic_rs::json!([
         {"id": "modern", "name": "Modern", "description": "Build a plan", "tags": ["planning"]},
         {"id": "legacy", "name": "Legacy", "x-metadata": {"security": "General topic"}}
@@ -472,74 +465,6 @@ fn a_card_naming_no_endpoint_of_its_own_is_refused() {
         Err(fronted::NO_ENDPOINT)
     );
     assert_eq!(rewrite(br#"[1]"#, AT), Err(crate::card_verify::NOT_OBJECT));
-}
-
-#[test]
-fn busbars_signature_is_the_only_one_the_served_card_carries() {
-    let bytes = rewrite(PLANNER, AT).expect("served");
-    let signed = fronted::signed(&bytes, "PROT", "SIG").expect("spliced");
-    let card: Value = sonic_rs::from_slice(&signed).expect("json");
-    let signatures = card
-        .get("signatures")
-        .and_then(|v| v.as_array())
-        .expect("signatures");
-    assert_eq!(signatures.len(), 1);
-    assert_eq!(
-        signatures[0].get("protected").and_then(|v| v.as_str()),
-        Some("PROT")
-    );
-    assert_eq!(
-        signatures[0].get("signature").and_then(|v| v.as_str()),
-        Some("SIG")
-    );
-    // What the signature covers is exactly the card served without it.
-    assert_eq!(payload(&signed), Ok(bytes));
-    assert_eq!(
-        fronted::signed(b"{}", "P", "S").as_deref(),
-        Some(br#"{"signatures":[{"protected":"P","signature":"S"}]}"#.as_slice())
-    );
-    assert_eq!(fronted::signed(b"[]", "P", "S"), None);
-}
-
-fn signed_answer(check: u32, status: u32, pieces: &[(u16, &str)]) -> Vec<u8> {
-    let mut nested = Reply::new();
-    for (piece, text) in pieces {
-        nested.put_text(*piece, text).expect("piece");
-    }
-    let mut answer = Reply::new();
-    answer
-        .put_pod_tail(tag::SIGNED, &SignedRec { check, status }, nested.as_bytes())
-        .expect("signed");
-    answer.as_bytes().to_vec()
-}
-
-#[test]
-fn no_key_serves_unsigned_and_a_key_that_will_not_sign_refuses() {
-    let by = signed_answer(4, 0, &[(tag::SG_PROTECTED, "P"), (tag::SG_SIGNATURE, "S")]);
-    assert_eq!(
-        fronted::signature_in(&by, 4),
-        Some(Signature::By {
-            protected: "P".to_owned(),
-            signature: "S".to_owned()
-        })
-    );
-    assert_eq!(
-        fronted::signature_in(&by, 5),
-        None,
-        "another check's answer"
-    );
-    let none = signed_answer(4, refused::R_UNSUPPORTED, &[]);
-    assert_eq!(fronted::signature_in(&none, 4), Some(Signature::NoKey));
-    let broken = signed_answer(4, refused::R_DENIED, &[]);
-    assert_eq!(
-        fronted::signature_in(&broken, 4),
-        Some(Signature::Refused(refused::R_DENIED))
-    );
-    let half = signed_answer(4, 0, &[(tag::SG_PROTECTED, "P")]);
-    assert!(matches!(
-        fronted::signature_in(&half, 4),
-        Some(Signature::Refused(_))
-    ));
 }
 
 #[test]

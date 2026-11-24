@@ -7,7 +7,7 @@
 //!    shape. Busbar's own card is answered here ([`crate::card`]). The extended card and the push-config reads are
 //!    refused here and never relayed (#19, #20). A fronted agent's card is never relayed as the agent sent it: with
 //!    core's `public_url` bound it is asked for like a call (grant, trust gate, a look that fetches and verifies the
-//!    card) and served rewritten to busbar's address and scheme, signed by the host ([`crate::fronted`]); without
+//!    card) and served rewritten to busbar's address and scheme, unsigned ([`crate::fronted`]); without
 //!    one it is refused here. `ListTasks` is never relayed either (an agent's own list names every caller's
 //!    tasks): once core grants the caller the agent, it is answered from the caller's own task records
 //!    ([`crate::list`]). A request naming an existing task
@@ -49,7 +49,7 @@ use crate::attempt::{classify, Verdict};
 use crate::card_verify::{self, Asked};
 use crate::connect::{self, Connect};
 use crate::dialect::BrowserLine;
-use crate::fronted::{self, Signature};
+use crate::fronted;
 use crate::grpc;
 use crate::health::{self, Health};
 use crate::ir::ContentFacts;
@@ -75,8 +75,6 @@ const ERR_PUSH_MINT: u16 = 7050;
 const CHECK_GATE: u32 = 1;
 const CHECK_VERIFY: u32 = 2;
 const CHECK_RESIGHTED: u32 = 3;
-/// The `check` word of the host's signature over a fronted agent's rewritten card.
-const CHECK_CARD_SIGN: u32 = 4;
 /// The audit action of a read of a fronted agent's card.
 const CARD_ACTION: &str = "agent.card";
 /// The upstream exchange a call goes out on once a look at the agent's card took exchange 0.
@@ -117,8 +115,6 @@ enum Stage {
     /// A push the agent made to busbar's callback endpoint moves the task: waiting on core's judge of the caller's
     /// callback before the delivery is queued.
     Delivering,
-    /// A fronted agent's card is rewritten: waiting on the host's signature over it before it is served.
-    Signing,
 }
 
 /// One A2A request in flight (the session type of IF 6.5).
@@ -228,8 +224,6 @@ pub struct Call {
     /// What busbar's own callback registration names (the agent's task id, the callback, the token), to spell it on
     /// the agent's leg.
     mirror_of: Option<(String, String, String)>,
-    /// A fronted agent's rewritten card, held while the host signs it ([`Stage::Signing`]).
-    served: Vec<u8>,
 }
 
 impl Call {
@@ -2542,7 +2536,6 @@ impl A2a {
                     .map_or_else(push::not_served, |callback| callback.answer(verdict));
                 s.refuse(out, &fail)
             }
-            Stage::Signing if flags & plane::P_SIGNED != 0 => card_signed(s, bytes, out),
             Stage::Delivering if flags & plane::P_JUDGED != 0 => {
                 // The caller's callback is judged again for every delivery: a host that turned private (or a
                 // verdict that is missing) queues nothing. The agent's push itself was taken either way.
@@ -3464,7 +3457,7 @@ impl A2a {
     }
 
     /// The look verified a fronted agent's card and the book serves it: rewrite it to busbar's address and scheme
-    /// ([`crate::fronted`]) and ask the host to sign exactly what will be served. A card that cannot be rewritten
+    /// ([`crate::fronted`]) and serve it unsigned: the host is asked to sign nothing. A card that cannot be rewritten
     /// (no endpoint of its own, no JSON-RPC interface, a backend address that survives) is refused, never relayed.
     fn serve_card<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
         let agent = s.agent.clone().unwrap_or_default();
@@ -3488,10 +3481,9 @@ impl A2a {
             .and_then(|card| fronted::rewrite(card, &at))
         {
             Ok(served) => {
-                fronted::ask_signature(out, &served, CHECK_CARD_SIGN)?;
-                s.served = served;
-                s.stage = Stage::Signing;
-                Ok(())
+                s.stage = Stage::Answered;
+                s.responded = true;
+                wire::respond(out, 200, "application/json", &served)
             }
             Err(why) => {
                 let fail = RpcFail::refused(
@@ -3503,36 +3495,6 @@ impl A2a {
             }
         }
     }
-}
-
-/// The host's word on a fronted agent's rewritten card: signed, the card carries busbar's signature and no other;
-/// no signing key, it is served unsigned; a key that would not sign refuses the card, so a missing signature always
-/// means "no key".
-fn card_signed<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
-    let Some(signature) = fronted::signature_in(bytes, CHECK_CARD_SIGN) else {
-        return Ok(());
-    };
-    let served = std::mem::take(&mut s.served);
-    let body = match signature {
-        Signature::By {
-            protected,
-            signature,
-        } => fronted::signed(&served, &protected, &signature),
-        Signature::NoKey => Some(served),
-        Signature::Refused(_) => None,
-    };
-    let Some(body) = body else {
-        let agent = s.agent.clone().unwrap_or_default();
-        let fail = RpcFail::refused(
-            503,
-            &format!("fronted agent `{agent}`'s card could not be signed"),
-        );
-        s.refuse(out, &fail)?;
-        return wire::audit(out, plane::AUDIT_REJECTED, CARD_ACTION, &agent);
-    };
-    s.stage = Stage::Answered;
-    s.responded = true;
-    wire::respond(out, 200, "application/json", &body)
 }
 
 /// The agent's answer to a `connect` card fetch, piece by piece. Nothing is relayed to the

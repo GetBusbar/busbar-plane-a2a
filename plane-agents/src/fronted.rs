@@ -12,18 +12,15 @@
 //!   offers none is refused;
 //! - the backend's security schemes and requirements are replaced, never merged, by exactly one scheme,
 //!   [`SCHEME`], a `Bearer` on the `authorization` header;
-//! - the vendor's `signatures` are dropped; busbar's replaces them when the host holds a signing key, and a card is
-//!   served unsigned only when it holds none.
+//! - the vendor's `signatures` are dropped and none replaces them: the card is served unsigned (SIGN is not in
+//!   the plane ABI: the plane asks core to sign nothing). A client authenticates it by the TLS of Busbar's address.
 //!
 //! The served bytes are the rewritten card's RFC 8785 canonical JSON ([`card_verify::payload`]): exactly what
-//! busbar signs, so a client verifies the signature over the document it was given.
+//! busbar serves, the same bytes for every read of the same card.
 
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::plane::{self, tag, SignRec, SignedRec};
-use busbar_plugin_abi::records::{Records, Writer};
 use sonic_rs::{
     json, JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Object, Value,
 };
@@ -69,7 +66,7 @@ pub(crate) const NO_BINDING: &str =
 pub(crate) const BACKEND_SURVIVES: &str =
     "the agent's backend address still appears in its card after the rewrite";
 
-/// The rewritten card, as served and as signed: its canonical JSON with `at`, the agent's busbar address, in every
+/// The rewritten card, its canonical JSON with `at`, the agent's busbar address, in every
 /// endpoint member. `Err` names why the card is not served at all.
 pub(crate) fn rewrite(mut card: Value, at: &str) -> Result<Vec<u8>, &'static str> {
     if card.get_type() != JsonType::Object {
@@ -139,86 +136,6 @@ fn install_security(members: &mut Object, modern: bool) {
     members.insert("securitySchemes", schemes);
 }
 
-/// SIGN the rewritten card: a detached JWS by the host's key over exactly the bytes served (core picks the key,
-/// the algorithm and the kid; the plane never holds a key).
-pub(crate) fn ask_signature<W: Writer>(out: &mut W, card: &[u8], check: u32) -> Result<(), Fail> {
-    out.put_pod_tail(
-        tag::SIGN,
-        &SignRec {
-            check,
-            flags: plane::SIGN_JWS_DETACHED,
-        },
-        card,
-    )?;
-    Ok(())
-}
-
-/// Core's word on [`ask_signature`].
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Signature {
-    /// Signed: the JWS's protected header and signature, base64url.
-    By {
-        protected: String,
-        signature: String,
-    },
-    /// The host holds no signing key: the card is served unsigned.
-    NoKey,
-    /// A key that would not sign: the card is refused, so a missing signature always means "no key".
-    Refused(u32),
-}
-
-/// The SIGNED answer under `check` in `bytes`; `None` when it carries none.
-pub(crate) fn signature_in(bytes: &[u8], check: u32) -> Option<Signature> {
-    let (head, nested) = Records::new(bytes)
-        .flatten()
-        .filter(|rec| rec.tag == tag::SIGNED)
-        .filter_map(|rec| rec.pod_tail::<SignedRec>().ok())
-        .find(|(head, _)| head.check == check)?;
-    match head.status {
-        0 => {}
-        refused::R_UNSUPPORTED => return Some(Signature::NoKey),
-        status => return Some(Signature::Refused(status)),
-    }
-    let mut protected = None;
-    let mut signature = None;
-    for rec in Records::new(nested).flatten() {
-        match rec.tag {
-            tag::SG_PROTECTED => protected = rec.text().ok().map(str::to_owned),
-            tag::SG_SIGNATURE => signature = rec.text().ok().map(str::to_owned),
-            _ => {}
-        }
-    }
-    Some(match (protected, signature) {
-        (Some(protected), Some(signature)) => Signature::By {
-            protected,
-            signature,
-        },
-        // A signed answer missing a piece is no signature: never served as if the host held no key.
-        _ => Signature::Refused(refused::R_INVALID),
-    })
-}
-
-/// The served card with busbar's signature as its `signatures` member; `None` when `card` is not the object
-/// [`rewrite`] made or the signature does not serialize.
-pub(crate) fn signed(card: &[u8], protected: &str, signature: &str) -> Option<Vec<u8>> {
-    let (b'{', b'}') = (*card.first()?, *card.last()?) else {
-        return None;
-    };
-    if card.len() < 2 {
-        return None;
-    }
-    let list = sonic_rs::to_vec(&json!([{"protected": protected, "signature": signature}])).ok()?;
-    let mut out = Vec::with_capacity(card.len() + list.len() + 16);
-    out.extend_from_slice(&card[..card.len() - 1]);
-    if card.len() > 2 {
-        out.push(b',');
-    }
-    out.extend_from_slice(b"\"signatures\":");
-    out.extend_from_slice(&list);
-    out.push(b'}');
-    Some(out)
-}
-
 /// Keep only the JSON-RPC entries of the interface list `list` (each entry's binding named by `binding`) and give
 /// each the address `at`. `None`: the card has no such list; `Some(offered)`: whether a JSON-RPC entry is left.
 fn keep_jsonrpc(card: &mut Value, list: &str, binding: &str, at: &str) -> Option<bool> {
@@ -237,7 +154,7 @@ fn keep_jsonrpc(card: &mut Value, list: &str, binding: &str, at: &str) -> Option
     Some(!entries.is_empty())
 }
 
-/// Rewrite whole backend URLs and check both string values and member names before signing.
+/// Rewrite whole backend URLs and check both string values and member names.
 fn redact(
     value: &mut Value,
     hosts: &BackendHosts,

@@ -223,9 +223,9 @@ A fronted card advertises exactly one security scheme, **`busbarA2aInbound`**, o
 
 ### What Busbar signs, and what it does not
 
-**Busbar's own public card is unsigned.** For a fronted agent, Busbar drops the vendor's `signatures` member during the rewrite and asks the host to sign the rewritten document with a detached JWS.
+**Busbar signs no agent card in 1.6.0.** Busbar's own public card is unsigned. For a fronted agent, Busbar drops the vendor's `signatures` member during the rewrite and serves the rewritten document unsigned, as its RFC 8785 canonical JSON; no other signature replaces the vendor's. A caller authenticates the card it reads by the TLS of Busbar's address.
 
-The host sets the JWS algorithm and key id. The plane serves the rewritten card unsigned when the host returns `R_UNSUPPORTED`. The host uses that status when no signer is configured or when the configured signer reports that it is unavailable. Other signing refusals, or a successful signing reply missing either JWS component, yield HTTP `503`.
+The plane asks the host to sign nothing: signing is not part of the plane interface in 1.6.0, so no plane can obtain a signature under a host key.
 
 **There is no message-level signing of outbound requests.** The per-task push-callback token, which authenticates a backend calling *in*, is a random value, not a signature (see [Push notifications](#push-notifications)). A push notification Busbar delivers to a caller's webhook is unsigned: it carries only what the caller set in its push config.
 

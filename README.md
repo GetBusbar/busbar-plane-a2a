@@ -23,7 +23,7 @@ set (`LOOKUP`), encodes one upstream request per attempt, says what each attempt
 relays the answer, and reports request and response bytes (`USAGE`).
 
 Busbar serves its public discovery card when configured with a public URL. For a fronted agent it verifies the
-upstream card, rewrites the endpoint and authentication fields, and asks the host to sign the published card.
+upstream card, rewrites the endpoint and authentication fields, and serves the published card unsigned.
 Operators can fetch and verify a registered agent's card with the `connect` operation. A push callback a client sets
 (the set verb, or an inline `configuration.pushNotificationConfig`) is never forwarded, so the caller's URL and
 credential never reach the agent: core judges the URL (`JUDGE`, OPEN_WEB, resolve and refuse private), anything
