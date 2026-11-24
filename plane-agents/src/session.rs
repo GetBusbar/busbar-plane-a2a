@@ -1326,9 +1326,10 @@ impl Plane for A2a {
         Ok(call)
     }
 
-    /// An A2A call has nothing left to say. A browser run the browser left mid-stream (or that core ended) is billed
-    /// here for what its last attempt sent and received, unless its END already stated it: dropping the exchange
-    /// then closes the agent's stream, which is the cancel (AG-UI has no cancel verb).
+    /// An A2A call has nothing left to say. A browser run states its running usage on every piece once the browser
+    /// has bytes (USAGE is cumulative: the last value per class wins); here it states whatever moved since, such as
+    /// bytes received before the first frame. Dropping the exchange then closes the agent's stream, which is the
+    /// cancel (AG-UI has no cancel verb).
     fn end(&self, _h: &Host, mut s: Call, out: &mut Out<'_>) -> Result<(), Fail> {
         if let Some(Run(run)) = s.run.as_mut() {
             run.settle(out)?;

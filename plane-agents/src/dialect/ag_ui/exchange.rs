@@ -28,8 +28,9 @@ pub struct RunExchange {
     sent: u64,
     /// Upstream body bytes: what the agent sent, on either line.
     received: u64,
-    /// USAGE was written for this attempt. It is stated at most once.
-    usage_stated: bool,
+    /// The (request, response) bytes last stated as USAGE. USAGE is cumulative (the last value per class wins), so
+    /// the running totals are restated whenever they moved; None until the first statement.
+    stated: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -95,7 +96,7 @@ impl RunExchange {
             screen,
             chat,
             received: 0,
-            usage_stated: false,
+            stated: None,
         })
     }
 
@@ -165,6 +166,11 @@ impl RunExchange {
         if !window.body.is_empty() {
             out.put(tag::BODY, &window.body)?;
         }
+        // Once the client has bytes, every piece states the running totals: a session core drops without `end`
+        // (abort, timeout, shutdown) is billed from the USAGE it already holds.
+        if self.committed {
+            self.usage(out)?;
+        }
         if ending || broken {
             out.put(tag::END, &[])?;
             self.usage(out)?;
@@ -188,8 +194,8 @@ impl RunExchange {
         Ok(())
     }
 
-    /// State the request and response bytes not yet stated, for a client that went away before the
-    /// run ended. Nothing is stated twice, and an attempt that failed before the client saw anything
+    /// State the running request and response bytes, for a client that went away before the run ended.
+    /// Totals already stated are not repeated, and an attempt that failed before the client saw anything
     /// (core retries it or refuses the call) states nothing, as at its failure.
     pub fn settle(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
         if self.sent == 0 || (self.stream.is_none() && !self.committed) {
@@ -259,11 +265,13 @@ impl RunExchange {
         )
     }
 
+    /// The running totals as USAGE, unless they are the ones last stated.
     fn usage(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
-        if self.usage_stated {
+        let totals = (self.sent, self.received);
+        if self.stated == Some(totals) {
             return Ok(());
         }
-        self.usage_stated = true;
+        self.stated = Some(totals);
         wire::usage(out, CLASS_REQUEST_BYTES, self.sent)?;
         wire::usage(out, CLASS_RESPONSE_BYTES, self.received)
     }
