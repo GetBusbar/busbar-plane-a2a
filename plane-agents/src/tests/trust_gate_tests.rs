@@ -511,6 +511,32 @@ fn held_at_trust_gate(binding: Binding, body: &[u8], limit: usize) -> Call {
 }
 
 #[test]
+fn a_noncanonical_selector_in_a_hook_candidate_keeps_the_admitted_bodies() {
+    let candidate = br#"{"messages":[{"content":{"message":{"taskId":"t1","task_id":null}}}]}"#;
+    for (binding, held) in [
+        (Binding::JsonRpc, HELD_RPC),
+        (Binding::Rest, br#"{"message":{"taskId":"t1"}}"#.as_slice()),
+        (
+            Binding::Grpc,
+            br#"{"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"taskId":"t1"}}}"#,
+        ),
+    ] {
+        let mut call = held_at_trust_gate(binding, held, 1024);
+        let prepared = call.prepare_body(held, None).expect("admitted body");
+        assert!(prepared.is_some());
+        call.upstream_body = prepared.clone();
+        call.stage = Stage::Forwarded;
+
+        let mut out = Reply::new();
+        let fail = rewrite_submission(&mut call, candidate, &mut out).expect_err("not applied");
+        assert_eq!(fail.error(), ERR_REWRITE_NOT_APPLIED);
+        assert!(out.as_bytes().is_empty());
+        assert_eq!(call.body, held);
+        assert_eq!(call.upstream_body, prepared);
+    }
+}
+
+#[test]
 fn the_trust_gate_refuses_over_budget_rewrites_before_forward_or_card_fetch() {
     for cached in [false, true] {
         let a2a = a2a("cert_spki", "5s");

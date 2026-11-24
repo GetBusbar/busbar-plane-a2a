@@ -21,6 +21,7 @@ use busbar_plugin_abi::plane;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use sonic_rs::{Array, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Object, Value};
 
+use crate::json::members;
 use crate::proto::{self, Op};
 
 /// How long a terminal task stays readable after the plane saw it end (1.5.5's `TERMINAL_TTL_SECS`).
@@ -291,38 +292,28 @@ pub(crate) fn to_agent(
 /// an explicit string id has the same precedence over the resource name as in `proto::task_reference`.
 /// REST task verbs are bound by the path. Send and stream select a task through each message's taskId.
 fn matches_admitted_task(root: &Value, op: Op, rpc: bool, admitted: Option<&str>) -> bool {
-    let matches = |params: &Value| {
-        if op.creates_task() {
-            let mut messages = members(params, "message");
-            let message_matches = |message| {
-                all_name_task(
-                    members(message, "taskId").map(|value| value.as_str()),
-                    admitted,
-                )
-            };
-            messages.next().map_or(admitted.is_none(), &message_matches)
-                && messages.all(message_matches)
-        } else {
-            let mut ids = members(params, "id").map(|value| value.as_str());
-            let first = ids.next().flatten();
-            if ids.any(|id| id != first) {
-                return false;
-            }
-            if first.is_some() {
-                return first == admitted;
-            }
-            all_name_task(
-                members(params, "name").map(|value| value.as_str().and_then(proto::task_of_name)),
-                admitted,
-            )
-        }
-    };
-    if rpc && (op.creates_task() || op.needs_task()) {
-        let mut params = members(root, "params");
-        params.next().map_or(admitted.is_none(), &matches) && params.all(matches)
-    } else {
-        !op.creates_task() || matches(root)
+    if op.creates_task() {
+        return proto::message_task(root, rpc).is_ok_and(|selected| selected == admitted);
     }
+    if !rpc || !op.needs_task() {
+        return true;
+    }
+    let matches = |params: &Value| {
+        let mut ids = members(params, "id").map(|value| value.as_str());
+        let first = ids.next().flatten();
+        if ids.any(|id| id != first) {
+            return false;
+        }
+        if first.is_some() {
+            return first == admitted;
+        }
+        all_name_task(
+            members(params, "name").map(|value| value.as_str().and_then(proto::task_of_name)),
+            admitted,
+        )
+    };
+    let mut params = members(root, "params");
+    params.next().map_or(admitted.is_none(), &matches) && params.all(matches)
 }
 
 fn all_name_task<'a>(
@@ -330,14 +321,6 @@ fn all_name_task<'a>(
     task: Option<&str>,
 ) -> bool {
     values.next().flatten() == task && values.all(|candidate| candidate == task)
-}
-
-fn members<'a>(value: &'a Value, key: &'a str) -> impl Iterator<Item = &'a Value> {
-    value
-        .as_object()
-        .into_iter()
-        .flat_map(Object::iter)
-        .filter_map(move |(name, value)| (name == key).then_some(value))
 }
 
 struct RewriteCount {

@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use sonic_rs::Value;
+use sonic_rs::{JsonContainerTrait, Object, Value};
 
 /// The deepest `{`/`[` nesting read: the contract's `MAX_JSON_DEPTH`.
 pub(crate) const MAX_JSON_DEPTH: usize = 128;
@@ -44,6 +44,15 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Value, Unread> {
         return Err(Unread::TooDeep);
     }
     sonic_rs::from_slice(bytes).map_err(Unread::Invalid)
+}
+
+/// Every occurrence of a decoded member name in the parsed object.
+pub(crate) fn members<'a>(value: &'a Value, key: &'a str) -> impl Iterator<Item = &'a Value> {
+    value
+        .as_object()
+        .into_iter()
+        .flat_map(Object::iter)
+        .filter_map(move |(name, value)| (name == key).then_some(value))
 }
 
 /// Does `bytes` nest `{`/`[` deeper than `max`? Brackets inside strings are not nesting.

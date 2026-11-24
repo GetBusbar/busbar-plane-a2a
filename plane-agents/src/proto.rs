@@ -5,7 +5,7 @@
 //! HTTP+JSON), which agent and task it names, and what an A2A error looks like on the wire. No host, no records.
 
 use serde::Serialize;
-use sonic_rs::{JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Object, Value};
 
 use crate::json;
 
@@ -257,19 +257,50 @@ pub(crate) fn task_reference(params: &Value) -> Option<&str> {
     })
 }
 
-/// The task a message continues (`message.taskId`).
-pub(crate) fn message_task(root: &Value) -> Option<String> {
-    root.get("message")?
-        .get("taskId")?
-        .as_str()
-        .map(str::to_owned)
+/// The task a send or stream continues. All protocol containers must agree on the task or its
+/// absence. Only the canonical direct `message.taskId` names a task.
+pub(crate) fn message_task(root: &Value, rpc: bool) -> Result<Option<&str>, &'static str> {
+    if rpc {
+        agreed_message_task(json::members(root, "params").map(message_params_task))
+    } else {
+        message_params_task(root)
+    }
+}
+
+fn message_params_task(params: &Value) -> Result<Option<&str>, &'static str> {
+    agreed_message_task(json::members(params, "message").map(message_selector))
+}
+
+fn message_selector(message: &Value) -> Result<Option<&str>, &'static str> {
+    let tasks = message
+        .as_object()
+        .into_iter()
+        .flat_map(Object::iter)
+        .filter_map(|(key, value)| match key {
+            "taskId" => Some(Ok(value.as_str())),
+            "task_id" => Some(Err("use message.taskId to select a task")),
+            _ => {}
+        });
+    agreed_message_task(tasks)
+}
+
+fn agreed_message_task<'a>(
+    mut tasks: impl Iterator<Item = Result<Option<&'a str>, &'static str>>,
+) -> Result<Option<&'a str>, &'static str> {
+    let task = tasks.next().transpose()?.flatten();
+    for candidate in tasks {
+        if candidate? != task {
+            return Err("the message task selectors disagree");
+        }
+    }
+    Ok(task)
 }
 
 /// Understand one JSON-RPC request, `root` being its body as read ([`json::parse`]).
 ///
 /// # Errors
 /// -32600 for a body that is not a JSON-RPC 2.0 request, -32601 for an unknown method, -32602 for a task verb
-/// with no task. Errors echo a valid request `id`; an invalid id is answered with null.
+/// with no task or an ambiguous message task selector. Errors echo a valid request `id`.
 pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
     if !root.is_object() {
         return Err(RpcFail::invalid_request("a JSON-RPC request is one object"));
@@ -280,13 +311,17 @@ pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
             "the request id must be a string, number, or null",
         ));
     }
-    if root.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
-        return Err(
-            RpcFail::invalid_request("the jsonrpc version must be 2.0").with_id(id.cloned())
-        );
+    let mut methods = json::members(root, "method");
+    let method = methods.next();
+    if methods.next().is_some() {
+        let id = id.filter(|_| json::members(root, "id").nth(1).is_none());
+        return Err(RpcFail::invalid_request("the request repeats method").with_id(id.cloned()));
     }
     let id = id.cloned();
-    let Some(method) = root.get("method").and_then(|m| m.as_str()) else {
+    if root.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Err(RpcFail::invalid_request("the jsonrpc version must be 2.0").with_id(id));
+    }
+    let Some(method) = method.and_then(|method| method.as_str()) else {
         return Err(RpcFail::invalid_request("the request names no method").with_id(id));
     };
     let Some(op) = op_of(method) else {
@@ -306,7 +341,9 @@ pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
             task.map(str::to_owned)
         })
     } else if op.creates_task() {
-        params.and_then(message_task)
+        message_task(root, true)
+            .map_err(|detail| RpcFail::invalid_params(detail).with_id(id.clone()))?
+            .map(str::to_owned)
     } else {
         None
     };

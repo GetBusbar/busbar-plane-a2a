@@ -705,11 +705,13 @@ impl Plane for A2a {
                     // No route takes any other method: the refusal names it as the routes spell methods.
                     None => proto::parse_rest(&req.method.get().to_ascii_uppercase(), loc.rest),
                 };
-                parsed.map(|mut p| {
+                parsed.and_then(|mut p| {
                     if p.op.creates_task() {
-                        p.task = read().as_ref().ok().and_then(proto::message_task);
+                        p.task = rest_message_task(read())
+                            .map_err(RpcFail::invalid_params)?
+                            .map(str::to_owned);
                     }
-                    p
+                    Ok(p)
                 })
             }
             (Binding::Rest, _) => Err(RpcFail::method_not_found(path)),
@@ -1070,11 +1072,13 @@ fn rewrite_submission<W: Writer>(
     let moved = match s.binding {
         Binding::JsonRpc | Binding::Grpc => match read.as_ref().ok().map(proto::parse_rpc) {
             Some(Ok(parsed)) if parsed.op == s.op => parsed.task != s.task,
+            Some(Err(_)) if s.op.creates_task() => return Err(not_applied(TASK_REWRITE_REFUSAL)),
             _ => return Err(not_applied("a rewrite keeps the method a request names")),
         },
-        Binding::Rest => {
-            s.op.creates_task() && read.as_ref().ok().and_then(proto::message_task) != s.task
+        Binding::Rest if s.op.creates_task() => {
+            rest_message_task(&read).map_err(not_applied)? != s.task.as_deref()
         }
+        Binding::Rest => false,
     };
     if moved {
         return Err(not_applied(
@@ -1095,6 +1099,13 @@ fn rewrite_submission<W: Writer>(
     s.body = body;
     s.upstream_body = upstream_body;
     Ok(())
+}
+
+fn rest_message_task(read: &Result<Value, Unread>) -> Result<Option<&str>, &'static str> {
+    match read {
+        Ok(root) => proto::message_task(root, false),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Exchange 0 for the agent at `base`: a `connect`'s card fetch, a look's card fetch (afresh on each attempt), or
