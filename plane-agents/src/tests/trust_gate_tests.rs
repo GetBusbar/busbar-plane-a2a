@@ -50,6 +50,8 @@ fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
         converted: None,
         push_ca: None,
         finished: Default::default(),
+        push_lookups: Default::default(),
+        push_installs: Default::default(),
     }
 }
 

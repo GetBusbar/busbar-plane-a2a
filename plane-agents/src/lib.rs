@@ -381,6 +381,10 @@ pub struct A2a {
     pub(crate) push_ca: Option<u32>,
     /// The ids of the finished tasks this instance holds, oldest first; past 4096 the oldest record is deleted.
     pub(crate) finished: std::sync::Mutex<std::collections::VecDeque<String>>,
+    /// Only active caller-scoped push lookups; terminal observations invalidate their generations.
+    pub(crate) push_lookups: push::Lookups,
+    /// Serialize config installation and the instance-wide capacity check.
+    pub(crate) push_installs: std::sync::Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -413,6 +417,8 @@ impl Open for A2a {
             converted,
             push_ca: s.push_ca,
             finished: std::sync::Mutex::default(),
+            push_lookups: Default::default(),
+            push_installs: Default::default(),
         })
     }
 

@@ -40,6 +40,8 @@ fn a2a() -> A2a {
         converted: None,
         push_ca: None,
         finished: Default::default(),
+        push_lookups: Default::default(),
+        push_installs: Default::default(),
     }
 }
 
@@ -441,6 +443,7 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
 fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
     let a2a = a2a();
     let mut s = with_callback(Op::PushSet, Stage::Looking);
+    s.push_lookup = Some(a2a.push_lookups.begin("t1"));
     let mut out = Reply::new();
     a2a.core_answer(
         &mut s,
@@ -524,6 +527,8 @@ fn every_push_config_verb_is_not_supported_when_the_card_says_false() {
         converted: None,
         push_ca: None,
         finished: Default::default(),
+        push_lookups: Default::default(),
+        push_installs: Default::default(),
     };
     for op in [Op::PushSet, Op::PushGet, Op::PushList, Op::PushDelete] {
         let fail = http
@@ -552,6 +557,7 @@ fn pending_push_set(a2a: &A2a, ours: &str, far: &str) -> Call {
         task: Some(ours.to_owned()),
         ..with_callback(Op::PushSet, Stage::Looking)
     };
+    s.push_lookup = Some(a2a.push_lookups.begin(ours));
     a2a.core_answer(
         &mut s,
         plane::P_LOOKUP,
@@ -610,6 +616,7 @@ fn a_terminal_token_callback_retires_an_inflight_replacement() {
     let authorization = format!("Bearer {}", push::token("far-1", &[7; 32]));
     let answer = push::inbound(
         a2a.agents.values().map(|agent| &agent.pushes),
+        &a2a.push_lookups,
         Some(authorization.as_bytes()),
         br#"{"id":"far-1","status":{"state":"completed"}}"#,
         100,
@@ -721,6 +728,13 @@ fn push_capacity_is_checked_when_tokens_finish_across_agent_books() {
             ids: Some(crate::task::Ids::held(ours.to_owned(), far.to_owned())),
             ..with_callback(Op::PushSet, Stage::Judging)
         };
+        let lookup = a2a.push_lookups.begin(ours);
+        s.push_reservation = Some(
+            a2a.agents[agent]
+                .pushes
+                .reserve(far, &lookup)
+                .expect("reserved"),
+        );
         a2a.push_judged(&mut s, plane::DEST_ALLOWED, &mut Reply::new())
             .expect("judged");
         assert_eq!(s.stage, Stage::Minting);
@@ -761,4 +775,31 @@ fn push_capacity_is_checked_when_tokens_finish_across_agent_books() {
             .url,
         "https://hooks.example.com/replaced"
     );
+}
+
+#[test]
+fn terminal_during_scoped_lookup_invalidates_only_the_waiting_generation() {
+    let gateway = push_lifetime_gateway();
+    let mut waiting = Call {
+        push_lookup: Some(gateway.push_lookups.begin("t1")),
+        ..with_callback(Op::PushSet, Stage::Looking)
+    };
+    observe_completed(&gateway, "t1", "far-1");
+    let mut out = Reply::new();
+    gateway
+        .core_answer(
+            &mut waiting,
+            plane::P_LOOKUP,
+            hit("t1", "vendor\nworking\nfar-1").as_bytes(),
+            &mut out,
+            &super::unhashed,
+        )
+        .expect("delayed lookup");
+    assert_eq!(waiting.stage, Stage::Answered);
+    assert!(!tags(&out).contains(&tag::JUDGE));
+    assert!(!gateway.push_lookups.watching("t1"));
+    assert!(gateway.agents["vendor"].pushes.is_idle());
+    // No permanent tombstone: a fresh scoped lookup is the authoritative source of liveness.
+    let fresh = pending_push_set(&gateway, "t1", "far-1");
+    assert_eq!(fresh.stage, Stage::Minting);
 }

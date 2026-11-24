@@ -202,6 +202,10 @@ pub struct Call {
     push_set: Option<push::SetCfg>,
     /// The config id a push-config get or delete names.
     push_named: Option<String>,
+    /// Watches locally observed terminal state while the caller-scoped lookup is outstanding.
+    push_lookup: Option<push::Lookup>,
+    /// Owns the backend task slot while a push set is prepared and mirrored.
+    push_reservation: Option<push::Reservation>,
     /// The push-config verb is spelled in A2A v1.0 ([`push::v1`]): it is answered (and mirrored) in v1.0's shapes.
     push_v1: bool,
     /// Busbar's own callback registration for the agent (the mirror of a set): while it is held, the call to the
@@ -301,6 +305,8 @@ impl Call {
     /// plane's own status), on JSON-RPC as on HTTP+JSON, never a `200`: a client tells a refusal from a served call
     /// by its status. gRPC ends the call with its own status in the trailers.
     fn refuse<W: Writer>(&mut self, out: &mut W, fail: &RpcFail) -> Result<(), Fail> {
+        drop(self.push_lookup.take());
+        drop(self.push_reservation.take());
         self.stage = Stage::Answered;
         self.responded = true;
         if self.binding == Binding::Grpc {
@@ -787,6 +793,7 @@ impl Plane for A2a {
         if let Some(task) = &call.task {
             // An existing task: only the caller's own record says which agent holds it. Its id is the
             // anonymous caller's caller reference (HANDLE): a foreign or guessed id finds no record.
+            call.push_lookup = (call.op == Op::PushSet).then(|| self.push_lookups.begin(task));
             handle(out, task)?;
             out.put_pod_tail(
                 tag::LOOKUP,
@@ -879,9 +886,8 @@ impl Plane for A2a {
             plane::FROM_UPSTREAM => {
                 from_upstream(h, s, flags, bytes, out)?;
                 self.keep_finished(s, out)?;
-                if flags & plane::P_END != 0 {
-                    self.push_observe(s);
-                }
+                // Every local observation can invalidate a pending set, even before a stream ends.
+                self.push_observe(s);
                 Ok(())
             }
             plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 && unaccepted(s, bytes) => {
@@ -1421,7 +1427,10 @@ fn from_upstream(
         // Busbar's own registration with the agent: best effort, billed nothing, and whatever the agent answers
         // (or if the exchange fails) the caller is answered its config. Nothing the agent says is relayed.
         if !s.responded && flags & (plane::P_HEAD | plane::P_ERROR) != 0 {
-            return set_answer(s, out);
+            set_answer(s, out)?;
+        }
+        if flags & (plane::P_END | plane::P_ERROR) != 0 {
+            drop(s.push_reservation.take());
         }
         return Ok(());
     }
@@ -1953,6 +1962,7 @@ impl A2a {
         if flags & plane::P_EXHAUSTED != 0 {
             if s.mirror.is_some() {
                 // Busbar's own registration with the agent is best effort: the caller's set stands.
+                drop(s.push_reservation.take());
                 return set_answer(s, out);
             }
             let (status, text) = refusal_of(bytes);
@@ -1986,6 +1996,15 @@ impl A2a {
         if let Some(held) = &mut hit {
             s.held_state = held.state;
             s.held_context = held.context.take().map(Cow::into_owned);
+            if let Some(state) = held.state.filter(|state| task::is_terminal(state)) {
+                if let Some(agent) = self.agents.get(held.agent) {
+                    if let (Some(far), Some(ours)) = (held.far, s.task.as_deref()) {
+                        agent.pushes.observe(&self.push_lookups, far, ours, state);
+                    } else if let Some(ours) = s.task.as_deref() {
+                        self.push_lookups.retire(ours);
+                    }
+                }
+            }
         }
         match s.stage {
             // A record that names no agent's id holds a task nothing may be sent to the agent about: only a
@@ -2267,7 +2286,7 @@ impl A2a {
             ..Call::default()
         };
         let books = self.agents.values().map(|agent| &agent.pushes);
-        match push::inbound(books, authorization, body, h.now_s()) {
+        match push::inbound(books, &self.push_lookups, authorization, body, h.now_s()) {
             push::Inbound::Refused {
                 status,
                 text,
@@ -2313,6 +2332,15 @@ impl A2a {
                 );
                 return s.refuse(out, &fail);
             }
+            let Some(lookup) = s.push_lookup.take() else {
+                return Err(Fail::unsupported());
+            };
+            if let Some((agent, _, far)) = self.push_task(s) {
+                match agent.pushes.reserve(&far, &lookup) {
+                    Ok(reservation) => s.push_reservation = Some(reservation),
+                    Err(fail) => return s.refuse(out, &fail),
+                }
+            }
             return admit(s, out);
         }
         let Some((agent, ours, far)) = self.push_task(s) else {
@@ -2354,8 +2382,10 @@ impl A2a {
                 push_reply(s, out, &answer)
             }
             _ => {
-                if found.is_none() || !agent.pushes.forget(&far, &ours) {
-                    return s.refuse(out, &missing());
+                match agent.pushes.delete(&far, &ours, named.as_deref()) {
+                    Ok(true) => {}
+                    Ok(false) => return s.refuse(out, &missing()),
+                    Err(fail) => return s.refuse(out, &fail),
                 }
                 let answer = if v1 {
                     push::Answer::DeletedV1 {}
@@ -2432,18 +2462,28 @@ impl A2a {
         mac: Option<[u8; 32]>,
         out: &mut W,
     ) -> Result<(), Fail> {
-        let (Some((agent, ours, far)), Some(callback)) = (self.push_task(s), s.callback.clone())
-        else {
+        let (Some((_, ours, far)), Some(callback), Some(reservation)) = (
+            self.push_task(s),
+            s.callback.clone(),
+            s.push_reservation.take(),
+        ) else {
             let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
             return s.refuse(out, &fail);
         };
         // A set that named neither an id nor a credential is the default config.
         let named = push::SetCfg::default();
         let set = s.push_set.as_ref().unwrap_or(&named);
-        agent.pushes.hold(
-            &far,
-            push::Reg::new(&ours, mac, set, &callback, s.push_v1, s.held_state),
-        );
+        let reg = push::Reg::new(&ours, mac, set, &callback, s.push_v1, s.held_state);
+        let installed = {
+            let _install = self
+                .push_installs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reservation.hold(reg, self.pushes_held() >= push::HELD_MAX)
+        };
+        if let Err(fail) = installed {
+            return s.refuse(out, &fail);
+        }
         let (Some(mac), Some(at)) = (mac, self.callback()) else {
             return set_answer(s, out);
         };
@@ -2457,6 +2497,7 @@ impl A2a {
         )?);
         // Spelled again on the agent's own leg once its card is read, when that is another ([`encode_call`]).
         s.mirror_of = Some((far, at.to_owned(), token));
+        s.push_reservation = Some(reservation);
         serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
         s.stage = Stage::Trusting;
         Ok(())
@@ -2474,11 +2515,16 @@ impl A2a {
         ) else {
             return;
         };
-        if agent.pushes.is_empty() {
-            return;
-        }
-        if let Some(state) = s.seen_task().state {
-            agent.pushes.observe(far, &ids.ours, state);
+        if self.push_lookups.watching(&ids.ours) || !agent.pushes.is_idle() {
+            if let Some(state) = s
+                .held_state
+                .filter(|state| task::is_terminal(state))
+                .or_else(|| s.seen_task().state)
+            {
+                agent
+                    .pushes
+                    .observe(&self.push_lookups, far, &ids.ours, state);
+            }
         }
     }
 }
@@ -2612,6 +2658,7 @@ fn not_serving<W: Writer>(
         if let Some(look) = s.look.as_mut() {
             look.step = Step::Done;
         }
+        drop(s.push_reservation.take());
         return set_answer(s, out);
     }
     let agent = s.agent.clone().unwrap_or_default();
@@ -2643,6 +2690,7 @@ fn unreachable<W: Writer>(s: &mut Call, out: &mut W, fail: &RpcFail) -> Result<(
     }
     if s.mirror.is_some() {
         // Busbar's own registration is best effort: the caller's set stands.
+        drop(s.push_reservation.take());
         return set_answer(s, out);
     }
     let agent = s.agent.clone().unwrap_or_default();
@@ -3091,6 +3139,8 @@ mod grant_kind_tests {
             converted: None,
             push_ca: None,
             finished: Default::default(),
+            push_lookups: Default::default(),
+            push_installs: Default::default(),
         }
     }
 
