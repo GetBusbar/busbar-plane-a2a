@@ -66,6 +66,7 @@ use crate::{route, A2a, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 const ERR_REWRITE_NOT_APPLIED: u16 = 7045;
 /// `a2a-hook-rewrite-unreadable`: a hook's rewrite is not a conversation's messages list.
 const ERR_REWRITE_UNREADABLE: u16 = 7046;
+const TASK_REWRITE_REFUSAL: &str = "the request could not be rewritten for the agent";
 const ERR_PUSH_MINT: u16 = 7050;
 /// The `check` words of the delegation path's trust intents: the gate before any FORWARD, the card's signature
 /// on a look, and the book's word on the card a look just sighted.
@@ -135,8 +136,12 @@ pub struct Call {
     http_method: &'static str,
     /// REST path after the mount plus its query; empty for JSON-RPC.
     tail: String,
-    /// What the agent is sent: the request's body, a gRPC call's composed to JSON-RPC.
+    /// The caller's request body, composed to JSON-RPC for gRPC. Hooks read and replace this form.
     body: Vec<u8>,
+    /// The accepted copy with task ids rewritten, when different from the caller's body.
+    upstream_body: Option<Vec<u8>>,
+    #[cfg(test)]
+    test_rewrite_limit: Option<usize>,
     version: Option<Vec<u8>>,
     extensions: Option<Vec<u8>>,
     /// The push callback the request sets, read by the plane; judged by core and never relayed.
@@ -245,6 +250,38 @@ impl Call {
             Binding::Grpc => Leg::new(Binding::JsonRpc, true),
             _ => self.caller_leg(),
         }
+    }
+
+    fn named_task(&self) -> Option<(&str, &str)> {
+        let ids = self.ids.as_ref()?;
+        Some((ids.ours.as_str(), ids.far.as_deref()?))
+    }
+
+    fn prepare_body(
+        &self,
+        body: &[u8],
+        read: Option<&Result<Value, Unread>>,
+    ) -> Result<Option<Vec<u8>>, task::RequestRewriteError> {
+        let named = self.named_task();
+        if self.mirror.is_some() || (named.is_none() && !self.op.creates_task()) || body.is_empty()
+        {
+            return Ok(None);
+        }
+        let parsed;
+        let read = match read {
+            Some(read) => read,
+            None => {
+                parsed = json::parse(body);
+                &parsed
+            }
+        };
+        let Ok(root) = read else {
+            return Ok(None);
+        };
+        let limit = body.len().max(leg::HELD_MAX);
+        #[cfg(test)]
+        let limit = self.test_rewrite_limit.unwrap_or(limit);
+        task::to_agent(self.op, self.binding != Binding::Rest, root, named, limit)
     }
 
     /// The leg the agent is reached over, as its card declared it in `word` ([`leg::declared`]). A call that cannot
@@ -969,61 +1006,7 @@ impl Plane for A2a {
         conversation: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        if s.stage != Stage::Forwarded {
-            return Err(not_applied("this request holds no submission to rewrite"));
-        }
-        let params = projection::rewritten(conversation.get()).map_err(|unfit| match unfit {
-            Unfit::Unreadable => Fail::refused_because(
-                refused::R_INVALID,
-                "the rewrite is not a conversation's messages list",
-            )
-            .with_error(ERR_REWRITE_UNREADABLE),
-            Unfit::NoParams => not_applied("the rewrite's messages yield no params object"),
-        })?;
-        if projection::bodyless(s.binding, &s.body) {
-            // Its params are its path and query, which a rewrite does not re-encode: unchanged is a no-op.
-            let held = s
-                .task
-                .as_deref()
-                .and_then(|task| projection::path_params(task, query_of(&s.tail)));
-            return match held {
-                Some(held) if projection::same_params(&held, &params) => {
-                    put_facts(held.chars(), s.op.streams(), out)
-                }
-                _ => Err(not_applied(
-                    "a request without a body takes its params from its path, which a rewrite does not change",
-                )),
-            };
-        }
-        let Some(body) = projection::with_params(s.binding, &s.body, &params) else {
-            return Err(not_applied("this request carries no params to rewrite"));
-        };
-        // The rewritten request, read once for the three things it must not change.
-        let read = json::parse(&body);
-        let moved = match s.binding {
-            Binding::JsonRpc | Binding::Grpc => match read.as_ref().ok().map(proto::parse_rpc) {
-                Some(Ok(parsed)) if parsed.op == s.op => parsed.task != s.task,
-                _ => return Err(not_applied("a rewrite keeps the method a request names")),
-            },
-            Binding::Rest => {
-                s.op.creates_task() && read.as_ref().ok().and_then(proto::message_task) != s.task
-            }
-        };
-        if moved {
-            return Err(not_applied(
-                "a rewrite does not change the task a request names",
-            ));
-        }
-        if push::callback(s.op, s.binding, || &read).is_some() {
-            return Err(not_applied("a rewrite does not set a push callback"));
-        }
-        let chars =
-            projection::params(s.binding, &body, None, "", || &read).map(|held| held.chars());
-        s.body = body;
-        match chars {
-            Some(chars) => put_facts(chars, s.op.streams(), out),
-            None => Ok(()),
-        }
+        rewrite_submission(s, conversation.get(), out)
     }
 
     fn render(
@@ -1046,6 +1029,72 @@ impl Plane for A2a {
         let body = proto::error_body(binding, None, &fail);
         wire::respond(out, status, "application/json", &body)
     }
+}
+
+fn rewrite_submission<W: Writer>(
+    s: &mut Call,
+    conversation: &[u8],
+    out: &mut W,
+) -> Result<(), Fail> {
+    if s.stage != Stage::Forwarded {
+        return Err(not_applied("this request holds no submission to rewrite"));
+    }
+    let params = projection::rewritten(conversation).map_err(|unfit| match unfit {
+        Unfit::Unreadable => Fail::refused_because(
+            refused::R_INVALID,
+            "the rewrite is not a conversation's messages list",
+        )
+        .with_error(ERR_REWRITE_UNREADABLE),
+        Unfit::NoParams => not_applied("the rewrite's messages yield no params object"),
+    })?;
+    if projection::bodyless(s.binding, &s.body) {
+        // Its params are its path and query, which a rewrite does not re-encode: unchanged is a no-op.
+        let held = s
+            .task
+            .as_deref()
+            .and_then(|task| projection::path_params(task, query_of(&s.tail)));
+        return match held {
+            Some(held) if projection::same_params(&held, &params) => {
+                put_facts(held.chars(), s.op.streams(), out)
+            }
+            _ => Err(not_applied(
+                "a request without a body takes its params from its path, which a rewrite does not change",
+            )),
+        };
+    }
+    let Some(body) = projection::with_params(s.binding, &s.body, &params) else {
+        return Err(not_applied("this request carries no params to rewrite"));
+    };
+    // The rewritten request, read once for the three things it must not change.
+    let read = json::parse(&body);
+    let moved = match s.binding {
+        Binding::JsonRpc | Binding::Grpc => match read.as_ref().ok().map(proto::parse_rpc) {
+            Some(Ok(parsed)) if parsed.op == s.op => parsed.task != s.task,
+            _ => return Err(not_applied("a rewrite keeps the method a request names")),
+        },
+        Binding::Rest => {
+            s.op.creates_task() && read.as_ref().ok().and_then(proto::message_task) != s.task
+        }
+    };
+    if moved {
+        return Err(not_applied(
+            "a rewrite does not change the task a request names",
+        ));
+    }
+    if push::callback(s.op, s.binding, || &read).is_some() {
+        return Err(not_applied("a rewrite does not set a push callback"));
+    }
+    let upstream_body = s
+        .prepare_body(&body, Some(&read))
+        .map_err(|_| not_applied(TASK_REWRITE_REFUSAL))?;
+    if let Some(chars) =
+        projection::params(s.binding, &body, None, "", || &read).map(|held| held.chars())
+    {
+        put_facts(chars, s.op.streams(), out)?;
+    }
+    s.body = body;
+    s.upstream_body = upstream_body;
+    Ok(())
 }
 
 /// Exchange 0 for the agent at `base`: a `connect`'s card fetch, a look's card fetch (afresh on each attempt), or
@@ -1124,10 +1173,7 @@ fn encode_call<W: Writer>(
     s.dialled = true;
     s.answer = None;
     // A task the caller names by busbar's id reaches the agent under the agent's own id (docs/a2a.md "Task ids").
-    let named = s
-        .ids
-        .as_ref()
-        .and_then(|ids| Some((ids.ours.as_str(), ids.far.as_deref()?)));
+    let named = s.named_task();
     if let (Some(to), Some((far_task, at, token)), true) =
         (s.far, s.mirror_of.as_ref(), s.mirror.is_some())
     {
@@ -1135,11 +1181,7 @@ fn encode_call<W: Writer>(
         let sent = leg::mirror(to, far_task, at, token)?;
         return put_outbound(out, base, &sent, to, opening, "application/json", None);
     }
-    // Only the upstream copy is rewritten, including fresh sends which have no agent task id yet.
-    let spliced = (s.mirror.is_none() && (named.is_some() || s.op.creates_task()))
-        .then(|| task::to_agent(s.binding != Binding::Rest, &s.body, named))
-        .flatten();
-    let body = spliced.as_deref().unwrap_or(s.body.as_slice());
+    let body = s.upstream_body.as_deref().unwrap_or(s.body.as_slice());
     if let (Some(to), None) = (s.far, &s.mirror) {
         let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
         let tail = tail.as_deref().unwrap_or(s.tail.as_str());
@@ -3010,6 +3052,14 @@ impl A2a {
             let fail = RpcFail::refused(404, &format!("no such agent: {name}"));
             return s.refuse(out, &fail);
         };
+        // Prepare the upstream body before admitting the call or initiating a card fetch.
+        s.upstream_body = match s.prepare_body(&s.body, None) {
+            Ok(body) => body,
+            Err(_) => {
+                s.refuse(out, &RpcFail::invalid_params(TASK_REWRITE_REFUSAL))?;
+                return wire::audit(out, plane::AUDIT_REJECTED, action_of(s.op), &name);
+            }
+        };
         // A card read always looks: what is served is the card fetched and verified now, never a remembered one.
         let cached = if s.op == Op::Card {
             None
@@ -3754,6 +3804,7 @@ mod translated_tasks {
             ..Call::default()
         };
         let mut out = Reply::new();
+        call.upstream_body = call.prepare_body(&call.body, None).expect("prepare");
         encode_call(&mut call, "/agent", &mut out, true).expect("encode");
         let versions: Vec<_> = Records::new(out.as_bytes())
             .flatten()
@@ -3823,6 +3874,7 @@ mod translated_tasks {
                             ..Call::default()
                         };
                         let mut out = Reply::new();
+                        call.upstream_body = call.prepare_body(&call.body, None).expect("prepare");
                         encode_call(&mut call, "", &mut out, true).expect("encode");
                         let field = |tag| {
                             Records::new(out.as_bytes())
@@ -3901,6 +3953,7 @@ mod translated_tasks {
                         ..Call::default()
                     };
                     let mut out = Reply::new();
+                    call.upstream_body = call.prepare_body(&call.body, None).expect("prepare");
                     encode_call(&mut call, "", &mut out, true).expect("encode");
                     let field = |tag| {
                         Records::new(out.as_bytes())

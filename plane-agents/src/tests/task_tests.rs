@@ -7,10 +7,11 @@
 
 use sonic_rs::JsonValueTrait;
 
+use crate::proto::Op;
 use crate::task::{
     chain_key, event_entry, event_kind, event_to_caller, heard, held, is_terminal, mint, record,
-    record_key, record_stamped, state_word, tail_to_agent, to_agent, to_caller, ttl_for, Ids, Seen,
-    MINT_BYTES, TERMINAL_TTL_S,
+    record_key, record_stamped, state_word, tail_to_agent, to_agent, to_caller, ttl_for, Ids,
+    RequestRewriteError, Seen, MINT_BYTES, TERMINAL_TTL_S,
 };
 
 /// What one answer says about its task.
@@ -221,7 +222,9 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
     // A get naming the minted id reaches the agent as "1", in every binding's shape.
     let get =
         format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{{"id":"{ours}"}}}}"#);
-    let sent = to_agent(true, get.as_bytes(), Some((&ours, &far))).expect("spliced");
+    let sent = rewrite_body(Op::GetTask, true, get.as_bytes(), Some((&ours, &far)), 1024)
+        .expect("in budget")
+        .expect("spliced");
     assert_eq!(text_at(&sent, &["params", "id"]).as_deref(), Some("1"));
     assert_eq!(
         crate::json::parse(&sent)
@@ -234,20 +237,37 @@ fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent
     let named = format!(
         r#"{{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{{"name":"tasks/{ours}"}}}}"#
     );
-    let sent = to_agent(true, named.as_bytes(), Some((&ours, &far))).expect("spliced");
+    let sent = rewrite_body(
+        Op::GetTask,
+        true,
+        named.as_bytes(),
+        Some((&ours, &far)),
+        1024,
+    )
+    .expect("in budget")
+    .expect("spliced");
     assert_eq!(
         text_at(&sent, &["params", "name"]).as_deref(),
         Some("tasks/1")
     );
     let foreign = r#"{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"id":"1"}}"#;
-    assert!(
-        to_agent(true, foreign.as_bytes(), Some((&ours, &far))).is_none(),
-        "only busbar's id is spliced"
+    assert_eq!(
+        rewrite_body(
+            Op::GetTask,
+            true,
+            foreign.as_bytes(),
+            Some((&ours, &far)),
+            1024
+        ),
+        Err(RequestRewriteError::AmbiguousTask),
+        "only the admitted task reaches the agent"
     );
     let more = format!(
         r#"{{"message":{{"messageId":"m2","taskId":"{ours}","contextId":"{ours}","referenceTaskIds":["{ours}","x"]}}}}"#
     );
-    let sent = to_agent(false, more.as_bytes(), Some((&ours, &far))).expect("spliced");
+    let sent = rewrite_body(Op::Send, false, more.as_bytes(), Some((&ours, &far)), 1024)
+        .expect("in budget")
+        .expect("spliced");
     assert_eq!(text_at(&sent, &["message", "taskId"]).as_deref(), Some("1"));
     assert_eq!(
         text_at(&sent, &["message", "contextId"]).as_deref(),
@@ -446,4 +466,99 @@ fn a_nested_message_can_only_reference_an_already_selected_task() {
         text_at(&answer, &["message", "referenceTaskIds", "0"]).as_deref(),
         Some("public")
     );
+}
+
+fn rewrite_body(
+    op: Op,
+    rpc: bool,
+    body: &[u8],
+    named: Option<(&str, &str)>,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, RequestRewriteError> {
+    let root = crate::json::parse(body).expect("request JSON");
+    to_agent(op, rpc, &root, named, limit)
+}
+
+#[test]
+fn the_budget_counts_exact_escaped_json_and_resource_suffixes() {
+    let body = br#"{"name":"tasks/local/child","id":"local","taskId":"local","message":{"taskId":"local","contextId":"local"}}"#;
+    let expected = br#"{"name":"tasks/agent\"task/child","id":"agent\"task","taskId":"agent\"task","message":{"taskId":"agent\"task","contextId":"agent\"task"}}"#;
+    let rewrite =
+        |limit| rewrite_body(Op::Send, false, body, Some(("local", "agent\"task")), limit);
+    assert_eq!(
+        rewrite(expected.len()).expect("in budget").as_deref(),
+        Some(expected.as_slice())
+    );
+    assert_eq!(rewrite(expected.len() - 1), Err(RequestRewriteError::Limit));
+}
+
+#[test]
+fn duplicate_containers_and_reference_aliases_share_one_rewrite_budget() {
+    let body = br#"{"params":{"message":{"taskId":"a","referenceTaskIds":["a","b"],"referenceTaskIds":7},"message":{"taskId":"a","reference_task_ids":["c","a"]}},"params":{"message":{"taskId":"a","referenceTaskIds":["a"],"reference_task_ids":null,"parts":[{"data":{"label":1,"label":2}}]}}}"#;
+    let expected = br#"{"params":{"message":{"taskId":"agent-one","referenceTaskIds":["agent-one"],"referenceTaskIds":[]},"message":{"taskId":"agent-one","reference_task_ids":["agent-one"]}},"params":{"message":{"taskId":"agent-one","referenceTaskIds":["agent-one"],"reference_task_ids":null,"parts":[{"data":{"label":1,"label":2}}]}}}"#;
+    let rewrite = |limit| rewrite_body(Op::Send, true, body, Some(("a", "agent-one")), limit);
+    assert_eq!(
+        rewrite(5 * "agent-one".len()),
+        Err(RequestRewriteError::Limit)
+    );
+    assert_eq!(
+        rewrite(expected.len()).expect("in budget").as_deref(),
+        Some(expected.as_slice())
+    );
+}
+
+#[test]
+fn duplicate_direct_selectors_must_agree_with_the_admitted_task() {
+    for body in [
+        br#"{"params":{"message":{"taskId":"a","taskId":"b"}}}"#.as_slice(),
+        br#"{"params":{"message":{"taskId":"a"},"message":{"taskId":"b"}}}"#,
+        br#"{"params":{"message":{"taskId":"a"}},"params":{"message":{"taskId":"b"}}}"#,
+    ] {
+        assert_eq!(
+            rewrite_body(Op::Send, true, body, Some(("a", "agent-one")), 256),
+            Err(RequestRewriteError::AmbiguousTask)
+        );
+    }
+
+    let conflicting = br#"{"params":{"name":"tasks/a/child","name":"tasks/b/child"}}"#;
+    assert_eq!(
+        rewrite_body(
+            Op::GetTask,
+            true,
+            conflicting,
+            Some(("a", "agent-one")),
+            256
+        ),
+        Err(RequestRewriteError::AmbiguousTask)
+    );
+    let consistent = br#"{"params":{"id":"a","id":"a","name":"tasks/b/child"}}"#;
+    let expected = br#"{"params":{"id":"agent-one","id":"agent-one","name":"tasks/b/child"}}"#;
+    assert_eq!(
+        rewrite_body(Op::GetTask, true, consistent, Some(("a", "agent-one")), 256)
+            .expect("consistent ids")
+            .as_deref(),
+        Some(expected.as_slice())
+    );
+}
+
+#[test]
+fn fresh_references_are_removed_and_unchanged_source_bytes_are_borrowed() {
+    let body = br#"{"message":{"referenceTaskIds":["a"],"reference_task_ids":["b"],"contextId":"context"}}"#;
+    let expected =
+        br#"{"message":{"referenceTaskIds":[],"reference_task_ids":[],"contextId":"context"}}"#;
+    assert_eq!(
+        rewrite_body(Op::Send, false, body, None, expected.len())
+            .expect("in budget")
+            .as_deref(),
+        Some(expected.as_slice())
+    );
+
+    let opaque = format!(
+        r#" {{ "message": {{ "parts": [{{"data": {{"taskId":"a","text":"{}"}}}}] }} }} "#,
+        "ordinary text ".repeat(40)
+    );
+    let body = opaque.as_bytes();
+    let rewritten = rewrite_body(Op::Send, false, body, None, 16).expect("unchanged");
+    assert_eq!(rewritten.as_deref().unwrap_or(body), body);
+    assert!(rewritten.is_none());
 }

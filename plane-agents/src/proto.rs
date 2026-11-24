@@ -241,7 +241,7 @@ pub(crate) fn op_of(method: &str) -> Option<Op> {
 }
 
 /// The task a resource name (`tasks/<id>` or `tasks/<id>/pushNotificationConfigs/<c>`) names.
-fn task_of_name(name: &str) -> Option<&str> {
+pub(crate) fn task_of_name(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("tasks/")?;
     let id = rest.split('/').next().unwrap_or("");
     (!id.is_empty()).then_some(id)

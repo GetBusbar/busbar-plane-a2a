@@ -15,8 +15,8 @@ use busbar_plugin_abi::plane::{
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
 
 use super::{
-    exchange_zero, Call, Look, Stage, Step, CALL_EXCHANGE, CHECK_GATE, CHECK_RESIGHTED,
-    CHECK_VERIFY,
+    exchange_zero, rewrite_submission, Call, Look, Stage, Step, CALL_EXCHANGE, CHECK_GATE,
+    CHECK_RESIGHTED, CHECK_VERIFY, ERR_REWRITE_NOT_APPLIED, TASK_REWRITE_REFUSAL,
 };
 use crate::connect::Connect;
 use crate::migrate::Mechanism;
@@ -490,6 +490,176 @@ fn none_on_a_fresh_verification_states_the_forward() {
     let call = encode(&mut s);
     assert_eq!(text_of(&call, generic::H_METHOD).as_deref(), Some("POST"));
     assert_eq!(text_of(&call, generic::H_PATH).as_deref(), Some("/a2a"));
+}
+
+const HELD_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"taskId":"t1","role":"user"}}}"#;
+const PREPARED_RPC: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"taskId":"agent task","role":"user"}}}"#;
+
+fn held_at_trust_gate(binding: Binding, body: &[u8], limit: usize) -> Call {
+    Call {
+        binding,
+        body: body.to_vec(),
+        task: Some("t1".to_owned()),
+        ids: Some(crate::task::Ids::held(
+            "t1".to_owned(),
+            "agent task".to_owned(),
+        )),
+        stage: Stage::Trusting,
+        test_rewrite_limit: Some(limit),
+        ..entitling(NOW)
+    }
+}
+
+#[test]
+fn the_trust_gate_refuses_over_budget_rewrites_before_forward_or_card_fetch() {
+    for cached in [false, true] {
+        let a2a = a2a("cert_spki", "5s");
+        if cached {
+            a2a.agents["vendor"].passed(NOW - SECOND, 0);
+        }
+        for (binding, body) in [
+            (Binding::JsonRpc, HELD_RPC),
+            (Binding::Rest, br#"{"message":{"taskId":"t1","role":"user"}}"#.as_slice()),
+            (Binding::Grpc, br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"taskId":"t1","role":"ROLE_USER"}}}"#.as_slice()),
+        ] {
+            let mut s = held_at_trust_gate(binding, body, body.len());
+            let out = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
+            assert_eq!(count(&out, tag::RESPOND), 1);
+            assert_eq!(count(&out, tag::FORWARD), 0);
+            assert_eq!(count(&out, tag::UP_NEW), 0);
+            assert_eq!(count(&out, tag::UP_BODY), 0);
+            assert_eq!(audits(&out), vec![plane::AUDIT_REJECTED]);
+            assert_eq!(s.stage, Stage::Answered);
+            assert!(!s.dialled);
+            assert_eq!(s.sent_bytes, 0);
+            assert!(s.look.is_none());
+            assert!(s.upstream_body.is_none());
+
+            let status = Records::new(out.as_bytes())
+                .flatten()
+                .find(|r| r.tag == tag::RESPOND)
+                .expect("refusal")
+                .pod::<plane::Respond>()
+                .expect("response status")
+                .status;
+            if binding == Binding::Grpc {
+                assert_eq!(status, 200);
+                let grpc_status = Records::new(out.as_bytes())
+                    .flatten()
+                    .filter(|r| r.tag == generic::PAIR)
+                    .filter_map(|r| r.pair().ok())
+                    .find(|(name, _)| *name == "grpc-status");
+                assert_eq!(grpc_status, Some(("grpc-status", b"3".as_slice())));
+            } else {
+                assert_eq!(status, 400);
+                let text = answered(&out);
+                assert!(text.contains(TASK_REWRITE_REFUSAL));
+                assert!(!text.contains("agent task"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_hook_rewrite_keeps_the_accepted_request_for_both_exchanges() {
+    let over = br#"{"messages":[{"content":{"message":{"taskId":"t1","role":"user","referenceTaskIds":["t1","t1"]}}}]}"#;
+    let conflicted =
+        br#"{"messages":[{"content":{"message":{"taskId":"t1","taskId":"t2","role":"user"}}}]}"#;
+    let card = br#"{"name":"Vendor","supportedInterfaces":[{"protocolBinding":"HTTP+JSON","protocolVersion":"1.0"}]}"#;
+    for cached in [false, true] {
+        let a2a = a2a("cert_spki", "5s");
+        if cached {
+            a2a.agents["vendor"].passed(NOW - SECOND, 0);
+        }
+        let mut s = held_at_trust_gate(Binding::JsonRpc, HELD_RPC, PREPARED_RPC.len());
+        let admitted = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
+        assert_eq!(count(&admitted, tag::FORWARD), 1);
+        assert_eq!(s.body, HELD_RPC);
+        assert_eq!(s.upstream_body.as_deref(), Some(PREPARED_RPC));
+
+        for candidate in [over.as_slice(), conflicted.as_slice()] {
+            let mut hook = Reply::new();
+            let fail = rewrite_submission(&mut s, candidate, &mut hook).expect_err("not applied");
+            assert_eq!(fail.error(), ERR_REWRITE_NOT_APPLIED);
+            assert_eq!(s.body, HELD_RPC);
+            assert_eq!(s.upstream_body.as_deref(), Some(PREPARED_RPC));
+        }
+
+        let out = encode(&mut s);
+        if cached {
+            assert_eq!(
+                text_of(&out, tag::UP_BODY).as_deref(),
+                std::str::from_utf8(PREPARED_RPC).ok()
+            );
+            let retry = encode(&mut s);
+            assert_eq!(text_of(&retry, tag::UP_BODY), text_of(&out, tag::UP_BODY));
+        } else {
+            assert_eq!(text_of(&out, tag::UP_BODY).as_deref(), Some(""));
+            assert!(!s.dialled);
+            card_arrives(&a2a, &mut s, 200, card, &reference);
+            let mut out = Reply::new();
+            a2a.core_answer(
+                &mut s,
+                plane::P_TRUST,
+                &trust(CHECK_RESIGHTED, plane::DISTRUST_NONE),
+                &mut out,
+                &not_hashed,
+                super::unexpected_push_nonce,
+            )
+            .expect("encode the call on exchange 1");
+            assert_eq!(count(&out, tag::UP_NEW), 1);
+            assert_eq!(
+                text_of(&out, generic::H_PATH).as_deref(),
+                Some("/a2a/message:send")
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(&text_of(&out, tag::UP_BODY).expect("translated body"))
+                    .expect("JSON");
+            assert_eq!(body["message"]["taskId"], "agent task");
+            assert!(body["message"].get("referenceTaskIds").is_none());
+        }
+    }
+}
+
+#[test]
+fn an_applied_hook_clears_a_prepared_copy_when_the_candidate_needs_no_rewrite() {
+    let a2a = a2a("cert_spki", "5s");
+    a2a.agents["vendor"].passed(NOW - SECOND, 0);
+    let mut s = entitling(NOW);
+    s.body = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"referenceTaskIds":["t1"]}}}"#.to_vec();
+    gate(&a2a, &mut s);
+    let out = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
+    assert_eq!(count(&out, tag::FORWARD), 1);
+    assert!(s.upstream_body.is_some());
+
+    let candidate = br#"{"messages":[{"content":{"message":{"role":"user"}}}]}"#;
+    rewrite_submission(&mut s, candidate, &mut Reply::new()).expect("applied");
+    assert_eq!(s.body, BODY);
+    assert!(s.upstream_body.is_none());
+    let out = encode(&mut s);
+    assert_eq!(
+        text_of(&out, tag::UP_BODY).as_deref(),
+        std::str::from_utf8(BODY).ok()
+    );
+}
+
+#[test]
+fn a_bodyless_rest_call_preserves_its_suffix_and_query_when_the_task_is_encoded() {
+    let a2a = a2a("cert_spki", "5s");
+    a2a.agents["vendor"].passed(NOW - SECOND, 0);
+    let mut s = held_at_trust_gate(Binding::Rest, b"", 0);
+    s.op = Op::Subscribe;
+    s.http_method = "POST";
+    s.tail = "/v1/tasks/t1:subscribe?historyLength=2".to_owned();
+    let out = gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
+    assert_eq!(count(&out, tag::FORWARD), 1);
+    assert!(s.upstream_body.is_none());
+    let out = encode(&mut s);
+    assert_eq!(text_of(&out, tag::UP_BODY).as_deref(), Some(""));
+    assert_eq!(
+        text_of(&out, generic::H_PATH).as_deref(),
+        Some("/a2a/v1/tasks/agent%20task:subscribe?historyLength=2")
+    );
 }
 
 /// `reverify_ttl: 0s` fetches the card before every call: the look runs again on the next call even though the

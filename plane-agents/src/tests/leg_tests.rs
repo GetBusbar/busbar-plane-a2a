@@ -378,9 +378,11 @@ fn translated_task_verbs_use_the_rewritten_resource_name_or_the_explicit_id() {
                 call["params"]["id"] = id;
             }
             let body = serde_json::to_vec(&call).expect("JSON");
-            let parsed = proto::parse_rpc(&json::parse(&body).expect("request")).expect("task");
+            let root = json::parse(&body).expect("request");
+            let parsed = proto::parse_rpc(&root).expect("task");
             assert_eq!(parsed.task.as_deref(), Some(held_task));
-            let spliced = crate::task::to_agent(true, &body, Some((held_task, far_task)))
+            let spliced = crate::task::to_agent(op, true, &root, Some((held_task, far_task)), 1024)
+                .expect("in budget")
                 .expect("rewritten to agent task");
             let send =
                 |to| request(op, JSONRPC_V10, to, &spliced, "", Some("1"), None).expect("spelled");

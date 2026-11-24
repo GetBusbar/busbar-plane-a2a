@@ -15,9 +15,13 @@
 //!   to the task, so its entropy is the host's, never the agent's.
 
 use std::borrow::Cow;
+use std::io;
 
 use busbar_plugin_abi::plane;
-use sonic_rs::{JsonValueMutTrait, JsonValueTrait, Value};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
+use sonic_rs::{Array, JsonValueMutTrait, JsonValueTrait, Object, Value};
+
+use crate::proto::{self, Op};
 
 /// How long a terminal task stays readable after the plane saw it end (1.5.5's `TERMINAL_TTL_SECS`).
 pub(crate) const TERMINAL_TTL_S: u64 = 300;
@@ -232,77 +236,257 @@ pub(crate) fn held(value: &[u8]) -> Option<Held> {
     })
 }
 
-/// Rewrite the task named in the request from Busbar's id to the agent's id. Only references to that task
-/// are sent. A fresh submission has no named task and sends no references. `rpc` selects the JSON-RPC
-/// envelope's `params`. None means the caller's body can go as it came.
-pub(crate) fn to_agent(rpc: bool, body: &[u8], named: Option<(&str, &str)>) -> Option<Vec<u8>> {
-    let mut root = crate::json::parse(body).ok()?;
-    let changed = if rpc {
-        // Filter every occurrence because an agent may choose a different duplicate member.
-        let mut changed = false;
-        for (_, params) in root
-            .as_object_mut()?
-            .iter_mut()
-            .filter(|(key, _)| *key == "params")
-        {
-            changed |= params_to_agent(params, named);
-        }
-        changed
-    } else {
-        params_to_agent(&mut root, named)
-    };
-    if !changed {
-        return None;
-    }
-    sonic_rs::to_vec(&root).ok()
+/// Why the agent's request could not be prepared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestRewriteError {
+    AmbiguousTask,
+    Limit,
+    Serialization,
+    Allocation,
 }
 
-fn params_to_agent(params: &mut Value, named: Option<(&str, &str)>) -> bool {
-    let splice = |slot: Option<&mut Value>| match (slot, named) {
-        (Some(slot), Some((ours, far))) if slot.as_str() == Some(ours) => {
-            *slot = Value::from(far);
-            true
-        }
-        _ => false,
-    };
-    let mut changed = splice(params.get_mut("id"));
-    changed |= splice(params.get_mut("taskId"));
-    if let (Some(name), Some((ours, far))) = (params.get_mut("name"), named) {
-        let renamed = name
-            .as_str()
-            .and_then(|name| name.strip_prefix("tasks/"))
-            .and_then(|rest| {
-                let (id, after) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-                (id == ours).then(|| format!("tasks/{far}{after}"))
-            });
-        if let Some(renamed) = renamed {
-            *name = Value::from(renamed.as_str());
-            changed = true;
-        }
+/// Rewrite only the named task and remove other references. Fresh submissions send no references. On
+/// success, `None` lets the caller use the original bytes.
+pub(crate) fn to_agent(
+    op: Op,
+    rpc: bool,
+    root: &Value,
+    named: Option<(&str, &str)>,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, RequestRewriteError> {
+    if !matches_admitted_task(root, op, rpc, named.map(|(ours, _)| ours)) {
+        return Err(RequestRewriteError::AmbiguousTask);
     }
-    let Some(fields) = params.as_object_mut() else {
-        return changed;
-    };
-    for (_, message) in fields.iter_mut().filter(|(key, _)| *key == "message") {
-        changed |= splice(message.get_mut("taskId"));
-        changed |= splice(message.get_mut("contextId"));
-        let Some(fields) = message.as_object_mut() else {
-            continue;
-        };
-        for (_, slot) in fields
-            .iter_mut()
-            .filter(|(key, _)| matches!(*key, "referenceTaskIds" | "reference_task_ids"))
-        {
-            if let Some(refs) = slot.as_array_mut() {
-                changed |= !refs.is_empty();
-                refs.retain_mut(|r| splice(Some(r)));
-            } else if !slot.is_null() {
-                *slot = Value::new_array();
-                changed = true;
+    let scope = if rpc { Scope::Envelope } else { Scope::Params };
+    let request = RequestValue::object(root, scope, named);
+    let mut remaining = limit;
+    if !request.check_replacements(&mut remaining)? {
+        return Ok(None);
+    }
+
+    // Count the actual JSON bytes, including escaping and syntax, before allocating the output.
+    let mut count = RewriteCount { remaining: limit };
+    sonic_rs::to_writer_io(&mut count, &request).map_err(|error| {
+        if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            RequestRewriteError::Limit
+        } else {
+            RequestRewriteError::Serialization
+        }
+    })?;
+    let len = limit - count.remaining;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| RequestRewriteError::Allocation)?;
+    out.resize(len, 0);
+    let mut remaining = out.as_mut_slice();
+    sonic_rs::to_writer_io(&mut remaining, &request)
+        .map_err(|_| RequestRewriteError::Serialization)?;
+    if !remaining.is_empty() {
+        return Err(RequestRewriteError::Serialization);
+    }
+    Ok(Some(out))
+}
+
+/// Every occurrence of an effective task selector must agree with the admitted task. For a task verb
+/// an explicit string id has the same precedence over the resource name as in `proto::task_reference`.
+/// REST task verbs are bound by the path. Send and stream select a task through each message's taskId.
+fn matches_admitted_task(root: &Value, op: Op, rpc: bool, admitted: Option<&str>) -> bool {
+    let matches = |params: &Value| {
+        if op.creates_task() {
+            let mut messages = members(params, "message");
+            let message_matches = |message| {
+                all_name_task(
+                    members(message, "taskId").map(|value| value.as_str()),
+                    admitted,
+                )
+            };
+            messages.next().map_or(admitted.is_none(), &message_matches)
+                && messages.all(message_matches)
+        } else {
+            let mut ids = members(params, "id").map(|value| value.as_str());
+            let first = ids.next().flatten();
+            if ids.any(|id| id != first) {
+                return false;
             }
+            if first.is_some() {
+                return first == admitted;
+            }
+            all_name_task(
+                members(params, "name").map(|value| value.as_str().and_then(proto::task_of_name)),
+                admitted,
+            )
+        }
+    };
+    if rpc && (op.creates_task() || op.needs_task()) {
+        let mut params = members(root, "params");
+        params.next().map_or(admitted.is_none(), &matches) && params.all(matches)
+    } else {
+        !op.creates_task() || matches(root)
+    }
+}
+
+fn all_name_task<'a>(
+    mut values: impl Iterator<Item = Option<&'a str>>,
+    task: Option<&str>,
+) -> bool {
+    values.next().flatten() == task && values.all(|candidate| candidate == task)
+}
+
+fn members<'a>(value: &'a Value, key: &'a str) -> impl Iterator<Item = &'a Value> {
+    value
+        .as_object()
+        .into_iter()
+        .flat_map(Object::iter)
+        .filter_map(move |(name, value)| (name == key).then_some(value))
+}
+
+struct RewriteCount {
+    remaining: usize,
+}
+
+impl io::Write for RewriteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        debit(&mut self.remaining, bytes.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A lower bound on the JSON bytes: all the raw replacement bytes together, before syntax and escaping.
+fn debit(remaining: &mut usize, bytes: usize) -> Result<(), RequestRewriteError> {
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or(RequestRewriteError::Limit)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Envelope,
+    Params,
+    Message,
+}
+
+/// An immutable view of the rewrite. Sonic's mutable objects collapse duplicate members. Iterating the parsed
+/// objects instead lets us check and emit every occurrence while borrowing task ids and opaque values.
+enum RequestValue<'a> {
+    Original(&'a Value),
+    Object(&'a Object, Scope, Option<(&'a str, &'a str)>),
+    TaskId(&'a str),
+    ResourceName(&'a str, &'a str),
+    References(&'a Array, &'a str, &'a str),
+    EmptyReferences,
+}
+
+const TASK_NAME_PREFIX: &str = "tasks/";
+
+impl<'a> RequestValue<'a> {
+    fn object(value: &'a Value, scope: Scope, named: Option<(&'a str, &'a str)>) -> Self {
+        match value.as_object() {
+            Some(fields) => Self::Object(fields, scope, named),
+            None => Self::Original(value),
         }
     }
-    changed
+
+    fn field(value: &'a Value, scope: Scope, key: &str, named: Option<(&'a str, &'a str)>) -> Self {
+        match (scope, key) {
+            (Scope::Envelope, "params") => Self::object(value, Scope::Params, named),
+            (Scope::Params, "message") => Self::object(value, Scope::Message, named),
+            (Scope::Params, "id" | "taskId") | (Scope::Message, "taskId" | "contextId") => {
+                match named {
+                    Some((ours, far)) if value.as_str() == Some(ours) => Self::TaskId(far),
+                    _ => Self::Original(value),
+                }
+            }
+            (Scope::Params, "name") => {
+                if let (Some((ours, far)), Some(rest)) = (
+                    named,
+                    value
+                        .as_str()
+                        .and_then(|name| name.strip_prefix(TASK_NAME_PREFIX)),
+                ) {
+                    let (id, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                    if id == ours {
+                        return Self::ResourceName(far, suffix);
+                    }
+                }
+                Self::Original(value)
+            }
+            (Scope::Message, "referenceTaskIds" | "reference_task_ids") => match value.as_array() {
+                Some(refs) if !refs.is_empty() => match named {
+                    Some((ours, far)) => Self::References(refs, ours, far),
+                    None => Self::EmptyReferences,
+                },
+                None if !value.is_null() => Self::EmptyReferences,
+                _ => Self::Original(value),
+            },
+            _ => Self::Original(value),
+        }
+    }
+
+    fn check_replacements(&self, remaining: &mut usize) -> Result<bool, RequestRewriteError> {
+        match *self {
+            Self::Original(_) => return Ok(false),
+            Self::Object(fields, scope, named) => {
+                let mut changed = false;
+                for (key, value) in fields.iter() {
+                    changed |=
+                        Self::field(value, scope, key, named).check_replacements(remaining)?;
+                }
+                return Ok(changed);
+            }
+            Self::TaskId(far) => debit(remaining, far.len())?,
+            Self::ResourceName(far, suffix) => {
+                debit(remaining, TASK_NAME_PREFIX.len())?;
+                debit(remaining, far.len())?;
+                debit(remaining, suffix.len())?;
+            }
+            Self::References(refs, ours, far) => {
+                for _ in refs
+                    .iter()
+                    .filter(|reference| reference.as_str() == Some(ours))
+                {
+                    debit(remaining, far.len())?;
+                }
+            }
+            Self::EmptyReferences => {}
+        }
+        Ok(true)
+    }
+}
+
+impl Serialize for RequestValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Original(value) => value.serialize(serializer),
+            Self::Object(fields, scope, named) => {
+                let mut object = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields.iter() {
+                    object.serialize_entry(key, &Self::field(value, scope, key, named))?;
+                }
+                object.end()
+            }
+            Self::TaskId(far) => serializer.serialize_str(far),
+            Self::ResourceName(far, suffix) => {
+                serializer.collect_str(&format_args!("{TASK_NAME_PREFIX}{far}{suffix}"))
+            }
+            Self::References(refs, ours, far) => {
+                let mut array = serializer.serialize_seq(None)?;
+                for _ in refs
+                    .iter()
+                    .filter(|reference| reference.as_str() == Some(ours))
+                {
+                    array.serialize_element(far)?;
+                }
+                array.end()
+            }
+            Self::EmptyReferences => serializer.serialize_seq(Some(0))?.end(),
+        }
+    }
 }
 
 /// An HTTP+JSON request's path (and query) as the agent is sent it: `/tasks/<ours>...` (A2A 0.3.0's
