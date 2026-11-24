@@ -121,13 +121,13 @@ agents:
 
 **Interchangeability is checked, not asserted.** A fresh submission the walk places on a member whose approved card fingerprint is not the pool primary's is refused rather than relayed, logged as `BUSBAR-busbar-plane-agents-7003`. You are asserting only *"these names are the same deployment"*.
 
-Reroute never means Busbar found somewhere else to send a task on its own: there is no discovery, and no member you did not write down. It also applies to **fresh submissions only**: a request naming an existing task — or resuming an interrupted one under its `contextId` — goes to the member that holds it.
+Reroute never means Busbar found somewhere else to send a task on its own: there is no discovery, and no member you did not write down. It applies to **fresh submissions only**. A request that names an existing task by its Busbar task id goes to the member that holds it. A send with only a `contextId` is a fresh submission.
 
 ---
 
 ## The three bindings, and what is mounted
 
-The A2A specification models three bindings as three interfaces of **one** agent, and Busbar mounts them that way. The plane declares three dialects, in order, with JSON-RPC first.
+The A2A specification models three bindings as three interfaces of **one** agent, and Busbar mounts them that way. The plane declares `a2a` as its upstream protocol and selects the binding for each agent from its verified card.
 
 | Route | Method | Auth | What it is |
 |---|---|---|---|
@@ -163,13 +163,13 @@ Both dialects are accepted. The method spelling decides the dialect: v0.3's are 
 | `DeleteTaskPushNotificationConfig` | `tasks/pushNotificationConfig/delete` | `DELETE /tasks/{id}/pushNotificationConfigs/{config_id}` |
 | `GetExtendedAgentCard` | `agent/getAuthenticatedExtendedCard` | `GET /extendedAgentCard` |
 
-`ListTasks`, the four push-config verbs, and the refusals of `SubscribeToTask` are answered by Busbar itself from its own task records; every other method is relayed.
+Busbar answers `ListTasks` and the four push-config verbs from its own records. Busbar also answers `GetExtendedAgentCard` and its legacy equivalent with a local protocol error. It relays sends and task operations when they require an agent, with local replies such as a refusal to subscribe to a terminal task or a read of a finished task that never reached the agent.
 
 ### `ListTasks`
 
 An agent's own task list names every caller's tasks under the agent's own ids, and a task id is the whole capability to read or cancel a task, so Busbar never relays `ListTasks`: the agent is never asked and nothing is dialled. Busbar checks the caller's `agent:<id>` grant first (the plane's one scope kind, the same grant every call to the agent asks), and the call is admitted and metered as a call Busbar answers itself: nothing is sent to the agent, so no `a2a.request_bytes` or `a2a.response_bytes` are billed for it. A caller without the grant gets the usual `403`. Busbar then answers from the task records it keeps in the caller's own scope: one record for each task the caller created through Busbar, naming the agent that holds it. Only tasks on the agent the request names are listed. Another caller's tasks, and the agent's own ids for any task, are never in the answer. The parameters are judged after the grant, so a caller without it reads the `403` whatever it asked.
 
-- **What each task carries.** Each task is `{id, contextId, status: {state, timestamp}}`, the id Busbar's own (see [Task ids](#task-ids)). The state is the last one Busbar saw, spelled as the request's protocol version spells it: `TASK_STATE_WORKING` on a v1.0 request (the gRPC line, a request naming an `a2a-version` of 1.x, or the JSON-RPC method spelled `ListTasks`), `working` on a v0.3 one. When Busbar has seen none it is `TASK_STATE_UNSPECIFIED` (v0.3: `unknown`). `contextId` is the task's context as the agent named it (Busbar's id where the agent used its own task id), and `status.timestamp` is when Busbar last saw the state move (RFC 3339, UTC); either is omitted for a task whose record predates them. The answer has no history, status message or artifacts: Busbar keeps none, and `GetTask` returns the full task. A record from an earlier build that holds no agent's id for its task is not listed, since nothing can be done with that task (`GetTask` reads it as `TaskNotFound`).
+- **What each task carries.** Each task is `{id, contextId, status: {state, timestamp}}`, the id Busbar's own (see [Task ids](#task-ids)). The state is the last one Busbar saw, spelled as the request's protocol version spells it: `TASK_STATE_WORKING` on a v1.0 request (the gRPC line, a request naming an `a2a-version` of 1.x, or the JSON-RPC method spelled `ListTasks`), `working` on a v0.3 one. When Busbar has seen none it is `TASK_STATE_UNSPECIFIED` (v0.3: `unknown`). `contextId` is the task's context as the agent named it (Busbar's id where the agent used its own task id), and `status.timestamp` is when Busbar last saw the state move (RFC 3339, UTC); either is omitted for a task whose record predates them. The answer has no history, status message or artifacts: Busbar keeps none, and a relayed `GetTask` returns the full task. The list omits unreadable records and records without an agent task id. Both count toward the caller's task bound.
 - **Paging.** Tasks are sorted by status timestamp, most recently moved first (A2A 3.1.4), the id breaking a tie; a task with no recorded time sorts last. `pageSize` is 1 to 100 (default 50); any other value is refused with `INVALID_PARAMS` (-32602). `nextPageToken` resumes after the last task of the page, and is empty on the last page; the token is opaque, names only a place in the caller's own list, and grants nothing. A malformed or unsupported cursor is refused with `INVALID_PARAMS`. The cursor is stateless and its contents do not authenticate who created it. On the HTTP+JSON line the parameters are the query of `GET /tasks`; on JSON-RPC and gRPC they are the request's `params`.
 - **`totalSize`** is the number of matching tasks when that page was read. A terminal task's record expires 300 seconds after Busbar saw it end, so the count can fall between pages.
 - **The bound.** If more than 256 tasks are held for this caller **across all agents**, the list is refused with `UNSUPPORTED_OPERATION` (-32004). Busbar refuses rather than answer with a truncated list. The count spans all agents because a task record's key does not name the agent.
@@ -195,11 +195,11 @@ What is mapped, both ways, is the A2A data model the two versions share: the req
 
 ### What Busbar publishes
 
-Busbar's own card advertises every binding the plane serves at its mount — `JSONRPC`, `HTTP+JSON`, `GRPC` — and the gRPC entry's address is the authority of `public_url`. A *fronted agent's* rewritten card advertises **`JSONRPC` only**, because the only thing mounted at `/a2a/agents/{id}` is the JSON-RPC endpoint: an interface entry busbar cannot serve there is dropped, and a card that offers no binding busbar serves there is refused. The rewrite collects the hosts of every declared endpoint, including bare gRPC authorities. It rewrites URLs on those hosts and refuses a card that still names one in a member name or text. The exact published gateway URL may appear in prose even when the backend shares the gateway host. Fronted cards omit both versions’ extended-card capability because the gateway declines extended-card requests for fronted agents.
+Busbar's own card advertises every binding the plane serves at its mount — `JSONRPC`, `HTTP+JSON`, `GRPC` — and the gRPC entry's address is the authority of `public_url`. A *fronted agent's* rewritten card advertises **`JSONRPC` only**. The gateway also mounts agent-scoped HTTP+JSON operations under `/a2a/agents/{id}/{*rest}`. The card rewrite keeps only JSON-RPC interfaces and refuses cards that offer none. The rewrite collects the hosts of every declared endpoint, including bare gRPC authorities. It rewrites URLs on those hosts and refuses a card that still names one in a member name or text. The exact published gateway URL may appear in prose even when the backend shares the gateway host. Fronted cards omit both versions’ extended-card capability because the gateway declines extended-card requests for fronted agents.
 
 ### A gRPC-specific limit, stated
 
-The gRPC binding transcodes requests and responses through the A2A protobuf types. Fields outside those types are omitted on this binding.
+The gRPC binding transcodes requests and responses through the A2A Protobuf types. Decoding binary Protobuf and projecting data between bindings can drop fields the target data model does not carry. When Busbar parses JSON into a Protobuf message, the stricter ProtoJSON parser can reject unknown fields. A request that fails this conversion on the agent's gRPC leg is refused as `InvalidParams`. An answer that fails this conversion on the caller's gRPC leg returns `INTERNAL`.
 
 ---
 
@@ -215,9 +215,9 @@ A fronted card advertises exactly one security scheme, **`busbarA2aInbound`**, o
 
 ### What Busbar signs, and what it does not
 
-**Busbar signs the agent cards it serves.** Both its own card and each rewritten fronted-agent card are signed after the rewrite, over the published document. The vendor's own `signatures` member is **dropped** during the rewrite: a signature over a document busbar has changed would not verify.
+**Busbar's own public card is unsigned.** For a fronted agent, Busbar drops the vendor's `signatures` member during the rewrite and asks the host to sign the rewritten document with a detached JWS.
 
-The plane holds no signing key: it reaches the host's signing service, under the domain `a2a/agent-card-signing/v1`, with a `kid` prefixed `busbar-a2a-card-`, and the JWS header names `EdDSA`. A deployment with **no** signing key serves cards **unsigned**; a key that will not sign refuses the card, so a missing signature always means "no key".
+The host sets the JWS algorithm and key id. The plane serves the rewritten card unsigned when the host returns `R_UNSUPPORTED`. The host uses that status when no signer is configured or when the configured signer reports that it is unavailable. Other signing refusals, or a successful signing reply missing either JWS component, yield HTTP `503`.
 
 **There is no message-level signing of outbound requests.** The only other signature Busbar makes on this plane is the per-task push-callback token, which authenticates a backend calling *in*.
 
@@ -244,7 +244,7 @@ allowed_scopes:
 
 **The public card** at `/.well-known/agent-card.json` is unauthenticated and therefore carries **no enumeration of fronted agents** — it cannot ask who is asking.
 
-**The extended card** is disabled. The gateway answers the A2A 1.0 operation with `UnsupportedOperation` and the legacy 0.3 operation with `ExtendedAgentCardNotConfigured`.
+**The extended card** is disabled. The gateway answers the A2A 1.0 operation locally with `UnsupportedOperation` and the legacy 0.3 operation with `ExtendedAgentCardNotConfigured`.
 
 ### Resolving an agent at the plane endpoint
 
@@ -271,7 +271,7 @@ The table lists JSON-RPC error codes and their HTTP statuses. JSON-RPC places pr
 | `Internal` | `-32603` | 500 | — |
 | `Parse` | `-32700` | 400 | — |
 
-`TaskNotFound` is Busbar's own word for a task this caller does not hold: every local verb, and every relayed request addressed to a task (a task verb, or a message whose `taskId` names one), answers `404`, `-32001`, "no task with that id is open for this caller", and relays nothing. Another caller's task, a retired one and one that never existed read alike, so the refusal is no existence oracle. A `CancelTask` of a task Busbar holds as terminal answers `409`, `-32002`, from Busbar's own row. Busbar's own refusals of work it will not do for you are rendered as `UnsupportedOperation` with the reason in the message.
+A miss on a named-task lookup yields `TaskNotFound` before the request can be relayed. The status is HTTP `404` for JSON-RPC and HTTP+JSON, with code `-32001` for JSON-RPC, and `NOT_FOUND` (5) for gRPC. The message is `task not found: <id>`. Another caller's task, a retired task, a task that never existed and an unreadable task record all yield the same refusal. A `CancelTask` of a task Busbar holds as terminal answers `409`, `-32002`, from Busbar's own row. Busbar's own refusals of work it will not do for you are rendered as `UnsupportedOperation` with the reason in the message.
 
 ---
 
@@ -295,7 +295,7 @@ A repeated `completed` is refused because it is the shape of a duplicate deliver
 
 ### Task ids
 
-A fresh task's id is Busbar's own: **16 bytes from the host's random service, written as 22 characters of unpadded base64url** (RFC 4648 section 5). It names nothing: not the agent the caller addressed, not the pool member the walk placed it on, and not the agent's own id for the task, which never reaches a caller. A host whose randomness fails refuses the request `503` ("the task could not be recorded"); no other id is ever made up. No new id is minted when the request names a task the caller holds (in its `params`, or its message's `taskId`), or when its `contextId` names one of the caller's interrupted tasks on that agent — the newest such task moves back to `working` instead.
+A fresh task's id is Busbar's own: **16 bytes from the host's random service, written as 22 characters of unpadded base64url** (RFC 4648 section 5). It names nothing: not the agent the caller addressed, not the pool member the walk placed it on, and not the agent's own id for the task, which never reaches a caller. A host whose randomness fails refuses the request `503` ("the task could not be recorded"); no other id is ever made up. To continue an existing task with a send or stream, put the public task id returned by Busbar in `message.taskId`. A send or stream carrying a `contextId` without a `taskId` mints a fresh task id.
 
 The agent's answer leaves under Busbar's identity: the far end's own task id is read from the task, update or standalone message. References to that task in the status message and history are written as Busbar's id, and an unmapped task reference in a nested message is omitted. A `contextId` equal to the far end's task id becomes Busbar's id too. A `referenceTaskIds` entry naming this task is translated; any other reference is dropped, in both directions, so neither side's ids cross. A JSON answer is held back until whole, a stream is rewritten one event at a time, and the JSON-RPC envelope's `id`, error objects and part content are left as the agent wrote them. A later request naming Busbar's id is sent on with the far end's id spliced in, every other byte as the caller wrote it.
 
@@ -303,7 +303,7 @@ The map from Busbar's task id to the far end's is **kept in the task's own recor
 
 ### Durability and chain verification
 
-The host keeps a caller-scoped task record and its event chain. A named request reads the task from the caller’s scope. Push registrations live in the plane instance’s memory.
+The host keeps a caller-scoped task record and its event chain. A named request reads the task on demand from the caller’s scope. If the returned task record cannot be decoded, the lookup is handled as a miss and the caller receives `TaskNotFound`. Push registrations live in the plane instance’s memory.
 
 The administrative health read lists the caller’s tasks and asks the host to verify their event chains. Its response includes `chain_breaks` for verified damage, `unread` for chains that could not be checked, and `truncated` if the task list exceeded its bound. A reported break leaves the task record intact.
 
@@ -392,14 +392,7 @@ For a member of an `agents.pools` failover pool, a fresh submission is placed by
 
 ## Observability
 
-**Plane-defined metric families.** The plane's Statement declares two counters, both about the push channel:
-
-| Metric | Type | Meaning |
-|---|---|---|
-| `busbar_a2a_push_notifications_dropped_total` | counter | push notifications dropped, oldest first, from a full per-task queue |
-| `busbar_a2a_push_outcomes_unfiled_total` | counter | push delivery outcomes dropped unfiled from a full book of owed outcomes (at most 4096 are held) |
-
-Requests on the plane are counted by the host's shared plane request families, labelled with the binding the request arrived on; see [Observability](/docs/observability/). The plane's counter lane words are its three dialect names.
+The host counts requests in its shared plane request metric families. The A2A plane declares no push-specific metric families. See [Observability](/docs/observability/) for request metrics and [Push notifications](#push-notifications) for the audit records of push delivery outcomes.
 
 **Diagnostics.** The plane declares nineteen catalogue codes (its own `docs/diagnostics.json` holds each code's meaning and action):
 
@@ -412,7 +405,7 @@ Requests on the plane are counted by the host's shared plane request families, l
 | `BUSBAR-busbar-plane-agents-7020` | `a2a-relayed-outcome-unrecorded` |
 | `BUSBAR-busbar-plane-agents-7021` | `a2a-relayed-submission-failed` |
 | `BUSBAR-busbar-plane-agents-7023` | `a2a-failure-unrecorded` |
-| `BUSBAR-busbar-plane-agents-7024` | `a2a-task-rows-unreadable` |
+| `BUSBAR-busbar-plane-agents-7024` (retired) | `a2a-task-rows-unreadable` |
 | `BUSBAR-busbar-plane-agents-7025` | `a2a-task-state-unread` |
 | `BUSBAR-busbar-plane-agents-7031` | `a2a-split-record-unread` |
 | `BUSBAR-busbar-plane-agents-7032` | `a2a-split-record-stray-parts` |
@@ -433,7 +426,7 @@ Codes the plane no longer raises stay reserved in its catalogue and are never re
 
 **Every admitted unit leaves an audit row**, action `agent.call`, resource `agent:<agent_id>`: `applied` when the unit was served (its hop left the plane, or the plane answered it), rejected when it was refused after its admission — a gate, a budget, a breaker, a hop that never left.
 
-**Billing.** The plane reports units and never a price: a hop's moved bytes, and a fee unit, `per_request`, reported `1` once the unit is served, so a unit refused before that has its fee refunded. Verbs Busbar answers itself (`ListTasks`, the push-config verbs) are metered against the agent they named. `GetExtendedAgentCard` on `POST /a2a` names *no* agent, so its row names the **plane pool**, spelled as this plane's config section, `agents`; that cannot collide with a member row, because members are keyed with an `agent:` prefix. The task store records no charge: a charge, an audit row, a breaker verdict and an outbound credential are the kernel's.
+**Billing.** The plane reports units and never a price: a hop's moved bytes, and a fee unit, `per_request`, reported `1` once the unit is served, so a unit refused before that has its fee refunded. Verbs Busbar answers itself (`ListTasks`, the push-config verbs) are metered against the agent they named. Busbar returns the extended-card refusal before admitting an agent call. The task store records no charge: a charge, an audit row, a breaker verdict and an outbound credential are the kernel's.
 
 **Hooks** attach as `agents.hooks:` ∪ `agents.<agent>.hooks:`. The plane's tail declares its hooks gated. Busbar runs an agent's rewrites first, then its gates, so a gate screens what would be sent to the agent, never the caller's original: the projected `{tool, arguments}` (the method as the target, `params` as the arguments), and the message parts for a gate granted `prompt`. A veto is answered at the hook's own status. A hook that fails, or a rewrite the plane cannot apply to the message, follows that hook's `on_error`: `reject` refuses the call, any other lets it go on unchanged. A `prompt: rw` hook that names no `on_error` gets `reject`.
 
@@ -458,4 +451,4 @@ Busbar's A2A claims are checked by the official A2A TCK (the publisher's own con
 
 The subject is booted on loopback rather than against a deployed URL, with a signing key generated by `busbar --generate-signing-key` and one audience-correct token: Busbar's A2A mount refuses any credential whose audience is not exactly `<public_url>/a2a`, and an opaque API key is refused outright, so there is no "just use an API key" path.
 
-**Stated gaps, worth knowing before you read a number:** the delegating direction is exercised only as far as the suite drives it, and a *fronted agent's* card advertises `JSONRPC` only, because `/a2a/agents/{id}` mounts a JSON-RPC endpoint and nothing else.
+The suite covers delegation through the cases it drives. For fronted-agent card discovery and mounted bindings, see [What Busbar publishes](#what-busbar-publishes).

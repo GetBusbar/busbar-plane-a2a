@@ -81,11 +81,11 @@
     "number": 7024,
     "plugin": "busbar-plane-agents",
     "slug": "a2a-task-rows-unreadable",
-    "title": "Persisted A2A task rows could not be read back (not resumable)",
-    "summary": "When the plane restored its task records after its instance opened, some persisted A2A task rows could not be read back and are therefore NOT resumable — most likely written by a different busbar version. Reported separately from the restored count and at warn, because folding an unreadable in-flight task into the restored total is how a task that silently ceased to exist across a deploy stays invisible.",
-    "action": "Expected once after a version change; the counted rows cannot be resumed by this binary. If it recurs without a version change, inspect the durable task store for corruption. Callers of the affected tasks may re-submit.",
+    "title": "Legacy instance-open warning for unreadable A2A task rows",
+    "summary": "The earlier instance-open restore warned about unreadable persisted task rows and counted them separately from restored rows. The affected tasks could not be resumed and their records could have been written by a different Busbar version. The current plane reads tasks on demand in the caller's scope.",
+    "action": "For a historical warning that recurred without a version change, inspect the durable task store for corruption. A named lookup of an unreadable record now returns TaskNotFound. ListTasks omits unreadable records. Callers can resubmit affected tasks.",
     "since": "1.6.0",
-    "retired": false
+    "retired": true
   },
   {
     "code": "BUSBAR-busbar-plane-agents-7025",
