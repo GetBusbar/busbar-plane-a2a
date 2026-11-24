@@ -27,7 +27,7 @@
         "path": "/a2a/agents/{upstream}/v1/message:send",
         "body": {"message": {"kind": "message", "messageId": "m-1", "contextId": "ctx-1", "role": "user", "parts": [{"kind": "text", "text": "hello"}]}},
         "content_type": "application/json",
-        "content": "/artifacts/0/parts/0/text"
+        "content": "/task/artifacts/0/parts/0/text"
       }
     },
     "http_json-v10": {
@@ -77,8 +77,8 @@
     "http_json-v03": {
       "whole": {
         "route": "POST /agent/v1/message:send",
-        "answer": {"status": 200, "content_type": "application/json", "body": {"kind": "task", "id": "far-task-1", "contextId": "ctx-1", "status": {"state": "completed"}, "artifacts": [{"artifactId": "a-1", "parts": [{"kind": "text", "text": "hi back"}]}]}},
-        "content": "/artifacts/0/parts/0/text"
+        "answer": {"status": 200, "content_type": "application/json", "body": {"task": {"kind": "task", "id": "far-task-1", "contextId": "ctx-1", "status": {"state": "completed"}, "artifacts": [{"artifactId": "a-1", "parts": [{"kind": "text", "text": "hi back"}]}]}}},
+        "content": "/task/artifacts/0/parts/0/text"
       }
     },
     "http_json-v10": {
@@ -128,18 +128,18 @@
                "http_json-v03": {"kind": "message", "messageId": "m-1", "contextId": "ctx-1", "role": "user", "parts": [{"kind": "text", "text": "hello"}]},
                "http_json-v10": {"messageId": "m-1", "contextId": "ctx-1", "role": "ROLE_USER", "parts": [{"text": "hello"}]}}},
     {"id": "state", "on": "answer",
-     "at": {"jsonrpc-v03": "/body/result/status/state", "jsonrpc-v10": "/body/result/task/status/state", "http_json-v03": "/body/status/state", "http_json-v10": "/body/task/status/state", "grpc-v10": "/body/task/status/state"},
+     "at": {"jsonrpc-v03": "/body/result/status/state", "jsonrpc-v10": "/body/result/task/status/state", "http_json-v03": "/body/task/status/state", "http_json-v10": "/body/task/status/state", "grpc-v10": "/body/task/status/state"},
      "value": {"jsonrpc-v03": "completed", "jsonrpc-v10": "TASK_STATE_COMPLETED", "http_json-v03": "completed", "http_json-v10": "TASK_STATE_COMPLETED", "grpc-v10": "TASK_STATE_COMPLETED"}},
     {"id": "answer_context", "on": "answer",
-     "at": {"jsonrpc-v03": "/body/result/contextId", "jsonrpc-v10": "/body/result/task/contextId", "http_json-v03": "/body/contextId", "http_json-v10": "/body/task/contextId", "grpc-v10": "/body/task/contextId"}},
+     "at": {"jsonrpc-v03": "/body/result/contextId", "jsonrpc-v10": "/body/result/task/contextId", "http_json-v03": "/body/task/contextId", "http_json-v10": "/body/task/contextId", "grpc-v10": "/body/task/contextId"}},
     {"id": "artifact_text", "on": "answer",
-     "at": {"jsonrpc-v03": "/body/result/artifacts/0/parts/0/text", "jsonrpc-v10": "/body/result/task/artifacts/0/parts/0/text", "http_json-v03": "/body/artifacts/0/parts/0/text", "http_json-v10": "/body/task/artifacts/0/parts/0/text", "grpc-v10": "/body/task/artifacts/0/parts/0/text"}}
+     "at": {"jsonrpc-v03": "/body/result/artifacts/0/parts/0/text", "jsonrpc-v10": "/body/result/task/artifacts/0/parts/0/text", "http_json-v03": "/body/task/artifacts/0/parts/0/text", "http_json-v10": "/body/task/artifacts/0/parts/0/text", "grpc-v10": "/body/task/artifacts/0/parts/0/text"}}
   ],
   "units": {"per_request": 1},
   "units_by_upstream": {
     "jsonrpc-v03": {"a2a.request_bytes": 181, "a2a.response_bytes": 196},
     "jsonrpc-v10": {"a2a.request_bytes": 154, "a2a.response_bytes": 188},
-    "http_json-v03": {"a2a.request_bytes": 123, "a2a.response_bytes": 162},
+    "http_json-v03": {"a2a.request_bytes": 123, "a2a.response_bytes": 171},
     "http_json-v10": {"a2a.request_bytes": 97, "a2a.response_bytes": 154}
   }
 }

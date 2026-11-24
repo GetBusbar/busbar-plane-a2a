@@ -278,13 +278,13 @@ The A2A plane's RFC 8707 resource indicator is **`<public_url>/a2a`**, derived r
 
 ### The scheme Busbar advertises
 
-Every card Busbar serves advertises exactly one security scheme, **`busbarA2aInbound`**, on the `authorization` header with RFC 7235 scheme `Bearer`, in the normative proto spelling. The backend's own security schemes describe how to reach the backend and are replaced. The credential kind an inbound caller presents is `a2a_inbound`.
+Each rewritten fronted-agent card advertises **`busbarA2aInbound`**, a `Bearer` scheme on the `authorization` header, in that card's protocol-version shape. The backend's own security schemes and requirements are replaced. The public gateway card is served without authentication and advertises no security scheme; it names no fronted agents. See [card.rs](../plane-agents/src/card.rs) and [fronted.rs](../plane-agents/src/fronted.rs).
 
 ### What Busbar signs, and what it does not
 
-**Busbar signs the agent cards it serves.** Both its own card and each rewritten fronted-agent card are signed after the rewrite, over the published document. The vendor's own `signatures` member is **dropped** during the rewrite: a signature over a document busbar has changed would not verify.
+**Rewritten fronted-agent cards are signed after the rewrite**, over the published document. The vendor's own `signatures` member is **dropped**: a signature over a document Busbar has changed would not verify. The public gateway card is built at open and served unsigned, including when the host has a signing key ([card.rs](../plane-agents/src/card.rs), `own`; [session.rs](../plane-agents/src/session.rs), the `CARD_ROOT` request branch).
 
-The plane holds no signing key: it reaches the host's signing service, under the domain `a2a/agent-card-signing/v1`, with a `kid` prefixed `busbar-a2a-card-`, and the JWS header names `EdDSA`. A deployment with **no** signing key serves cards **unsigned**; a key that will not sign refuses the card, so a missing signature always means "no key".
+The plane holds no signing key: it reaches the host's signing service, under the domain `a2a/agent-card-signing/v1`, with a `kid` prefixed `busbar-a2a-card-`, and the JWS header names `EdDSA`. A rewritten fronted-agent card is served unsigned when the host reports **no** signing key; a key that will not sign refuses that card. This signing behavior does not apply to the unsigned public gateway card.
 
 **There is no message-level signing of outbound requests.** The only other signature Busbar makes on this plane is the per-task push-callback token, which authenticates a backend calling *in*.
 
@@ -311,7 +311,7 @@ allowed_scopes:
 
 **The public card** at `/.well-known/agent-card.json` is unauthenticated and therefore carries **no enumeration of fronted agents** — it cannot ask who is asking.
 
-The public card declares `extendedAgentCard: false`. The extended-card methods return `ExtendedAgentCardNotConfigured` (`-32007` on JSON-RPC).
+The public card declares `extendedAgentCard: false`. A2A 1.0 extended-card requests return `UnsupportedOperation` (`-32004`, HTTP 400, gRPC `UNIMPLEMENTED`), as required by §3.3.4. The legacy 0.3 method and `/v1/card` route retain `AuthenticatedExtendedCardNotConfigured` (`-32007`, HTTP 400). In 1.0, `ExtendedAgentCardNotConfigured` remains distinct: it describes an agent that advertises support but has no extended card configured.
 
 ### Resolving an agent at the plane endpoint
 
@@ -368,30 +368,26 @@ The agent's answer leaves under Busbar's identity: the far end's own task id is 
 
 The map from Busbar's task id to the far end's is **kept in the task's own record, in the caller's scope** (the agent that holds the task, the last state seen, the agent's id for it), so it survives a restart and the plane holds no map in memory. Every lookup goes through the caller's own scoped read, so an id only translates for a task that caller holds.
 
-### Durability and restore
+### Durability and on-demand integrity checks
 
-Tasks are host records, never a store of the plane's own: one `task` record per task, keyed `<caller>/<task>` where `<caller>` is the kernel's opaque per-principal reference, a hash-chained `task_event` record per change, and a `push_config` record per task. A key under another caller's prefix is one this caller can never name, which is how a foreign task reads exactly as a missing one. Every write of a task first claims the next sequence of its chain, so concurrent writers cannot interleave.
+Tasks are caller-scoped host records: a `task/<id>` record holds the last state and the agent's task id, and `task_event/<id>` is a separate hash chain. Each request reads its own task record. Every write of a task first claims the next sequence of its chain, so concurrent writers cannot interleave. Push configurations and webhook credentials are held in this plane instance's memory and do not survive a restart.
 
-A fresh task is submitted and its dispatch recorded before the hop; a task that cannot be recorded refuses the request `503`, `-32603`, "the task could not be recorded".
+A fresh task is submitted and its dispatch recorded before the hop; a task that cannot be recorded refuses the request `503`, `-32603`, "the task could not be recorded". Concurrent state observations use a conditional record commit; only accepted observations are appended to the task's event chain ([session.rs](../plane-agents/src/session.rs), `flush_states` and `state_committed`).
 
-When the plane's instance opens it restores (`tasks::restore`):
+Opening the plane does **not** scan or verify stored tasks. Integrity checking is an explicit operator request: `GET /api/v1/admin/health`, the plane's declared `health` operation. It lists at most 256 task records in the requesting subject's caller scope, then pages their chains through core's verified chain reader. Its report names `chain_breaks` and `unread`, and `truncated` indicates that the listing reached its bound. A break never deletes a task. A report for one subject does not establish integrity for other callers' records ([health.rs](../plane-agents/src/health.rs); [admin_openapi.json](../plane-agents/src/admin_openapi.json)).
 
-- unreadable rows are counted, never silently skipped (`BUSBAR-busbar-plane-agents-7024`); a store that cannot be listed at all is `BUSBAR-busbar-plane-agents-7025`;
-- **terminal tasks are counted and their chains not read back**;
-- each in-flight task's chain is read back through the host, which verifies it;
-- **a chain the host reports broken is still held.** A break is named (`BUSBAR-busbar-plane-agents-2030`), never a deletion: refusing to restore it would let anyone able to corrupt one event erase a task.
-
-Serving does not wait on the restore: each task is read from its own record when a request names it.
+The old startup-restore diagnostics `2030`, `7024` and `7025` remain catalogue identifiers; do not rely on them as automatic restart integrity checks. Read the health report explicitly.
 
 ### Retention
 
-**There is a retention sweep, and it touches only settled tasks**. Its rule:
+A task observed in a terminal state is written with a **300-second host record TTL**; active task records use TTL zero (no expiry). These are task-record settings, not a promise that the event chain or a push configuration shares the same storage lifetime ([task.rs](../plane-agents/src/task.rs), `ttl_for`; [session.rs](../plane-agents/src/session.rs), `flush_states`).
 
-- a terminal task stays readable for **300 seconds** after its last change; past that a read answers it as not found, and the sweep tombstones its `task` record, its event chain and its push config;
+The retention contract remains:
+
 - at most **4096** terminal tasks are kept; past that the oldest go first, whatever their age;
 - **an active task — working or interrupted — is never touched**, however long it has been idle. Live tasks are bounded at admission by the kernel instead.
 
-The sweep **runs from a submission**, in the same record writes that open a fresh task, and never from a read, a callback or a timer. Each submission retires at most **32** settled tasks; the rest wait for the next. A sweep that fails retires nothing and fails no submission. These are constants: there is no configuration key for the window, the cap or the budget.
+There is no 32-task submission sweep in this implementation. Completion bookkeeping runs when a terminal state is recorded ([session.rs](../plane-agents/src/session.rs), `keep_finished`).
 
 ---
 
@@ -411,7 +407,7 @@ A config's `authentication` must name a `scheme` (an HTTP authentication scheme 
 - a host that resolves to no addresses — "nothing was checked, so nothing is allowed";
 - an internal or metadata address.
 
-**Busbar's own callback at the agent.** Busbar does not hand the caller's URL or credential to the backend. When a set is taken, Busbar registers its own callback with the agent, `<public_url>/a2a/push`, under config id `busbar-<agent's task id>`, with `authentication: {scheme: Bearer, credentials: <token>}` (v0.3: `schemes: [Bearer]`), on the binding and version the agent's verified card declares (the caller's own when the card declares it), once the trust book serves the agent's card. The registration is best effort, never changes the caller's answer, and bills nothing. It is skipped when `public_url` is not `https`: the config is then held but nothing can be delivered, and Busbar's card says `pushNotifications: false`. A delete forgets the config and its token, so the agent's registration is inert; get and list are answered from Busbar's registration and never reach the agent.
+**Busbar's own callback at the agent.** Busbar does not hand the caller's URL or credential to the backend. When a set is taken, Busbar registers its own callback with the agent, `<public_url>/a2a/push`, under config id `busbar-<agent's task id>`, with `authentication: {scheme: Bearer, credentials: <token>}` (v0.3: `schemes: [Bearer]`), on the binding and version the agent's verified card declares (the caller's own when the card declares it), once the trust book serves the agent's card. The registration is best effort, never changes the caller's answer, and bills nothing. With a mounted HTTP `public_url`, Busbar's card says `pushNotifications: false` and every push-config verb returns `PushNotificationNotSupported` before task lookup or config storage. No config is held; configure an HTTPS `public_url` to serve these operations ([session.rs](../plane-agents/src/session.rs), `push_unsupported`). A delete forgets the config and its token, so the agent's registration is inert; get and list are answered from Busbar's registration and never reach the agent.
 
 **The callback token.** The token is `<agent's task id>.<64 lower-case hex>`: the first 32 bytes of the host signing service's signature over the domain `busbar-a2a-push-token\0` followed by Busbar's task id, which never leaves Busbar. The plane never holds the key: the host signs once, at the set, and the plane keeps the token's signature bytes for the task's life and compares a presented token against them in constant time, so a wrong token costs no host call. At most **4096** configs are held per instance; past that a set is refused (`503`) until a task ends.
 
@@ -463,14 +459,9 @@ For a member of an `agents.pools` failover pool, a fresh submission is placed by
 
 ## Observability
 
-**Plane-defined metric families.** The plane's Statement declares two counters, both about the push channel:
+The plane declares the byte usage classes `a2a.request_bytes` and `a2a.response_bytes`; it does not declare custom push-drop counters ([lib.rs](../plane-agents/src/lib.rs), `Describe`). The names `busbar_a2a_push_notifications_dropped_total` and `busbar_a2a_push_outcomes_unfiled_total` are not emitted by this implementation and must not be used as evidence that no delivery was dropped.
 
-| Metric | Type | Meaning |
-|---|---|---|
-| `busbar_a2a_push_notifications_dropped_total` | counter | push notifications dropped, oldest first, from a full per-task queue |
-| `busbar_a2a_push_outcomes_unfiled_total` | counter | push delivery outcomes dropped unfiled from a full book of owed outcomes (at most 4096 are held) |
-
-Requests on the plane are counted by the host's shared plane request families, labelled with the binding the request arrived on; see [Observability](/docs/observability/). The plane's counter lane words are its three dialect names.
+Requests use the host's shared plane request metrics. For push delivery, inspect core's `plane_push_delivered`, `plane_push_refused`, `plane_push_failed` and `plane_push_expired` audit outcomes described under [Push notifications](#push-notifications). The plane queues delivery with a `PUSH` intent; it maintains no notification queue or owed-outcome metric book of its own ([push.rs](../plane-agents/src/push.rs), `Onward::put`).
 
 **Diagnostics.** The plane declares nineteen catalogue codes (its own `docs/diagnostics.json` holds each code's meaning and action):
 
@@ -508,7 +499,7 @@ Codes the plane no longer raises stay reserved in its catalogue and are never re
 
 **Hooks** attach as `agents.hooks:` ∪ `agents.<agent>.hooks:`. The plane's tail declares its hooks gated. Busbar runs an agent's rewrites first, then its gates, so a gate screens what would be sent to the agent, never the caller's original: the projected `{tool, arguments}` (the method as the target, `params` as the arguments), and the message parts for a gate granted `prompt`. A veto is answered at the hook's own status. A hook that fails, or a rewrite the plane cannot apply to the message, follows that hook's `on_error`: `reject` refuses the call, any other lets it go on unchanged. A `prompt: rw` hook that names no `on_error` gets `reject`.
 
-**The per-task provenance chain** is one hash chain per task, kept and verified by the host. Each event carries `ts`, `kind`, `context_id`, `principal`, `agent_id` and `state`, each length-prefixed so no byte can cross a field boundary unseen; the host frames the previous hash, the chain's scope and the sequence ahead of them. `request_id` is not chained. Event kinds include `task.submitted`, `task.delegated`, `task.artifact`, the state moves, and the three push kinds above. The claim is **tamper-evidence, not tamper-prevention**: the restore reports breaks while still holding the rows.
+**The per-task provenance chain** is one hash chain per task, kept and verified by the host. Each event carries `ts`, `kind`, `context_id`, `principal`, `agent_id` and `state`, each length-prefixed so no byte can cross a field boundary unseen; the host frames the previous hash, the chain's scope and the sequence ahead of them. `request_id` is not chained. Event kinds include `task.submitted`, `task.delegated`, `task.artifact`, the state moves, and the three push kinds above. The claim is **tamper-evidence, not tamper-prevention**: the caller-scoped health read reports breaks while keeping task rows.
 
 **Egress is gated by the caller's grant.** A hop reaches an agent only when the caller's key holds the `agent:<id>` grant for that agent; Busbar does not spend its own credential on behalf of a caller that is not itself authorised for the backend agent. `egress_scopes:` is refused in canonical registrations; a non-empty legacy list is refused during migration.
 

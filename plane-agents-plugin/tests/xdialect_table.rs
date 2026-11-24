@@ -111,8 +111,8 @@ fn the_table_loads_every_document_verified_and_every_case_read() {
         Table::load(&xdialect()).unwrap_or_else(|why| panic!("the table is refused:\n{why}"));
     assert_eq!(
         table.shapes.documents(),
-        1,
-        "shapes.tsv reads the one JSON Schema A2A publishes (0.3.0 a2a.json)"
+        2,
+        "upstream payload schemas and the authored 0.3 REST envelopes"
     );
     let cases: BTreeSet<&str> = table.cases.keys().map(String::as_str).collect();
     let want: BTreeSet<&str> = RELAYED.iter().map(|(_, _, case)| *case).collect();

@@ -31,6 +31,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
@@ -163,7 +164,7 @@ pub struct Call {
     held_state: Option<&'static str>,
     state_writes: StateWrites,
     /// The context id the caller's record held for that task.
-    held_context: Option<String>,
+    held_context: Option<Arc<str>>,
     /// The task's id on each side (docs/a2a.md "Task ids"): busbar's minted for a create, or the one the caller
     /// named with the agent's from its record. Set, the agent's answer is held back until whole and leaves under
     /// busbar's id.
@@ -201,7 +202,7 @@ pub struct Call {
     push_lookup: Option<push::Lookup>,
     /// Owns the backend task slot while a push set is prepared and mirrored.
     push_reservation: Option<push::Reservation>,
-    /// The push-config verb is spelled in A2A v1.0 ([`push::v1`]): it is answered (and mirrored) in v1.0's shapes.
+    /// The push-config verb is spelled in A2A v1.0 (the request's `v1`): it is answered (and mirrored) in v1.0's shapes.
     push_v1: bool,
     /// Busbar's own callback registration for the agent (the mirror of a set): while it is held, the call to the
     /// agent is this and nothing the caller sent, and the caller's answer is its config whatever the agent says.
@@ -635,11 +636,14 @@ impl Plane for A2a {
                     // No route takes any other method: the refusal names it as the routes spell methods.
                     None => proto::parse_rest(&req.method.get().to_ascii_uppercase(), loc.rest),
                 };
-                parsed.map(|mut p| {
+                parsed.and_then(|mut p| {
                     if p.op.creates_task() {
-                        p.task = read().as_ref().ok().and_then(proto::message_task);
+                        if let Ok(root) = read() {
+                            proto::message_fields(root)?;
+                            p.task = proto::message_task(root);
+                        }
                     }
-                    p
+                    Ok(p)
                 })
             }
             (Binding::Rest, _) => Err(RpcFail::method_not_found(path)),
@@ -696,6 +700,13 @@ impl Plane for A2a {
         let fronted_card =
             call.op == Op::Card && req.route != route::CARD_ROOT && self.card.is_some();
         if let Some(fail) = answered_here(call.op).filter(|_| !fronted_card) {
+            // 1.0 distinguishes an absent capability from declared-but-unconfigured support.
+            // The legacy 0.3 operation retains its not-configured refusal.
+            let fail = if call.op == Op::ExtendedCard && call.caller_leg().v1 {
+                RpcFail::unsupported_operation("this gateway does not support extended agent cards")
+            } else {
+                fail
+            };
             call.refuse(out, &fail)?;
             return Ok(call);
         }
@@ -709,22 +720,13 @@ impl Plane for A2a {
                     Err(why) => Err(RpcFail::unread(why)),
                 },
             };
-            // A request is A2A v1.0 on the gRPC line, when it names a 1.x version, or when it spells the method
-            // the v1.0 way; any other is v0.3 (docs/a2a.md).
-            let v1 = call.binding == Binding::Grpc
-                || call
-                    .version
-                    .as_deref()
-                    .is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
-                || (call.binding == Binding::JsonRpc
-                    && read()
-                        .as_ref()
-                        .ok()
-                        .and_then(|root| root.get("method"))
-                        .and_then(|m| m.as_str())
-                        == Some("ListTasks"));
             match parsed {
-                Ok(query) => call.list = list::Query { v1, ..query },
+                Ok(query) => {
+                    call.list = list::Query {
+                        v1: call.v1,
+                        ..query
+                    }
+                }
                 Err(fail) => call.list_refused = Some(fail),
             }
             self.list_entitle(&mut call, out)?;
@@ -753,12 +755,7 @@ impl Plane for A2a {
         if call.op.is_push_config() {
             // A push-config verb is answered by busbar in the version it is spelled in; a set's id and
             // credential are read now (its body is never kept), a get's or delete's config id from its params.
-            let method = read()
-                .as_ref()
-                .ok()
-                .and_then(|root| root.get("method"))
-                .and_then(|m| m.as_str());
-            call.push_v1 = push::v1(call.binding, call.version.as_deref(), method);
+            call.push_v1 = call.v1;
             if call.op == Op::PushSet {
                 match push::set_fields(call.binding, read()) {
                     Ok(set) => call.push_set = Some(set),
@@ -960,6 +957,13 @@ impl Plane for A2a {
                 _ => return Err(not_applied("a rewrite keeps the method a request names")),
             },
             Binding::Rest => {
+                if s.op.creates_task() {
+                    if let Ok(root) = &read {
+                        proto::message_fields(root).map_err(|_| {
+                            not_applied("a rewrite does not repeat a message task selector")
+                        })?;
+                    }
+                }
                 s.op.creates_task() && read.as_ref().ok().and_then(proto::message_task) != s.task
             }
         };
@@ -1005,7 +1009,14 @@ impl Plane for A2a {
 /// Exchange 0 for the agent at `base`: a `connect`'s card fetch, a look's card fetch (afresh on each attempt), or
 /// the call itself.
 fn exchange_zero<W: Writer>(s: &mut Call, base: &str, out: &mut W) -> Result<(), Fail> {
-    if let Some(connect) = &s.connect {
+    // Core may retry before any response was committed. An incomplete unit belongs only
+    // to the previous attempt; task identity, request bytes and cumulative usage survive.
+    s.withheld.clear();
+    s.withheld_searched = 0;
+    s.grpc_pending.clear();
+    s.grpc_searched = 0;
+    if let Some(connect) = s.connect.as_mut() {
+        connect.restart();
         return connect.encode(base, out);
     }
     if let Some(look) = s.look.as_mut().filter(|look| look.fetching()) {
@@ -1315,7 +1326,7 @@ fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(),
     s.state_writes.pending.push(StateObservation {
         at: h.now_s(),
         state: Some(REJECTED),
-        context: Some(id.clone()),
+        context: Some(Arc::from(id.as_str())),
     });
     out.put_fact_text(plane::F_TASK_ID, &id)?;
     s.recorded = true;
@@ -1333,21 +1344,8 @@ fn reject(h: &Host, s: &mut Call, bytes: &[u8], out: &mut Out<'_>) -> Result<(),
 /// from the caller's own record, in the version the request is spelled in; nothing is sent to any agent.
 fn answer_unreached<W: Writer>(s: &mut Call, state: &str, out: &mut W) -> Result<(), Fail> {
     let ours = s.task.clone().unwrap_or_default();
-    let v1 = s.binding == Binding::Grpc
-        || s.version
-            .as_deref()
-            .is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
-        || (s.binding == Binding::JsonRpc
-            && json::parse(&s.body)
-                .ok()
-                .and_then(|root| {
-                    root.get("method")
-                        .and_then(|m| m.as_str().map(str::to_owned))
-                })
-                .as_deref()
-                == Some("GetTask"));
     let task =
-        sonic_rs::to_vec(&task::unreached(&ours, state, v1)).map_err(|_| Fail::unsupported())?;
+        sonic_rs::to_vec(&task::unreached(&ours, state, s.v1)).map_err(|_| Fail::unsupported())?;
     let body = match s.binding {
         Binding::Rest => task,
         Binding::JsonRpc | Binding::Grpc => {
@@ -1496,13 +1494,13 @@ fn translated(
         };
         match end {
             leg::End::GrpcFailure(fail) => {
-                if !s.responded {
+                if !s.responded && s.binding == Binding::Grpc {
                     head_ok(s, 200, "application/grpc", out)?;
                 }
-                grpc::trailers(out, &fail)?;
-                out.put(tag::END, &[])?;
-                s.grpc_ended = true;
-                return cut(h.now_s(), s, &[], out);
+                // A failed gRPC ending is a failed submission on every caller binding.
+                // The shared cut path emits the caller's error once, records failure only
+                // for creates, and preserves any terminal task state already observed.
+                return cut_with_failure(h.now_s(), s, &fail, out);
             }
             leg::End::Events(events) => {
                 for event in &events {
@@ -1653,13 +1651,11 @@ fn relayed(
                         s.grpc_ended = true;
                     }
                 }
-            } else if !s.grpc_pending.is_empty() {
-                grpc::trailers(
-                    out,
-                    &RpcFail::refused(500, "the agent ended an incomplete event"),
-                )?;
-                out.put(tag::END, &[])?;
-                s.grpc_ended = true;
+            } else {
+                grpc_events_at_end(h.now_s(), s, out, true)?;
+                // SSE discards an event without a terminating blank line at EOF.
+                s.grpc_pending.clear();
+                s.grpc_searched = 0;
             }
             if !s.grpc_ended {
                 out.put(tag::TRAILERS, &[])?;
@@ -1696,6 +1692,27 @@ fn relay_body<W: Writer>(
         return Ok(true);
     }
     while !bytes.is_empty() {
+        // Resolve a full buffer's trailing CR using the next byte before rejecting
+        // a unit that is already complete at the exact limit.
+        let pending = if s.binding == Binding::Grpc {
+            &s.grpc_pending
+        } else {
+            &s.withheld
+        };
+        if s.op.streams()
+            && pending.len() == limit
+            && pending.last() == Some(&b'\r')
+            && bytes.first() != Some(&b'\n')
+        {
+            if s.binding == Binding::Grpc {
+                grpc_events_at_end(now_s, s, out, true)?;
+                if s.grpc_ended {
+                    break;
+                }
+            } else {
+                relay_events_at_end(now_s, s, out, true)?;
+            }
+        }
         let pending = if s.binding == Binding::Grpc {
             &mut s.grpc_pending
         } else {
@@ -1782,12 +1799,16 @@ fn record_task<W: Writer>(
     let state = seen_state.or(s.held_state);
     // The task's context as the caller reads it: the agent's (busbar's id where it is the agent's task id), else
     // the one the record held.
-    let context = seen
+    // Every observation keeps its exact context, but unchanged contexts share one allocation
+    // through the pending batch and any CAS rebase. Compare explicit repeats before copying too.
+    let context = match seen
         .context
         .as_deref()
         .map(|c| if c == far { id } else { c })
-        .map(str::to_owned)
-        .or_else(|| s.held_context.clone());
+    {
+        Some(context) if s.held_context.as_deref() != Some(context) => Some(Arc::from(context)),
+        _ => s.held_context.clone(),
+    };
     if fresh || moved.is_some() {
         s.state_writes.pending.push(StateObservation {
             at: now_s,
@@ -1820,7 +1841,7 @@ struct StateWrites {
 struct StateObservation {
     at: u64,
     state: Option<&'static str>,
-    context: Option<String>,
+    context: Option<Arc<str>>,
 }
 
 const CHECK_TASK_STATE: u32 = 5;
@@ -1989,7 +2010,7 @@ fn state_reread<W: Writer>(s: &mut Call, bytes: &[u8], out: &mut W) -> Result<()
         return Ok(());
     };
     s.held_state = held.state;
-    s.held_context = held.context.map(Cow::into_owned);
+    s.held_context = held.context.map(|context| Arc::from(context.as_ref()));
     s.state_writes.expected = value.map(<[u8]>::to_vec);
     if s.held_state.is_some_and(task::is_terminal) {
         s.state_writes.pending.clear();
@@ -2089,10 +2110,19 @@ fn cut_with_failure<W: Writer>(
 /// ([`task::event_to_caller_seen`]); what follows them waits for more, and is searched for its end only from where the
 /// last search stopped.
 fn relay_events<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    relay_events_at_end(now_s, s, out, false)
+}
+
+fn relay_events_at_end<W: Writer>(
+    now_s: u64,
+    s: &mut Call,
+    out: &mut W,
+    complete_cr: bool,
+) -> Result<(), Fail> {
     // Keep the buffer outside Call while observing each event so its writes can update the session.
     let mut held = std::mem::take(&mut s.withheld);
     let mut done = 0;
-    for event in complete_events(&held, s.withheld_searched) {
+    for event in complete_events_at_end(&held, s.withheld_searched, complete_cr) {
         let Some(ids) = s.ids.as_mut() else {
             break;
         };
@@ -2127,6 +2157,19 @@ fn record_event<W: Writer>(
 /// Finish a whole answer or the stream's final event, using all of the JSON for task metadata.
 fn relay_withheld<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<task::Seen, Fail> {
     if s.withheld.is_empty() {
+        return Ok(task::Seen::default());
+    }
+    if s.op.streams() && crate::json::parse(&s.withheld).is_err() {
+        let held = std::mem::take(&mut s.withheld);
+        s.withheld_searched = 0;
+        for event in complete_events_at_end(&held, 0, true) {
+            let Some(ids) = s.ids.as_mut() else {
+                break;
+            };
+            let (body, seen) = task::event_to_caller_seen(event, ids);
+            out.put(tag::BODY, &body)?;
+            record_event(now_s, s, out, seen)?;
+        }
         return Ok(task::Seen::default());
     }
     let held = std::mem::take(&mut s.withheld);
@@ -2269,7 +2312,10 @@ impl A2a {
         }
         if let Some(held) = &mut hit {
             s.held_state = held.state;
-            s.held_context = held.context.take().map(Cow::into_owned);
+            s.held_context = held
+                .context
+                .take()
+                .map(|context| Arc::from(context.as_ref()));
             if let Some(state) = held.state.filter(|state| task::is_terminal(state)) {
                 if let Some(agent) = self.agents.get(held.agent) {
                     if let (Some(far), Some(ours)) = (held.far, s.task.as_deref()) {
@@ -2736,6 +2782,14 @@ impl A2a {
         mac: Option<[u8; 32]>,
         out: &mut W,
     ) -> Result<(), Fail> {
+        // A tokenless config is only meaningful when this gateway has no HTTPS callback.
+        // A failed signer must not replace a working registration or acknowledge a new one.
+        if mac.is_none() && self.callback().is_some() {
+            return s.refuse(
+                out,
+                &RpcFail::refused(503, "the push notification token could not be signed"),
+            );
+        }
         let (Some((_, ours, far)), Some(callback), Some(reservation)) = (
             self.push_task(s),
             s.callback.clone(),
@@ -3654,47 +3708,89 @@ pub(crate) fn event_data<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<Co
     Some(Cow::Owned(joined))
 }
 
-/// Complete LF or CRLF-framed SSE events in wire order, scanning each new byte once.
-pub(crate) fn complete_events(
+/// SSE lines, accepting LF, CRLF and bare CR without changing field bytes.
+pub(crate) fn event_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        let end = bytes
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n'))
+            .unwrap_or(bytes.len());
+        let line = &bytes[..end];
+        let step = if bytes.get(end..end + 2) == Some(b"\r\n") {
+            2
+        } else {
+            1
+        };
+        bytes = bytes.get(end + step..).unwrap_or_default();
+        Some(line)
+    })
+}
+
+/// Complete SSE frames, scanning new bytes once. A final CR waits for its possible LF.
+#[cfg(test)]
+pub(crate) fn complete_events(bytes: &[u8], searched: usize) -> impl Iterator<Item = &[u8]> {
+    complete_events_at_end(bytes, searched, false)
+}
+
+pub(crate) fn complete_events_at_end(
     mut bytes: &[u8],
     mut searched: usize,
+    eof: bool,
 ) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
-        // A blank line can overlap a previously searched piece by up to three bytes.
-        let from = searched.saturating_sub(3);
-        let mut end = None;
-        for i in from..bytes.len() {
-            if bytes[i] != b'\n' {
+        let mut i = searched.saturating_sub(3);
+        // Align the overlap with a whole CRLF token.
+        if i > 0 && bytes.get(i) == Some(&b'\n') && bytes[i - 1] == b'\r' {
+            i -= 1;
+        }
+        let mut previous_end = None;
+        while i < bytes.len() {
+            if !matches!(bytes[i], b'\r' | b'\n') {
+                previous_end = None;
+                i += 1;
                 continue;
             }
-            if bytes.get(i + 1) == Some(&b'\n') {
-                end = Some(i + 2);
-                break;
+            if bytes[i] == b'\r' && i + 1 == bytes.len() && !eof {
+                return None;
             }
-            if bytes.get(i + 1..i + 3) == Some(b"\r\n") {
-                end = Some(i + 3);
-                break;
+            let end = i + if bytes.get(i..i + 2) == Some(b"\r\n") {
+                2
+            } else {
+                1
+            };
+            if previous_end == Some(i) {
+                let (event, rest) = bytes.split_at(end);
+                bytes = rest;
+                searched = 0;
+                return Some(event);
             }
+            previous_end = Some(end);
+            i = end;
         }
-        let (event, rest) = bytes.split_at(end?);
-        bytes = rest;
-        searched = 0;
-        Some(event)
+        None
     })
 }
 
 /// Relay every whole event the agent's stream holds so far as one gRPC message; what follows them waits for
 /// more, and is searched for its end only from where the last search stopped.
 fn grpc_events<W: Writer>(now_s: u64, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    grpc_events_at_end(now_s, s, out, false)
+}
+
+fn grpc_events_at_end<W: Writer>(
+    now_s: u64,
+    s: &mut Call,
+    out: &mut W,
+    eof: bool,
+) -> Result<(), Fail> {
     let mut done = 0;
     let mut pending = std::mem::take(&mut s.grpc_pending);
-    for event in complete_events(&pending, s.grpc_searched) {
+    for event in complete_events_at_end(&pending, s.grpc_searched, eof) {
         done += event.len();
-        let Some(data) = event_data(
-            event
-                .split(|b| *b == b'\n')
-                .map(|line| line.strip_suffix(b"\r").unwrap_or(line)),
-        ) else {
+        let Some(data) = event_data(event_lines(event)) else {
             continue;
         };
         if data.is_empty() {

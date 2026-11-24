@@ -71,9 +71,9 @@
         "path": "/a2a/agents/{upstream}/v1/tasks/{task}:subscribe",
         "content_type": "text/event-stream",
         "framing": "sse",
-        "content": "/artifact/parts/0/text",
+        "content": "/artifactUpdate/artifact/parts/0/text",
         "end": {
-          "pointer": "/final",
+          "pointer": "/statusUpdate/final",
           "value": true
         },
         "failed": {
@@ -281,45 +281,51 @@
           "events": [
             {
               "data": {
-                "kind": "status-update",
-                "taskId": "far-task-1",
-                "contextId": "ctx-1",
-                "status": {
-                  "state": "working"
-                },
-                "final": false
-              }
-            },
-            {
-              "data": {
-                "kind": "artifact-update",
-                "taskId": "far-task-1",
-                "contextId": "ctx-1",
-                "artifact": {
-                  "artifactId": "a-1",
-                  "parts": [
-                    {
-                      "kind": "text",
-                      "text": "hi back"
-                    }
-                  ]
+                "statusUpdate": {
+                  "kind": "status-update",
+                  "taskId": "far-task-1",
+                  "contextId": "ctx-1",
+                  "status": {
+                    "state": "working"
+                  },
+                  "final": false
                 }
               }
             },
             {
               "data": {
-                "kind": "status-update",
-                "taskId": "far-task-1",
-                "contextId": "ctx-1",
-                "status": {
-                  "state": "completed"
-                },
-                "final": true
+                "artifactUpdate": {
+                  "kind": "artifact-update",
+                  "taskId": "far-task-1",
+                  "contextId": "ctx-1",
+                  "artifact": {
+                    "artifactId": "a-1",
+                    "parts": [
+                      {
+                        "kind": "text",
+                        "text": "hi back"
+                      }
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "data": {
+                "statusUpdate": {
+                  "kind": "status-update",
+                  "taskId": "far-task-1",
+                  "contextId": "ctx-1",
+                  "status": {
+                    "state": "completed"
+                  },
+                  "final": true
+                }
               }
             }
           ]
         },
-        "content": "/artifact/parts/0/text"
+        "content": "/artifactUpdate/artifact/parts/0/text"
       }
     },
     "http_json-v10": {
@@ -512,7 +518,7 @@
     },
     "http_json-v03": {
       "a2a.request_bytes": 0,
-      "a2a.response_bytes": 386
+      "a2a.response_bytes": 439
     },
     "http_json-v10": {
       "a2a.request_bytes": 0,

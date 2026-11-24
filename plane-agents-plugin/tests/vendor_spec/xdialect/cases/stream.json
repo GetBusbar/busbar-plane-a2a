@@ -35,8 +35,8 @@
         "body": {"message": {"kind": "message", "messageId": "m-1", "contextId": "ctx-1", "role": "user", "parts": [{"kind": "text", "text": "hello"}]}},
         "content_type": "text/event-stream",
         "framing": "sse",
-        "content": "/artifact/parts/0/text",
-        "end": {"pointer": "/final", "value": true},
+        "content": "/artifactUpdate/artifact/parts/0/text",
+        "end": {"pointer": "/statusUpdate/final", "value": true},
         "failed": {"pointer": "/error/details/0/domain", "value": "a2a-protocol.org"}
       }
     },
@@ -101,10 +101,10 @@
       "stream": {
         "route": "POST /agent/v1/message:stream",
         "answer": {"status": 200, "content_type": "text/event-stream", "framing": "sse", "events": [
-          {"data": {"kind": "status-update", "taskId": "far-task-1", "contextId": "ctx-1", "status": {"state": "working"}, "final": false}},
-          {"data": {"kind": "artifact-update", "taskId": "far-task-1", "contextId": "ctx-1", "artifact": {"artifactId": "a-1", "parts": [{"kind": "text", "text": "hi back"}]}}},
-          {"data": {"kind": "status-update", "taskId": "far-task-1", "contextId": "ctx-1", "status": {"state": "completed"}, "final": true}}]},
-        "content": "/artifact/parts/0/text"
+          {"data": {"statusUpdate": {"kind": "status-update", "taskId": "far-task-1", "contextId": "ctx-1", "status": {"state": "working"}, "final": false}}},
+          {"data": {"artifactUpdate": {"kind": "artifact-update", "taskId": "far-task-1", "contextId": "ctx-1", "artifact": {"artifactId": "a-1", "parts": [{"kind": "text", "text": "hi back"}]}}}},
+          {"data": {"statusUpdate": {"kind": "status-update", "taskId": "far-task-1", "contextId": "ctx-1", "status": {"state": "completed"}, "final": true}}}]},
+        "content": "/artifactUpdate/artifact/parts/0/text"
       }
     },
     "http_json-v10": {
@@ -151,7 +151,7 @@
   "units_by_upstream": {
     "jsonrpc-v03": {"a2a.request_bytes": 183, "a2a.response_bytes": 488},
     "jsonrpc-v10": {"a2a.request_bytes": 163, "a2a.response_bytes": 451},
-    "http_json-v03": {"a2a.request_bytes": 123, "a2a.response_bytes": 386},
+    "http_json-v03": {"a2a.request_bytes": 123, "a2a.response_bytes": 439},
     "http_json-v10": {"a2a.request_bytes": 97, "a2a.response_bytes": 349}
   }
 }

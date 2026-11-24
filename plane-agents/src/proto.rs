@@ -177,7 +177,12 @@ impl RpcFail {
     pub(crate) fn version_not_supported(detail: &str) -> Self {
         Self::new(-32009, "VERSION_NOT_SUPPORTED", 400, detail)
     }
-    /// ExtendedAgentCardNotConfigured: no extended card is served.
+    /// UnsupportedOperation: the requested optional operation is not supported.
+    pub(crate) fn unsupported_operation(detail: &str) -> Self {
+        Self::new(-32004, "UNSUPPORTED_OPERATION", 400, detail)
+    }
+    /// ExtendedAgentCardNotConfigured: support is declared but no extended card is configured.
+    /// Also the legacy 0.3 refusal when no authenticated extended card is configured.
     pub(crate) fn extended_card_not_configured(detail: &str) -> Self {
         Self::new(-32007, "EXTENDED_AGENT_CARD_NOT_CONFIGURED", 400, detail)
     }
@@ -236,6 +241,21 @@ pub(crate) fn message_task(root: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Check only the protocol containers and direct task selector read by a submission.
+/// Parts, metadata, extensions and arbitrary nested data are never traversed or normalized.
+pub(crate) fn message_fields(root: &Value) -> Result<(), RpcFail> {
+    if !json::unique_fields(root, &["message"])
+        || root
+            .get("message")
+            .is_some_and(|message| !json::unique_fields(message, &["taskId"]))
+    {
+        return Err(RpcFail::invalid_params(
+            "the request repeats a message task selector",
+        ));
+    }
+    Ok(())
+}
+
 /// Understand one JSON-RPC request, `root` being its body as read ([`json::parse`]).
 ///
 /// # Errors
@@ -244,6 +264,12 @@ pub(crate) fn message_task(root: &Value) -> Option<String> {
 pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
     if !root.is_object() {
         return Err(RpcFail::invalid_request("a JSON-RPC request is one object"));
+    }
+    if !json::unique_fields(root, &["jsonrpc", "id", "method", "params"]) {
+        // An ambiguous envelope has no request id safe to echo.
+        return Err(RpcFail::invalid_request(
+            "the request repeats a JSON-RPC envelope member",
+        ));
     }
     let id = root.get("id");
     if id.is_some_and(|id| id.as_str().is_none() && !id.is_number() && !id.is_null()) {
@@ -268,6 +294,22 @@ pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
     // valid for parameterless methods and notifications; task verbs still require their task below.
     if params.is_some_and(|params| !params.is_object()) {
         return Err(RpcFail::invalid_params("params must be an object").with_id(id));
+    }
+    if let Some(params) = params {
+        if op.creates_task() {
+            message_fields(params).map_err(|fail| fail.with_id(id.clone()))?;
+        } else if op.needs_task() {
+            let selectors: &[&str] = if op.is_push_config() {
+                &["id", "name", "taskId"]
+            } else {
+                &["id", "name"]
+            };
+            if !json::unique_fields(params, selectors) {
+                return Err(
+                    RpcFail::invalid_params("the request repeats a task selector").with_id(id),
+                );
+            }
+        }
     }
     // A push-config verb names its task as `taskId` (v1.0, and v0.3's `set`), where `id` is the config's own id;
     // v0.3's `get`/`list`/`delete` name it as `id`. Every other task verb names it as `id` or a resource name.

@@ -4,12 +4,13 @@
 //! A2A gRPC final status and protobuf wire custody.
 
 use crate::proto::RpcFail;
-use base64::prelude::{Engine as _, BASE64_STANDARD_NO_PAD};
+use base64::prelude::{Engine as _, BASE64_STANDARD, BASE64_STANDARD_NO_PAD};
 use busbar_plugin_abi::{
     fail::Fail,
     plane::{tag, Respond},
     records::{tag as generic, Writer},
 };
+use prost::Message as _;
 
 /// The gRPC status of `fail`. A refusal ([`crate::proto::CODE_REFUSED`]) is keyed on its HTTP status (DES-a2a-rq C4):
 /// 401 UNAUTHENTICATED, 403 and any other policy 4xx PERMISSION_DENIED, 429 RESOURCE_EXHAUSTED, 503 UNAVAILABLE;
@@ -354,6 +355,62 @@ pub(crate) fn unframe(held: &[u8], max: usize) -> Result<Option<(usize, usize)>,
         ));
     }
     Ok((held.len() >= 5 + len).then_some((5, 5 + len)))
+}
+
+// The classification fields of google.rpc.Status, Any and ErrorInfo. Unknown fields are skipped.
+#[derive(Clone, PartialEq, prost::Message)]
+struct StatusDetails {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<StatusDetail>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct StatusDetail {
+    #[prost(string, tag = "1")]
+    type_url: String,
+    #[prost(bytes = "vec", tag = "2")]
+    value: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ErrorInfo {
+    #[prost(string, tag = "1")]
+    reason: String,
+    #[prost(string, tag = "2")]
+    domain: String,
+}
+
+/// Refine a transport status only with a matching typed A2A ErrorInfo.
+pub(crate) fn detailed_fail(status: u32, message: &str, details: &[u8]) -> Option<RpcFail> {
+    if status == 0 || details.len() > 64 * 1024 {
+        return None;
+    }
+    // Binary metadata can arrive decoded from the SDK carrier or as HTTP base64 text.
+    let rich = StatusDetails::decode(details).ok().or_else(|| {
+        let engine = if details.ends_with(b"=") {
+            &BASE64_STANDARD
+        } else {
+            &BASE64_STANDARD_NO_PAD
+        };
+        let decoded = engine.decode(details).ok()?;
+        StatusDetails::decode(decoded.as_slice()).ok()
+    })?;
+    if u32::try_from(rich.code).ok() != Some(status) {
+        return None;
+    }
+    rich.details
+        .iter()
+        .filter(|detail| detail.type_url == crate::proto::ERROR_INFO_TYPE)
+        .find_map(|detail| {
+            let info = ErrorInfo::decode(detail.value.as_slice()).ok()?;
+            if info.domain != crate::proto::ERROR_INFO_DOMAIN {
+                return None;
+            }
+            let fail = crate::leg::fail_of(crate::leg::code_of_reason(&info.reason)?, message);
+            (code(&fail) == status).then_some(fail)
+        })
 }
 
 /// The A2A error a gRPC status names (A2A 1.0 section 5.4, read the other way), `message` the agent's

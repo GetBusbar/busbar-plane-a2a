@@ -636,19 +636,20 @@ fn the_a2a_0_3_http_json_paths_are_served_at_busbars_door() {
     assert_eq!(call.method.as_deref(), Some("POST"));
     assert_eq!(call.path.as_deref(), Some("/peer/v1/message:send"));
     assert_eq!(call.body, SEND_V03_PARAMS);
+    let agent = format!(r#"{{"task":{TASK_V03}}}"#);
     answer!(
         port,
         session,
         seen,
         &head(200, &[("content-type", "application/json")]),
-        &[(plane::P_BODY, TASK_V03.as_bytes())],
+        &[(plane::P_BODY, agent.as_bytes())],
     );
     port.end(session, &mut |item| seen.take(item)).expect("end");
     let ours = seen.minted();
     let answered = seen.json();
-    assert_eq!(answered["kind"], "task");
-    assert_eq!(answered["id"], ours.as_str());
-    assert_eq!(answered["status"]["state"], "completed");
+    assert_eq!(answered["task"]["kind"], "task");
+    assert_eq!(answered["task"]["id"], ours.as_str());
+    assert_eq!(answered["task"]["status"]["state"], "completed");
 
     let req = request(AGENT_REST, "GET", "/a2a/agents/vendor/v1/tasks/t1");
     let (mut session, mut seen) = called!(

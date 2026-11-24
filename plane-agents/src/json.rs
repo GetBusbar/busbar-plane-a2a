@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use sonic_rs::Value;
+use sonic_rs::{JsonContainerTrait, Value};
 
 /// The deepest `{`/`[` nesting read: the contract's `MAX_JSON_DEPTH`.
 pub(crate) const MAX_JSON_DEPTH: usize = 128;
@@ -44,6 +44,21 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Value, Unread> {
         return Err(Unread::TooDeep);
     }
     sonic_rs::from_slice(bytes).map_err(Unread::Invalid)
+}
+
+/// Whether each selected direct member occurs at most once, comparing decoded names.
+/// This does not recurse into values or reject unrelated members: opaque JSON stays opaque.
+pub(crate) fn unique_fields(value: &Value, names: &[&str]) -> bool {
+    let Some(object) = value.as_object() else {
+        return true;
+    };
+    names.iter().all(|name| {
+        object
+            .iter()
+            .filter(|(key, _)| key == name)
+            .nth(1)
+            .is_none()
+    })
 }
 
 /// Does `bytes` nest `{`/`[` deeper than `max`? Brackets inside strings are not nesting.
@@ -102,5 +117,35 @@ mod tests {
     #[test]
     fn a_document_that_is_not_json_is_invalid_not_too_deep() {
         assert!(matches!(parse(b"{\"a\":"), Err(Unread::Invalid(_))));
+    }
+}
+
+#[cfg(test)]
+mod selected_field_tests {
+    use super::{parse, unique_fields};
+
+    #[test]
+    fn selected_names_may_be_absent_or_present_once() {
+        let value = parse(br#"{"label":"one","count":2}"#).expect("JSON");
+        assert!(unique_fields(&value, &["label", "missing"]));
+    }
+
+    #[test]
+    fn repeated_selected_names_are_not_unique() {
+        let value = parse(br#"{"label":"one","label":"one"}"#).expect("JSON");
+        assert!(!unique_fields(&value, &["label"]));
+    }
+
+    #[test]
+    fn selected_names_compare_after_json_decoding() {
+        let value = parse(br#"{"label":"one","la\u0062el":"one"}"#).expect("JSON");
+        assert!(!unique_fields(&value, &["label"]));
+    }
+
+    #[test]
+    fn unrelated_and_nested_members_are_not_inspected() {
+        let value = parse(br#"{"label":"one","other":1,"other":2,"data":{"label":1,"label":2}}"#)
+            .expect("JSON");
+        assert!(unique_fields(&value, &["label"]));
     }
 }

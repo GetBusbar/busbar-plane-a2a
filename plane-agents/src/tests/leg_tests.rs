@@ -325,7 +325,7 @@ fn a_stream_is_read_back_event_by_event() {
     );
     assert_eq!(
         text(&events[0]),
-        "data: {\"kind\":\"status-update\",\"taskId\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"completed\"},\"final\":true}\n\n"
+        "data: {\"statusUpdate\":{\"kind\":\"status-update\",\"taskId\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"completed\"},\"final\":true}}\n\n"
     );
 }
 
@@ -355,17 +355,11 @@ fn a_grpc_stream_is_read_back_message_by_message_and_its_status_last() {
     )
     .expect("status");
     answer.trailers(trailers.as_bytes());
-    let End::Events(last) = answer.end() else {
-        panic!("a stream");
+    let End::GrpcFailure(last) = answer.end() else {
+        panic!("classified terminal failure for session bookkeeping");
     };
-    let last: serde_json::Value = serde_json::from_slice(
-        last[0]
-            .strip_prefix(b"data: ")
-            .and_then(|e| e.strip_suffix(b"\n\n"))
-            .expect("an event"),
-    )
-    .expect("JSON");
-    assert_eq!(last["error"]["data"][0]["reason"], "UNAVAILABLE");
+    assert_eq!(last.reason, "UNAVAILABLE");
+    assert_eq!(last.http, 503);
 }
 
 #[test]
@@ -481,11 +475,10 @@ fn translated_grpc_answers_require_final_status_even_after_complete_messages() {
     }
     let mut answer = Answer::new(Op::Subscribe, GRPC_V10, REST_V10, None);
     assert!(answer.head(200, Some("application/grpc"), &[]));
-    let End::Events(events) = answer.end() else {
-        panic!("events");
+    let End::GrpcFailure(fail) = answer.end() else {
+        panic!("terminal failure for session bookkeeping");
     };
-    assert_eq!(events.len(), 1);
-    assert!(text(&events[0]).contains("omitted grpc-status"));
+    assert!(fail.message.contains("omitted grpc-status"));
 }
 
 #[test]
@@ -799,5 +792,25 @@ fn grpc_error_info_refines_only_consistent_a2a_statuses() {
                 assert_eq!(body["error"]["message"], "agent refusal");
             }
         }
+    }
+}
+
+#[test]
+fn exact_limit_bare_cr_frame_drains_before_the_next_event() {
+    let mut event = b"data: {\"task\":{\"id\":\"t\"}}".to_vec();
+    event.resize(HELD_MAX - 2, b' ');
+    event.extend_from_slice(b"\r\r");
+    let mut answer = Answer::new(Op::Subscribe, REST_V10, JSONRPC_V10, Some("7"));
+    assert!(answer.head(200, Some("text/event-stream"), &[]));
+    let mut events = Vec::new();
+    answer.body(&event, &mut events);
+    assert!(events.is_empty(), "final CR can still be followed by LF");
+    answer.body(b"data: {\"task\":{\"id\":\"next\"}}\n\n", &mut events);
+    assert_eq!(events.len(), 2);
+    assert!(!answer.stopped());
+    for (event, id) in events.iter().zip(["t", "next"]) {
+        let data = sse_data(event).expect("data");
+        let body: serde_json::Value = serde_json::from_slice(&data).expect("JSON");
+        assert_eq!(body["result"]["task"]["id"], id);
     }
 }

@@ -75,15 +75,6 @@ const ID_MAX: usize = 128;
 /// The one sentence of every 401 at the callback endpoint (docs/a2a.md): existence is never revealed.
 const UNADDRESSED: &str =
     "this endpoint is addressed by the push token busbar registered with the agent";
-/// The v1.0 spellings of the push-config verbs (a request spelling one is answered in v1.0's shapes).
-const V1_METHODS: [&str; 5] = [
-    "CreateTaskPushNotificationConfig",
-    "GetTaskPushNotificationConfig",
-    "ListTaskPushNotificationConfigs",
-    "ListTaskPushNotificationConfig",
-    "DeleteTaskPushNotificationConfig",
-];
-
 /// Why a config set inline on a message is not taken, whatever the judge says.
 const NOT_INLINE: &str = "a push notification config is not taken inline on a message: busbar never hands a \
      caller's callback or credential to the agent; set it with the push-config verb once the task exists";
@@ -349,14 +340,6 @@ pub(crate) fn callback_at(public_url: &str) -> Option<String> {
         return None;
     }
     Some(format!("https://{authority}{CALLBACK_PATH}"))
-}
-
-/// A request spelled in A2A v1.0: the gRPC line, a 1.x `A2A-Version`, or a v1.0 method name. Its push configs are
-/// answered in v1.0's shapes (and its mirror sent in them); any other is v0.3.
-pub(crate) fn v1(binding: Binding, version: Option<&[u8]>, method: Option<&str>) -> bool {
-    binding == Binding::Grpc
-        || version.is_some_and(|v| v.trim_ascii_start().starts_with(b"1"))
-        || method.is_some_and(|m| V1_METHODS.contains(&m))
 }
 
 /// The caller's credential for its webhook, as the `Authorization` value a delivery carries

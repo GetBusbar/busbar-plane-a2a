@@ -609,8 +609,9 @@ fn valid_answer_payload(op: Op, from: Leg, value: &Value) -> Result<(), RpcFail>
 }
 
 /// One answer's (or one event's) payload at the target version: `SendMessageResponse`/`StreamResponse` (A2A 1.0,
-/// wrapped) or the bare kind-tagged object (A2A 0.3); a `GetTask` or `CancelTask` answer is the task itself in both.
-fn answer_payload(op: Op, value: &Value, v1: bool) -> J<'_> {
+/// wrapped), or A2A 0.3's bare JSON-RPC result or wrapped REST payload. Task reads/cancels remain bare.
+fn answer_payload(op: Op, value: &Value, to: Leg) -> J<'_> {
+    let v1 = to.v1;
     let (payload, inner) = payload_of(value);
     if matches!(op, Op::GetTask | Op::CancelTask) {
         return task_object(inner, v1);
@@ -621,7 +622,7 @@ fn answer_payload(op: Op, value: &Value, v1: bool) -> J<'_> {
         Payload::StatusUpdate => ("statusUpdate", status_update(inner, v1)),
         Payload::ArtifactUpdate => ("artifactUpdate", artifact_update(inner, v1)),
     };
-    if v1 {
+    if v1 || to.binding == Binding::Rest {
         J::Obj(vec![(name, mapped)])
     } else {
         mapped
@@ -996,7 +997,7 @@ pub(crate) fn stage_prefix<'a>(
 }
 
 /// The A2A error a JSON-RPC error code names (A2A 1.0 section 5.4), with the agent's message.
-fn fail_of(code: i64, message: &str) -> RpcFail {
+pub(crate) fn fail_of(code: i64, message: &str) -> RpcFail {
     let (reason, http) = match code {
         -32001 => ("TASK_NOT_FOUND", 404),
         -32002 => ("TASK_NOT_CANCELABLE", 409),
@@ -1023,7 +1024,7 @@ fn fail_of(code: i64, message: &str) -> RpcFail {
 }
 
 /// The JSON-RPC code an A2A `ErrorInfo.reason` names.
-fn code_of_reason(reason: &str) -> Option<i64> {
+pub(crate) fn code_of_reason(reason: &str) -> Option<i64> {
     Some(match reason {
         "TASK_NOT_FOUND" => -32001,
         "TASK_NOT_CANCELABLE" => -32002,
@@ -1074,9 +1075,16 @@ fn rest_error(root: &Value, status: u16) -> RpcFail {
 }
 
 /// The gRPC status and message in a head or trailers piece (`grpc-status`, `grpc-message` percent-decoded).
-pub(crate) fn grpc_status(bytes: &[u8]) -> Option<(u32, String)> {
+#[derive(Debug)]
+struct GrpcStatus {
+    failure: Option<RpcFail>,
+}
+
+fn grpc_status(bytes: &[u8]) -> Option<GrpcStatus> {
     let mut code = None;
     let mut message = String::new();
+    let mut details = None;
+    let mut duplicate_details = false;
     for rec in Records::new(bytes).flatten() {
         if rec.tag != generic::PAIR {
             continue;
@@ -1088,10 +1096,17 @@ pub(crate) fn grpc_status(bytes: &[u8]) -> Option<(u32, String)> {
                     .and_then(|v| v.trim().parse().ok());
             } else if name.eq_ignore_ascii_case("grpc-message") {
                 message = grpc::unpercent(value);
+            } else if name.eq_ignore_ascii_case("grpc-status-details-bin") {
+                duplicate_details |= details.replace(value).is_some();
             }
         }
     }
-    code.map(|code| (code, message))
+    code.map(|code| GrpcStatus {
+        failure: details
+            .filter(|_| !duplicate_details)
+            .and_then(|details| grpc::detailed_fail(code, &message, details))
+            .or_else(|| grpc::status_fail(code, &message)),
+    })
 }
 
 /// How a translated answer ends: a stream's last events, or a whole answer (its status, content type and body), each
@@ -1120,7 +1135,7 @@ pub(crate) struct Answer {
     stream: bool,
     held: Vec<u8>,
     searched: usize,
-    grpc: Option<(u32, String)>,
+    grpc: Option<GrpcStatus>,
     over: bool,
 }
 
@@ -1178,6 +1193,16 @@ impl Answer {
         };
         let mut rest = bytes;
         while !self.over && !rest.is_empty() {
+            // A CR at the exact bound may finish the frame. A following non-LF byte
+            // resolves it without staging an extra byte beyond the unit's ceiling.
+            if self.stream
+                && self.from.binding != Binding::Grpc
+                && self.held.len() == limit
+                && self.held.last() == Some(&b'\r')
+                && rest.first() != Some(&b'\n')
+            {
+                self.read_events(events, true);
+            }
             let Some(next) = stage_prefix(&mut self.held, rest, limit) else {
                 self.over = true;
                 self.held = Vec::new();
@@ -1190,12 +1215,12 @@ impl Answer {
             };
             rest = next;
             if self.stream {
-                self.read_events(events);
+                self.read_events(events, false);
             }
         }
     }
 
-    fn read_events(&mut self, events: &mut Vec<Vec<u8>>) {
+    fn read_events(&mut self, events: &mut Vec<Vec<u8>>, complete_cr: bool) {
         let mut done = 0;
         if self.from.binding == Binding::Grpc {
             loop {
@@ -1217,7 +1242,9 @@ impl Answer {
                 }
             }
         } else {
-            for event in crate::session::complete_events(&self.held, self.searched) {
+            for event in
+                crate::session::complete_events_at_end(&self.held, self.searched, complete_cr)
+            {
                 if let Some(data) = sse_data(event) {
                     events.push(self.read_event(&data));
                 }
@@ -1240,17 +1267,18 @@ impl Answer {
             let mut events = Vec::new();
             if self.from.binding == Binding::Grpc {
                 if !held.is_empty() && !self.over {
-                    events.push(self.event(Err(grpc::invalid_answer(
+                    return End::GrpcFailure(grpc::invalid_answer(
                         "the agent ended its stream inside a gRPC message",
-                    ))));
+                    ));
                 } else if let Some(fail) = self.grpc_fail() {
-                    if self.to.binding == Binding::Grpc {
-                        return End::GrpcFailure(fail);
-                    }
-                    events.push(self.event(Err(fail)));
+                    return End::GrpcFailure(fail);
                 }
-            } else if let Some(data) = sse_data(&held) {
-                events.push(self.read_event(&data));
+            } else {
+                for event in crate::session::complete_events_at_end(&held, 0, true) {
+                    if let Some(data) = sse_data(event) {
+                        events.push(self.read_event(&data));
+                    }
+                }
             }
             return End::Events(events);
         }
@@ -1275,7 +1303,7 @@ impl Answer {
 
     fn grpc_fail(&self) -> Option<RpcFail> {
         match &self.grpc {
-            Some((code, message)) => grpc::status_fail(*code, message),
+            Some(status) => status.failure.clone(),
             None if !(200..300).contains(&self.status) => Some(RpcFail::refused(
                 if (400..600).contains(&self.status) {
                     self.status
@@ -1358,7 +1386,7 @@ impl Answer {
     fn render(&self, read: Result<&Value, RpcFail>) -> Result<Vec<u8>, RpcFail> {
         let payload = read?;
         valid_answer_payload(self.op, self.from, payload)?;
-        let mapped = answer_payload(self.op, payload, self.to.v1);
+        let mapped = answer_payload(self.op, payload, self.to);
         let mut body = Vec::new();
         match self.to.binding {
             Binding::JsonRpc | Binding::Grpc => {
@@ -1393,10 +1421,7 @@ impl Answer {
 
 /// A server-sent event's data: its `data:` lines joined by line breaks; `None` when it has none.
 fn sse_data(event: &[u8]) -> Option<Cow<'_, [u8]>> {
-    let lines = event
-        .split(|b| *b == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
-    crate::session::event_data(lines).filter(|data| !blank(data))
+    crate::session::event_data(crate::session::event_lines(event)).filter(|data| !blank(data))
 }
 
 #[cfg(test)]

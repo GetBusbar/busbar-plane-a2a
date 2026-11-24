@@ -5,8 +5,8 @@
     "plugin": "busbar-plane-agents",
     "slug": "a2a-task-chain-verify-failed",
     "title": "A2A per-task provenance chain failed verification on restore (tamper evidence)",
-    "summary": "When the plane restored its task records after its instance opened, an in-flight task's per-task provenance chain did NOT verify: the host reported a break on that task's chain. This is distinct from a row that merely could not be read (BUSBAR-7024): the bytes were read and the chain does not add up, which is tamper evidence — the durable task state was altered out from under busbar, or its store is corrupt. The task is still held and served: a break is reported, never a deletion, because deleting on a break would let anyone able to write the store erase a caller's task. Emitted once per affected in-flight task on each restore.",
-    "action": "Treat the durable A2A task store as compromised until explained: capture it for forensic review before it is overwritten, and restore it from a trusted backup once the cause is understood. The named task stays held; other tasks are unaffected.",
+    "summary": "Reserved diagnostic from the earlier startup task-chain restore. The current MIN-3 plane does not scan or verify stored task chains when its instance opens. An explicit caller-scoped health operation asks the host to verify chains and reports breaks in its response; do not expect this code as an automatic restart integrity warning.",
+    "action": "Request the plane health operation and inspect chain_breaks, unread and truncated for the requesting subject. A report covers only that caller scope. Preserve suspect durable records for investigation; a reported break does not delete the task.",
     "since": "1.6.0",
     "retired": false
   },
@@ -82,8 +82,8 @@
     "plugin": "busbar-plane-agents",
     "slug": "a2a-task-rows-unreadable",
     "title": "Persisted A2A task rows could not be read back (not resumable)",
-    "summary": "When the plane restored its task records after its instance opened, some persisted A2A task rows could not be read back and are therefore NOT resumable — most likely written by a different busbar version. Reported separately from the restored count and at warn, because folding an unreadable in-flight task into the restored total is how a task that silently ceased to exist across a deploy stays invisible.",
-    "action": "Expected once after a version change; the counted rows cannot be resumed by this binary. If it recurs without a version change, inspect the durable task store for corruption. Callers of the affected tasks may re-submit.",
+    "summary": "Reserved diagnostic from the earlier startup task-row restore. The current plane reads each task record on demand and does not count unreadable rows during open. The caller-scoped health response reports chain reads that could not be completed, rather than emitting a startup row count under this code.",
+    "action": "Investigate task read failures and explicitly inspect the caller-scoped health report. Do not treat absence of this code after a restart as proof that stored task rows were read successfully.",
     "since": "1.6.0",
     "retired": false
   },
@@ -93,8 +93,8 @@
     "plugin": "busbar-plane-agents",
     "slug": "a2a-task-state-unread",
     "title": "Durable A2A task state restore or retention could not complete",
-    "summary": "A durable task-store operation failed during restore or a submission's retention sweep. A failed restore cannot count tasks or check their chains; a failed sweep leaves retirement incomplete and does not reject the submission. Requests still read their tasks individually and refuse if their own read fails. The stage field identifies retention failures. Typically a durable-store outage.",
-    "action": "Investigate the durable task store outage. Submissions retry due retention work; after a failed restore, restart once the store answers to count tasks and check chains.",
+    "summary": "Reserved diagnostic from the earlier restore and submission retention sweep. The current plane does not run a startup restore or a 32-task sweep on submissions. Task state is read on demand and terminal task records carry a host TTL; completion bookkeeping is local to the running instance.",
+    "action": "Investigate the failing host/store operation reported by the current request. Use the caller-scoped health report for chain integrity; restarting does not trigger a full task-store verification pass.",
     "since": "1.6.0",
     "retired": false
   },

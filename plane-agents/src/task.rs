@@ -327,10 +327,10 @@ pub(crate) fn event_to_caller<'a>(event: &'a [u8], ids: &mut Ids) -> Cow<'a, [u8
 
 /// Rewrite one complete event and return the metadata read from its joined data fields.
 pub(crate) fn event_to_caller_seen<'a>(event: &'a [u8], ids: &mut Ids) -> (Cow<'a, [u8]>, Seen) {
-    let Ok(text) = std::str::from_utf8(event) else {
+    let Ok(_) = std::str::from_utf8(event) else {
         return (Cow::Borrowed(event), Seen::default());
     };
-    let Some(data) = crate::session::event_data(text.lines().map(str::as_bytes)) else {
+    let Some(data) = crate::session::event_data(crate::session::event_lines(event)) else {
         return (Cow::Borrowed(event), Seen::default());
     };
     let Some((json, seen)) = to_caller_seen(&data, ids) else {
@@ -341,8 +341,8 @@ pub(crate) fn event_to_caller_seen<'a>(event: &'a [u8], ids: &mut Ids) -> (Cow<'
     drop(data);
     let mut out = Vec::with_capacity(framing + json.len() + 3);
     let mut stated = false;
-    for line in text.lines() {
-        if line.starts_with("data:") {
+    for line in crate::session::event_lines(event) {
+        if line.starts_with(b"data:") {
             if !stated {
                 out.extend_from_slice(b"data: ");
                 out.extend_from_slice(&json);
@@ -350,7 +350,7 @@ pub(crate) fn event_to_caller_seen<'a>(event: &'a [u8], ids: &mut Ids) -> (Cow<'
                 stated = true;
             }
         } else if !line.is_empty() {
-            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(line);
             out.push(b'\n');
         }
     }
@@ -571,7 +571,7 @@ fn read(body: &[u8], seen: &mut Seen) {
     // Find frame boundaries once, then parse newest first and stop once every field is
     // known. An unfinished final frame contributes nothing, even if its first data
     // line happens to be valid JSON: later data lines can still change that payload.
-    let events: Vec<_> = crate::session::complete_events(body, 0).collect();
+    let events: Vec<_> = crate::session::complete_events_at_end(body, 0, true).collect();
     for event in events.into_iter().rev() {
         note_event(event, seen);
         if seen.complete() {
@@ -582,11 +582,7 @@ fn read(body: &[u8], seen: &mut Seen) {
 
 /// One SSE event's data fields form one JSON document; only one optional space is removed.
 fn note_event(event: &[u8], seen: &mut Seen) {
-    let Some(data) = crate::session::event_data(
-        event
-            .split(|b| *b == b'\n')
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line)),
-    ) else {
+    let Some(data) = crate::session::event_data(crate::session::event_lines(event)) else {
         return;
     };
     let Ok(root) = crate::json::parse(&data) else {

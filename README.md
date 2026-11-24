@@ -24,7 +24,7 @@ relays the answer, and reports request and response bytes (`USAGE`).
 
 Busbar serves its public discovery card when configured with a public URL. It verifies and rewrites fronted
 agent cards to Busbar's addresses and asks the host to sign those cards. The gateway's public card declares
-`extendedAgentCard: false`. An extended-card request returns `ExtendedAgentCardNotConfigured`. Operators can fetch and verify a registered agent's card with `connect`.
+`extendedAgentCard: false`. A2A 1.0 extended-card requests return `UnsupportedOperation`; legacy 0.3 requests retain `AuthenticatedExtendedCardNotConfigured`. Operators can fetch and verify a registered agent's card with `connect`.
 A push callback a client sets
 (the set verb, or an inline `configuration.pushNotificationConfig`) is never forwarded, so the caller's URL and
 credential never reach the agent: core judges the URL (`JUDGE`, OPEN_WEB, resolve and refuse private), anything

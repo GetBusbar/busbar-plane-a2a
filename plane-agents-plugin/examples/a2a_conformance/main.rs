@@ -975,20 +975,30 @@ fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
         }
     };
     let auth = format!("Bearer {bound}");
-    for method in ["GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard"] {
+    for (method, version, unsupported) in [
+        ("GetExtendedAgentCard", "1.0", -32004),
+        ("agent/getAuthenticatedExtendedCard", "0.3.0", -32007),
+    ] {
         let (code, doc) = post_json(
             data,
             "/a2a",
-            &[("authorization", auth.as_str()), ("a2a-version", "1.0")],
+            &[("authorization", auth.as_str()), ("a2a-version", version)],
             &json!({ "jsonrpc": "2.0", "id": "xcard", "method": method }),
         )?;
         if !supported {
             if code != 400
-                || doc.pointer("/error/code").and_then(Value::as_i64) != Some(-32007)
+                || doc.pointer("/error/code").and_then(Value::as_i64) != Some(unsupported)
                 || doc.get("result").is_some()
             {
-                return Err(format!("{method}: an unsupported extended card must answer HTTP 400, -32007; got {code}: {}", show(&doc)));
+                return Err(format!("{method}: an unsupported extended card must answer HTTP 400, {unsupported}; got {code}: {}", show(&doc)));
             }
+            continue;
+        }
+        // Declared support does not guarantee a configured card (A2A 1.0 §3.3.4).
+        if code == 400
+            && doc.pointer("/error/code").and_then(Value::as_i64) == Some(-32007)
+            && doc.get("result").is_none()
+        {
             continue;
         }
         if code != 200 || doc.get("error").is_some() {

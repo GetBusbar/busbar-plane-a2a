@@ -196,6 +196,15 @@ impl Connect {
         &self.agent
     }
 
+    /// Another upstream attempt fetches and verifies its own complete card.
+    pub(crate) fn restart(&mut self) {
+        self.status = 0;
+        self.card.clear();
+        self.over = false;
+        self.digest = None;
+        self.stage = Stage::Fetching;
+    }
+
     /// Exchange 0: the card fetch. `base` is the agent's configured base path.
     pub(crate) fn encode<W: Writer>(&self, base: &str, out: &mut W) -> Result<(), Fail> {
         let mut path = String::with_capacity(base.len() + CARD_PATH.len());
