@@ -2045,8 +2045,8 @@ fn reject<W: Writer>(h: &Host, s: &mut Call, bytes: &[u8], out: &mut W) -> Resul
     if s.binding == Binding::Grpc {
         return grpc::refuse_about(out, &fail, &id);
     }
-    let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), &fail);
-    wire::respond(out, fail.http, "application/json", &task::about(&body, &id))
+    let body = proto::error_body_about(s.binding, s.rpc_id_value().as_ref(), &fail, &id);
+    wire::respond(out, fail.http, "application/json", &body)
 }
 
 /// A `GetTask` of a finished task the caller holds that never reached an agent ([`reject`]): answered by busbar

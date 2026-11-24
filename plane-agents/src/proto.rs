@@ -298,20 +298,83 @@ pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -
             })
         }
         Binding::Grpc => return Vec::new(),
-        Binding::Rest => sonic_rs::to_vec(&RestErrorBody {
-            error: RestError {
-                code: fail.http,
-                status: match fail.reason {
-                    // TaskNotCancelable (A2A v1.0 section 5.4).
-                    "TASK_NOT_CANCELABLE" => "FAILED_PRECONDITION",
-                    _ => status_word(fail.http),
-                },
-                message,
-                details: detail,
-            },
-        }),
+        Binding::Rest => return rest_body(fail, None),
     };
     rendered.unwrap_or_default()
+}
+
+/// [`error_body`] of a refusal that ended busbar's task `ours`: the body names the task as a
+/// `google.rpc.ResourceInfo` in the error's details (JSON-RPC's `data`, HTTP+JSON's `details`).
+pub(crate) fn error_body_about(
+    binding: Binding,
+    id: Option<&Value>,
+    fail: &RpcFail,
+    ours: &str,
+) -> Vec<u8> {
+    match binding {
+        Binding::Rest => rest_body(fail, Some(ours)),
+        Binding::JsonRpc | Binding::Grpc => {
+            crate::task::about(&error_body(binding, id, fail), ours)
+        }
+    }
+}
+
+/// An HTTP+JSON error body (AIP-193, A2A 1.0 section 11.6): the status, the code word and the text. Its
+/// details are decided here, once: a `google.rpc.ErrorInfo` only for an A2A-specific error (never for the
+/// gateway's own refusal), then the `google.rpc.ResourceInfo` of the task `ours` when a refusal ended one.
+fn rest_body(fail: &RpcFail, ours: Option<&str>) -> Vec<u8> {
+    let mut details = Vec::new();
+    if !fail.is_refusal() {
+        details.push(Detail::Error(ErrorInfo {
+            kind: ERROR_INFO_TYPE,
+            reason: fail.reason,
+            domain: ERROR_INFO_DOMAIN,
+        }));
+    }
+    if let Some(name) = ours {
+        details.push(Detail::Task(ResourceInfo {
+            kind: RESOURCE_INFO_TYPE,
+            resource_type: crate::task::RESOURCE_TYPE,
+            resource_name: name,
+            description: crate::task::ABOUT_TASK,
+        }));
+    }
+    sonic_rs::to_vec(&RestErrorBody {
+        error: RestError {
+            code: fail.http,
+            status: match fail.reason {
+                // TaskNotCancelable (A2A v1.0 section 5.4).
+                "TASK_NOT_CANCELABLE" => "FAILED_PRECONDITION",
+                _ => status_word(fail.http),
+            },
+            message: fail.message.as_str(),
+            details,
+        },
+    })
+    .unwrap_or_default()
+}
+
+/// The `@type` of the detail entry that names the task a refusal ended: `google.rpc.ResourceInfo`.
+const RESOURCE_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ResourceInfo";
+
+/// One entry of an HTTP+JSON error's `details`.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Detail<'a> {
+    Error(ErrorInfo),
+    Task(ResourceInfo<'a>),
+}
+
+/// The `google.rpc.ResourceInfo` detail entry naming busbar's task.
+#[derive(Serialize)]
+struct ResourceInfo<'a> {
+    #[serde(rename = "@type")]
+    kind: &'static str,
+    #[serde(rename = "resourceType")]
+    resource_type: &'static str,
+    #[serde(rename = "resourceName")]
+    resource_name: &'a str,
+    description: &'static str,
 }
 
 /// The `google.rpc.ErrorInfo` detail entry an A2A error carries.
@@ -351,7 +414,8 @@ struct RestError<'a> {
     code: u16,
     status: &'static str,
     message: &'a str,
-    details: [ErrorInfo; 1],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    details: Vec<Detail<'a>>,
 }
 
 /// The `google.rpc.Code` word for an HTTP status.

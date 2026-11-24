@@ -182,4 +182,10 @@ impl RpcFail {
         };
         Self::new(CODE_REFUSED, reason, status, text)
     }
+    /// The gateway's own refusal ([`RpcFail::refused`]), not an A2A error: A2A 1.0 section 11.6 has HTTP+JSON
+    /// carry a `google.rpc.ErrorInfo` only for A2A-specific errors, so none is named for it (the reason stays
+    /// the plane's own, for JSON-RPC and gRPC).
+    pub(crate) const fn is_refusal(&self) -> bool {
+        self.code == CODE_REFUSED
+    }
 }
