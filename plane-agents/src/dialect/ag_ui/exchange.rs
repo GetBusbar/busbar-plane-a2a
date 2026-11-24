@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A selected AG-UI attempt on MIN-3. Routing, entitlement and destination selection precede open.
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::plane::{self, tag};
 use busbar_plugin_abi::records::{tag as generic, Writer};
+use sonic_rs::JsonValueTrait;
 
+use super::chat::Transcoder;
 use super::stream::{failure_output, RunFrame, RunStream, RunSubmission, RUN_ERROR};
+use super::BrowserLine;
 use crate::attempt::{classify, Verdict};
 use crate::ir::OutputAnswer;
-use crate::{wire, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
+use crate::{json, wire, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
 const SSE: &str = "text/event-stream";
 const MAX_OUTPUT: usize = 4 * 1024 * 1024; // MIN-3 OUTPUT record limit.
+/// The response head pair a useChat client reads to know the body is a UI message stream v1.
+const UI_MESSAGE_STREAM: (&str, &[u8]) = ("x-vercel-ai-ui-message-stream", b"v1");
 
 /// Exchange zero for an already selected AG-UI registration. Each instance owns one attempt.
 pub struct RunExchange {
@@ -18,8 +23,13 @@ pub struct RunExchange {
     head: Option<(u16, String)>,
     committed: bool,
     screen: bool,
+    /// The useChat line's translator; None on the AG-UI run line, which relays the frames as they came.
+    chat: Option<Transcoder>,
     sent: u64,
+    /// Upstream body bytes: what the agent sent, on either line.
     received: u64,
+    /// USAGE was written for this attempt. It is stated at most once.
+    usage_stated: bool,
 }
 
 #[derive(Default)]
@@ -27,6 +37,8 @@ struct Piece {
     body: Vec<u8>,
     output: Vec<u8>,
     unread: bool,
+    /// A verified frame was accepted in this piece (the commit point, even when the chat line drops it).
+    seen: bool,
 }
 
 impl Piece {
@@ -42,8 +54,14 @@ impl Piece {
         self.unread |= unread;
     }
 
-    fn frame(&mut self, frame: RunFrame<'_>, screen: bool) {
-        self.body.extend_from_slice(frame.wire);
+    /// The client bytes are the frame itself on the run line and its UI message stream chunks on the
+    /// chat line. The projection is always the AG-UI frame's.
+    fn frame(&mut self, frame: RunFrame<'_>, screen: bool, chat: Option<&mut Transcoder>) {
+        self.seen = true;
+        match chat {
+            Some(chat) => self.body.extend_from_slice(&chat.frame(frame.wire)),
+            None => self.body.extend_from_slice(frame.wire),
+        }
         if screen {
             self.observe(frame.output, frame.unread);
         }
@@ -52,12 +70,18 @@ impl Piece {
 
 impl RunExchange {
     /// Write the POST records for a resolved target. Core supplies the connector and credential.
-    pub fn open(
+    /// `line` is the caller's wire: the AG-UI run line or the useChat line.
+    pub(crate) fn open(
         input: RunSubmission<'_>,
+        line: BrowserLine,
         base: &str,
         screen: bool,
         out: &mut impl Writer,
     ) -> Result<Self, Fail> {
+        let chat = match line {
+            BrowserLine::Run => None,
+            BrowserLine::Chat => Some(Transcoder::new(&run_id(input.render())?)),
+        };
         out.put_text(generic::H_METHOD, "POST")?;
         out.put_text(generic::H_PATH, if base.is_empty() { "/" } else { base })?;
         out.put_pair(generic::PAIR, "content-type", b"application/json")?;
@@ -69,7 +93,9 @@ impl RunExchange {
             head: None,
             committed: false,
             screen,
+            chat,
             received: 0,
+            usage_stated: false,
         })
     }
 
@@ -86,12 +112,14 @@ impl RunExchange {
         let mut window = Piece::default();
         let ending = flags & plane::P_END != 0;
         let mut broken = flags & plane::P_ERROR != 0 || (!self.committed && self.head.is_none());
+        let screen = self.screen;
         if !broken && flags & plane::P_BODY != 0 && flags & plane::P_HEAD == 0 {
             self.received = self.received.saturating_add(bytes.len() as u64);
             if let Some(stream) = self.stream.as_mut() {
+                let chat = &mut self.chat;
                 broken = stream
                     .push(bytes, |frame| {
-                        window.frame(frame, self.screen);
+                        window.frame(frame, screen, chat.as_mut());
                         Ok(())
                     })
                     .is_err();
@@ -99,17 +127,23 @@ impl RunExchange {
         }
         if ending && !broken {
             if let Some(stream) = self.stream.take() {
+                let chat = &mut self.chat;
                 broken = stream
                     .finish(|frame| {
-                        window.frame(frame, self.screen);
+                        window.frame(frame, screen, chat.as_mut());
                         Ok(())
                     })
                     .is_err();
             }
+            if !broken {
+                if let Some(chat) = self.chat.as_mut() {
+                    window.body.extend_from_slice(&chat.finish());
+                }
+            }
         }
         if broken {
             self.stream = None;
-            if !self.committed && window.body.is_empty() {
+            if !self.committed && !window.seen && window.body.is_empty() {
                 return self.attempt_failure(
                     out,
                     if flags & plane::P_ERROR != 0 {
@@ -119,10 +153,16 @@ impl RunExchange {
                     },
                 );
             }
-            window.body.extend_from_slice(RUN_ERROR);
+            match self.chat.as_mut() {
+                // The fixed error chunk and `[DONE]`, never the agent's text.
+                Some(chat) => window.body.extend_from_slice(&chat.finish()),
+                None => window.body.extend_from_slice(RUN_ERROR),
+            }
+        }
+        if window.seen || !window.body.is_empty() {
+            self.commit(out)?;
         }
         if !window.body.is_empty() {
-            wire::commit(&mut self.head, &mut self.committed, out)?;
             out.put(tag::BODY, &window.body)?;
         }
         if ending || broken {
@@ -144,6 +184,27 @@ impl RunExchange {
             if window.unread {
                 out.put(tag::OUTPUT_UNREAD, &[])?;
             }
+        }
+        Ok(())
+    }
+
+    /// State the request and response bytes not yet stated, for a client that went away before the
+    /// run ended. Nothing is stated twice, and an attempt that failed before the client saw anything
+    /// (core retries it or refuses the call) states nothing, as at its failure.
+    pub fn settle(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
+        if self.sent == 0 || (self.stream.is_none() && !self.committed) {
+            return Ok(());
+        }
+        self.usage(out)
+    }
+
+    /// RESPOND and the content type at the first client byte; the chat line names its stream.
+    fn commit(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
+        let committed = self.committed;
+        wire::commit(&mut self.head, &mut self.committed, out)?;
+        if !committed && self.committed && self.chat.is_some() {
+            let (name, value) = UI_MESSAGE_STREAM;
+            out.put_pair(generic::PAIR, name, value)?;
         }
         Ok(())
     }
@@ -198,8 +259,28 @@ impl RunExchange {
         )
     }
 
-    fn usage(&self, out: &mut impl Writer) -> Result<(), Fail> {
+    fn usage(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
+        if self.usage_stated {
+            return Ok(());
+        }
+        self.usage_stated = true;
         wire::usage(out, CLASS_REQUEST_BYTES, self.sent)?;
         wire::usage(out, CLASS_RESPONSE_BYTES, self.received)
     }
+}
+
+/// The run id the plane submitted. A parsed RunAgentInput always has one; its absence fails closed.
+fn run_id(input: &[u8]) -> Result<String, Fail> {
+    json::parse(input)
+        .ok()
+        .and_then(|root| {
+            root.get("runId")
+                .and_then(|id| id.as_str().map(str::to_owned))
+        })
+        .ok_or_else(|| {
+            Fail::failed_because(
+                failed::F_INTERNAL,
+                "the AG-UI run input has no runId to answer the useChat line with",
+            )
+        })
 }
