@@ -814,3 +814,197 @@ fn exact_limit_bare_cr_frame_drains_before_the_next_event() {
         assert_eq!(body["result"]["task"]["id"], id);
     }
 }
+
+#[test]
+fn explicit_card_versions_must_match_a_supported_major_and_minor() {
+    for version in [
+        "2.0", "0.2", "0.4", "1.1", "10.0", "1", "", "1.0.bad", "1.0.0.0",
+    ] {
+        let card = format!(
+            r#"{{"supportedInterfaces":[{{"protocolBinding":"JSONRPC","protocolVersion":"{version}"}}]}}"#
+        );
+        assert_eq!(
+            reach(declared(card.as_bytes()), JSONRPC_V10, JSONRPC_V10),
+            Reach::Unreachable,
+            "{version}"
+        );
+        let card = format!(r#"{{"url":"u","protocolVersion":"{version}"}}"#);
+        assert_eq!(
+            reach(declared(card.as_bytes()), JSONRPC_V03, JSONRPC_V03),
+            Reach::Unreachable,
+            "legacy {version}"
+        );
+    }
+    for version in ["null", "true", "42", "{}", "[]"] {
+        let card = format!(
+            r#"{{"supportedInterfaces":[{{"protocolBinding":"JSONRPC","protocolVersion":{version}}}]}}"#
+        );
+        assert_eq!(
+            reach(declared(card.as_bytes()), JSONRPC_V10, JSONRPC_V10),
+            Reach::Unreachable,
+            "typed {version}"
+        );
+        let card = format!(r#"{{"url":"u","protocolVersion":{version}}}"#);
+        assert_eq!(
+            reach(declared(card.as_bytes()), JSONRPC_V03, JSONRPC_V03),
+            Reach::Unreachable,
+            "legacy typed {version}"
+        );
+    }
+    for (version, expected) in [
+        ("0.3", JSONRPC_V03),
+        ("0.3.0", JSONRPC_V03),
+        ("0.3.42", JSONRPC_V03),
+        ("1.0", JSONRPC_V10),
+        ("1.0.7", JSONRPC_V10),
+    ] {
+        let card = format!(
+            r#"{{"supportedInterfaces":[{{"protocolBinding":"JSONRPC","protocolVersion":"{version}"}}]}}"#
+        );
+        assert_eq!(
+            legs(declared(card.as_bytes())).collect::<Vec<_>>(),
+            [expected]
+        );
+    }
+    let card = br#"{"supportedInterfaces":[{"protocolBinding":"GRPC","protocolVersion":"2.0"},{"protocolBinding":"HTTP+JSON","protocolVersion":"0.3.0"},{"protocolBinding":"JSONRPC","protocolVersion":"1.0"}]}"#;
+    assert_eq!(
+        legs(declared(card)).collect::<Vec<_>>(),
+        [REST_V03, JSONRPC_V10]
+    );
+    assert_eq!(
+        reach(declared(card), GRPC_V10, GRPC_V10),
+        Reach::Over(REST_V03)
+    );
+    assert_eq!(
+        legs(declared(
+            br#"{"supportedInterfaces":[{"protocolBinding":"JSONRPC"}]}"#
+        ))
+        .collect::<Vec<_>>(),
+        [JSONRPC_V10]
+    );
+    assert_eq!(
+        legs(declared(br#"{"url":"u"}"#)).collect::<Vec<_>>(),
+        [JSONRPC_V03]
+    );
+}
+
+#[test]
+fn translated_sse_ignores_only_the_streams_initial_split_bom() {
+    let event = b"data: {\"kind\":\"task\",\"id\":\"far\",\"status\":{\"state\":\"working\"}}\n\n";
+    let mut bytes = b"\xef\xbb\xbf".to_vec();
+    bytes.extend_from_slice(event);
+    for split in 0..=bytes.len() {
+        let mut answer = Answer::new(Op::Stream, REST_V03, JSONRPC_V10, Some("7"));
+        assert!(answer.head(200, Some("text/event-stream"), &[]));
+        let mut events = Vec::new();
+        answer.body(&bytes[..split], &mut events);
+        answer.body(&bytes[split..], &mut events);
+        assert_eq!(events.len(), 1, "split {split}");
+        assert!(text(&events[0]).contains("\"id\":\"far\""));
+        // A later BOM is a field-name character, not a second stream prefix.
+        answer.body(&bytes, &mut events);
+        assert_eq!(events.len(), 1, "later BOM must not be normalized");
+    }
+}
+
+#[test]
+fn translated_send_defaults_follow_the_source_binding_contract() {
+    for (from, to, expected) in [
+        (JSONRPC_V10, JSONRPC_V03, Some(true)),
+        (REST_V10, REST_V03, Some(true)),
+        (JSONRPC_V10, REST_V03, Some(true)),
+        (REST_V10, JSONRPC_V03, Some(true)),
+        (REST_V03, JSONRPC_V10, Some(true)),
+        (REST_V03, REST_V10, Some(true)),
+        (JSONRPC_V03, JSONRPC_V10, None),
+        (JSONRPC_V03, REST_V10, None),
+        (REST_V03, REST_V03, None),
+        (JSONRPC_V10, REST_V10, None),
+    ] {
+        for configuration in [
+            "",
+            ",\"configuration\":{}",
+            ",\"configuration\":{\"historyLength\":2}",
+        ] {
+            let params =
+                format!("{{\"message\":{{\"messageId\":\"m\",\"parts\":[]}}{configuration}}}");
+            let body = if from.binding == Binding::Rest {
+                params
+            } else {
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"params\":{params}}}")
+            };
+            let sent = request(Op::Send, from, to, body.as_bytes(), "", Some("1")).unwrap();
+            let root = json::parse(&sent.body).unwrap();
+            let params = if to.binding == Binding::Rest {
+                &root
+            } else {
+                root.get("params").unwrap()
+            };
+            let flag = if to.v1 {
+                "returnImmediately"
+            } else {
+                "blocking"
+            };
+            assert_eq!(
+                params
+                    .get("configuration")
+                    .and_then(|c| c.get(flag))
+                    .and_then(Value::as_bool),
+                expected,
+                "{from:?} -> {to:?}: {body}"
+            );
+            if configuration.contains("historyLength") {
+                assert_eq!(
+                    params
+                        .get("configuration")
+                        .and_then(|c| c.get("historyLength"))
+                        .and_then(Value::as_u64),
+                    Some(2)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_send_explicit_flags_override_defaults_in_both_directions() {
+    for (from, to) in [
+        (JSONRPC_V03, REST_V10),
+        (REST_V03, JSONRPC_V10),
+        (JSONRPC_V10, REST_V03),
+        (REST_V10, JSONRPC_V03),
+    ] {
+        for flag in [false, true] {
+            let name = if from.v1 {
+                "returnImmediately"
+            } else {
+                "blocking"
+            };
+            let params = format!("{{\"message\":{{}},\"configuration\":{{\"{name}\":{flag}}}}}");
+            let body = if from.binding == Binding::Rest {
+                params
+            } else {
+                format!("{{\"params\":{params}}}")
+            };
+            let sent = request(Op::Send, from, to, body.as_bytes(), "", None).unwrap();
+            let root = json::parse(&sent.body).unwrap();
+            let params = if to.binding == Binding::Rest {
+                &root
+            } else {
+                root.get("params").unwrap()
+            };
+            let target = if to.v1 {
+                "returnImmediately"
+            } else {
+                "blocking"
+            };
+            assert_eq!(
+                params
+                    .get("configuration")
+                    .and_then(|c| c.get(target))
+                    .and_then(Value::as_bool),
+                Some(!flag)
+            );
+        }
+    }
+}

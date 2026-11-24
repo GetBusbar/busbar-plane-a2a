@@ -315,3 +315,35 @@ fn fronted_security_matches_the_declared_protocol_version() {
         assert_eq!(crate::card_verify::payload(&signed), Ok(bytes));
     }
 }
+
+#[test]
+fn fronted_cards_disable_extended_cards_and_preserve_other_capabilities() {
+    for version in ["0.3.0", "1.0"] {
+        let raw = format!(
+            r#"{{"protocolVersion":"{version}","url":"https://backend.example/a2a","preferredTransport":"JSONRPC","supportsAuthenticatedExtendedCard":true,"capabilities":{{"extendedAgentCard":true,"streaming":true,"pushNotifications":true,"extensions":[{{"uri":"urn:example:extension","required":false}}]}}}}"#
+        );
+        let card = served(raw.as_bytes(), AT);
+        assert_eq!(
+            card.get("supportsAuthenticatedExtendedCard")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        let caps = card.get("capabilities").unwrap();
+        assert_eq!(
+            caps.get("extendedAgentCard").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(caps.get("streaming").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            caps.get("pushNotifications").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            caps.get("extensions")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("uri"))
+                .and_then(Value::as_str),
+            Some("urn:example:extension")
+        );
+    }
+}

@@ -4042,3 +4042,97 @@ mod retry_errors;
 #[cfg(test)]
 #[path = "tests/context_storage_tests.rs"]
 mod context_storage_tests;
+
+#[cfg(test)]
+mod initial_sse_bom {
+    use super::*;
+    use busbar_plugin_abi::records::{Records, Reply};
+
+    #[test]
+    fn same_binding_task_rewrite_reads_a_split_bom_and_preserves_part_content() {
+        let bytes = "\u{feff}data: {\"kind\":\"task\",\"id\":\"far\",\"status\":{\"state\":\"working\"},\"artifacts\":[{\"artifactId\":\"a\",\"parts\":[{\"kind\":\"text\",\"text\":\"\u{feff}opaque\"}]}]}\n\n".as_bytes();
+        for binding in [Binding::Rest, Binding::JsonRpc, Binding::Grpc] {
+            for split in 0..=3 {
+                let mut call = Call {
+                    binding,
+                    op: Op::Stream,
+                    ids: Some(task::Ids::fresh("ours".into())),
+                    ..Call::default()
+                };
+                let mut out = Reply::new();
+                // gRPC callers decode a 1.0 JSON-RPC stream; the HTTP callers use the bare 0.3 payload.
+                let grpc_bytes = "\u{feff}data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"far\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n".as_bytes();
+                let bytes = if binding == Binding::Grpc {
+                    grpc_bytes
+                } else {
+                    bytes
+                };
+                assert!(
+                    relay_body(1, &mut call, &bytes[..split], leg::HELD_MAX, &mut out).unwrap()
+                );
+                assert!(
+                    relay_body(1, &mut call, &bytes[split..], leg::HELD_MAX, &mut out).unwrap()
+                );
+                assert_eq!(call.ids.as_ref().unwrap().far.as_deref(), Some("far"));
+                if binding != Binding::Grpc {
+                    let body: Vec<u8> = Records::new(out.as_bytes())
+                        .flatten()
+                        .filter(|rec| rec.tag == tag::BODY)
+                        .flat_map(|rec| rec.body.iter().copied())
+                        .collect();
+                    let text = std::str::from_utf8(&body).unwrap();
+                    assert!(text.contains("\"id\":\"ours\""));
+                    assert!(text.contains("\u{feff}opaque"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_sse_passthrough_keeps_all_original_bytes() {
+        let bytes = b"\xef\xbb\xbfdata: opaque\n\n";
+        let mut call = Call {
+            op: Op::Stream,
+            binding: Binding::Rest,
+            ..Call::default()
+        };
+        let mut out = Reply::new();
+        for piece in bytes.chunks(1) {
+            assert!(relay_body(1, &mut call, piece, leg::HELD_MAX, &mut out).unwrap());
+        }
+        let shown: Vec<u8> = Records::new(out.as_bytes())
+            .flatten()
+            .filter(|rec| rec.tag == tag::BODY)
+            .flat_map(|rec| rec.body.iter().copied())
+            .collect();
+        assert_eq!(shown, bytes);
+    }
+}
+
+#[cfg(test)]
+mod requested_version_tests {
+    #[test]
+    fn grpc_versions_require_a_complete_major_and_minor() {
+        for version in [
+            "10.0",
+            "11.0",
+            "1garbage",
+            "1",
+            "1.",
+            "1..0",
+            "1.0.extra",
+            "2.0",
+            "0.3",
+        ] {
+            let fail = super::grpc_version(Some(version.as_bytes())).expect("unsupported version");
+            assert_eq!(fail.code, -32009, "{version}");
+        }
+        for version in ["", "1.0", "1.9", "1.0.7", " 1.2 "] {
+            assert!(
+                super::grpc_version(Some(version.as_bytes())).is_none(),
+                "{version}"
+            );
+        }
+        assert!(super::grpc_version(None).is_none());
+    }
+}

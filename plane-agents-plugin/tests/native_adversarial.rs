@@ -613,3 +613,81 @@ fn grpc_extended_card_without_capability_is_unimplemented() {
     assert_eq!(status.as_deref(), Some(&b"12"[..]));
     assert_eq!(ends, 1);
 }
+
+#[test]
+fn rest_rejects_unsupported_explicit_versions_in_headers_and_queries() {
+    use busbar_plugin_abi::types::{Bytes, Pair, Str};
+    let host = harness();
+    let port = host
+        .open_plane("native-rest-version", CANONICAL)
+        .expect("open");
+    for version in ["2.0", "10.0", "0.4", "1garbage", "1", "1.", "1.0.extra"] {
+        for header in [true, false] {
+            let headers = [Pair {
+                name: Str::new("A2A-Version"),
+                value: Bytes::new(version.as_bytes()),
+            }];
+            let query = format!("A2A-Version={version}");
+            let mut req = request(ROOT_REST, "GET", "/a2a/extendedAgentCard");
+            if header {
+                req.headers = &headers;
+            } else {
+                req.query = &query;
+            }
+            let mut out = Observed::default();
+            let session = port
+                .request(&req, b"", &mut |item| out.take(item))
+                .expect("protocol refusal");
+            port.end(session, &mut |item| out.take(item)).unwrap();
+            let body = out.json(400);
+            assert_eq!(
+                body["error"]["details"][0]["reason"], "VERSION_NOT_SUPPORTED",
+                "{version}, header={header}"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_rest_paths_and_rpc_methods_keep_their_documented_version_precedence() {
+    use busbar_plugin_abi::types::{Bytes, Pair, Str};
+    let host = harness();
+    let port = host
+        .open_plane("native-version-precedence", CANONICAL)
+        .unwrap();
+    let headers = [Pair {
+        name: Str::new("A2A-Version"),
+        value: Bytes::new(b"2.0"),
+    }];
+    for (route, method, path, body, reason) in [
+        (
+            ROOT_REST,
+            "GET",
+            "/a2a/v1/card",
+            b"".as_slice(),
+            "EXTENDED_AGENT_CARD_NOT_CONFIGURED",
+        ),
+        (
+            ROOT_RPC,
+            "POST",
+            "/a2a",
+            br#"{"jsonrpc":"2.0","id":7,"method":"GetExtendedAgentCard"}"#.as_slice(),
+            "UNSUPPORTED_OPERATION",
+        ),
+    ] {
+        let mut req = request(route, method, path);
+        req.headers = &headers;
+        let mut out = Observed::default();
+        let session = port
+            .request(&req, body, &mut |item| out.take(item))
+            .unwrap();
+        port.end(session, &mut |item| out.take(item)).unwrap();
+        let answer = out.json(400);
+        let details = if route == ROOT_RPC {
+            &answer["error"]["data"]
+        } else {
+            &answer["error"]["details"]
+        };
+        assert_eq!(details[0]["reason"], reason);
+    }
+}

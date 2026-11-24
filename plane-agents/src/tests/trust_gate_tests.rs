@@ -722,3 +722,126 @@ fn native_sse_discards_incomplete_eof_but_whole_json_survives() {
         .flatten()
         .any(|r| r.tag == tag::BODY));
 }
+
+const CACHE_RPC: &[u8] =
+    br#"{"supportedInterfaces":[{"protocolBinding":"JSONRPC","protocolVersion":"1.0"}]}"#;
+const CACHE_REST: &[u8] =
+    br#"{"supportedInterfaces":[{"protocolBinding":"HTTP+JSON","protocolVersion":"1.0"}]}"#;
+
+// Prepare both looks before resolving either: host callbacks from separate requests can interleave.
+fn cache_waiting(a2a: &A2a, now: u64, card: &[u8]) -> Call {
+    let mut s = entitling(now);
+    gate(a2a, &mut s);
+    gate_answer(a2a, &mut s, plane::DISTRUST_NONE);
+    assert!(s.look.is_some());
+    card_arrives(a2a, &mut s, 200, card, &reference);
+    s
+}
+
+fn cache_pass(a2a: &A2a, s: &mut Call) {
+    a2a.core_answer(
+        s,
+        plane::P_TRUST,
+        &trust(CHECK_RESIGHTED, plane::DISTRUST_NONE),
+        &mut Reply::new(),
+        &not_hashed,
+    )
+    .expect("passing trust callback");
+}
+
+fn cache_reused(a2a: &A2a, now: u64) -> Call {
+    let mut s = entitling(now);
+    gate(a2a, &mut s);
+    gate_answer(a2a, &mut s, plane::DISTRUST_NONE);
+    assert!(s.look.is_none(), "the snapshot remains within its TTL");
+    s
+}
+
+fn cache_probe(a2a: &A2a, now: u64, card: &[u8]) {
+    let mut s = Call {
+        agent: Some("vendor".into()),
+        now_ns: now,
+        stage: Stage::Forwarded,
+        look: Some(Look::probe(Mechanism::CertSpki)),
+        ..Call::default()
+    };
+    let out = card_arrives(a2a, &mut s, 200, card, &reference);
+    assert_eq!(tags(&out), vec![tag::SIGHT]);
+    assert_eq!(s.look.as_ref().unwrap().step, Step::Done);
+}
+
+#[test]
+fn older_successful_look_cannot_replace_newer_cached_interfaces() {
+    let a2a = a2a("cert_spki", "5s");
+    let mut old = cache_waiting(&a2a, NOW, CACHE_RPC);
+    let mut new = cache_waiting(&a2a, NOW + SECOND, CACHE_REST);
+    cache_pass(&a2a, &mut new);
+    cache_pass(&a2a, &mut old);
+    assert_eq!(
+        old.far,
+        Some(crate::leg::Leg::new(Binding::JsonRpc, true)),
+        "the older request still uses its own verified card"
+    );
+    assert_eq!(verified(&a2a), NOW + SECOND);
+    assert_eq!(
+        cache_reused(&a2a, NOW + 2 * SECOND).far,
+        Some(crate::leg::Leg::new(Binding::Rest, true))
+    );
+}
+
+#[test]
+fn probes_publish_the_same_ordered_cache_snapshot_as_calls() {
+    let a2a = a2a("cert_spki", "5s");
+    let mut new = cache_waiting(&a2a, NOW + SECOND, CACHE_REST);
+    cache_pass(&a2a, &mut new);
+    cache_probe(&a2a, NOW, CACHE_RPC);
+    assert_eq!(
+        cache_reused(&a2a, NOW + 2 * SECOND).far,
+        Some(crate::leg::Leg::new(Binding::Rest, true))
+    );
+    cache_probe(&a2a, NOW + 3 * SECOND, CACHE_RPC);
+    assert_eq!(verified(&a2a), NOW + 3 * SECOND);
+    assert_eq!(
+        cache_reused(&a2a, NOW + 4 * SECOND).far,
+        Some(crate::leg::Leg::new(Binding::JsonRpc, true))
+    );
+}
+
+#[test]
+fn zero_rollback_and_tied_look_times_never_replace_a_valid_snapshot() {
+    for candidate in [0, NOW - SECOND, NOW] {
+        let a2a = a2a("cert_spki", "5s");
+        // These requests began before either completed, including an equal clock reading.
+        let mut candidate_call = cache_waiting(&a2a, candidate, CACHE_RPC);
+        let mut first = cache_waiting(&a2a, NOW, CACHE_REST);
+        cache_pass(&a2a, &mut first);
+        cache_pass(&a2a, &mut candidate_call);
+        cache_probe(&a2a, candidate, CACHE_RPC);
+        assert_eq!(verified(&a2a), NOW);
+        assert_eq!(
+            cache_reused(&a2a, NOW + SECOND).far,
+            Some(crate::leg::Leg::new(Binding::Rest, true)),
+            "candidate {candidate}"
+        );
+        for now in [0, NOW - SECOND, NOW + 5 * SECOND] {
+            let mut due = entitling(now);
+            gate(&a2a, &mut due);
+            gate_answer(&a2a, &mut due, plane::DISTRUST_NONE);
+            assert!(
+                due.look.is_some(),
+                "clock failure, rollback and expiry force a look"
+            );
+        }
+    }
+}
+
+#[test]
+fn zero_clock_probe_does_not_create_a_reusable_snapshot() {
+    let a2a = a2a("cert_spki", "5s");
+    cache_probe(&a2a, 0, CACHE_RPC);
+    assert_eq!(verified(&a2a), 0);
+    let mut s = entitling(NOW);
+    gate(&a2a, &mut s);
+    gate_answer(&a2a, &mut s, plane::DISTRUST_NONE);
+    assert!(s.look.is_some());
+}
