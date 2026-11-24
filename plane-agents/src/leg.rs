@@ -443,12 +443,33 @@ enum GrpcStatus {
     Present(Option<RpcFail>),
 }
 
+/// The fixed sentence the caller is told for a far-end gRPC status (never the far end's own words).
+fn far_status_text(code: u32) -> &'static str {
+    match code {
+        0 => "",
+        1 => "the far end cancelled the call",
+        3 => "the far end refused the call's argument as invalid",
+        4 => "the far end's deadline for the call passed",
+        5 => "the far end found no such entity",
+        6 => "the far end says the entity already exists",
+        7 => "the far end denied permission for the call",
+        8 => "the far end ran out of a resource for the call",
+        9 => "the far end refused the call in its current state",
+        10 => "the far end aborted the call",
+        11 => "the far end says the call is out of range",
+        12 => "the far end does not implement the call",
+        13 => "the far end failed the call with an internal error",
+        14 => "the far end is unavailable",
+        15 => "the far end lost data for the call",
+        16 => "the far end did not authenticate the call",
+        _ => "the far end failed the call for an unknown reason",
+    }
+}
+
 /// The gRPC status and message in a head or trailers piece (`grpc-status`, `grpc-message` percent-decoded).
 fn grpc_status(bytes: &[u8]) -> GrpcStatus {
     let mut code = None;
     let mut message = String::new();
-    let mut details = None;
-    let mut duplicate_details = false;
     for rec in Records::new(bytes).flatten() {
         if rec.tag != generic::PAIR {
             continue;
@@ -469,19 +490,14 @@ fn grpc_status(bytes: &[u8]) -> GrpcStatus {
                     return GrpcStatus::Malformed;
                 };
                 code = Some(parsed);
-            } else if name.eq_ignore_ascii_case("grpc-message") {
-                message = grpc::unpercent(value);
-            } else if name.eq_ignore_ascii_case("grpc-status-details-bin") {
-                duplicate_details |= details.replace(value).is_some();
             }
         }
     }
     code.map_or(GrpcStatus::Missing, |code| {
-        GrpcStatus::Present(grpc::status_fail(
-            code,
-            &message,
-            details.filter(|_| !duplicate_details),
-        ))
+        // The agent's `grpc-message` and `grpc-status-details-bin` are never read: the caller is
+        // told a fixed sentence per status.
+        message.push_str(far_status_text(code));
+        GrpcStatus::Present(grpc::status_fail(code, &message, None))
     })
 }
 

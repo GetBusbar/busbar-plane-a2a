@@ -661,7 +661,10 @@ fn a_grpc_agent_s_status_is_the_caller_s_a2a_error() {
     assert_eq!(status, 404);
     let answered: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
     assert_eq!(answered["error"]["code"], -32001);
-    assert_eq!(answered["error"]["message"], "no such task");
+    assert_eq!(
+        answered["error"]["message"],
+        "the far end found no such entity"
+    );
 }
 
 #[test]
