@@ -19,7 +19,7 @@ use std::io;
 
 use busbar_plugin_abi::plane;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
-use sonic_rs::{Array, JsonValueMutTrait, JsonValueTrait, Object, Value};
+use sonic_rs::{Array, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Object, Value};
 
 use crate::proto::{self, Op};
 
