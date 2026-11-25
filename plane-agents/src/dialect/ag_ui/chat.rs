@@ -6,7 +6,7 @@
 //! agent's error text never crosses.
 
 use serde::Serialize;
-use sonic_rs::{JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use super::stream::{fits_id, StreamError};
 use crate::json;
