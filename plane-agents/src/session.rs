@@ -4942,6 +4942,103 @@ mod grpc_conformance {
         assert_eq!(call.ids.and_then(|ids| ids.far), None);
     }
 
+    /// XD-A2A-GRPC (loop 40638): a gRPC caller's unary answer, whichever leg the agent answered on, leaves as
+    /// one length-prefixed protobuf message in the response BODY under busbar's task id, then `grpc-status: 0`.
+    /// The agent's answer is read back into the relay form (A2A 1.0 JSON-RPC) and rendered as protobuf once;
+    /// the message is BODY bytes, as the request's was (core drives MSG only on an upgraded session's
+    /// message exchange, never on an HTTP response).
+    #[test]
+    fn a_grpc_callers_unary_answer_is_one_framed_message_in_its_body() {
+        const V03_TASK: &str = r#"{"kind":"task","id":"far-task-1","contextId":"ctx-1","status":{"state":"completed"},"artifacts":[{"artifactId":"a-1","parts":[{"kind":"text","text":"hi back"}]}]}"#;
+        const V10_TASK: &str = r#"{"id":"far-task-1","contextId":"ctx-1","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"a-1","parts":[{"text":"hi back"}]}]}"#;
+        let caller = Leg::new(Binding::Grpc, true);
+        let far_answers = [
+            (
+                Some(Leg::new(Binding::JsonRpc, false)),
+                format!(r#"{{"jsonrpc":"2.0","id":1,"result":{V03_TASK}}}"#),
+            ),
+            (Some(Leg::new(Binding::Rest, false)), V03_TASK.to_owned()),
+            (
+                Some(Leg::new(Binding::Rest, true)),
+                format!(r#"{{"task":{V10_TASK}}}"#),
+            ),
+            // The relay leg itself (A2A 1.0 JSON-RPC): the answer is relayed, not translated.
+            (
+                None,
+                format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"task":{V10_TASK}}}}}"#),
+            ),
+        ];
+        for (far, body) in far_answers {
+            let mut call = Call {
+                binding: Binding::Grpc,
+                v1: true,
+                op: Op::Send,
+                rpc_id: Some("1".to_owned()),
+                ids: Some(task::Ids::fresh("ours".to_owned())),
+                far,
+                answer: far.map(|from| leg::Answer::new(Op::Send, from, caller, Some("1"))),
+                ..Call::default()
+            };
+            let mut head = Reply::new();
+            head.put_pod(
+                generic::H_STATUS,
+                &busbar_plugin_abi::records::U32Rec { value: 200, _r: 0 },
+            )
+            .expect("head status");
+            head.put_pair(generic::PAIR, "content-type", b"application/json")
+                .expect("head MIME type");
+            let mut out = Reply::new();
+            from_upstream(&HOST, &mut call, plane::P_HEAD, head.as_bytes(), &mut out)
+                .expect("head");
+            from_upstream(&HOST, &mut call, plane::P_BODY, body.as_bytes(), &mut out)
+                .expect("body");
+            from_upstream(&HOST, &mut call, plane::P_END, &[], &mut out).expect("end");
+
+            let records: Vec<_> = Records::new(out.as_bytes())
+                .map(|record| record.expect("response record"))
+                .collect();
+            assert!(
+                records.iter().all(|record| record.tag != tag::MSG),
+                "{far:?}: no MSG on an HTTP response"
+            );
+            let statuses: Vec<_> = records
+                .iter()
+                .filter(|record| record.tag == generic::PAIR)
+                .filter_map(|record| record.pair().ok())
+                .filter(|(name, _)| *name == "grpc-status")
+                .map(|(_, value)| value.to_vec())
+                .collect();
+            assert_eq!(statuses, [b"0".to_vec()], "{far:?}: one served status");
+            let bodies: Vec<_> = records
+                .iter()
+                .filter(|record| record.tag == tag::BODY)
+                .map(|record| record.body)
+                .collect();
+            let [message] = bodies.as_slice() else {
+                panic!("{far:?}: one BODY, got {}", bodies.len());
+            };
+            assert_eq!(
+                grpc::unframe(message, usize::MAX).expect("uncompressed"),
+                Some((5, message.len())),
+                "{far:?}: exactly one length-prefixed message"
+            );
+            let answer =
+                grpc::answer_message(Op::Send, &message[5..]).expect("a SendMessageResponse");
+            assert_eq!(answer["task"]["id"].as_str(), Some("ours"), "{far:?}");
+            assert_eq!(
+                answer["task"]["status"]["state"].as_str(),
+                Some("TASK_STATE_COMPLETED"),
+                "{far:?}"
+            );
+            assert_eq!(
+                answer["task"]["artifacts"][0]["parts"][0]["text"].as_str(),
+                Some("hi back"),
+                "{far:?}"
+            );
+            assert_eq!(records.last().map(|record| record.tag), Some(tag::END));
+        }
+    }
+
     #[test]
     fn same_leg_staging_bounds_each_unit_across_pieces() {
         let event = b"data: {\"result\":{\"task\":{\"id\":\"t\"}}}\n\n";
