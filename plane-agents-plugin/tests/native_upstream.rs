@@ -397,8 +397,8 @@ fn an_unknown_agent_is_a_complete_local_refusal_before_upstream_composition() {
     assert_eq!(answer["error"]["code"], 404);
     assert_eq!(answer["error"]["status"], "NOT_FOUND");
     assert_eq!(answer["error"]["message"], "no such agent: absent");
-    assert_eq!(answer["error"]["details"][0]["reason"], "NOT_FOUND");
-    assert_eq!(answer["error"]["details"][0]["domain"], "a2a-protocol.org");
+    // No such agent is the gateway's own refusal, not an A2A error: AIP-193, no ErrorInfo.
+    assert!(answer["error"].get("details").is_none(), "{answer}");
     host.assert_needs_declared("native-upstream-unknown");
 }
 

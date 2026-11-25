@@ -50,7 +50,7 @@ use busbar_plugin_abi::records::{
 };
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
-use sonic_rs::{JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::attempt::{classify, Verdict};
 use crate::card_verify::{self, Asked};
@@ -527,7 +527,7 @@ fn run_facts<W: Writer>(
             messages
                 .iter()
                 .filter(|m| matches!(m.get("role").as_str(), Some("system" | "developer")))
-                .filter_map(|m| m.get("content").as_str())
+                .filter_map(|m| m.get("content").and_then(Value::as_str))
                 .map(|t| t.chars().count() as u64)
                 .sum()
         });
@@ -2048,8 +2048,8 @@ fn reject<W: Writer>(h: &Host, s: &mut Call, bytes: &[u8], out: &mut W) -> Resul
     if s.binding == Binding::Grpc {
         return grpc::refuse_about(out, &fail, &id);
     }
-    let body = proto::error_body(s.binding, s.rpc_id_value().as_ref(), &fail);
-    wire::respond(out, fail.http, "application/json", &task::about(&body, &id))
+    let body = proto::error_body_about(s.binding, s.rpc_id_value().as_ref(), &fail, &id);
+    wire::respond(out, fail.http, "application/json", &body)
 }
 
 /// A `GetTask` of a finished task the caller holds that never reached an agent ([`reject`]): answered by busbar
