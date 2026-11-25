@@ -493,7 +493,9 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
         e["message"].as_str().unwrap_or("").contains("INTERNAL"),
         "{e}"
     );
-    assert_eq!(e["details"][0]["reason"], "INVALID_PARAMS");
+    // InvalidParams is no A2A-specific error: HTTP+JSON names no ErrorInfo for it (A2A 1.0 s11.6).
+    assert_eq!(e["status"], "INVALID_ARGUMENT", "{e}");
+    assert!(e.get("details").is_none(), "{e}");
 
     let mut s = with_callback(Op::Send, Stage::Judging);
     let mut allowed = Reply::new();
@@ -584,7 +586,9 @@ fn assert_missing_push_delete(a2a: &A2a, task: &str, record: &str) {
     let out = push_lookup_answer(a2a, &mut call, record);
     assert_eq!(response_status(&out), 400);
     let error = client_error(&out);
-    assert_eq!(error["details"][0]["reason"], "INVALID_PARAMS");
+    // InvalidParams is no A2A-specific error: HTTP+JSON names no ErrorInfo for it (A2A 1.0 s11.6).
+    assert_eq!(error["status"], "INVALID_ARGUMENT", "{error}");
+    assert!(error.get("details").is_none(), "{error}");
     assert_eq!(
         error["message"],
         format!("task {task} has no push notification config")

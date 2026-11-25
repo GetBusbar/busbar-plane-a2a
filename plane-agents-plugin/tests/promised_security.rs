@@ -628,7 +628,9 @@ fn c16_an_inline_http_callback_is_refused_after_entitlement_before_judge() {
         let body: serde_json::Value = serde_json::from_slice(&log.body()).expect("JSON refusal");
         assert_eq!(contains(&log.body(), b"must be https"), entitled, "{body}");
         if entitled {
-            assert_eq!(body["error"]["details"][0]["reason"], "INVALID_PARAMS");
+            // InvalidParams is no A2A-specific error: HTTP+JSON names no ErrorInfo for it (A2A 1.0 s11.6).
+            assert_eq!(body["error"]["status"], "INVALID_ARGUMENT", "{body}");
+            assert!(body["error"].get("details").is_none(), "{body}");
         }
         log.no_work("inline HTTP callback");
         assert_eq!(log.count("judge"), 0);

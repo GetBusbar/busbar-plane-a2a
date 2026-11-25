@@ -322,6 +322,71 @@ fn a_rest_refusal_is_aip193_with_no_error_info() {
     }
 }
 
+/// Only an A2A-specific error (-32001..-32009) names a `google.rpc.ErrorInfo` on HTTP+JSON (A2A 1.0 section
+/// 11.6 defines reasons for those alone; designer 2A-sec, XD-A2A-GRPC-REST): a parse, invalid-request,
+/// method-not-found, invalid-params or internal error carries the status, the code word and the text, and no
+/// details, so no reason under `a2a-protocol.org` is invented for it. JSON-RPC's `error.data` is unchanged.
+#[test]
+fn only_an_a2a_error_names_an_error_info_on_rest() {
+    let fail = |code: i64, reason: &'static str, http: u16| RpcFail {
+        code,
+        reason,
+        message: "x".to_owned(),
+        http,
+        id: None,
+    };
+    let not_a2a = [
+        (RpcFail::parse_error("x"), "INVALID_ARGUMENT"),
+        (
+            RpcFail::unread(&crate::json::Unread::TooDeep),
+            "INVALID_ARGUMENT",
+        ),
+        (RpcFail::invalid_request("x"), "INVALID_ARGUMENT"),
+        (RpcFail::method_not_found("x"), "NOT_FOUND"),
+        (RpcFail::invalid_params("x"), "INVALID_ARGUMENT"),
+        (RpcFail::invalid_params_detail("x"), "INVALID_ARGUMENT"),
+        (fail(-32603, "INTERNAL", 500), "INTERNAL"),
+    ];
+    for (f, word) in &not_a2a {
+        let v: serde_json::Value =
+            serde_json::from_slice(&error_body(Binding::Rest, None, f)).expect("json");
+        assert_eq!(v["error"]["code"], f.http, "{}: {v}", f.code);
+        assert_eq!(v["error"]["status"], *word, "{}: {v}", f.code);
+        assert_eq!(v["error"]["message"], f.message.as_str(), "{}: {v}", f.code);
+        assert!(v["error"].get("details").is_none(), "{}: {v}", f.code);
+        let rpc: serde_json::Value =
+            serde_json::from_slice(&error_body(Binding::JsonRpc, None, f)).expect("json");
+        assert_eq!(
+            rpc["error"]["data"][0]["reason"], f.reason,
+            "{}: {rpc}",
+            f.code
+        );
+    }
+    let a2a = [
+        RpcFail::task_not_found("t9"),
+        RpcFail::task_not_cancelable(),
+        RpcFail::push_not_supported("x"),
+        RpcFail::unsupported_operation(400, "x"),
+        RpcFail::content_type_not_supported("text/plain"),
+        fail(-32006, "INVALID_AGENT_RESPONSE", 502),
+        RpcFail::extended_card_not_configured("x"),
+        fail(-32008, "EXTENSION_SUPPORT_REQUIRED", 400),
+        RpcFail::version_not_supported("x"),
+    ];
+    for f in &a2a {
+        let v: serde_json::Value =
+            serde_json::from_slice(&error_body(Binding::Rest, None, f)).expect("json");
+        let details = v["error"]["details"].as_array().expect("details");
+        assert_eq!(details.len(), 1, "{}: {v}", f.code);
+        assert_eq!(
+            details[0]["@type"],
+            "type.googleapis.com/google.rpc.ErrorInfo"
+        );
+        assert_eq!(details[0]["reason"], f.reason, "{}: {v}", f.code);
+        assert_eq!(details[0]["domain"], "a2a-protocol.org");
+    }
+}
+
 /// An A2A-specific error still carries its `ErrorInfo` on HTTP+JSON.
 #[test]
 fn a_rest_a2a_error_keeps_its_error_info() {
