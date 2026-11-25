@@ -14,15 +14,17 @@
 //! - an `http` callback is refused by scheme whatever the judge answers, and no setting relaxes it;
 //! - the callback is judged at registration and again for every delivery: a host that turns private between the
 //!   two is refused then, and nothing is queued;
-//! - an event the agent pushes is one PUSH to the caller's webhook, composed from Busbar's own ids, never the
-//!   agent's; the plane states it once and never again (its retries, at most three attempts, are core's queue's);
+//! - the set hands the caller's URL and credential to core once, as a held PUSH target (INTERFACE-MOVE row 9);
+//!   an event the agent pushes is one held PUSH naming that target's reference, composed from Busbar's own ids,
+//!   never the agent's, with no address, header or credential; the plane states it once and never again (its
+//!   retries, at most three attempts, are core's queue's);
 //! - the token is `<agent's task id>.<64 lower-case hex>` of 256 random bits, nothing signed, presented back in
 //!   `X-A2A-Notification-Token` (never `Authorization`); a wrong token, another task's token, or the token of a
 //!   task that has ended is refused 401 and costs nothing further (no judge, no push);
 //! - Busbar's card says `pushNotifications: true` only with an `https` `public_url`.
 
-use busbar_plugin_abi::plane::{self, tag, JudgeAns, LookupHit, TrustAns};
-use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, Writer};
+use busbar_plugin_abi::plane::{self, tag, JudgeAns, LookupHit, PushAns, TrustAns};
+use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, Writer};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::suites::PlaneIn;
@@ -44,6 +46,8 @@ const PLAIN: &[u8] = br#"{"format":2,"public_url":"http://gw.example","agents":{
 const HOOK: &str = "https://hooks.example.com/cb";
 const HOOK_HOST: &[u8] = b"hooks.example.com";
 const SECRET: &[u8] = b"caller-secret-7f3a";
+/// The reference core answers the set's held PUSH target with (32 lower-case hex digits).
+const TARGET_REF: &str = "0123456789abcdef0123456789abcdef";
 /// The agent's address and its own task ids: what must never reach the caller's webhook.
 const BACKEND: &str = "/backend";
 /// The agent card the look reads (pinned by the connection: any JSON card).
@@ -97,42 +101,18 @@ impl Log {
             // under "sign", and the counts of it below stay zero by construction.
             PlaneOut::Trust { check, .. } => ("trust", check.to_string().into_bytes()),
             PlaneOut::Sight { party, .. } => ("sight", party.as_bytes().to_vec()),
-            PlaneOut::Push { recs, .. } => {
-                let mut d = Vec::new();
-                for rec in recs {
-                    let rec = rec.expect("the push is framed records");
-                    match rec.tag {
-                        generic::H_METHOD => {
-                            d.extend_from_slice(b"method ");
-                            d.extend_from_slice(rec.text().expect("a method").as_bytes());
-                        }
-                        tag::PUSH_URL => {
-                            d.extend_from_slice(b"url ");
-                            d.extend_from_slice(rec.text().expect("a url").as_bytes());
-                        }
-                        generic::PAIR => {
-                            let (name, value) = rec.pair().expect("a header");
-                            d.extend_from_slice(format!("header {name}: ").as_bytes());
-                            d.extend_from_slice(value);
-                        }
-                        tag::BODY => {
-                            d.extend_from_slice(b"body ");
-                            d.extend_from_slice(rec.body);
-                        }
-                        // busbar-plugin-abi PUSH_REF and PUSH_TRUST (PUSH-CORE; the ABI pin predates them).
-                        0x0167 => {
-                            d.extend_from_slice(b"ref ");
-                            d.extend_from_slice(rec.text().expect("a reference").as_bytes());
-                        }
-                        0x0166 => {
-                            let trust = rec.pod::<U32Rec>().expect("PUSH_TRUST handle");
-                            d.extend_from_slice(format!("pinned {}", trust.value).as_bytes());
-                        }
-                        other => panic!("a push carries record {other:#x}"),
-                    }
-                    d.push(b'\n');
-                }
-                ("push", d)
+            // An addressed push (its own URL, method and headers): a DATA unit never states one (core refuses it,
+            // BUSBAR-7120 PUSH_URL_ON_DATA_UNIT); logged apart so a test can count it.
+            PlaneOut::Push { recs, .. } => ("push_addressed", nested(recs)),
+            // INTERFACE-MOVE row 9: the held push (PUSH_REF `<reference>.<task>`, BODY) and the held target a set
+            // states (SET: method, url, CA?, task, headers; PT_DELETE: the task alone).
+            PlaneOut::PushHeld { recs, .. } => ("push", nested(recs)),
+            PlaneOut::PushTarget {
+                check, flags, recs, ..
+            } => {
+                let mut d = format!("check {check} flags {flags}\n").into_bytes();
+                d.extend_from_slice(&nested(recs));
+                ("target", d)
             }
             PlaneOut::Attempt { reason, .. } => ("attempt", reason.as_bytes().to_vec()),
             PlaneOut::Audit { action, .. } => ("audit", action.as_bytes().to_vec()),
@@ -202,6 +182,45 @@ impl Log {
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A push's or a held target's nested records, one line each: `method`, `url`, `pinned` (the CA handle), `ref`,
+/// `header <name>: <value>`, `body`.
+fn nested(recs: Records<'_>) -> Vec<u8> {
+    let mut d = Vec::new();
+    for rec in recs {
+        let rec = rec.expect("the push is framed records");
+        match rec.tag {
+            generic::H_METHOD => {
+                d.extend_from_slice(b"method ");
+                d.extend_from_slice(rec.text().expect("a method").as_bytes());
+            }
+            tag::PUSH_URL => {
+                d.extend_from_slice(b"url ");
+                d.extend_from_slice(rec.text().expect("a url").as_bytes());
+            }
+            generic::PAIR => {
+                let (name, value) = rec.pair().expect("a header");
+                d.extend_from_slice(format!("header {name}: ").as_bytes());
+                d.extend_from_slice(value);
+            }
+            tag::BODY => {
+                d.extend_from_slice(b"body ");
+                d.extend_from_slice(rec.body);
+            }
+            tag::PUSH_REF => {
+                d.extend_from_slice(b"ref ");
+                d.extend_from_slice(rec.text().expect("a reference").as_bytes());
+            }
+            tag::PUSH_TRUST => {
+                let trust = rec.pod::<U32Rec>().expect("PUSH_TRUST handle");
+                d.extend_from_slice(format!("pinned {}", trust.value).as_bytes());
+            }
+            other => panic!("a push carries record {other:#x}"),
+        }
+        d.push(b'\n');
+    }
+    d
 }
 
 fn harness() -> Harness {
@@ -332,6 +351,18 @@ fn forged(token: &str) -> String {
     format!("{head}{}", if last == "0" { "1" } else { "0" })
 }
 
+/// Core holds the set's PUSH_TARGET (stated under `check`) and answers its reference [`TARGET_REF`] (P_PUSH).
+fn target_held(check: u32) -> Reply {
+    let mut r = Reply::new();
+    r.put_pod_tail(
+        tag::PUSH_TARGET,
+        &PushAns { check, status: 0 },
+        TARGET_REF.as_bytes(),
+    )
+    .expect("target answer");
+    r
+}
+
 fn trusted(check: u32) -> Reply {
     let mut r = Reply::new();
     r.put_pod_tail(
@@ -421,6 +452,20 @@ macro_rules! register {
     assert_eq!(log.count("sign"), 0, "core is asked to sign nothing for a push token");
     assert_eq!(log.texts("trust"), ["1"], "the agent's card is asked first");
     assert_eq!(log.count("forward"), 0, "nothing goes out before the book");
+    // INTERFACE-MOVE row 9: the set is stated to core as one held PUSH target (a SET), and core answers its
+    // reference (P_PUSH) before the trust book's word.
+    let targets = log.texts("target");
+    assert_eq!(targets.len(), 1, "the set states its held PUSH target: {targets:?}");
+    assert!(targets[0].starts_with("check 1 flags 0\n"), "a SET: {}", targets[0]);
+    piece!(
+        port,
+        session,
+        plane::FROM_CORE,
+        0,
+        plane::P_PUSH,
+        target_held(1).as_bytes(),
+        log
+    );
     piece!(
         port,
         session,
@@ -537,8 +582,9 @@ impl Push {
 /// C16/C117: a set on the caller's live task registers Busbar's own callback with the agent, under the per-task
 /// token, and answers the caller with its config (the url, never the credential). The agent is sent Busbar's
 /// address and token only: every byte it receives is scanned for the caller's webhook and credential. An event
-/// the agent then pushes with that token is one POST to the caller's webhook, with the caller's credential, the
-/// state the agent reported and Busbar's task id, never the agent's id or address.
+/// the agent then pushes with that token is one held push (INTERFACE-MOVE row 9): the reference of the target the
+/// set handed to core (the caller's webhook and credential, in core's custody), the state the agent reported and
+/// Busbar's task id, never the agent's id or address, and never the caller's credential.
 #[test]
 fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_callers_webhook() {
     let host = harness();
@@ -580,10 +626,24 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
         contains(&log.body(), HOOK.as_bytes()),
         "the caller reads back its url: {answer}"
     );
-    assert!(
-        !log.holds(SECRET),
-        "the caller's credential is echoed or stated nowhere"
+    // The caller's credential is handed to core once, in the held PUSH target the set states (core's custody),
+    // and is echoed or stated nowhere else.
+    let target = log.texts("target");
+    assert_eq!(
+        target,
+        [format!(
+            "check 1 flags 0\nmethod POST\nurl {HOOK}\nref t1\nheader content-type: application/json\nheader \
+             authorization: Bearer {}\n",
+            String::from_utf8_lossy(SECRET)
+        )],
+        "the SET: the caller's url, the task, the headers every delivery presents; no CA configured"
     );
+    for (kind, d) in &log.evs {
+        assert!(
+            *kind == "target" || !contains(d, SECRET),
+            "the caller's credential is stated in a `{kind}`"
+        );
+    }
 
     let event = br#"{
         "id":"far-1","contextId":"far-1","kind":"task",
@@ -597,25 +657,27 @@ fn native_push_a_set_registers_busbars_callback_and_an_event_is_one_post_to_the_
         "the callback is judged again for the delivery"
     );
     assert_eq!(push.log.statuses(), [202], "{}", push.text());
+    assert_eq!(
+        push.log.count("push_addressed"),
+        0,
+        "the callback is a DATA unit: no push with its own address (BUSBAR-7120)"
+    );
     let queued = push.log.texts("push");
     assert_eq!(queued.len(), 1, "one event is one push: {queued:?}");
     let onward = &queued[0];
-    assert!(onward.contains("method POST\n"), "{onward}");
-    assert!(onward.contains(&format!("url {HOOK}\n")), "{onward}");
-    assert!(
-        onward.contains("ref t1\n"),
+    // INTERFACE-MOVE row 9: the held push names the target's reference and Busbar's own task id, then the body;
+    // no address, no method, no header: the caller's credential never rides it.
+    let lines: Vec<&str> = onward.lines().collect();
+    assert_eq!(lines.len(), 2, "reference, body and nothing else: {onward}");
+    assert_eq!(
+        lines[0],
+        format!("ref {TARGET_REF}.t1"),
         "the outcome is reported under Busbar's own task id: {onward}"
     );
+    assert!(lines[1].starts_with("body "), "{onward}");
     assert!(
-        !onward.contains("pinned"),
-        "no CA configured: the public roots: {onward}"
-    );
-    assert!(
-        onward.contains(&format!(
-            "header authorization: Bearer {}\n",
-            String::from_utf8_lossy(SECRET)
-        )),
-        "the caller's credential rides the delivery: {onward}"
+        !push.log.holds(SECRET),
+        "the caller's credential rides no push"
     );
     let body = onward
         .lines()
@@ -1024,6 +1086,14 @@ fn native_push_get_list_and_delete_answer_from_busbar_and_never_echo_the_credent
             !log.holds(SECRET),
             "{method} {path}: the credential was echoed"
         );
+        // INTERFACE-MOVE row 9: a delete deletes the held PUSH target with the config (PT_DELETE, the task alone);
+        // a read states none.
+        let deleted: Vec<String> = if method == "DELETE" {
+            vec![format!("check 1 flags {}\nref t1\n", plane::PT_DELETE)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(log.texts("target"), deleted, "{method} {path}");
         if method == "GET" {
             assert!(
                 contains(&log.body(), HOOK.as_bytes()),
@@ -1210,19 +1280,29 @@ fn native_push_uses_the_configured_ca_and_the_registered_task_context() {
     let bag = serde_json::to_vec(&bag).expect("encode config");
     let host = harness();
     let port = host.open_plane("push-trust-context", &bag).expect("open");
-    let (_, token) = register!(port, "t1", "far-1", "working\x1f80\x1fconversation-2");
+    let (registered, token) = register!(port, "t1", "far-1", "working\x1f80\x1fconversation-2");
+    // The operator CA is named once, in the held PUSH target the set states (INTERFACE-MOVE row 9): core delivers
+    // every push for it trusting only that CA. The held push itself names the reference alone.
+    let targets = registered.texts("target");
+    let [target] = targets.as_slice() else {
+        panic!("one held target");
+    };
+    assert_eq!(
+        target
+            .lines()
+            .filter(|line| line.starts_with("pinned "))
+            .collect::<Vec<_>>(),
+        ["pinned 1"]
+    );
     let event = br#"{"id":"far-1","contextId":"backend-only","kind":"task","status":{"state":"input-required"}}"#;
     let pushed = push_event!(port, &token, event, plane::DEST_ALLOWED);
     let queued = pushed.log.texts("push");
     let [delivery] = queued.as_slice() else {
         panic!("one delivery");
     };
-    assert_eq!(
-        delivery
-            .lines()
-            .filter(|line| line.starts_with("pinned "))
-            .collect::<Vec<_>>(),
-        ["pinned 1"]
+    assert!(
+        !delivery.lines().any(|line| line.starts_with("pinned ")),
+        "the held push names no CA: {delivery}"
     );
     let body = delivery
         .lines()

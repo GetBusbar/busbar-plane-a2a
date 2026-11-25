@@ -217,6 +217,9 @@ pub struct Call {
     push_lookup: Option<push::Lookup>,
     /// The remote task reserved by a push-config set until its mirror finishes.
     push_reservation: Option<push::Reservation>,
+    /// A push-config set stated its held PUSH target (PUSH_TARGET SET) and core's answer (P_PUSH) is owed: the
+    /// reference it answers is kept with the registration, a refusal refuses the set ([`A2a::push_targeted`]).
+    push_target: bool,
     /// Busbar's own callback registration for the agent (the mirror of a set): while it is held, the call to the
     /// agent is this and nothing the caller sent, and the caller's answer is its config whatever the agent says.
     mirror: Option<Vec<u8>>,
@@ -2784,6 +2787,9 @@ impl A2a {
             let fail = RpcFail::refused(status, &text);
             return s.refuse(out, &fail);
         }
+        if flags & plane::P_PUSH != 0 {
+            return self.push_targeted(s, bytes, out);
+        }
         let mut hit: Option<task::Held> = None;
         let mut granted: Option<bool> = None;
         let mut answered: Vec<(u32, bool)> = Vec::new();
@@ -2988,11 +2994,13 @@ impl A2a {
             }
             Stage::Delivering if flags & plane::P_JUDGED != 0 => {
                 // The caller's callback is judged again for every delivery: a host that turned private (or a
-                // verdict that is missing) queues nothing. The agent's push itself was taken either way.
+                // verdict that is missing) queues nothing. The agent's push itself was taken either way. What is
+                // queued is the held push: the target's reference and the body, no address and no header (core
+                // judges the address it dials once more).
                 let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
                 if let Some(onward) = s.onward.take() {
                     if onward.callback().refused(verdict).is_none() {
-                        onward.put(out, self.push_ca)?;
+                        onward.put(out)?;
                     }
                 }
                 s.stage = Stage::Answered;
@@ -3190,6 +3198,10 @@ impl A2a {
                 )?;
             }
             push::Inbound::Taken(None) => wire::respond(out, 202, "application/json", &[])?,
+            // No held target (core has not answered the set, or refused it): nothing to name, nothing judged.
+            push::Inbound::Taken(Some(onward)) if !onward.targeted() => {
+                wire::respond(out, 202, "application/json", &[])?;
+            }
             push::Inbound::Taken(Some(onward)) => {
                 push::judge(out, onward.callback())?;
                 call.responded = false;
@@ -3198,6 +3210,36 @@ impl A2a {
             }
         }
         Ok(call)
+    }
+
+    /// Core's P_PUSH answers. A set's held PUSH target (owed while [`Call::push_target`]): its reference is kept
+    /// with the registration and the set goes on to the trust book; refused, the registration is forgotten and the
+    /// set refused (503), nothing sent to the agent. The answer to a held push or a target delete waits on nothing.
+    fn push_targeted<W: Writer>(
+        &self,
+        s: &mut Call,
+        bytes: &[u8],
+        out: &mut W,
+    ) -> Result<(), Fail> {
+        if !std::mem::take(&mut s.push_target) {
+            return Ok(());
+        }
+        let Some((agent, ours, far)) = self.push_task(s) else {
+            return Ok(());
+        };
+        if agent
+            .pushes
+            .targeted(&far, &ours, push::target_answer(bytes))
+        {
+            return Ok(());
+        }
+        s.mirror = None;
+        s.mirror_of = None;
+        let fail = RpcFail::refused(
+            503,
+            "the push notification config could not be held: its delivery target was refused",
+        );
+        s.refuse(out, &fail)
     }
 
     /// The registrations this instance holds, every agent's.
@@ -3295,7 +3337,9 @@ impl A2a {
             }
             _ => {
                 match agent.pushes.delete(&far, &ours, named.as_deref()) {
-                    Ok(true) => {}
+                    // The held PUSH target goes with the config (INTERFACE-MOVE row 9), stated from this verified
+                    // caller's session; core's answer waits on nothing.
+                    Ok(true) => push::delete_target(out, &ours)?,
                     Ok(false) => return s.refuse(out, &missing()),
                     Err(fail) => return s.refuse(out, &fail),
                 }
@@ -3403,9 +3447,17 @@ impl A2a {
         if let Err(fail) = self.hold_push(&reservation, reg, s.now_ns) {
             return s.refuse(out, &fail);
         }
+        // The caller's credential leaves the set here: handed to core in the held target below, or dropped (no
+        // gateway callback: no push can ever be delivered). The plane holds it nowhere after this.
+        let credential = s.push_set.as_mut().and_then(push::SetCfg::take_credential);
         let (Some(secret), Some(at)) = (secret, at) else {
+            drop(credential);
             return set_answer(s, out);
         };
+        // INTERFACE-MOVE row 9: the set is stated to core as a held PUSH target, from this verified caller's
+        // session; core answers its reference in P_PUSH (before the trust book's word on the agent's card).
+        push::set_target(out, &callback, &ours, credential, self.push_ca)?;
+        s.push_target = true;
         let token = push::token(&far, &secret);
         let binding = if s.binding == Binding::Grpc {
             Binding::JsonRpc

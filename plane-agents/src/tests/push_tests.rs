@@ -1145,8 +1145,21 @@ fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_s
                 ..Call::default()
             }),
         }
-        a2a.push_minted(&mut replacement, Some([9; 32]), &mut Reply::new())
+        let mut stated = Reply::new();
+        a2a.push_minted(&mut replacement, Some([9; 32]), &mut stated)
             .expect("replacement config held");
+        // The replacement's delivery settings are its held PUSH target's (INTERFACE-MOVE row 9): its URL and the
+        // new credential go to core in the SET, and the delivery names the reference core answered.
+        let targets = stated_targets(&stated);
+        assert_eq!(targets.len(), 1, "{:?}", tags(&stated));
+        assert!(targets[0]
+            .1
+            .contains(&(tag::PUSH_URL, REPLACEMENT.to_owned())));
+        assert!(targets[0].1.contains(&(
+            generic::PAIR,
+            "authorization: Bearer new-credential".to_owned()
+        )));
+        answer_target(&a2a, &mut replacement, &stated, 0);
         super::mirror_piece(&mut replacement, plane::P_HEAD, &mut Reply::new())
             .expect("mirror head");
         let rotated = book.view("far-1", "t1").expect("replacement");
@@ -1169,21 +1182,21 @@ fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_s
         };
         assert_eq!(onward.callback().url(), REPLACEMENT);
 
-        let mut out = Reply::new();
-        onward.put(&mut out, None).expect("onward notification");
+        let out = held_push_of(&onward);
         let (_, nested) = Records::new(out.as_bytes())
             .flatten()
             .find(|record| record.tag == tag::PUSH)
             .expect("PUSH")
             .pod_tail::<PushRec>()
             .expect("push records");
-        let authorization = Records::new(nested)
+        // The held push names the replacement's target and the task; the credential rides no push.
+        assert_eq!(
+            nested_records(nested)[0],
+            (tag::PUSH_REF, format!("{TARGET_REF}.t1"))
+        );
+        assert!(!Records::new(nested)
             .flatten()
-            .filter(|record| record.tag == generic::PAIR)
-            .filter_map(|record| record.pair().ok())
-            .find(|(name, _)| *name == "authorization")
-            .expect("credential");
-        assert_eq!(authorization.1, b"Bearer new-credential".as_slice());
+            .any(|record| record.tag == generic::PAIR));
         let body = Records::new(nested)
             .flatten()
             .find(|record| record.tag == tag::BODY)
@@ -1394,22 +1407,25 @@ fn pushed_at(a2a: &A2a, token: &str, body: &[u8], now_ns: u64) -> push::Inbound 
     )
 }
 
-/// A set on busbar's task `ours` (the agent's `far`) held under `secret` at monotonic `now_ns`, finished.
+/// A set on busbar's task `ours` (the agent's `far`) held under `secret` at monotonic `now_ns`, finished, its held PUSH
+/// target answered by core.
 fn held_set(a2a: &A2a, ours: &str, far: &str, secret: u8, now_ns: u64) {
     let mut s = looking_push_set_for(a2a, ours, CALLBACK);
     let out = push_lookup_answer(a2a, &mut s, &format!("vendor\nworking\n{far}"));
     assert!(tags(&out).contains(&tag::JUDGE));
     awaiting_verdict(&s);
     s.now_ns = now_ns;
-    a2a.push_minted(&mut s, Some([secret; push::NONCE_LEN]), &mut Reply::new())
+    let mut stated = Reply::new();
+    a2a.push_minted(&mut s, Some([secret; push::NONCE_LEN]), &mut stated)
         .expect("config held");
+    answer_target(a2a, &mut s, &stated, 0);
     super::finish_set(&mut s, &mut Reply::new()).expect("set finished");
 }
 
 /// Busbar's task id an onward delivery names: the `id` of the notification it queues.
 fn onward_task(onward: &push::Onward) -> String {
     let mut out = Reply::new();
-    onward.put(&mut out, None).expect("onward notification");
+    onward.put(&mut out).expect("onward notification");
     let (_, nested) = Records::new(out.as_bytes())
         .flatten()
         .find(|record| record.tag == tag::PUSH)
@@ -1796,7 +1812,7 @@ fn answer_target(a2a: &A2a, s: &mut Call, stated: &Reply, status: u32) -> Reply 
 /// What the plane states for one delivery the agent's push moves on.
 fn held_push_of(onward: &push::Onward) -> Reply {
     let mut out = Reply::new();
-    onward.put(&mut out, None).expect("the delivery is stated");
+    onward.put(&mut out).expect("the delivery is stated");
     out
 }
 

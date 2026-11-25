@@ -425,8 +425,8 @@ pub struct A2a {
     pub(crate) resource_metadata: Option<Vec<u8>>,
     /// Normalized settings written back by `settled`, including an unchanged canonical bag.
     converted: Option<Vec<u8>>,
-    /// `agents.push.ca` as core bound it (its `$trust` handle): every delivery to a caller's webhook names it
-    /// (PUSH_TRUST), so core trusts only that CA for it; None = the public roots.
+    /// `agents.push.ca` as core bound it (its `$trust` handle): every held PUSH target a set states names it
+    /// (PUSH_TRUST), so core trusts only that CA for its deliveries; None = the public roots.
     pub(crate) push_ca: Option<u32>,
 }
 
@@ -511,6 +511,9 @@ impl Open for A2a {
         for name in HEAD_READ {
             plane::head_read(d, name);
         }
+        // INTERFACE-MOVE row 9 (DATA-PUSH-HELD-TARGET): a push-config set states a held PUSH target and the agent's
+        // callback pushes by its reference (`push`); core assembles held push for this instance only on this item.
+        plane::held_push(d);
         // Where this plane's member sets sit in its `agents:` block (`agents.pools.<name>.members`), and the
         // words it names them and its members by. Disjoint from the member path above.
         d.item_text(tag::D_GROUP_PATH, GROUP_PATH);

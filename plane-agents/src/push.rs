@@ -10,18 +10,26 @@
 //! callback that is not `https` is refused by its scheme whatever the verdict (no setting relaxes it), and a
 //! refused verdict is answered in that verdict's own words.
 //!
-//! A callback the set verb registers is held in this instance's [`Book`] for the task's agent, with the caller's
-//! credential, until the task ends, the config is deleted or [`HELD_TTL_NS`] (24 hours) pass. Busbar registers its OWN callback with the agent,
-//! `<public_url>/a2a/push`, under a per-task token ([`token`]) in the config's own `token` member: 256 bits from
-//! the host's CSPRNG, as 64 lower-case hex digits after the agent's task id. Nothing is signed: core is asked for
-//! no signature. The plane holds only the secret's SHA-256, and a replacement registration rotates it. When the
-//! agent pushes an event to that endpoint ([`inbound`]) it presents the token in `X-A2A-Notification-Token`; the
-//! presented secret's SHA-256 is compared in constant time with the hash held for that one task. The push is
-//! bounded (a fixed 60-second window of 60, 64 KiB), the reported state goes through
-//! the transition rule, and a move is delivered onward
-//! ([`Onward`]): judged again by core, then one PUSH intent to the caller's webhook, composed from busbar's own ids
-//! and never from the pushed body. Core's push queue dials it through its guard (judging every connection again),
-//! retries and drops it; the plane opens no socket and states each event once.
+//! A callback the set verb registers is stated to core as a held PUSH target (INTERFACE-MOVE row 9,
+//! DATA-PUSH-HELD-TARGET): one PUSH_TARGET SET from the verified caller's session, naming the caller's URL, the
+//! task (busbar's own id) and the headers every delivery presents, the caller's credential among them. Core judges
+//! the address, seals the headers, binds the target to the verified subject, the instance and the task, and
+//! answers one reference ([`target_answer`]). The caller's credential is handed to core there, once, and is held
+//! by the plane nowhere: this instance's [`Book`] keeps, for the task's agent, the config's id and URL (what the
+//! read verbs answer), the target's reference and the token's hash, until the task ends, the config is deleted
+//! (and its target with it, PT_DELETE) or [`HELD_TTL_NS`] (24 hours) pass. Busbar registers its OWN callback with
+//! the agent, `<public_url>/a2a/push`, under a per-task token ([`token`]) in the config's own `token` member: 256
+//! bits from the host's CSPRNG, as 64 lower-case hex digits after the agent's task id. Nothing is signed: core is
+//! asked for no signature. The plane holds only the secret's SHA-256, and a replacement registration rotates it.
+//! When the agent pushes an event to that endpoint ([`inbound`]) it presents the token in
+//! `X-A2A-Notification-Token`; the presented secret's SHA-256 is compared in constant time with the hash held for
+//! that one task. The push is bounded (a fixed 60-second window of 60, 64 KiB), the reported state goes through
+//! the transition rule, and a move is delivered onward ([`Onward`]): judged again by core, then one held PUSH
+//! naming the target's reference and the task, and a body composed from busbar's own ids, never from the pushed
+//! body. That push carries no address, method or header (the callback is a DATA unit, the anonymous caller: core
+//! refuses an addressed push there, BUSBAR-7120). Core resolves the reference, dials the address the verified
+//! caller set through its guard (judging every connection again) with the headers it sealed, retries and drops
+//! it; the plane opens no socket and states each event once.
 //!
 //! A config set inline on a message (`configuration.pushNotificationConfig`) is never taken: a message carrying
 //! one is never relayed, and the caller is told to set it with the push-config verb once the task exists.
@@ -33,20 +41,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::ct_eq;
 use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::plane::{self, tag, JudgeAns, JudgeRec, PushRec};
+use busbar_plugin_abi::plane::{self, tag, JudgeAns, JudgeRec, PushAns, PushRec, PushTargetRec};
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, Writer};
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::proto::{Binding, Op, RpcFail};
 
-/// busbar-plugin-abi plane tag `PUSH_TRUST` (0x0166, PUSH-CORE): nested in PUSH after PUSH_URL, a U32Rec naming the
-/// `$trust` handle of the operator CA a delivery is pinned to. The ABI pin in `.busbar-ref` (e08d5467e2) predates
-/// the tag; it is stated here by its number until the pin moves.
-const PUSH_TRUST: u16 = 0x0166;
-/// busbar-plugin-abi plane tag `PUSH_REF` (0x0167, PUSH-CORE): nested in PUSH, TEXT, the plane's own reference for
-/// the delivery; core audits the outcome under it. Stated by number for the same reason as [`PUSH_TRUST`].
-const PUSH_REF: u16 = 0x0167;
 use crate::task;
 
 /// The JUDGE check number of a callback (one per request).
@@ -70,7 +71,14 @@ const MAC_LEN: usize = 32;
 pub(crate) const HELD_MAX: usize = 4096;
 /// How long a registration lives after its set whatever its task does (docs/a2a.md: 24 hours on the instance's
 /// monotonic clock): a task that never reaches a terminal state keeps neither its token nor its slot forever.
-const HELD_TTL_NS: u64 = 86_400 * 1_000_000_000;
+const HELD_TTL_NS: u64 = HELD_TTL_S * 1_000_000_000;
+/// The same bound in seconds: the `ttl_s` of the held PUSH target a set states, so core forgets the target when the
+/// plane forgets the registration (core clamps it to its own ceiling).
+const HELD_TTL_S: u64 = 86_400;
+/// The check number of a set's PUSH_TARGET: core's P_PUSH answer to it echoes it ([`target_answer`]).
+const TARGET_CHECK: u32 = 1;
+/// The length of a held target's reference: 32 lower-case hex digits (128 bits from core's generator).
+const TARGET_REF_LEN: usize = 32;
 /// The plane's counter of refused pushes at [`CALLBACK_PATH`] (every 401): `push_callbacks_refused_total`, with no
 /// label, so an operator sees refusals while no token, secret or hash is ever stated.
 pub(crate) const REFUSED_METRIC: u32 = 1;
@@ -351,10 +359,11 @@ pub(crate) fn callback_at(public_url: &str) -> Option<String> {
     Some(format!("https://{authority}{CALLBACK_PATH}"))
 }
 
-/// The caller's credential for its webhook, as the `Authorization` value a delivery carries
-/// (`<scheme> <credentials>`). It has no `Display`, its `Debug` is redacted, and it reaches no log line, error
-/// text, record or agent.
-#[derive(Clone, PartialEq, Eq)]
+/// The caller's credential for its webhook, as the `Authorization` value its deliveries present
+/// (`<scheme> <credentials>`). It is handed to core once, in the set's PUSH_TARGET ([`set_target`]), and then
+/// dropped: the plane holds it in no registration and states it in no push. It has no `Display` and no `Clone`,
+/// its `Debug` is redacted, and it reaches no log line, error text, push record or agent.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Credential(String);
 
 impl fmt::Debug for Credential {
@@ -363,7 +372,8 @@ impl fmt::Debug for Credential {
     }
 }
 
-/// What a set verb names besides its url: the config's own id and the caller's credential.
+/// What a set verb names besides its url: the config's own id and the caller's credential (taken out once, for
+/// the set's PUSH_TARGET: [`SetCfg::take_credential`]).
 #[derive(Debug, Default)]
 pub(crate) struct SetCfg {
     id: Option<String>,
@@ -375,6 +385,96 @@ impl SetCfg {
     pub(crate) fn id_or<'a>(&'a self, ours: &'a str) -> &'a str {
         self.id.as_deref().unwrap_or(ours)
     }
+
+    /// The caller's credential, taken out of the set: what the set's PUSH_TARGET hands to core, after which the
+    /// set holds none.
+    pub(crate) fn take_credential(&mut self) -> Option<Credential> {
+        self.credential.take()
+    }
+}
+
+/// The held PUSH target a set states for busbar's task `ours` (INTERFACE-MOVE row 9): PUSH_TARGET SET from the
+/// verified caller's session, nested H_METHOD POST, PUSH_URL (the caller's callback as judged), PUSH_TRUST (the
+/// operator CA `push_ca`, when configured), PUSH_REF (the task), then the headers every delivery presents: the
+/// JSON content type and the caller's `credential` as `Authorization`. Core seals the headers, binds the target
+/// to the verified subject, the instance and the task, and answers its reference in P_PUSH ([`target_answer`]).
+/// The credential is consumed here: nothing of it stays with the plane.
+///
+/// # Errors
+/// The record does not fit.
+pub(crate) fn set_target<W: Writer>(
+    out: &mut W,
+    callback: &Callback,
+    ours: &str,
+    credential: Option<Credential>,
+    push_ca: Option<u32>,
+) -> Result<(), Fail> {
+    let mut nested = Reply::new();
+    nested.put_text(generic::H_METHOD, "POST")?;
+    nested.put_text(tag::PUSH_URL, &callback.url)?;
+    if let Some(handle) = push_ca {
+        nested.put_pod(
+            tag::PUSH_TRUST,
+            &U32Rec {
+                value: handle,
+                _r: 0,
+            },
+        )?;
+    }
+    nested.put_text(tag::PUSH_REF, ours)?;
+    nested.put_pair(generic::PAIR, "content-type", b"application/json")?;
+    if let Some(credential) = credential {
+        nested.put_pair(generic::PAIR, "authorization", credential.0.as_bytes())?;
+    }
+    out.put_pod_tail(
+        tag::PUSH_TARGET,
+        &PushTargetRec {
+            check: TARGET_CHECK,
+            flags: 0,
+            ttl_s: HELD_TTL_S,
+        },
+        nested.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// The delete of busbar's task `ours`'s held PUSH target, where A2A deletes the config: PUSH_TARGET PT_DELETE,
+/// nested PUSH_REF (the task) alone.
+///
+/// # Errors
+/// The record does not fit.
+pub(crate) fn delete_target<W: Writer>(out: &mut W, ours: &str) -> Result<(), Fail> {
+    let mut nested = Reply::new();
+    nested.put_text(tag::PUSH_REF, ours)?;
+    out.put_pod_tail(
+        tag::PUSH_TARGET,
+        &PushTargetRec {
+            check: TARGET_CHECK,
+            flags: plane::PT_DELETE,
+            ttl_s: 0,
+        },
+        nested.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Core's answer (P_PUSH) to a set's PUSH_TARGET: the target's reference when it is held (status 0, 32 lower-case
+/// hex digits); None when core refused it, answered something else, or did not answer it.
+pub(crate) fn target_answer(bytes: &[u8]) -> Option<String> {
+    Records::new(bytes)
+        .flatten()
+        .filter(|rec| rec.tag == tag::PUSH_TARGET)
+        .filter_map(|rec| rec.pod_tail::<PushAns>().ok())
+        .find(|(ans, _)| ans.check == TARGET_CHECK)
+        .filter(|(ans, _)| ans.status == 0)
+        .and_then(|(_, reference)| std::str::from_utf8(reference).ok())
+        .filter(|reference| {
+            reference.len() == TARGET_REF_LEN
+                && reference
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .map(str::to_owned)
 }
 
 /// `{"error":{"message":…}}`, the callback endpoint's refusal body (not a JSON-RPC error).
@@ -597,16 +697,18 @@ impl Budgets {
 }
 
 /// One task's registration: busbar's id for it, the SHA-256 of its token's secret (None: no token was minted, so
-/// the agent cannot push; the secret itself is never held), the caller's config and credential, the version it was
-/// set in, the state the task was last seen in, and the monotonic instant it was set. It is forgotten when the task
-/// ends, the config is deleted, or [`HELD_TTL_NS`] after it was set.
+/// the agent cannot push; the secret itself is never held), the caller's config id and URL (what the read verbs
+/// answer; never the credential, which only core holds), the reference of the held PUSH target core answered for
+/// it (None until core answered: nothing is delivered without one), the version it was set in, the state the task
+/// was last seen in, and the monotonic instant it was set. It is forgotten when the task ends, the config is
+/// deleted, or [`HELD_TTL_NS`] after it was set.
 pub(crate) struct Reg {
     ours: String,
     context: Option<String>,
     mac: Option<[u8; MAC_LEN]>,
     id: String,
     url: Callback,
-    credential: Option<Credential>,
+    target: Option<String>,
     v1: bool,
     state: Option<&'static str>,
     /// When it was set (monotonic ns); 0 until a valid clock sample is seen, which then stamps it.
@@ -633,7 +735,7 @@ impl Reg {
             mac: secret.as_ref().map(held_of),
             id: set.id.clone().unwrap_or_else(|| ours.to_owned()),
             url: url.clone(),
-            credential: set.credential.clone(),
+            target: None,
             v1,
             state,
             born_ns: 0,
@@ -911,6 +1013,29 @@ impl Book {
         Ok(matches)
     }
 
+    /// Core answered the held PUSH target of busbar's task `ours` (the agent's `far`): its `reference` is kept with
+    /// the registration, whose deliveries then name it. None (core refused the target): the registration is
+    /// forgotten, so its token is refused and nothing is ever delivered for it. Whether a registration holds a
+    /// target now.
+    pub(crate) fn targeted(&self, far: &str, ours: &str, reference: Option<String>) -> bool {
+        let mut state = self.lock();
+        if !state.held.get(far).is_some_and(|reg| reg.ours == ours) {
+            return false;
+        }
+        match reference {
+            Some(reference) => {
+                if let Some(reg) = state.held.get_mut(far) {
+                    reg.target = Some(reference);
+                }
+                true
+            }
+            None => {
+                state.held.remove(far);
+                false
+            }
+        }
+    }
+
     /// A relayed answer saw busbar's task `ours` (the agent's `far`) in `state`: the registration follows it, and
     /// a terminal state forgets it (the token dies with the task).
     pub(crate) fn observe(&self, lookups: &Lookups, far: &str, ours: &str, state: &'static str) {
@@ -1033,7 +1158,7 @@ pub(crate) fn inbound<'b>(
         reg.state = Some(state);
         let onward = Onward {
             url: reg.url.clone(),
-            credential: reg.credential.clone(),
+            target: reg.target.clone(),
             ours: reg.ours.clone(),
             context: reg.context.clone(),
             state,
@@ -1048,12 +1173,14 @@ pub(crate) fn inbound<'b>(
     Inbound::refused(401, UNADDRESSED)
 }
 
-/// One delivery to the caller's webhook: its callback (judged again before anything is queued), the caller's
-/// credential, and the notification busbar composes from its own ids and the reported state.
+/// One delivery to the caller's webhook: its callback (judged again before anything is queued; never stated in
+/// the push), the reference of the held PUSH target core answered for the set (None: core has not answered or
+/// refused it, and nothing is delivered), and the notification busbar composes from its own ids and the reported
+/// state. It carries no credential: only core holds it.
 pub(crate) struct Onward {
     context: Option<String>,
     url: Callback,
-    credential: Option<Credential>,
+    target: Option<String>,
     ours: String,
     state: &'static str,
     v1: bool,
@@ -1110,16 +1237,21 @@ impl Onward {
         &self.url
     }
 
-    /// Queue it: one PUSH to the caller's webhook (POST, JSON, the caller's credential as `Authorization`), its
-    /// body busbar's own: a v1.0 `StreamResponse` with the task under `task`, or the v0.3 `Task`. Core delivers it
-    /// through its guard, which judges every connection again, and retries it; the plane states it once.
+    /// Whether core holds a target for it: without one there is nothing to name, so nothing is judged or stated.
+    pub(crate) fn targeted(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// Queue it: one held PUSH (INTERFACE-MOVE row 9): PUSH_REF `<target reference>.<busbar's task id>`, then the
+    /// body, busbar's own: a v1.0 `StreamResponse` with the task under `task`, or the v0.3 `Task`. Nothing else:
+    /// no address, no method, no header, no credential. Core resolves the reference to the target the verified
+    /// caller set (refusing an unknown, expired or other instance's reference, or another task), delivers it
+    /// through its guard with the headers it sealed (the operator CA the set named included), and retries it; the
+    /// plane states it once. No target held (core has not answered the set, or refused it): nothing is stated.
     ///
     /// # Errors
     /// The notification could not be rendered or the record does not fit.
-    ///
-    /// `push_ca`: the `$trust` handle of `agents.push.ca`, stated as PUSH_TRUST so core trusts only that CA for
-    /// this delivery (never the public roots beside it); None = the public roots.
-    pub(crate) fn put<W: Writer>(&self, out: &mut W, push_ca: Option<u32>) -> Result<(), Fail> {
+    pub(crate) fn put<W: Writer>(&self, out: &mut W) -> Result<(), Fail> {
         #[derive(Serialize)]
         struct Status<'a> {
             state: &'a str,
@@ -1142,6 +1274,9 @@ impl Onward {
             kind: &'static str,
             status: Status<'a>,
         }
+        let Some(target) = self.target.as_deref() else {
+            return Ok(());
+        };
         let timestamp = rfc3339(self.at_s);
         let body = if self.v1 {
             sonic_rs::to_vec(&StreamV1 {
@@ -1167,23 +1302,9 @@ impl Onward {
         }
         .map_err(|_| Fail::unsupported())?;
         let mut nested = Reply::new();
-        nested.put_text(generic::H_METHOD, "POST")?;
-        nested.put_text(tag::PUSH_URL, &self.url.url)?;
-        if let Some(handle) = push_ca {
-            nested.put_pod(
-                PUSH_TRUST,
-                &U32Rec {
-                    value: handle,
-                    _r: 0,
-                },
-            )?;
-        }
-        // Busbar's own task id: core audits this delivery's outcome under it (never the agent's id or the URL).
-        nested.put_text(PUSH_REF, &self.ours)?;
-        nested.put_pair(generic::PAIR, "content-type", b"application/json")?;
-        if let Some(credential) = &self.credential {
-            nested.put_pair(generic::PAIR, "authorization", credential.0.as_bytes())?;
-        }
+        // The held target's reference and busbar's own task id (never the agent's id or the URL): the tail opens
+        // with PUSH_REF, which makes this the held push.
+        nested.put_text(tag::PUSH_REF, &format!("{target}.{}", self.ours))?;
         nested.put(tag::BODY, &body)?;
         out.put_pod_tail(tag::PUSH, &PushRec { ttl_s: 0 }, nested.as_bytes())?;
         Ok(())
