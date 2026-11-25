@@ -1068,6 +1068,7 @@ fn a_sighting_probe_of_an_ag_ui_agent_is_declined() {
     else {
         panic!("open the linked plane")
     };
+    let instance = Arc::new(instance);
     let target = plane::Target {
         attempt: 0,
         flags: plane::TGT_SIGHT,
