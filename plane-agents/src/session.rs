@@ -4311,16 +4311,12 @@ fn unexpected_push_nonce() -> Result<[u8; push::NONCE_LEN], CryptoErr> {
     panic!("this step should not mint a push token")
 }
 
+/// One gRPC response message to the caller: its length-prefixed bytes in the response BODY, as the caller's
+/// request message arrived in its body ([`grpc::unframe_one`]). A gRPC call rides the HTTP carrier, a byte
+/// stream: core drives MSG only on an upgraded session's message exchange and resets a response that
+/// carries one (busbar-kernel `plane_driver::port_session` "the answer writes a message to the caller").
 fn grpc_message<W: Writer>(out: &mut W, bytes: &[u8]) -> Result<(), Fail> {
-    out.put_pod_tail(
-        tag::MSG,
-        &plane::MsgRec {
-            flags: plane::MSG_BINARY | plane::MSG_FIN,
-            _r: 0,
-        },
-        bytes,
-    )
-    .map_err(Fail::from)
+    out.put(tag::BODY, &grpc::frame(bytes)).map_err(Fail::from)
 }
 
 /// End of the first blank SSE line, including its LF or CRLF terminator. Resume just
@@ -4801,7 +4797,7 @@ mod grpc_conformance {
         let records: Vec<_> = Records::new(out.as_bytes())
             .map(|r| r.expect("record"))
             .collect();
-        assert_eq!(records.iter().filter(|r| r.tag == tag::MSG).count(), 2);
+        assert_eq!(records.iter().filter(|r| r.tag == tag::BODY).count(), 2);
         assert_eq!(records.iter().filter(|r| r.tag == tag::TRAILERS).count(), 1);
         assert_eq!(records.last().expect("end").tag, tag::END);
         let fields: Vec<_> = records
@@ -5098,7 +5094,7 @@ mod grpc_conformance {
                 .expect("message")
                 .expect("record")
                 .tag,
-            tag::MSG
+            tag::BODY
         );
     }
 
@@ -5172,8 +5168,8 @@ mod grpc_conformance {
                     .next()
                     .expect("gRPC message")
                     .expect("message record");
-                assert_eq!(message.tag, tag::MSG, "split at {split}");
-                let (_, bytes) = message.pod_tail::<plane::MsgRec>().expect("message bytes");
+                assert_eq!(message.tag, tag::BODY, "split at {split}");
+                let bytes = grpc::unframe_one(message.body).expect("one length-prefixed message");
                 let data = grpc::answer_message(Op::Stream, bytes).expect("decoded gRPC message");
                 assert_eq!(data["task"]["id"].as_str(), Some("caller-task"));
                 assert_eq!(data["task"]["status"]["state"].as_str(), Some(state));
@@ -5204,15 +5200,15 @@ mod grpc_conformance {
         grpc_events(&HOST, &mut call, &mut out).expect("stream");
         let tags: Vec<_> = Records::new(out.as_bytes())
             .map(|r| r.expect("record").tag)
-            .filter(|tag| matches!(*tag, tag::MSG | tag::STORE | tag::END))
+            .filter(|tag| matches!(*tag, tag::BODY | tag::STORE | tag::END))
             .collect();
         assert_eq!(
             tags,
             [
-                tag::MSG,
+                tag::BODY,
                 tag::STORE,
                 tag::STORE,
-                tag::MSG,
+                tag::BODY,
                 tag::STORE,
                 tag::STORE,
                 tag::END

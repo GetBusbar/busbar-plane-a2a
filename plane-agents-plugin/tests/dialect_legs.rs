@@ -197,6 +197,22 @@ struct Seen {
 }
 
 impl Seen {
+    /// The response body as a gRPC caller reads it: whole uncompressed length-prefixed messages and
+    /// nothing else (the payload of each, without its five-byte prefix).
+    fn grpc_messages(&self) -> Vec<Vec<u8>> {
+        let mut rest = self.body.as_slice();
+        let mut messages = Vec::new();
+        while let Some((prefix, tail)) = rest.split_first_chunk::<5>() {
+            assert_eq!(prefix[0], 0, "an uncompressed gRPC message");
+            let len = u32::from_be_bytes([prefix[1], prefix[2], prefix[3], prefix[4]]) as usize;
+            assert!(tail.len() >= len, "a whole gRPC message");
+            messages.push(tail[..len].to_vec());
+            rest = &tail[len..];
+        }
+        assert!(rest.is_empty(), "the body is whole gRPC messages");
+        messages
+    }
+
     fn exchange(&mut self) -> &mut Exchange {
         if self.exchanges.is_empty() {
             self.exchanges.push(Exchange::default());
@@ -787,8 +803,8 @@ fn a_grpc_caller_receives_unavailable_from_a_grpc_agent() {
         port.end(session, &mut |item| seen.take(item)).expect("end");
 
         assert_eq!(seen.statuses, [200]);
-        assert!(seen.body.is_empty());
-        assert_eq!(seen.msgs.len(), usize::from(send_event));
+        assert!(seen.msgs.is_empty());
+        assert_eq!(seen.grpc_messages().len(), usize::from(send_event));
         let statuses: Vec<_> = seen
             .trailers
             .iter()
@@ -873,7 +889,7 @@ fn grpc_streams_retry_before_data_and_bill_a_definitive_error_once() {
                 deliver!(port, session, seen, SessionInput::answer(CALL, flags, bytes)).expect("pre-event piece");
             }
             assert!(seen.statuses.is_empty());
-            assert!(seen.msgs.is_empty());
+            assert!(seen.msgs.is_empty() && seen.body.is_empty());
             if transport_error {
                 deliver!(port, session, seen, SessionInput::answer(CALL, plane::P_ERROR, &[])).expect("transport failure");
                 assert_eq!(seen.attempts.len(), 1);
@@ -890,7 +906,7 @@ fn grpc_streams_retry_before_data_and_bill_a_definitive_error_once() {
                     deliver!(port, session, seen, SessionInput::answer(CALL, flags, bytes)).expect("terminal piece");
                 }
                 assert_eq!(seen.statuses, [200]);
-                assert!(seen.msgs.is_empty());
+                assert!(seen.msgs.is_empty() && seen.body.is_empty());
                 assert!(seen.attempts.is_empty());
                 assert_eq!(seen.trailers[0], ("grpc-status".to_owned(), b"5".to_vec()));
                 assert_eq!(seen.ends, 1);
@@ -965,8 +981,8 @@ fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
             );
             port.end(session, &mut |item| seen.take(item)).expect("end");
             assert_eq!(seen.statuses, [200]);
-            assert_eq!(seen.msgs.len(), messages);
-            assert!(seen.body.is_empty());
+            assert!(seen.msgs.is_empty());
+            assert_eq!(seen.grpc_messages().len(), messages);
             assert!(seen.attempts.is_empty());
             assert_eq!(seen.ends, 1);
             assert_eq!(seen.trailers.len(), 3);
