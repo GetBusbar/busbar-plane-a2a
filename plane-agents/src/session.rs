@@ -2923,6 +2923,12 @@ impl A2a {
             }
             Stage::Listing if flags & plane::P_LOOKUP != 0 => list_answer(s, bytes, out),
             Stage::Trusting if flags & plane::P_TRUST != 0 => {
+                // A set's target answer (P_PUSH) is a piece of its own that core writes before the trust book's
+                // (port_intents.rs, one `records_piece` per kind, P_PUSH ahead of P_TRUST), so the trust word
+                // with the answer still owed means none will come: nothing can be delivered, the set is refused.
+                if s.push_target {
+                    return self.push_refused(s, out);
+                }
                 let Some(verdict) = trust_verdict(bytes, CHECK_GATE) else {
                     return Ok(());
                 };
@@ -3232,6 +3238,16 @@ impl A2a {
             .targeted(&far, &ours, push::target_answer(bytes))
         {
             return Ok(());
+        }
+        self.push_refused(s, out)
+    }
+
+    /// The set's held target is not held (refused, or never answered): the registration is forgotten, nothing is
+    /// sent to the agent, and the set is refused (503).
+    fn push_refused<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        s.push_target = false;
+        if let Some((agent, ours, far)) = self.push_task(s) {
+            agent.pushes.targeted(&far, &ours, None);
         }
         s.mirror = None;
         s.mirror_of = None;
