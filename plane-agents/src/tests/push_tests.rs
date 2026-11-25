@@ -2002,3 +2002,88 @@ fn deleting_a_config_deletes_its_held_target() {
     assert_eq!(head.flags, plane::PT_DELETE);
     assert_eq!(recs, &[(tag::PUSH_REF, "t1".to_owned())]);
 }
+
+/// INTERFACE-MOVE row 9 ruling (b): the callback URL stays whole in the caller's own get/list answer, and reaches
+/// no error text and no debug text beyond its origin (scheme and authority): a path or a query may carry a secret.
+#[test]
+fn the_callback_url_reaches_no_error_or_debug_text_beyond_its_origin() {
+    const SECRET: &str = "sig=SECRET-Q-77";
+    const ORIGIN: &str = "https://hooks.example.com";
+    let whole = format!("{ORIGIN}/a2a/cb?{SECRET}");
+    let malformed = Callback::read(&format!("{whole} x")).expect_err("a space is malformed");
+    assert!(malformed.contains("malformed"), "{malformed}");
+    assert!(
+        malformed.contains(ORIGIN),
+        "the origin is named: {malformed}"
+    );
+    assert!(
+        !malformed.contains(SECRET),
+        "the refusal repeats the query: {malformed}"
+    );
+    assert!(
+        !malformed.contains("/a2a/cb"),
+        "the refusal repeats the path: {malformed}"
+    );
+    let callback = Callback::read(&whole).expect("well formed");
+    assert_eq!(
+        callback.url(),
+        whole,
+        "the caller's own answer keeps it whole"
+    );
+    for verdict in [
+        plane::DEST_NO_HOST,
+        plane::DEST_SCHEME,
+        plane::DEST_PLAINTEXT,
+        plane::DEST_OBFUSCATED,
+        plane::DEST_UNRESOLVABLE,
+        plane::DEST_NO_ADDRESSES,
+        plane::DEST_INTERNAL,
+        plane::DEST_METADATA,
+        99,
+    ] {
+        let text = callback.refusal(verdict).unwrap_or_default();
+        assert!(!text.contains(SECRET), "verdict {verdict}: {text}");
+    }
+    let shown = format!("{callback:?}");
+    assert!(!shown.contains(SECRET), "Debug repeats the query: {shown}");
+}
+
+/// Ruling (g): a set whose target answer (P_PUSH) never came before the trust book's word is refused (503), with
+/// nothing forwarded to the agent and nothing held: it must not answer the caller success while nothing can be
+/// delivered.
+#[test]
+fn a_set_whose_target_answer_never_came_is_refused_when_the_trust_word_arrives() {
+    let a2a = configured(PUBLISHED);
+    let (mut s, out) = judged_set(&a2a, 7);
+    assert_eq!(stated_targets(&out).len(), 1, "{:?}", tags(&out));
+    let mut served = Reply::new();
+    served
+        .put_pod_tail(
+            tag::TRUST_ANS,
+            &TrustAns {
+                check: super::CHECK_GATE,
+                verdict: plane::DISTRUST_NONE,
+            },
+            &[],
+        )
+        .expect("fits");
+    let mut answered = Reply::new();
+    a2a.core_answer(
+        &mut s,
+        plane::P_TRUST,
+        served.as_bytes(),
+        &mut answered,
+        &super::unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("trust word processed");
+    let sent = tags(&answered);
+    assert!(
+        sent.contains(&tag::RESPOND),
+        "the set is answered, not left to the agent: {sent:?}"
+    );
+    assert_eq!(response_status(&answered), 503);
+    assert!(!sent.contains(&tag::FORWARD), "{sent:?}");
+    assert!(s.mirror.is_none() && s.push_reservation.is_none());
+    assert!(a2a.agents["vendor"].pushes.view("far-1", "t1").is_none());
+}
