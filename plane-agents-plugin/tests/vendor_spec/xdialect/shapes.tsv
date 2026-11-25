@@ -2,7 +2,7 @@
 # (a2a-0.3.0.json, specification/json/a2a.json at v0.3.0). The 1.0 dialects (jsonrpc-v10, http_json-v10, grpc-v10)
 # and the gRPC line use independent pinned protobuf readers, including JSON-RPC envelopes.
 # A2A 0.3.0 defines no error body for HTTP+JSON (section 3.2.3 names the status only), so http_json-v03 has no error row.
-dialect	op	kind	document	sha256	reader	pointer
+protocol	op	kind	document	sha256	reader	pointer
 jsonrpc-v03	SendMessage	request	a2a-0.3.0.json	97d6e2435336836cd1d41dffacf83a1a97902b62b826ef14ec5704db85c95f17	schema	#/definitions/SendMessageRequest
 jsonrpc-v03	SendMessage	answer	a2a-0.3.0.json	97d6e2435336836cd1d41dffacf83a1a97902b62b826ef14ec5704db85c95f17	schema	#/definitions/SendMessageResponse
 jsonrpc-v03	SendMessage	error	a2a-0.3.0.json	97d6e2435336836cd1d41dffacf83a1a97902b62b826ef14ec5704db85c95f17	schema	#/definitions/JSONRPCErrorResponse

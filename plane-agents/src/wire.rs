@@ -25,11 +25,14 @@ pub(crate) fn route_body(
     body
 }
 
-/// A D_USAGE_CLASS body: `UsageClassRec { unit, _r, expected_units }` then the class text. NaN = no default.
+/// A D_USAGE_CLASS body: `UsageClassRec { unit, flags, expected_units }` then the class text. NaN = no default.
+/// INTERFACE-MOVE row 10: flags 0, every class PRICE-REQUIRED (fail closed: a lane whose rate card leaves one
+/// unpriced is refused at config apply); this plane states no UC_PRICE_OPTIONAL class.
 pub(crate) fn usage_class_body(unit: u32, class: &str) -> Vec<u8> {
+    const FLAGS: u32 = 0;
     let mut body = Vec::with_capacity(16 + class.len());
     body.extend_from_slice(&unit.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&FLAGS.to_le_bytes());
     body.extend_from_slice(&f64::NAN.to_le_bytes());
     body.extend_from_slice(class.as_bytes());
     body

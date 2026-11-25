@@ -27,7 +27,7 @@
 //! 6. `piece(FROM_CORE, P_TRUST)`: the report is answered.
 
 use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt};
+use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::plane::{self, tag, SightRec, TrustAns, TrustItemState, TrustRec};
 use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
 use sonic_rs::JsonValueTrait;
@@ -91,9 +91,11 @@ pub(crate) fn agent_of(path: &str) -> Option<&str> {
 
 /// The SHA-256 of a card through the host's crypto (IF 5.1 `digest`): the plane names no crypto
 /// crate, so the fingerprint comes from the one FIPS-switchable facade the host links. A host
-/// that cannot hash fails the verb; a digest of any other length is a host bug (`Rng`).
+/// that cannot hash fails the verb; a digest of any other length is a host bug (`Rng`). The host writes into
+/// the plane's own buffer (INTERFACE-MOVE row 22, DIGEST-INTO): no digest is returned by value.
 pub(crate) fn sha256(h: &Host, card: &[u8]) -> Result<[u8; 32], Fail> {
-    let digest = h.digest(Hash::Sha256, card)?;
+    let mut digest = Digest::empty();
+    h.digest_into(Hash::Sha256, card, &mut digest)?;
     <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| Fail::from(CryptoErr::Rng))
 }
 
