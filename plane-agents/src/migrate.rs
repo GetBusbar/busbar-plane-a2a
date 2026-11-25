@@ -40,7 +40,8 @@ pub(crate) struct AgentCfg {
     pub hooks: Vec<String>,
     /// The resolved provider protocol word (`a2a` or `ag-ui`). This plane states
     /// D_REGISTRATION_DEFAULT_PROTOCOL, so core lends the word into every registration's lifecycle settings
-    /// (the entry's `protocol`, else the inline default); kept so the bag round-trips.
+    /// (the entry's `protocol`, else the inline default). It is read as the agent's [`Protocol`]: absent is
+    /// `a2a`, any other word refuses the config.
     #[serde(default)]
     pub protocol: Option<String>,
 }
@@ -53,6 +54,32 @@ pub(crate) enum Mechanism {
     CertSpki,
     Mtls,
     Unpinned,
+}
+
+/// The protocol a registration's agent speaks, read from its lent `protocol` word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    /// A2A: a card, then JSON-RPC, REST or gRPC.
+    A2a,
+    /// AG-UI: a run posted as RunAgentInput and answered as an SSE event stream; the agent publishes no card.
+    AgUi,
+}
+
+impl Protocol {
+    /// The protocol `word` names for the agent `name`; absent is [`Protocol::A2a`].
+    ///
+    /// # Errors
+    /// R_CONFIG naming the agent for a word this plane does not serve.
+    pub(crate) fn of(name: &str, word: Option<&str>) -> Result<Protocol, Fail> {
+        match word {
+            None | Some("a2a") => Ok(Protocol::A2a),
+            Some("ag-ui") => Ok(Protocol::AgUi),
+            Some(other) => Err(config_error(format!(
+                "agents.{name}.protocol `{}` is not a protocol this plane serves (a2a, ag-ui)",
+                other.escape_debug()
+            ))),
+        }
+    }
 }
 
 /// What judging a bag produced.

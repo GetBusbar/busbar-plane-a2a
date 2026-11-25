@@ -1,0 +1,1 @@
+{"id":"chat-1","trigger":"submit-message","messages":[{"id":"m1","role":"user","parts":[{"type":"text","text":"Describe this"},{"type":"file","mediaType":"image/png","url":"data:image/png;base64,iVBORw0KGgo="}]}]}

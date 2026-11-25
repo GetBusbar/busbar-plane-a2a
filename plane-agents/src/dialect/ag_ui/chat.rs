@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Sans-I/O translation between the Vercel AI SDK useChat line (UI message stream v1) and an AG-UI run.
+//!
+//! The request carries text parts only: any other part is refused, never dropped. The response carries
+//! the requested run's text and reasoning. Every other event is left out of the client body, and an
+//! agent's error text never crosses.
+
+use serde::Serialize;
+use sonic_rs::{JsonValueTrait, Value};
+
+use super::stream::{fits_id, StreamError};
+use crate::json;
+
+const DONE: &[u8] = b"data: [DONE]\n\n";
+const RUN_FAILED: &str = "agent run failed";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunInput<'a> {
+    thread_id: &'a str,
+    run_id: &'a str,
+    messages: Vec<RunMessage<'a>>,
+    tools: [Empty; 0],
+    context: [Empty; 0],
+    state: Empty,
+    forwarded_props: Empty,
+}
+
+#[derive(Serialize)]
+struct RunMessage<'a> {
+    id: &'a str,
+    role: &'a str,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct Empty {}
+
+/// The one member named `key`. An absent or repeated member is refused.
+fn one<'a>(value: &'a Value, key: &'a str) -> Result<&'a Value, StreamError> {
+    let mut found = json::members(value, key);
+    match (found.next(), found.next()) {
+        (Some(value), None) => Ok(value),
+        _ => Err(StreamError::InvalidRequest),
+    }
+}
+
+fn text<'a>(value: &'a Value, key: &'a str) -> Result<&'a str, StreamError> {
+    one(value, key)?.as_str().ok_or(StreamError::InvalidRequest)
+}
+
+/// A caller-chosen id under the id rule ([`fits_id`]).
+fn id(value: &Value) -> Result<&str, StreamError> {
+    let id = text(value, "id")?;
+    fits_id(id).then_some(id).ok_or(StreamError::InvalidRequest)
+}
+
+/// Render a useChat submission `{id, messages: [{id, role, parts}]}` as the RunAgentInput for run
+/// `run_id`. Only `text` parts of `user`, `assistant` and `system` messages are read.
+///
+/// # Errors
+/// [`StreamError::InvalidRequest`] for a body that is not one JSON object, a missing or repeated `id`
+/// or `messages`, an id outside the id rule, another role, or a part other than text.
+pub(crate) fn to_run_input(body: &[u8], run_id: &str) -> Result<Vec<u8>, StreamError> {
+    let root = json::parse(body).map_err(|_| StreamError::InvalidRequest)?;
+    let thread_id = id(&root)?;
+    let messages = one(&root, "messages")?
+        .as_array()
+        .ok_or(StreamError::InvalidRequest)?
+        .iter()
+        .map(|message| {
+            let role = text(message, "role")?;
+            if !matches!(role, "user" | "assistant" | "system") {
+                return Err(StreamError::InvalidRequest);
+            }
+            let mut content = String::new();
+            for part in one(message, "parts")?
+                .as_array()
+                .ok_or(StreamError::InvalidRequest)?
+            {
+                if text(part, "type")? != "text" {
+                    return Err(StreamError::InvalidRequest);
+                }
+                content.push_str(text(part, "text")?);
+            }
+            Ok(RunMessage {
+                id: id(message)?,
+                role,
+                content,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    sonic_rs::to_vec(&RunInput {
+        thread_id,
+        run_id,
+        messages,
+        tools: [],
+        context: [],
+        state: Empty {},
+        forwarded_props: Empty {},
+    })
+    .map_err(|_| StreamError::InvalidRequest)
+}
+
+/// One UI message stream v1 chunk.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum Chunk<'a> {
+    Start,
+    TextStart {
+        id: &'a str,
+    },
+    TextDelta {
+        id: &'a str,
+        delta: &'a str,
+    },
+    TextEnd {
+        id: &'a str,
+    },
+    ReasoningStart {
+        id: &'a str,
+    },
+    ReasoningDelta {
+        id: &'a str,
+        delta: &'a str,
+    },
+    ReasoningEnd {
+        id: &'a str,
+    },
+    Finish,
+    Error {
+        #[serde(rename = "errorText")]
+        error_text: &'a str,
+    },
+}
+
+impl Chunk<'_> {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(
+            &sonic_rs::to_vec(self).expect("a chunk of strings serializes to JSON"),
+        );
+        out.extend_from_slice(b"\n\n");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Before the requested run's RUN_STARTED: replayed runs are not this chat turn.
+    Waiting,
+    Running,
+    /// The run ended with an error chunk; only `[DONE]` remains.
+    Failed,
+    Closed,
+}
+
+/// Turns the verified AG-UI frames of one run into UI message stream SSE.
+pub(crate) struct Transcoder {
+    run_id: String,
+    phase: Phase,
+}
+
+impl Transcoder {
+    /// A transcoder for the run the plane submitted as `run_id`.
+    pub(crate) fn new(run_id: &str) -> Self {
+        Self {
+            run_id: run_id.to_owned(),
+            phase: Phase::Waiting,
+        }
+    }
+
+    /// Chunks for one verified frame, from the event `RunStream` already parsed (`RunFrame::event`). A
+    /// comment, another run's frame or an event the chat line does not carry gives nothing.
+    pub(crate) fn frame(&mut self, event: Option<&Value>) -> Vec<u8> {
+        let mut out = Vec::new();
+        if matches!(self.phase, Phase::Failed | Phase::Closed) {
+            return out;
+        }
+        let Some(event) = event else {
+            return out;
+        };
+        let Some(kind) = field(event, "type") else {
+            return out;
+        };
+        // An error ends the stream wherever it arrives; the agent's message is never read.
+        if kind == "RUN_ERROR" {
+            Chunk::Error {
+                error_text: RUN_FAILED,
+            }
+            .write(&mut out);
+            self.phase = Phase::Failed;
+            return out;
+        }
+        if self.phase == Phase::Waiting {
+            if kind == "RUN_STARTED" && field(event, "runId") == Some(self.run_id.as_str()) {
+                Chunk::Start.write(&mut out);
+                self.phase = Phase::Running;
+            }
+            return out;
+        }
+        let id = field(event, "messageId");
+        let delta = field(event, "delta");
+        let chunk = match (kind, id, delta) {
+            ("TEXT_MESSAGE_START", Some(id), _) => Chunk::TextStart { id },
+            ("TEXT_MESSAGE_CONTENT", Some(id), Some(delta)) => Chunk::TextDelta { id, delta },
+            ("TEXT_MESSAGE_END", Some(id), _) => Chunk::TextEnd { id },
+            ("REASONING_MESSAGE_START", Some(id), _) => Chunk::ReasoningStart { id },
+            ("REASONING_MESSAGE_CONTENT", Some(id), Some(delta)) => {
+                Chunk::ReasoningDelta { id, delta }
+            }
+            ("REASONING_MESSAGE_END", Some(id), _) => Chunk::ReasoningEnd { id },
+            ("RUN_FINISHED", ..) if field(event, "runId") == Some(self.run_id.as_str()) => {
+                Chunk::Finish.write(&mut out);
+                out.extend_from_slice(DONE);
+                self.phase = Phase::Closed;
+                return out;
+            }
+            _ => return out,
+        };
+        chunk.write(&mut out);
+        out
+    }
+
+    /// The stream's close. A run that did not finish ends with the fixed error; every stream ends with
+    /// `[DONE]` exactly once.
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self.phase {
+            Phase::Closed => return out,
+            Phase::Failed => {}
+            Phase::Waiting | Phase::Running => Chunk::Error {
+                error_text: RUN_FAILED,
+            }
+            .write(&mut out),
+        }
+        out.extend_from_slice(DONE);
+        self.phase = Phase::Closed;
+        out
+    }
+}
+
+fn field<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
+    event.get(key).and_then(Value::as_str)
+}

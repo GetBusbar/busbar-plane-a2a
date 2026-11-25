@@ -314,6 +314,8 @@ pub(crate) struct Agent {
     pub(crate) browser_origins: Vec<String>,
     /// The pin mechanism: what the card must prove before it is sighted.
     pub(crate) pin: migrate::Mechanism,
+    /// The protocol the agent speaks (the registration's lent `protocol` word).
+    pub(crate) protocol: migrate::Protocol,
     /// `reverify_ttl` in nanoseconds; 0 = the card is looked at before every call.
     pub(crate) reverify_ns: u64,
     /// Last verified card, published together so later calls reuse the interfaces from that sighting.
@@ -323,8 +325,25 @@ pub(crate) struct Agent {
 }
 
 impl Agent {
-    /// The registration `name` as `cfg` states it; an unreadable `reverify_ttl` refuses the config.
+    /// The registration `name` as `cfg` states it; an unreadable `reverify_ttl`, a protocol word this plane does
+    /// not serve, or an ag-ui agent whose connection is not pinned refuses the config.
     fn of(name: &str, cfg: &migrate::AgentCfg) -> Result<Agent, Fail> {
+        let protocol = migrate::Protocol::of(name, cfg.protocol.as_deref())?;
+        // An ag-ui agent publishes no card, so only its connection can pin it: `jws_issuer_key` would name a card
+        // signer for a card that does not exist, and `unpinned` would serve it on config alone. Fail closed.
+        if protocol == migrate::Protocol::AgUi
+            && matches!(
+                cfg.pin,
+                migrate::Mechanism::JwsIssuerKey | migrate::Mechanism::Unpinned
+            )
+        {
+            return Err(Fail::refused_because(
+                refused::R_CONFIG,
+                format!(
+                    "agents.{name}: an ag-ui agent has no card; pin its connection with cert_spki or mtls"
+                ),
+            ));
+        }
         let reverify_ns = match cfg.reverify_ttl.as_deref() {
             None => REVERIFY_DEFAULT_NS,
             Some(text) => duration_ns(text).ok_or_else(|| {
@@ -339,6 +358,7 @@ impl Agent {
         Ok(Agent {
             browser_origins: cfg.browser_origins.clone(),
             pin: cfg.pin,
+            protocol,
             reverify_ns,
             verified: Mutex::default(),
             pushes: push::Book::default(),

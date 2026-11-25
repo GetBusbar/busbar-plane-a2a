@@ -26,7 +26,14 @@
 //! 3. `upstream` encodes exchange 0 for core's chosen attempt; `piece(FROM_UPSTREAM)` classifies the agent's
 //!    answer (`ATTEMPT`), relays it, records the task it names (`STORE`: ttl 0 while active, the terminal TTL
 //!    once ended) with one `STORE(LK_CHAIN)` event per accepted state transition, and reports the bytes (`USAGE`).
-//! 4. `render` states a core refusal in A2A's error shape; `end` has nothing left to say.
+//! 4. `render` states a core refusal in A2A's error shape; `end` has nothing left to say for an A2A call.
+//!
+//! The browser lines (`/a2a/ag-ui/{agent}`, `/a2a/ui-message-stream/{agent}`) serve agents that speak AG-UI
+//! (docs/a2a.md "Browser callers addressing an agent"): the origin is checked, the body is read as a RunAgentInput
+//! (the useChat line's translated to one) and refused 400 if it is none, then the grant is asked. Granted, an
+//! AG-UI agent is forwarded at once (it has no card; core's Verify step is the trust gate), each attempt POSTs the
+//! run over SSE through a [`RunExchange`], and `end` bills a run the browser left. An A2A agent is never served on a
+//! browser line, and an AG-UI agent is never dialled as A2A.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -48,7 +55,7 @@ use sonic_rs::{JsonValueTrait, Value};
 use crate::attempt::{classify, Verdict};
 use crate::card_verify::{self, Asked};
 use crate::connect::{self, Connect};
-use crate::dialect::BrowserLine;
+use crate::dialect::{chat, BrowserLine, RunExchange, RunSubmission, RUN_PROTOCOL};
 use crate::fronted;
 use crate::grpc;
 use crate::health::{self, Health};
@@ -56,7 +63,7 @@ use crate::ir::ContentFacts;
 use crate::json::{self, Unread};
 use crate::leg::{self, Leg, Reach};
 use crate::list;
-use crate::migrate::Mechanism;
+use crate::migrate::{Mechanism, Protocol};
 use crate::projection::{self, Projection, Unfit};
 use crate::proto::{self, Binding, Op, Parsed, RpcFail};
 use crate::push::{self, Callback};
@@ -227,6 +234,17 @@ pub struct Call {
     /// What busbar's own callback registration names (the agent's task id, the callback, the token), to spell it on
     /// the agent's leg.
     mirror_of: Option<(String, String, String)>,
+    /// A browser line's AG-UI attempt in progress (a new one per attempt): it owns the run's stream and its usage.
+    run: Option<Run>,
+}
+
+/// One AG-UI attempt ([`RunExchange`]) a browser line's [`Call`] holds.
+struct Run(RunExchange);
+
+impl std::fmt::Debug for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Run")
+    }
 }
 
 impl Call {
@@ -447,11 +465,154 @@ impl A2a {
         call.stage = Stage::Entitling;
         Ok(())
     }
+}
+
+/// Why a browser body is refused before core is asked anything (docs/a2a.md "The order of checks", step 3).
+const RUN_INVALID: &str = "the body is not a valid AG-UI RunAgentInput";
+const CHAT_INVALID: &str =
+    "the body is not a valid useChat request: it needs an id and messages whose parts are all text";
+
+/// The bytes of host randomness in the run id busbar picks for a useChat request.
+const RUN_ID_BYTES: usize = 8;
+
+/// `run-` and `random` in lowercase hex: the run id of a useChat request (the host's randomness, never the caller's).
+fn run_id(random: &[u8; RUN_ID_BYTES]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(4 + 2 * RUN_ID_BYTES);
+    id.push_str("run-");
+    for byte in random {
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    id
+}
+
+/// State a browser run's content facts and, on `RQ_PROJECT`, its projection (the PJ_* facts and one CONVERSATION).
+/// False, with nothing stated, when `input` is no valid RunAgentInput.
+fn observe_run<W: Writer>(input: &[u8], flags: u32, out: &mut W) -> Result<bool, Fail> {
+    let Ok(submission) = RunSubmission::parse(input) else {
+        return Ok(false);
+    };
+    let content = ContentFacts {
+        messages: submission.messages(),
+        parts: submission.parts(),
+    };
+    content.observe(out)?;
+    if flags & plane::RQ_PROJECT != 0 {
+        let conversation = submission.conversation().map_err(|_| Fail::unsupported())?;
+        run_facts(&submission, &conversation, content, out)?;
+        out.put(generic::CONVERSATION, &conversation)?;
+    }
+    Ok(true)
+}
+
+/// The PJ_* facts of a browser run whose CONVERSATION is `conversation` (its messages, as the agent is sent them):
+/// the conversation is the run's whole history, so it is lossless and a rewrite replaces it whole.
+fn run_facts<W: Writer>(
+    submission: &RunSubmission<'_>,
+    conversation: &[u8],
+    content: ContentFacts,
+    out: &mut W,
+) -> Result<(), Fail> {
+    let text = std::str::from_utf8(conversation).unwrap_or_default();
+    let read = json::parse(conversation).ok();
+    let system_chars: u64 = read
+        .as_ref()
+        .and_then(|root| root.get("messages"))
+        .and_then(|messages| messages.as_array())
+        .map_or(0, |messages| {
+            messages
+                .iter()
+                .filter(|m| matches!(m.get("role").as_str(), Some("system" | "developer")))
+                .filter_map(|m| m.get("content").as_str())
+                .map(|t| t.chars().count() as u64)
+                .sum()
+        });
+    out.put_fact(fact::PJ_TOTAL_CHARS, text.chars().count() as u64)?;
+    out.put_fact(fact::PJ_MESSAGE_COUNT, submission.messages())?;
+    out.put_pair(
+        busbar_plugin_abi::plane::tag::PROJECT_FIELD,
+        crate::content::TOOL_COUNT_KEY,
+        submission.tools().to_string().as_bytes(),
+    )?;
+    out.put_fact(fact::PJ_SYSTEM_CHARS, system_chars)?;
+    out.put_fact(fact::PJ_STREAM, 1)?;
+    out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
+    content.project(out)
+}
+
+/// The refusal of an A2A route (or the operator's `connect`) naming an agent that speaks AG-UI: it is never
+/// dialled as A2A, and the caller is pointed at its browser line.
+fn speaks_ag_ui(agent: &str) -> RpcFail {
+    let line = BrowserLine::RUN_ROUTE
+        .strip_suffix("{agent_id}")
+        .unwrap_or(BrowserLine::RUN_ROUTE);
+    RpcFail::invalid_request(&format!("agent `{agent}` speaks ag-ui; call {line}{agent}"))
+}
+
+/// The operator's `connect` of an agent that speaks AG-UI (the admin envelope): it publishes no card, so there is
+/// nothing to fetch, verify or sight; its trust is its pinned connection and its approval in config.
+fn no_card(agent: &str) -> Vec<u8> {
+    let body = sonic_rs::json!({
+        "error": {
+            "code": "no_card",
+            "message": format!(
+                "agent `{agent}` speaks ag-ui and publishes no card, so there is nothing to connect to; \
+                 approve it in config under trust.agents.{agent}.items"
+            ),
+        },
+        "agent": agent,
+    });
+    sonic_rs::to_vec(&body).unwrap_or_default()
+}
+
+impl A2a {
+    /// Whether `agent` is registered speaking AG-UI.
+    fn ag_ui(&self, agent: Option<&str>) -> bool {
+        agent
+            .and_then(|name| self.agents.get(name))
+            .is_some_and(|agent| agent.protocol == Protocol::AgUi)
+    }
+
+    /// An A2A call the caller may make ([`admit`]), unless its agent speaks AG-UI: that agent is never dialled as A2A,
+    /// so the call is refused 400 pointing at its browser line and audited rejected. This runs only after the grant
+    /// (or the caller's own task record), so a caller without it learns nothing about the agent's protocol
+    /// (docs/a2a.md "The order of checks").
+    fn admit_a2a<W: Writer>(&self, s: &mut Call, out: &mut W) -> Result<(), Fail> {
+        if self.ag_ui(s.agent.as_deref()) {
+            let agent = s.agent.clone().unwrap_or_default();
+            s.refuse(out, &speaks_ag_ui(&agent))?;
+            return wire::audit(out, plane::AUDIT_REJECTED, action_of(s.op), &agent);
+        }
+        admit(s, out)
+    }
+
+    /// A browser run the caller holds the grant for. An A2A agent is refused, naming its protocol (stated only now,
+    /// so an ungranted caller learns nothing about the agent). An AG-UI agent has no card, so there is no card look
+    /// and no TRUST_SERVES: the run is forwarded at once, and core's Verify step on that FORWARD is its trust gate
+    /// (its approval under `trust.agents.<name>.items`; fails closed, audited `destination_unverified`).
+    fn browser_granted<W: Writer>(
+        &self,
+        s: &mut Call,
+        line: BrowserLine,
+        out: &mut W,
+    ) -> Result<(), Fail> {
+        let agent = s.agent.clone().unwrap_or_default();
+        if !self.ag_ui(Some(&agent)) {
+            s.refuse(out, &line.incompatible(crate::UPSTREAM_DIALECT))?;
+            return wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, &agent);
+        }
+        wire::forward_as(out, &agent, true, CALL_ACTION)?;
+        s.stage = Stage::Forwarded;
+        Ok(())
+    }
 
     fn browser_request(
         &self,
+        h: &Host,
         req: &PlaneReq<'_>,
         line: BrowserLine,
+        body: &[u8],
         out: &mut impl Writer,
     ) -> Result<Call, Fail> {
         let mut call = Call {
@@ -481,10 +642,42 @@ impl A2a {
                     out,
                     &RpcFail::refused(403, "origin is not allowed for this agent"),
                 )?;
+                wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
                 return Ok(call);
             }
         }
         call.agent = Some(name.clone());
+        call.screen_output = req.flags & plane::RQ_OUTPUT != 0;
+        // What the agent is sent: the browser's own RunAgentInput, or the run its useChat request translates to
+        // (thread = the chat's id, run = a fresh id from the host's randomness). Kept whole: every attempt reads it.
+        call.body = match line {
+            BrowserLine::Run => body.to_vec(),
+            BrowserLine::Chat => {
+                let Ok(random) = h.random::<RUN_ID_BYTES>() else {
+                    call.refuse(out, &RpcFail::refused(503, "the run could not be started"))?;
+                    wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
+                    return Ok(call);
+                };
+                match chat::to_run_input(body, &run_id(&random)) {
+                    Ok(input) => input,
+                    Err(_) => {
+                        call.refuse(out, &RpcFail::invalid_request(CHAT_INVALID))?;
+                        wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
+                        return Ok(call);
+                    }
+                }
+            }
+        };
+        // A body the agent could not take is refused here: nothing is asked of core and nothing is dialled.
+        if !observe_run(&call.body, req.flags, out)? {
+            let why = match line {
+                BrowserLine::Run => RUN_INVALID,
+                BrowserLine::Chat => CHAT_INVALID,
+            };
+            call.refuse(out, &RpcFail::invalid_request(why))?;
+            wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
+            return Ok(call);
+        }
         entitle_agent(&mut call, out)?;
         Ok(call)
     }
@@ -661,7 +854,7 @@ impl A2a {
             return self.push_in(h, req, body.get(), out);
         }
         if let Some(line) = BrowserLine::at(req.route) {
-            return self.browser_request(req, line, out);
+            return self.browser_request(h, req, line, body.get(), out);
         }
         let path = req.path.get();
         let loc = proto::locate(path);
@@ -706,6 +899,14 @@ impl A2a {
                 return Ok(call);
             };
             call.agent = Some(named.to_owned());
+            if registered.protocol == Protocol::AgUi {
+                // An AG-UI agent publishes no card: nothing is fetched or sighted, and the report says so.
+                call.stage = Stage::Answered;
+                call.responded = true;
+                wire::respond(out, 400, "application/json", &no_card(named))?;
+                wire::audit(out, plane::AUDIT_REJECTED, connect::AUDIT_ACTION, named)?;
+                return Ok(call);
+            }
             // The agent's pin decides what its card must prove before it is sighted.
             call.connect = Some(Connect::start(out, named)?.pinned(registered.pin));
             call.stage = Stage::Connecting;
@@ -985,6 +1186,8 @@ impl A2a {
             {
                 self.look_upstream(s, flags, bytes, out, &sha256)
             }
+            // A browser line's AG-UI run: its exchange verifies, relays and bills the agent's event stream.
+            plane::FROM_UPSTREAM if s.run.is_some() => run_piece(s, flags, bytes, out),
             plane::FROM_UPSTREAM => {
                 let cut = s.cut;
                 let was_terminal = s.held_state.is_some_and(task::is_terminal);
@@ -999,6 +1202,12 @@ impl A2a {
                 if flags & plane::P_EXHAUSTED != 0 {
                     if s.responded {
                         return Ok(());
+                    }
+                    if s.browser_line.is_some() {
+                        // An AG-UI run is no A2A task: no record, no chain, no A2A envelope. The browser gets
+                        // core's refusal as its JSON error; `end` bills what the last attempt moved.
+                        let (status, text) = refusal_of(bytes);
+                        return s.refuse(out, &RpcFail::refused(status, &text));
                     }
                     if unaccepted(s, bytes) {
                         return reject(h, s, bytes, out);
@@ -1049,6 +1258,9 @@ impl Plane for A2a {
         target: &Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        if let Some(line) = s.browser_line {
+            return run_attempt(s, line, target, out);
+        }
         if s.agent.as_deref() != Some(target.upstream.get()) {
             // Not the agent this request names: core's walk moves on without dialling.
             let declined = Verdict {
@@ -1104,6 +1316,25 @@ impl Plane for A2a {
                 "the sighting probe names no agent this plane registers",
             ));
         };
+        if agent.protocol == Protocol::AgUi {
+            // An AG-UI agent publishes no card: nothing is fetched and nothing is sighted. The probe is declined
+            // (ATTEMPT ATT_DECLINE alone, which core reads as no verdict), never refused: an error would count
+            // against an agent the plane serves.
+            let declined = Verdict {
+                verdict: plane::ATT_DECLINE,
+                class: plane::FC_NONE,
+                retry_after_s: 0,
+            };
+            wire::attempt(
+                out,
+                declined,
+                "the sighting probe names an agent that speaks ag-ui and publishes no card",
+            )?;
+            return Ok(Call {
+                agent: Some(name.to_owned()),
+                ..Call::default()
+            });
+        }
         let mut call = Call {
             agent: Some(name.to_owned()),
             now_ns: h.mono_ns(),
@@ -1115,7 +1346,14 @@ impl Plane for A2a {
         Ok(call)
     }
 
-    fn end(&self, _h: &Host, _s: Call, _out: &mut Out<'_>) -> Result<(), Fail> {
+    /// An A2A call has nothing left to say. A browser run states its running usage on every piece once the browser
+    /// has bytes (USAGE is cumulative: the last value per class wins); here it states whatever moved since, such as
+    /// bytes received before the first frame. Dropping the exchange then closes the agent's stream, which is the
+    /// cancel (AG-UI has no cancel verb).
+    fn end(&self, _h: &Host, mut s: Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        if let Some(Run(run)) = s.run.as_mut() {
+            run.settle(out)?;
+        }
         Ok(())
     }
 
@@ -1229,6 +1467,9 @@ fn rewrite_submission<W: Writer>(
     if s.stage != Stage::Forwarded {
         return Err(not_applied("this request holds no submission to rewrite"));
     }
+    if s.browser_line.is_some() {
+        return rewrite_run(s, conversation, out);
+    }
     let params = projection::rewritten(conversation).map_err(|unfit| match unfit {
         Unfit::Unreadable => Fail::refused_because(
             refused::R_INVALID,
@@ -1287,6 +1528,116 @@ fn rewrite_submission<W: Writer>(
     }
     s.body = body;
     s.upstream_body = upstream_body;
+    Ok(())
+}
+
+/// A hook's rewrite of a browser run's conversation: the RunAgentInput's `messages` become the rewrite's, and the
+/// rest of the run (its thread and run ids, tools, state) is kept as the browser sent it. The result must still be
+/// a valid RunAgentInput; one that is not is REFUSED R_INVALID and core keeps the original. Applied, the run's
+/// facts are stated again.
+fn rewrite_run<W: Writer>(s: &mut Call, conversation: &[u8], out: &mut W) -> Result<(), Fail> {
+    let unreadable = || {
+        Fail::refused_because(
+            refused::R_INVALID,
+            "the rewrite is not a conversation's messages list",
+        )
+        .with_error(ERR_REWRITE_UNREADABLE)
+    };
+    if !json::parse(conversation).is_ok_and(|root| root.get("messages").is_array()) {
+        return Err(unreadable());
+    }
+    let messages = sonic_rs::get(conversation, ["messages"]).map_err(|_| unreadable())?;
+    let Some(body) = with_messages(&s.body, messages.as_raw_str()) else {
+        return Err(not_applied("this run carries no messages to rewrite"));
+    };
+    let Ok(submission) = RunSubmission::parse(&body) else {
+        return Err(not_applied(
+            "the rewrite's messages do not make a valid AG-UI RunAgentInput",
+        ));
+    };
+    let rewritten = submission
+        .conversation()
+        .map_err(|_| not_applied("the rewrite's messages cannot be projected"))?;
+    let content = ContentFacts {
+        messages: submission.messages(),
+        parts: submission.parts(),
+    };
+    run_facts(&submission, &rewritten, content, out)?;
+    drop(submission);
+    s.body = body;
+    Ok(())
+}
+
+/// `body` (a RunAgentInput) with its `messages` member's value replaced by `messages` (JSON text), every other byte
+/// kept as written; None when it has no `messages` member.
+fn with_messages(body: &[u8], messages: &str) -> Option<Vec<u8>> {
+    let held = sonic_rs::get(body, ["messages"]).ok()?;
+    let raw = held.as_raw_str();
+    let start = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
+    let end = start.checked_add(raw.len())?;
+    if body.get(start..end) != Some(raw.as_bytes()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len().saturating_sub(raw.len()) + messages.len());
+    out.extend_from_slice(&body[..start]);
+    out.extend_from_slice(messages.as_bytes());
+    out.extend_from_slice(&body[end..]);
+    Some(out)
+}
+
+/// Exchange 0 of a browser run's attempt. Only the agent the run names, as core resolved it speaking ag-ui, is
+/// dialled (defence in depth: core lends the protocol word on every attempt); any other member is declined unsent.
+/// Each attempt opens a new exchange on the run as last rewritten.
+fn run_attempt<W: Writer>(
+    s: &mut Call,
+    line: BrowserLine,
+    target: &Target<'_>,
+    out: &mut W,
+) -> Result<(), Fail> {
+    s.run = None;
+    if s.agent.as_deref() != Some(target.upstream.get()) || target.protocol.get() != RUN_PROTOCOL {
+        let declined = Verdict {
+            verdict: plane::ATT_DECLINE,
+            class: plane::FC_NONE,
+            retry_after_s: 0,
+        };
+        return wire::attempt(out, declined, "not the ag-ui agent this run names");
+    }
+    let Ok(submission) = RunSubmission::parse(&s.body) else {
+        // Checked when read and on every rewrite: a run that does not parse is never sent.
+        let hard = Verdict {
+            verdict: plane::ATT_HARD,
+            class: plane::FC_CLIENT,
+            retry_after_s: 0,
+        };
+        return wire::attempt(out, hard, RUN_INVALID);
+    };
+    let run = RunExchange::open(
+        submission,
+        line,
+        target.base_path.get(),
+        s.screen_output,
+        out,
+    )?;
+    s.dialled = true;
+    s.run = Some(Run(run));
+    Ok(())
+}
+
+/// One piece of a browser run's agent stream, through its exchange. A RESPOND the exchange states (its commit at the
+/// first verified frame, or a relayed refusal) means the browser has its answer: core's exhaustion after it answers
+/// no one again.
+fn run_piece<W: Writer>(s: &mut Call, flags: u32, bytes: &[u8], out: &mut W) -> Result<(), Fail> {
+    let Some(Run(run)) = s.run.as_mut() else {
+        return Ok(());
+    };
+    let mut records = Reply::new();
+    run.piece(flags, bytes, &mut records)?;
+    for rec in Records::new(records.as_bytes()) {
+        let rec = rec?;
+        s.responded |= rec.tag == tag::RESPOND;
+        out.put(rec.tag, rec.body)?;
+    }
     Ok(())
 }
 
@@ -2529,7 +2880,7 @@ impl A2a {
                     if s.op.is_push_config() {
                         return self.push_held(s, out);
                     }
-                    admit(s, out)
+                    self.admit_a2a(s, out)
                 }
                 _ => {
                     let fail = RpcFail::task_not_found(s.task.as_deref().unwrap_or_default());
@@ -2553,9 +2904,9 @@ impl A2a {
                 }
                 if granted == Some(true) {
                     if let Some(line) = s.browser_line {
-                        return s.refuse(out, &line.incompatible(crate::UPSTREAM_DIALECT));
+                        return self.browser_granted(s, line, out);
                     }
-                    return admit(s, out);
+                    return self.admit_a2a(s, out);
                 }
                 let agent = s.agent.as_deref().unwrap_or_default();
                 let fail = RpcFail::refused(
@@ -2890,7 +3241,7 @@ impl A2a {
                 },
                 None => None,
             };
-            admit(s, out)?;
+            self.admit_a2a(s, out)?;
             if s.stage == Stage::Judging {
                 s.push_reservation = reservation;
             }
@@ -3331,6 +3682,11 @@ impl A2a {
             let fail = RpcFail::refused(404, &format!("no such agent: {name}"));
             return s.refuse(out, &fail);
         };
+        if agent.protocol == Protocol::AgUi {
+            // Never dialled as A2A, whichever way the call reached here (an agent's task record names it).
+            s.refuse(out, &speaks_ag_ui(&name))?;
+            return wire::audit(out, plane::AUDIT_REJECTED, action_of(s.op), &name);
+        }
         // Prepare the upstream body before admitting the call or initiating a card fetch.
         s.upstream_body = match s.prepare_body(&s.body, None) {
             Ok(body) => body,
@@ -3665,6 +4021,10 @@ mod trust_gate_tests;
 #[cfg(test)]
 #[path = "tests/list_tasks_tests.rs"]
 mod list_tasks_tests;
+
+#[cfg(test)]
+#[path = "tests/browser_line_tests.rs"]
+mod browser_line_tests;
 
 /// The grant the plane asks core about is its own declared kind (docs/a2a.md "What a caller can see and call": one
 /// scope kind, `agent`), and every refusal it answers carries the HTTP status docs/a2a.md "The error vocabulary"

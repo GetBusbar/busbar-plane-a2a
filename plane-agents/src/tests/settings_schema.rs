@@ -199,3 +199,22 @@ fn browser_origins_are_exact_web_origins_in_both_settings_paths() {
         );
     }
 }
+
+#[test]
+fn the_lent_protocol_is_a2a_or_ag_ui_in_both_settings_paths() {
+    let lifecycle = crate::integer_token::validator(&schema()).expect("lifecycle schema");
+    let raw = raw_validator();
+    for (word, valid) in [
+        (json!("a2a"), true),
+        (json!("ag-ui"), true),
+        (json!("x"), false),
+        (json!("anthropic"), false),
+        (Value::Null, false),
+    ] {
+        let bag = json!({"format":2,"agents":{"vendor":{"pin":"cert_spki","protocol":word}}});
+        assert_eq!(lifecycle.is_valid(&bag), valid, "{bag}");
+        let mut authored = authored();
+        authored["a2a"]["agents"]["vendor"]["protocol"] = word.clone();
+        assert_eq!(raw.is_valid(&authored), valid, "{authored}");
+    }
+}

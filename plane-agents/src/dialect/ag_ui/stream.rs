@@ -16,6 +16,15 @@ const MAX_FRAME: usize = 512 * 1024;
 pub(super) const RUN_ERROR: &[u8] =
     b"data: {\"type\":\"RUN_ERROR\",\"message\":\"agent run failed\"}\n\n";
 
+/// Longest thread, run or message id a browser may name.
+const MAX_ID: usize = 256;
+
+/// A caller-chosen id: 1 to [`MAX_ID`] bytes of printable ASCII without spaces. Ids are untrusted text the
+/// plane hands to the agent and checks the agent's events against, so anything else is refused.
+pub(super) fn fits_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// The protocol word of a run backend.
 pub const RUN_PROTOCOL: &str = "ag-ui";
 
@@ -59,6 +68,9 @@ impl<'a> RunSubmission<'a> {
         let input = Enforcer::new(limits)
             .enforce_incoming_input(wire, &mut reporter)
             .map_err(|_| StreamError::InvalidRequest)?;
+        if !fits_id(input.thread_id.as_str()) || !fits_id(input.run_id.as_str()) {
+            return Err(StreamError::InvalidRequest);
+        }
         if matches!(
             PeerVersion::classify(input.protocol_version.as_deref()),
             PeerVersion::UnsupportedMajor(_)
@@ -141,6 +153,8 @@ pub struct RunFrame<'a> {
     pub output: &'a [u8],
     /// The frame contains content outside the projection.
     pub unread: bool,
+    /// The frame's parsed JSON event, or None for a frame without data. Parsed once, here.
+    pub event: Option<&'a Value>,
 }
 
 /// Per-attempt decoder. Dropping it releases the pending frame and the SDK verifier.
@@ -254,6 +268,7 @@ fn decode(
             wire,
             output: &output,
             unread: side_fields,
+            event: None,
         });
     }
     let data = fields.join("\n");
@@ -305,6 +320,7 @@ fn decode(
         wire: rendered,
         output: &output,
         unread,
+        event: Some(&value),
     })
 }
 
