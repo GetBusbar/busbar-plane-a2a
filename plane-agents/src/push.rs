@@ -175,29 +175,34 @@ pub(crate) fn callback<'a>(
     }))
 }
 
-/// `url` as a refusal may repeat it: any userinfo replaced by `***`.
-fn redacted(url: &str) -> String {
+/// `url` as a log line, an error text or a debug print may repeat it: its origin (scheme and authority) only. A
+/// path or a query may carry a secret; a userinfo or no origin at all is named by nothing.
+fn origin(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        return if url.contains('@') {
-            "<URL with userinfo omitted>".to_owned()
-        } else {
-            url.to_owned()
-        };
+        return "<URL omitted>".to_owned();
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(end);
-    match authority.rfind('@') {
-        Some(i) => format!("{scheme}://***{}{path}", &authority[i..]),
-        None => url.to_owned(),
+    let authority = &rest[..end];
+    if authority.contains('@') {
+        return "<URL omitted>".to_owned();
     }
+    format!("{scheme}://{authority}")
 }
 
 /// A callback URL the plane has read: the text core judges, and the scheme and host its refusals name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Callback {
     url: String,
     scheme: String,
     host: String,
+}
+
+impl fmt::Debug for Callback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Callback")
+            .field("origin", &origin(&self.url))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Callback {
@@ -212,7 +217,7 @@ impl Callback {
                 "push callback URL is malformed: exceeds {DEST_MAX} bytes"
             ));
         }
-        let malformed = || format!("push callback URL is malformed: `{}`", redacted(url));
+        let malformed = || format!("push callback URL is malformed: `{}`", origin(url));
         if url
             .bytes()
             .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
@@ -257,7 +262,7 @@ impl Callback {
             plane::DEST_ALLOWED => return None,
             plane::DEST_NO_HOST => format!(
                 "push callback URL is malformed: `{}`",
-                redacted(&self.url)
+                origin(&self.url)
             ),
             plane::DEST_SCHEME | plane::DEST_PLAINTEXT => format!(
                 "push callback scheme `{}` is refused; a callback carries task metadata off-box and must be \
