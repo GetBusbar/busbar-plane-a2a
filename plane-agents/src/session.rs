@@ -425,7 +425,7 @@ const NAME_THE_AGENT: &str = "name the agent: /a2a/agents/{agent} (or ?agent=)";
 /// 16 MiB (`records.rs` `REPLY_CAP`, IF section 3.2), so core never drops one for want of room.
 const UNNAMED_MAX: usize = 256;
 /// One unnamed call's ENTITLE ask at most: head 8 + `EntitleRec` 8 + `agent:` 6 + a 64-byte name, padded to 8.
-const UNNAMED_ASK_BYTES: usize = (8 + 8 + 6 + 64).div_ceil(8) * 8;
+const UNNAMED_ASK_BYTES: usize = (8usize + 8 + 6 + 64).div_ceil(8) * 8;
 /// One ENTITLE_ANS: head 8 + `EntitleAns` 8.
 const UNNAMED_ANS_BYTES: usize = 8 + 8;
 const _: () = assert!(UNNAMED_MAX * UNNAMED_ASK_BYTES <= (1 << 20) / 16);
