@@ -320,11 +320,11 @@ pub(crate) fn error_body_about(
 }
 
 /// An HTTP+JSON error body (AIP-193, A2A 1.0 section 11.6): the status, the code word and the text. Its
-/// details are decided here, once: a `google.rpc.ErrorInfo` only for an A2A-specific error (never for the
-/// gateway's own refusal), then the `google.rpc.ResourceInfo` of the task `ours` when a refusal ended one.
+/// details are decided here, once: a `google.rpc.ErrorInfo` only for an A2A-specific error, -32001..-32009
+/// (never for the gateway's own refusal nor a JSON-RPC parse/request/params/internal error), then the `google.rpc.ResourceInfo` of the task `ours` when a refusal ended one.
 fn rest_body(fail: &RpcFail, ours: Option<&str>) -> Vec<u8> {
     let mut details = Vec::new();
-    if !fail.is_refusal() {
+    if fail.is_a2a_error() {
         details.push(Detail::Error(ErrorInfo {
             kind: ERROR_INFO_TYPE,
             reason: fail.reason,
