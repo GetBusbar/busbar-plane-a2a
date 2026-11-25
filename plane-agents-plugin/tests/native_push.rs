@@ -1231,3 +1231,24 @@ fn native_push_uses_the_configured_ca_and_the_registered_task_context() {
     let task: serde_json::Value = serde_json::from_str(body).expect("notification");
     assert_eq!(task["contextId"], "conversation-2");
 }
+
+/// INTERFACE-MOVE row 9 (DATA-PUSH-HELD-TARGET): the plane declares held push (D_HELD_PUSH, once, empty), so core
+/// assembles the held targets of this instance; without it every PUSH_TARGET and held PUSH is R_UNSUPPORTED and the
+/// agent's callback could deliver nothing.
+#[test]
+fn native_push_the_plane_declares_held_push() {
+    let harness =
+        Harness::admit_linked(&busbar_plane_agents::PLUGIN, FakeNeeds::new()).expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let held: Vec<&Vec<u8>> = described
+        .items
+        .iter()
+        .filter(|(t, _)| *t == tag::D_HELD_PUSH)
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(held.len(), 1, "D_HELD_PUSH is stated once");
+    assert!(held[0].is_empty(), "D_HELD_PUSH has no body");
+}

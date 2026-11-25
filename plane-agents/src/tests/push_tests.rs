@@ -1673,3 +1673,316 @@ mod refused_callbacks {
         assert!(counted(&taken).is_empty());
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// INTERFACE-MOVE row 9 (DATA-PUSH-HELD-TARGET): the caller's set is stated to core as a held PUSH target; the
+// agent's callback (a DATA unit, the anonymous caller) pushes by naming that target's reference only.
+// ------------------------------------------------------------------------------------------------
+
+/// The caller's credential in the set: a canary that must reach core's custody once (the SET) and no push.
+const CANARY: &str = "red-canary-9c1d";
+/// The reference core answers a SET with (32 lower-case hex digits).
+const TARGET_REF: &str = "0123456789abcdef0123456789abcdef";
+/// A refused PUSH_TARGET (any non-zero generic REFUSED code).
+const TARGET_REFUSED: u32 = 1;
+
+/// One nested record as these tests read it: a header pair as `name: value`, a body or text as text, a CA
+/// handle as its number.
+fn nested_records(tail: &[u8]) -> Vec<(u16, String)> {
+    Records::new(tail)
+        .flatten()
+        .map(|rec| {
+            let shown = match rec.tag {
+                generic::PAIR => {
+                    let (name, value) = rec.pair().expect("a header pair");
+                    format!("{name}: {}", String::from_utf8_lossy(value))
+                }
+                tag::PUSH_TRUST => rec
+                    .pod::<busbar_plugin_abi::records::U32Rec>()
+                    .map(|handle| handle.value.to_string())
+                    .expect("a CA handle"),
+                _ => String::from_utf8_lossy(rec.body).into_owned(),
+            };
+            (rec.tag, shown)
+        })
+        .collect()
+}
+
+/// The PUSH_TARGET records `out` states: each one's head and its nested records.
+fn stated_targets(out: &Reply) -> Vec<(plane::PushTargetRec, Vec<(u16, String)>)> {
+    Records::new(out.as_bytes())
+        .flatten()
+        .filter(|rec| rec.tag == tag::PUSH_TARGET)
+        .map(|rec| {
+            let (head, tail) = rec
+                .pod_tail::<plane::PushTargetRec>()
+                .expect("a PUSH_TARGET head");
+            (head, nested_records(tail))
+        })
+        .collect()
+}
+
+/// The PUSH records `out` states: each one's nested records, and the whole record's bytes.
+fn stated_pushes(out: &Reply) -> Vec<(Vec<(u16, String)>, Vec<u8>)> {
+    Records::new(out.as_bytes())
+        .flatten()
+        .filter(|rec| rec.tag == tag::PUSH)
+        .map(|rec| {
+            let (_, tail) = rec.pod_tail::<PushRec>().expect("a PUSH head");
+            (nested_records(tail), tail.to_vec())
+        })
+        .collect()
+}
+
+/// Core's P_PUSH answer to the PUSH_TARGET stated under `check`: `status`, and (done) the target's reference.
+fn target_answered(check: u32, status: u32, reference: &str) -> Reply {
+    let mut r = Reply::new();
+    r.put_pod_tail(
+        tag::PUSH_TARGET,
+        &plane::PushAns { check, status },
+        reference.as_bytes(),
+    )
+    .expect("fits");
+    r
+}
+
+/// A set on `t1` (the agent's `far-1`) naming the caller's credential [`CANARY`], judged allowed, its token
+/// minted from `secret`: the call and what the plane stated on the verdict.
+fn judged_set(a2a: &A2a, secret: u8) -> (Call, Reply) {
+    let mut s = admit_push_set(a2a, CALLBACK);
+    let body = format!(
+        r#"{{"url":"{CALLBACK}","authentication":{{"scheme":"Bearer","credentials":"{CANARY}"}}}}"#
+    );
+    s.push_set = Some(
+        push::set_fields(Binding::Rest, &crate::json::parse(body.as_bytes())).expect("config"),
+    );
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut s,
+        plane::P_JUDGED,
+        judged(plane::DEST_ALLOWED).as_bytes(),
+        &mut out,
+        &super::unhashed,
+        || Ok([secret; push::NONCE_LEN]),
+    )
+    .expect("verdict processed");
+    (s, out)
+}
+
+/// Core answers the set's PUSH_TARGET (stated in `stated`) with `status` and [`TARGET_REF`]: what the plane
+/// stated then.
+fn answer_target(a2a: &A2a, s: &mut Call, stated: &Reply, status: u32) -> Reply {
+    let targets = stated_targets(stated);
+    assert_eq!(
+        targets.len(),
+        1,
+        "one PUSH_TARGET per set: {:?}",
+        tags(stated)
+    );
+    let reference = if status == 0 { TARGET_REF } else { "" };
+    let mut out = Reply::new();
+    a2a.core_answer(
+        s,
+        plane::P_PUSH,
+        target_answered(targets[0].0.check, status, reference).as_bytes(),
+        &mut out,
+        &super::unhashed,
+        super::unexpected_push_nonce,
+    )
+    .expect("target answer processed");
+    out
+}
+
+/// What the plane states for one delivery the agent's push moves on.
+fn held_push_of(onward: &push::Onward) -> Reply {
+    let mut out = Reply::new();
+    onward.put(&mut out, None).expect("the delivery is stated");
+    out
+}
+
+/// Red (3): the caller's set is stated to core as one held PUSH target, a SET: POST to the caller's URL, the task
+/// as its PUSH_REF, the headers every delivery presents (the caller's credential among them, handed to core's
+/// custody here and nowhere else). Core answers one reference; the push the agent's callback then moves on names
+/// that reference and the task, and nothing else.
+#[test]
+fn a_set_states_a_held_push_target_and_the_push_names_its_reference() {
+    let a2a = configured(PUBLISHED);
+    let (mut s, out) = judged_set(&a2a, 7);
+    let targets = stated_targets(&out);
+    assert_eq!(
+        targets.len(),
+        1,
+        "the set states its target to core: {:?}",
+        tags(&out)
+    );
+    let (head, recs) = &targets[0];
+    assert_eq!(head.flags, 0, "a SET");
+    assert_eq!(
+        head.ttl_s, 86_400,
+        "a target lives as long as its registration"
+    );
+    assert_eq!(
+        recs,
+        &[
+            (generic::H_METHOD, "POST".to_owned()),
+            (tag::PUSH_URL, CALLBACK.to_owned()),
+            (tag::PUSH_REF, "t1".to_owned()),
+            (generic::PAIR, "content-type: application/json".to_owned()),
+            (generic::PAIR, format!("authorization: Bearer {CANARY}")),
+        ]
+    );
+    let answered = answer_target(&a2a, &mut s, &out, 0);
+    assert!(
+        !tags(&answered).contains(&tag::RESPOND),
+        "a held target answers nothing yet: the set still waits on the trust book"
+    );
+    assert_eq!(s.stage, Stage::Trusting);
+    let push::Inbound::Taken(Some(onward)) = push_state(&a2a, 7, "input-required") else {
+        panic!("the agent's push moves the task");
+    };
+    let pushes = stated_pushes(&held_push_of(&onward));
+    assert_eq!(pushes.len(), 1, "one event is one push");
+    let (recs, _) = &pushes[0];
+    assert_eq!(
+        recs.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        [tag::PUSH_REF, tag::BODY],
+        "the held push: {recs:?}"
+    );
+    assert_eq!(recs[0].1, format!("{TARGET_REF}.t1"));
+}
+
+/// Red (1): a push stated for the agent's callback (a DATA unit) carries no address and no header: no PUSH_URL,
+/// no H_METHOD, no PAIR. Core refuses an addressed push there (BUSBAR-7120) and drops the session.
+#[test]
+fn a_data_units_push_carries_no_url_and_no_header() {
+    let a2a = configured(PUBLISHED);
+    let (mut s, out) = judged_set(&a2a, 7);
+    if !stated_targets(&out).is_empty() {
+        answer_target(&a2a, &mut s, &out, 0);
+    }
+    let push::Inbound::Taken(Some(onward)) = push_state(&a2a, 7, "input-required") else {
+        panic!("the agent's push moves the task");
+    };
+    for (recs, _) in stated_pushes(&held_push_of(&onward)) {
+        for (tag, shown) in &recs {
+            assert!(
+                ![
+                    tag::PUSH_URL,
+                    generic::H_METHOD,
+                    generic::PAIR,
+                    tag::PUSH_TRUST
+                ]
+                .contains(tag),
+                "a DATA unit's push states {tag:#x} `{shown}`"
+            );
+        }
+    }
+}
+
+/// Red (2): the caller's Authorization never rides a push. It is handed to core once, in the SET, and appears in
+/// no push record, before or after core answered the target.
+#[test]
+fn the_callers_authorization_appears_in_no_push_record() {
+    let a2a = configured(PUBLISHED);
+    let (mut s, out) = judged_set(&a2a, 7);
+    let in_target = stated_targets(&out)
+        .iter()
+        .flat_map(|(_, recs)| recs.iter())
+        .any(|(_, shown)| shown.contains(CANARY));
+    assert!(
+        in_target,
+        "the credential goes to core's custody in the SET"
+    );
+    for answered in [false, true] {
+        if answered {
+            answer_target(&a2a, &mut s, &out, 0);
+        }
+        let push::Inbound::Taken(Some(onward)) = push_state(
+            &a2a,
+            7,
+            if answered {
+                "working"
+            } else {
+                "input-required"
+            },
+        ) else {
+            panic!("the agent's push moves the task");
+        };
+        let stated = held_push_of(&onward);
+        assert!(
+            !stated
+                .as_bytes()
+                .windows(CANARY.len())
+                .any(|w| w == CANARY.as_bytes()),
+            "the caller's credential rides a push (target answered: {answered})"
+        );
+        for (recs, _) in stated_pushes(&stated) {
+            assert!(
+                !recs
+                    .iter()
+                    .any(|(_, shown)| shown.contains("authorization")),
+                "{recs:?}"
+            );
+        }
+    }
+}
+
+/// Before core answered the target there is nothing to name: the agent's push is taken and moves its task, and
+/// no push is stated at all (never one with the caller's address).
+#[test]
+fn a_push_before_the_target_is_answered_states_nothing() {
+    let a2a = configured(PUBLISHED);
+    let (_s, _out) = judged_set(&a2a, 7);
+    let push::Inbound::Taken(Some(onward)) = push_state(&a2a, 7, "input-required") else {
+        panic!("the agent's push moves the task");
+    };
+    assert!(
+        stated_pushes(&held_push_of(&onward)).is_empty(),
+        "no target held: no push"
+    );
+}
+
+/// A target core refuses refuses the set (503) and holds nothing: no registration, nothing sent to the agent.
+#[test]
+fn a_refused_target_refuses_the_set_and_holds_nothing() {
+    let a2a = configured(PUBLISHED);
+    let (mut s, out) = judged_set(&a2a, 7);
+    assert_eq!(stated_targets(&out).len(), 1, "{:?}", tags(&out));
+    let answered = answer_target(&a2a, &mut s, &out, TARGET_REFUSED);
+    assert_eq!(response_status(&answered), 503);
+    assert_eq!(s.stage, Stage::Answered);
+    assert!(s.mirror.is_none() && s.push_reservation.is_none());
+    assert!(a2a.agents["vendor"].pushes.view("far-1", "t1").is_none());
+    assert!(matches!(
+        push_state(&a2a, 7, "input-required"),
+        push::Inbound::Refused { status: 401, .. }
+    ));
+}
+
+/// The delete verb removes the held target where A2A deletes the config: one PUSH_TARGET PT_DELETE naming the
+/// task alone, beside the caller's answer.
+#[test]
+fn deleting_a_config_deletes_its_held_target() {
+    let a2a = configured(PUBLISHED);
+    let (mut s, out) = judged_set(&a2a, 7);
+    if !stated_targets(&out).is_empty() {
+        answer_target(&a2a, &mut s, &out, 0);
+    }
+    super::finish_set(&mut s, &mut Reply::new()).expect("the set finished");
+    let mut call = Call {
+        task: Some("t1".to_owned()),
+        ..with_callback(Op::PushDelete, Stage::Looking)
+    };
+    let out = push_lookup_answer(&a2a, &mut call, "vendor\nworking\nfar-1");
+    assert_eq!(response_status(&out), 200);
+    let targets = stated_targets(&out);
+    assert_eq!(
+        targets.len(),
+        1,
+        "the held target is deleted: {:?}",
+        tags(&out)
+    );
+    let (head, recs) = &targets[0];
+    assert_eq!(head.flags, plane::PT_DELETE);
+    assert_eq!(recs, &[(tag::PUSH_REF, "t1".to_owned())]);
+}
