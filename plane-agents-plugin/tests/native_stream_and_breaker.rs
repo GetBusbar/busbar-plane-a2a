@@ -756,6 +756,67 @@ fn a_hop_failing_after_the_first_event_ends_the_stream_and_the_task_failed() {
     }
 }
 
+/// XD-MIDSTREAM: the agent's reply broke off after the caller's stream began (core's REFUSAL 502 R_NO_ROUTE,
+/// "the upstream failed before its reply ended"). That is the agent's response gone bad, A2A's
+/// `InvalidAgentResponse` (-32006, 502), not a refusal of busbar's own: the one error event names a
+/// `google.rpc.ErrorInfo` under `a2a-protocol.org` on HTTP+JSON (`error.details`) as on JSON-RPC
+/// (`error.data`), the shape the xdialect stream and subscribe cases end a failed stream with.
+#[test]
+fn a_hop_failing_after_the_first_event_ends_the_stream_on_an_invalid_agent_response() {
+    for rpc in [false, true] {
+        let host = harness();
+        let port = host.open_plane("ps8-late-error", CANONICAL).expect("open");
+        let mut out = Caller::default();
+        let mut session = submitted!(port, rpc, true, out);
+        let _far = dialled!(port, session);
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_HEAD,
+            head(200, "text/event-stream").as_bytes()
+        );
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_BODY,
+            &event(rpc, &opened("TASK_STATE_WORKING"))
+        );
+        agent!(
+            port,
+            session,
+            out,
+            plane::P_ERROR,
+            refusal(502, "the upstream failed before its reply ended").as_bytes()
+        );
+        port.end(session, &mut |item| out.take(item)).expect("end");
+        assert_eq!(out.statuses, [200]);
+        assert_eq!(out.ends, 1, "the stream is ended");
+        let read = out.events();
+        assert_eq!(
+            read.len(),
+            2,
+            "the event before the break, then the failure"
+        );
+        let failure = &read[1]["error"];
+        assert_eq!(
+            failure["message"], "the upstream failed before its reply ended",
+            "{failure}"
+        );
+        let info = if rpc {
+            assert_eq!(failure["code"], -32006, "{failure}");
+            &failure["data"][0]
+        } else {
+            assert_eq!(failure["code"], 502, "{failure}");
+            &failure["details"][0]
+        };
+        assert_eq!(info["domain"], "a2a-protocol.org", "{failure}");
+        assert_eq!(info["reason"], "INVALID_AGENT_RESPONSE", "{failure}");
+        host.assert_needs_declared("ps8-late-error");
+    }
+}
+
 // ---- 2. a stream runs at most 600 seconds -------------------------------------------------------------------
 
 #[test]
