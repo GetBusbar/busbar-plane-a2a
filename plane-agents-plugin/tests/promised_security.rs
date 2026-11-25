@@ -143,11 +143,8 @@ impl Log {
                 ("trust_verify", format!("{check} {party}").into_bytes())
             }
             PlaneOut::Sight { party, .. } => ("sight", party.as_bytes().to_vec()),
-            PlaneOut::Sign { check, payload, .. } => {
-                let mut d = format!("{check} ").into_bytes();
-                d.extend_from_slice(payload);
-                ("sign", d)
-            }
+            // INTERFACE-MOVE row 8: SIGN left the plane ABI; a record of its retired number (0x011F) is a plane fault
+            // at the adapter (the port call fails), so nothing is logged under "sign".
             PlaneOut::Push { ttl_s, .. } => ("push", ttl_s.to_string().into_bytes()),
             PlaneOut::Attempt {
                 verdict,

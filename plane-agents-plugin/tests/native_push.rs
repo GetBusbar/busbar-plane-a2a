@@ -92,8 +92,9 @@ impl Log {
                 ("store", d)
             }
             PlaneOut::Judge { dest, .. } => ("judge", dest.as_bytes().to_vec()),
-            // Core is asked to sign nothing for a push registration: any SIGN is counted and refused by the tests.
-            PlaneOut::Sign { payload, .. } => ("sign", payload.to_vec()),
+            // INTERFACE-MOVE row 8: SIGN left the plane ABI. A record of its retired number (0x011F) is a plane fault
+            // at the adapter, so the port call fails and the `.expect` on it refuses the test; nothing is ever logged
+            // under "sign", and the counts of it below stay zero by construction.
             PlaneOut::Trust { check, .. } => ("trust", check.to_string().into_bytes()),
             PlaneOut::Sight { party, .. } => ("sight", party.as_bytes().to_vec()),
             PlaneOut::Push { recs, .. } => {

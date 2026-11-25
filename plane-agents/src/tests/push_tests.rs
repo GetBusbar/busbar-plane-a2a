@@ -71,6 +71,9 @@ const CANONICAL: &[u8] =
     br#"{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}"#;
 const PUBLISHED: &[u8] = br#"{"format": 2, "public_url": "https://gw.example.com", "agents": {"vendor": {"pin": "cert_spki"}}}"#;
 const CALLBACK: &str = "https://hooks.example.com/a2a/cb";
+/// The retired host-signing intent's number (INTERFACE-MOVE row 8: SIGN left the plane ABI; the tag is on the
+/// retired list and never reused). The plane must state no record of it.
+const SIGN_RETIRED: u16 = 0x011F;
 
 fn a2a() -> A2a {
     configured(CANONICAL)
@@ -666,7 +669,7 @@ fn a_push_set_mints_a_random_token_unsigned_and_holds_only_its_hash() {
     // (a) No SIGN record: core never signs for a DATA unit.
     let emitted = tags(&out);
     assert!(
-        !emitted.contains(&tag::SIGN),
+        !emitted.contains(&SIGN_RETIRED),
         "a push-config set must not ask core to sign: {emitted:?}"
     );
     // (b) Registered on the verdict itself: no P_SIGNED reply is awaited.
@@ -730,7 +733,7 @@ fn repeated_push_sets_mint_distinct_tokens_from_the_host_randomness() {
         )
         .expect("minted");
         assert_eq!(s.stage, Stage::Trusting);
-        assert!(!tags(&out).contains(&tag::SIGN));
+        assert!(!tags(&out).contains(&SIGN_RETIRED));
         let (_, _, token) = s.mirror_of.clone().expect("the token busbar registers");
         assert_eq!(token, push::token("far-1", &secret));
         let body = String::from_utf8(s.mirror.clone().expect("the registration")).expect("JSON");
@@ -789,7 +792,13 @@ fn failed_push_token_mint_preserves_the_held_registration() {
     assert!(replacement.mirror.is_none());
     assert!(replacement.push_reservation.is_none());
     let emitted = tags(&out);
-    for tag in [tag::SIGN, tag::STORE, tag::TRUST, tag::FORWARD, tag::UP_NEW] {
+    for tag in [
+        SIGN_RETIRED,
+        tag::STORE,
+        tag::TRUST,
+        tag::FORWARD,
+        tag::UP_NEW,
+    ] {
         assert!(!emitted.contains(&tag), "{emitted:?}");
     }
     assert!(matches!(
@@ -862,7 +871,13 @@ fn a_colliding_task_cannot_replace_or_retire_the_existing_registration() {
             assert_eq!(call.stage, Stage::Answered);
             assert!(call.mirror.is_none() && call.push_reservation.is_none());
             let emitted = tags(&out);
-            for intent in [tag::JUDGE, tag::SIGN, tag::TRUST, tag::FORWARD, tag::UP_NEW] {
+            for intent in [
+                tag::JUDGE,
+                SIGN_RETIRED,
+                tag::TRUST,
+                tag::FORWARD,
+                tag::UP_NEW,
+            ] {
                 assert!(!emitted.contains(&intent), "{emitted:?}");
             }
             let error = client_error(&out);
