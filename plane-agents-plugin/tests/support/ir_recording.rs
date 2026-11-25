@@ -413,8 +413,8 @@ fn record_cell(
         );
     } else if caller == "grpc-v10" {
         assert!(
-            !seen.msgs.is_empty() && seen.body.is_empty(),
-            "{name}: gRPC messages"
+            seen.msgs.is_empty() && !seen.grpc_messages().is_empty(),
+            "{name}: gRPC messages, length-prefixed in the response body"
         );
     } else {
         assert!(!seen.body.is_empty(), "{name}: caller response body");
@@ -429,9 +429,9 @@ fn record_cell(
             let mut task = field(1, public_id.as_bytes());
             task.extend(field(2, b"ctx-1"));
             task.extend(field(3, &[0x08, 2])); // TaskStatus.state = WORKING.
-                                               // The native port emits the protobuf payload without its transport frame.
+                                               // The response body carries each protobuf payload in its gRPC length-prefixed frame.
             assert_eq!(
-                seen.msgs.first(),
+                seen.grpc_messages().first(),
                 Some(&field(1, &task)),
                 "{name}: first StreamResponse.task"
             );

@@ -799,8 +799,6 @@ fn list_tasks_never_carries_artifacts_and_accepts_the_flag() {
 /// On the gRPC line the listed task carries its context and status timestamp.
 #[test]
 fn list_tasks_on_grpc_carries_context_and_status_time() {
-    use busbar_plugin_abi::plane::MsgRec;
-
     let a2a = a2a();
     let mine = ours(80);
     let mut core = Core::default();
@@ -810,8 +808,8 @@ fn list_tasks_on_grpc_carries_context_and_status_time() {
     let all = drive(&a2a, &mut s, &core, Some("alice"));
     let message = Records::new(&all)
         .flatten()
-        .find(|r| r.tag == tag::MSG)
-        .and_then(|r| r.pod_tail::<MsgRec>().ok().map(|(_, m)| m.to_vec()))
+        .find(|r| r.tag == tag::BODY)
+        .and_then(|r| crate::grpc::unframe_one(r.body).ok().map(<[u8]>::to_vec))
         .expect("one message");
     let answer = <pb::ListTasksResponse as prost::Message>::decode(message.as_slice())
         .expect("a ListTasksResponse");
@@ -1069,8 +1067,6 @@ fn list_tasks_spells_states_as_the_request_version_does() {
 /// the other lines.
 #[test]
 fn list_tasks_on_grpc_is_one_message_and_an_ok_status() {
-    use busbar_plugin_abi::plane::MsgRec;
-
     let a2a = a2a();
     let (mine, theirs) = (ours(40), ours(41));
     let mut core = Core::default();
@@ -1088,10 +1084,10 @@ fn list_tasks_on_grpc_is_one_message_and_an_ok_status() {
         .collect();
     let message = Records::new(&all)
         .flatten()
-        .find(|r| r.tag == tag::MSG)
-        .and_then(|r| r.pod_tail::<MsgRec>().ok().map(|(_, m)| m.to_vec()))
+        .find(|r| r.tag == tag::BODY)
+        .and_then(|r| crate::grpc::unframe_one(r.body).ok().map(<[u8]>::to_vec))
         .unwrap_or_else(|| panic!("one message; the caller was answered {trailers:?}"));
-    assert_eq!(count(&all, tag::MSG), 1);
+    assert_eq!(count(&all, tag::BODY), 1);
     let answer = <pb::ListTasksResponse as prost::Message>::decode(message.as_slice())
         .expect("a ListTasksResponse");
     assert_eq!(answer.tasks.len(), 1);

@@ -1027,7 +1027,16 @@ impl Answer {
         });
         self.project(read.as_ref().map(|&(kind, inner, _)| (kind, inner)));
         let (_, _, value) = read.map_err(ReadFailure::into_rpc)?;
-        crate::dialect::codec(self.to)
+        // A gRPC caller's relay form is the A2A 1.0 JSON-RPC answer it composed to (`session::Call::relay`), as
+        // its error body is ([`Self::error_body`]): the session renames the task there and renders the protobuf
+        // message once (`session::grpc_unary`, `session::grpc_events`). Rendering it here as well left framed
+        // protobuf where that JSON is read (loop 40638: every translated answer to a gRPC caller ended
+        // grpc-status 13).
+        let relay = match self.to.binding {
+            Binding::Grpc => Leg::new(Binding::JsonRpc, true),
+            Binding::JsonRpc | Binding::Rest => self.to,
+        };
+        crate::dialect::codec(relay)
             .and_then(|codec| (codec.answer)(self.op, ir::Event::read(self.op, value), &self.id))
             .map_err(|fail| grpc::invalid_answer(&fail.message))
     }
