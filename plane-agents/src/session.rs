@@ -1962,7 +1962,8 @@ fn refusal_of(bytes: &[u8]) -> (u16, String) {
     (503, "the request could not be served".to_owned())
 }
 
-/// After core has released an HTTP window, it reports an output refusal as P_ERROR.
+/// After core has released an HTTP window, it reports an output refusal as P_ERROR; an agent reply that broke
+/// off after the caller's stream began arrives the same way (R_NO_ROUTE) and is an InvalidAgentResponse.
 fn stream_failure(s: &Call, bytes: &[u8]) -> RpcFail {
     if let Some((head, text)) = Records::new(bytes)
         .flatten()
@@ -1979,6 +1980,12 @@ fn stream_failure(s: &Call, bytes: &[u8]) -> RpcFail {
             )
         {
             return RpcFail::unsupported_operation(status, text);
+        }
+        if head.code == refused::R_NO_ROUTE {
+            // The agent's reply broke off after the caller's stream began (core: "the upstream failed before
+            // its reply ended"): the agent's response went bad, A2A's InvalidAgentResponse, not a refusal of
+            // busbar's own, so HTTP+JSON names its ErrorInfo as JSON-RPC and gRPC do.
+            return grpc::invalid_answer(&text);
         }
         return RpcFail::refused(status, &text);
     }
