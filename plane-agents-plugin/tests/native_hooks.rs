@@ -61,6 +61,8 @@ struct Answer {
     grants: Vec<String>,
     lookups: usize,
     facts: Vec<(u32, String)>,
+    /// The PROJECT_FIELDs (name, value): the plane's declared `tool_count`, in a request answer only.
+    fields: Vec<(String, String)>,
     conversations: Vec<Vec<u8>>,
     handles: Vec<String>,
 }
@@ -72,6 +74,9 @@ impl Answer {
             PlaneOut::Entitle { grant, .. } => self.grants.push(grant.to_owned()),
             PlaneOut::Lookup { .. } => self.lookups += 1,
             PlaneOut::Fact(key, value) => self.facts.push((key, format!("{value:?}"))),
+            PlaneOut::ProjectField(key, value) => {
+                self.fields.push((key.to_owned(), value.to_owned()))
+            }
             PlaneOut::Conversation(bytes) => self.conversations.push(bytes.to_vec()),
             _ => panic!(
                 "a request answer carries its intent and, on RQ_PROJECT, the projection only"
@@ -79,15 +84,34 @@ impl Answer {
         }
     }
 
-    fn sized(&self, params: &str, stream: bool) {
+    /// The projection's numeric facts for `params`: the five PJ_* size facts, then the plane's own message and
+    /// part counts (`submitted` = (messages, parts): a submission's, (0, 0) for a task verb).
+    fn sized(&self, params: &str, stream: bool, submitted: (usize, usize)) {
         // The safe host exposes FactRef through PlaneOut, but does not re-export its variants.
-        let values = [params.chars().count(), 1, 1, 0, usize::from(stream), 1];
+        let values = [
+            params.chars().count(),
+            1,
+            0,
+            usize::from(stream),
+            1,
+            submitted.0,
+            submitted.1,
+        ];
         let expected: Vec<_> = SIZE_FACTS
             .into_iter()
             .zip(values)
             .map(|(key, value)| (key, format!("U({value})")))
             .collect();
-        assert_eq!(self.facts, expected, "the six numeric projection facts");
+        assert_eq!(self.facts, expected, "the seven numeric projection facts");
+    }
+
+    /// A request answer's projection names the one method as its one tool (the declared `tool_count` field).
+    fn one_tool(&self) {
+        assert_eq!(
+            self.fields,
+            [("tool_count".to_owned(), "1".to_owned())],
+            "the projection's tool count"
+        );
     }
 }
 
@@ -206,7 +230,8 @@ fn rq_project_answers_pj_facts_and_one_conversation() {
     let body = rpc_body("SendMessage", PARAMS);
 
     let (session, answer) = forwarded_send!(port, plane::RQ_PROJECT, body.as_bytes());
-    answer.sized(PARAMS, false);
+    answer.sized(PARAMS, false, (1, 1));
+    answer.one_tool();
     assert_eq!(answer.conversations, [conversation_of(PARAMS)]);
     port.end(session, &mut |_| {}).expect("end");
 
@@ -222,7 +247,8 @@ fn rq_project_answers_pj_facts_and_one_conversation() {
     // A streamed submission and a task verb are projected on their params as well.
     let stream = rpc_body("SendStreamingMessage", PARAMS);
     let (session, answer) = forwarded_send!(port, plane::RQ_PROJECT, stream.as_bytes());
-    answer.sized(PARAMS, true);
+    answer.sized(PARAMS, true, (1, 1));
+    answer.one_tool();
     assert_eq!(answer.conversations, [conversation_of(PARAMS)]);
     port.end(session, &mut |_| {}).expect("end");
 
@@ -235,7 +261,8 @@ fn rq_project_answers_pj_facts_and_one_conversation() {
         get.as_bytes()
     );
     assert_eq!(answer.lookups, 1);
-    answer.sized(r#"{"id":"t1"}"#, false);
+    answer.sized(r#"{"id":"t1"}"#, false, (0, 0));
+    answer.one_tool();
     assert_eq!(answer.conversations, [conversation_of(r#"{"id":"t1"}"#)]);
     port.end(session, &mut |_| {}).expect("end");
     host.assert_needs_declared("hooks-project");
@@ -267,7 +294,7 @@ fn a_prompt_granted_gate_screens_message_parts() {
         PARAMS.as_bytes()
     );
     assert_eq!(answer.grants, ["agent:vendor"]);
-    answer.sized(PARAMS, false);
+    answer.sized(PARAMS, false, (1, 1));
     assert_eq!(answer.conversations, [conversation_of(PARAMS)]);
     port.end(session, &mut |_| {}).expect("end");
     host.assert_needs_declared("hooks-parts");
@@ -379,7 +406,8 @@ fn bodyless_task_reads_project_their_jsonrpc_params() {
             .request(&req, b"", &mut |item| answer.take(item))
             .expect("request");
         assert_eq!(answer.lookups, 1, "{path}");
-        answer.sized(params, path.ends_with(":subscribe"));
+        answer.sized(params, path.ends_with(":subscribe"), (0, 0));
+        answer.one_tool();
         assert_eq!(answer.conversations, [conversation_of(params)], "{path}");
         port.end(session, &mut |_| {}).expect("end");
     }
@@ -415,7 +443,11 @@ fn a_bodyless_rewrite_is_a_noop_when_unchanged_and_r_invalid_when_changed() {
         match refused_with {
             None => {
                 result.expect("an unchanged rewrite is a no-op");
-                facts.sized(r#"{"id":"t1","historyLength":2}"#, false);
+                facts.sized(r#"{"id":"t1","historyLength":2}"#, false, (0, 0));
+                assert!(
+                    facts.fields.is_empty(),
+                    "a rewrite answer states no PROJECT_FIELD"
+                );
             }
             Some(number) => {
                 let Err(PortError::Refused { code, error, .. }) = result else {
@@ -450,7 +482,11 @@ fn rewrite_applies_or_refuses_r_invalid() {
         facts.take(item)
     })
     .expect("the rewrite applies");
-    facts.sized(redacted, false);
+    facts.sized(redacted, false, (1, 1));
+    assert!(
+        facts.fields.is_empty(),
+        "a rewrite answer states no PROJECT_FIELD"
+    );
     assert!(
         facts.conversations.is_empty(),
         "core holds the hook's conversation itself"
@@ -611,7 +647,7 @@ fn a_hook_rewrite_never_reaches_a_distrusted_agent() {
             facts.take(item)
         })
         .expect("the rewrite applies while the call is forwarded");
-        facts.sized(redacted, false);
+        facts.sized(redacted, false, (1, 1));
         let mut far = FarEnd::default();
         look!(port, session, "/peer", book, far);
         port.end(session, &mut |item| far.take(item)).expect("end");
