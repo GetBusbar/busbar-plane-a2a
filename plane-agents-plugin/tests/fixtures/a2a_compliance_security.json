@@ -1,0 +1,16 @@
+{
+  "target": "http://127.0.0.1:21230/",
+  "specVersion": "1.0",
+  "checks": [
+    { "id": "card.reachable", "severity": "must", "status": "pass" },
+    { "id": "card.json", "severity": "must", "status": "pass" },
+    { "id": "card.schema", "severity": "must", "status": "pass" },
+    { "id": "rpc.message.send", "severity": "must", "status": "pass" },
+    { "id": "card.contentType", "severity": "should", "status": "pass" },
+    { "id": "sec.tls.https", "severity": "must", "status": "fail", "message": "card URL is not HTTPS" },
+    { "id": "sec.ssrf", "severity": "must", "status": "fail", "message": "card URL is a private address" },
+    { "id": "card.cors", "severity": "should", "status": "warn" },
+    { "id": "sec.headers", "severity": "info", "status": "skip" }
+  ],
+  "summary": { "total": 9, "pass": 5, "fail": 2, "warn": 1, "skip": 1, "tier": "NON_COMPLIANT" }
+}
