@@ -1462,13 +1462,24 @@ fn same_leg_gate_preserves_event_fields_and_projects_all_data_lines() {
 
 #[test]
 fn same_leg_unknown_fields_and_malformed_json_are_explicitly_unread() {
-    for bytes in [
-        br#"{"result":{"message":{"parts":[{"text":"visible","extension":"opaque"}]}}}"#.as_slice(),
-        br#"{"result":{"task":{"status":{"state":"working"},"metadata":{"opaque":true}}}}"#,
-        br#"{"error":{"code":-32003,"message":"refused","data":{"opaque":true}}}"#,
-        b"invalid upstream JSON",
+    // PLUG-A2A-SAME-LEG-SCREEN (2A-sec ruling a): a shape the translated reader accepts travels unchanged, its
+    // unknown members unread; each payload is one its operation takes (GetTask: a bare task; Send: one arm).
+    for (op, bytes) in [
+        (
+            Op::Send,
+            br#"{"result":{"message":{"parts":[{"text":"visible","extension":"opaque"}]}}}"#
+                .as_slice(),
+        ),
+        (
+            Op::GetTask,
+            br#"{"result":{"id":"t","status":{"state":"working"},"metadata":{"opaque":true}}}"#,
+        ),
+        (
+            Op::GetTask,
+            br#"{"error":{"code":-32003,"message":"refused","data":{"opaque":true}}}"#,
+        ),
     ] {
-        let mut answer = Answer::new(Op::GetTask, JSONRPC_V10, JSONRPC_V10, Some("7"));
+        let mut answer = Answer::new(op, JSONRPC_V10, JSONRPC_V10, Some("7"));
         answer.screen_output();
         answer.head(200, Some("application/json"), &[]);
         answer.body(bytes, &mut Vec::new());
@@ -1478,11 +1489,70 @@ fn same_leg_unknown_fields_and_malformed_json_are_explicitly_unread() {
         assert_eq!(body, bytes);
         assert!(answer.take_output().unwrap().unread);
     }
+    // Not one JSON document: the translated reader refuses it, so it is answered as the translated path answers it.
+    let mut answer = Answer::new(Op::GetTask, JSONRPC_V10, JSONRPC_V10, Some("7"));
+    answer.screen_output();
+    answer.head(200, Some("application/json"), &[]);
+    answer.body(b"invalid upstream JSON", &mut Vec::new());
+    let End::Whole { status, body, .. } = answer.end() else {
+        panic!("whole reply")
+    };
+    assert_eq!(status, 502);
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON-RPC error");
+    assert_eq!(body["error"]["code"], -32006);
+    assert!(body.get("result").is_none());
+    assert_unread_answer(&mut answer);
+}
+
+#[test]
+fn same_leg_screen_refuses_repeated_keys_and_ambiguous_events() {
+    // A repeated member at any depth reads two ways: refused like any rejected shape, whole and per event.
+    let whole =
+        br#"{"jsonrpc":"2.0","id":7,"result":{"id":"t","id":"u","status":{"state":"working"}}}"#;
+    let mut answer = Answer::new(Op::GetTask, JSONRPC_V10, JSONRPC_V10, Some("7"));
+    answer.screen_output();
+    answer.head(200, Some("application/json"), &[]);
+    answer.body(whole, &mut Vec::new());
+    let End::Whole { status, body, .. } = answer.end() else {
+        panic!("whole reply")
+    };
+    assert_ne!(body, whole);
+    assert_eq!(status, 502);
+    assert!(answer.take_output().unwrap().unread);
+
+    let mut stream = Answer::new(Op::Stream, JSONRPC_V10, JSONRPC_V10, Some("7"));
+    stream.screen_output();
+    assert!(stream.head(200, Some("text/event-stream"), &[]));
+    let wrapper = br#"data: {"jsonrpc":"2.0","id":7,"result":{"task":{"id":"t","status":{"state":"working"}},"message":{"parts":[{"text":"secret"}]}}}
+
+"#;
+    let mut events = Vec::new();
+    stream.body(wrapper, &mut events);
+    let [event] = events.as_slice() else {
+        panic!("one event");
+    };
+    assert_ne!(event.as_slice(), wrapper.as_slice());
+    let data = sse_data(event).expect("SSE data");
+    let body: serde_json::Value = serde_json::from_slice(&data).expect("JSON-RPC error");
+    assert_eq!(body["error"]["code"], -32006);
+    assert!(body.get("result").is_none());
+    assert_unread_answer(&mut stream);
+
+    // An accepted event is still relayed byte for byte.
+    let fine =
+        br#"data: {"jsonrpc":"2.0","id":7,"result":{"message":{"parts":[{"text":"visible"}]}}}
+
+"#;
+    let mut events = Vec::new();
+    stream.body(fine, &mut events);
+    assert_eq!(events, [fine.to_vec()]);
 }
 
 #[test]
 fn unread_siblings_leave_recognized_text_in_the_same_window() {
-    let payload = br#"{"result":{"task":{"status":{"state":"working"},"history":false,"artifacts":[{"parts":[{"text":"artifact text","raw":"AAAA"}]}]},"message":{"parts":[{"text":"message text"}]}}}"#;
+    // One payload arm: a task beside a message is an ambiguous wrapper the same-leg screen refuses
+    // (PLUG-A2A-SAME-LEG-SCREEN); the unread siblings here are the task's `history` and a part's `raw`.
+    let payload = br#"{"result":{"task":{"id":"t","status":{"state":"working","message":{"parts":[{"text":"message text"}]}},"history":false,"artifacts":[{"parts":[{"text":"artifact text","raw":"AAAA"}]}]}}}"#;
     let mut answer = Answer::new(Op::Send, JSONRPC_V10, JSONRPC_V10, Some("1"));
     answer.screen_output();
     answer.head(200, Some("application/json"), &[]);
@@ -1500,10 +1570,9 @@ fn unread_siblings_leave_recognized_text_in_the_same_window() {
             .unwrap()
             .iter()
             .any(|part| part["text"] == "artifact text")));
-    assert!(lines
-        .iter()
-        .any(|line| line["kind"] == "message"
-            && line["message"]["parts"][0]["text"] == "message text"));
+    assert!(lines.iter().any(
+        |line| line["kind"] == "task" && line["message"]["parts"][0]["text"] == "message text"
+    ));
 }
 
 #[test]
@@ -1512,7 +1581,8 @@ fn gated_whole_reply_keeps_its_media_type_and_marks_opaque_media_unread() {
     answer.screen_output();
     assert!(!answer.head(200, Some("application/octet-stream"), &[]));
     answer.body(
-        br#"{"task":{"status":{"state":"working"}}}"#,
+        // A task the translated reader takes (an id and a state), so it travels as it came.
+        br#"{"task":{"id":"t","status":{"state":"working"}}}"#,
         &mut Vec::new(),
     );
     let End::Whole { content_type, .. } = answer.end() else {
