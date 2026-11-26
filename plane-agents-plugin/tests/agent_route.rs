@@ -756,17 +756,4 @@ mod unnamed {
         assert_eq!(asked.grants, [(1, "agent:a256".to_owned())]);
         assert!(asked.statuses.is_empty());
     }
-
-    /// PROBE (temporary, removed with the cap fix): which deployment sizes `open` admits on the safe host.
-    #[test]
-    fn probe_open_by_deployment_size() {
-        let mut seen = Vec::new();
-        for n in [1, 16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 255, 256, 257] {
-            let host = harness();
-            let bag = deployment(n);
-            let opened = host.open_plane("agent-probe", &bag).map(|_| ());
-            seen.push(format!("{n} agents, {} bytes: {opened:?}", bag.len()));
-        }
-        panic!("PROBE\n{}", seen.join("\n"));
-    }
 }
