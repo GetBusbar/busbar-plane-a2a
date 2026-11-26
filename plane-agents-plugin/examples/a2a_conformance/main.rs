@@ -49,6 +49,7 @@
 mod control;
 mod http;
 mod judges;
+mod report;
 mod sign;
 mod tck03;
 
@@ -1448,9 +1449,11 @@ fn main() -> ExitCode {
     }
     let mut legs: Vec<(&str, Res<String>)> = Vec::new();
     let mut third_party = None;
+    let mut record = serde_json::Map::new();
     if let Some((l, counts, standard, spec)) = judges::judge(&suite, &work) {
         legs = l;
         write_counts(&counts);
+        record = counts;
         third_party = Some((standard, spec));
     } else {
         match Instrument::find() {
@@ -1525,31 +1528,22 @@ fn main() -> ExitCode {
     }
     println!("{text}");
     // The suite's own counts and both controls, for busbar-conformance gate's row (g5).
-    if suite == "a2a" {
-        let leg = |name: &str| {
-            legs.iter()
-                .find(|(l, _)| *l == name)
-                .map(|(_, r)| r.is_ok())
-        };
-        let control_state = match leg("control") {
-            Some(true) => "pass",
-            Some(false) => "fail",
-            None => "not-run",
-        };
-        let negative = match leg("negative-control") {
-            Some(true) => "graded-red",
-            Some(false) => "not-red",
-            None => "not-run",
-        };
+    let written = if suite == "a2a" {
+        let (control_state, negative) = report::controls(&legs);
         let cases = control::baseline(control::BASELINE_TEXT)
             .ok()
             .map(|b| b.cases.len());
-        let report = control::report(
+        Some(control::report(
             SUBJECT_COUNTS.get().copied(),
             control_state,
             negative,
             cases,
-        );
+        ))
+    } else {
+        // The third-party judges: the judge's own summary, its pin, and the legs that ran.
+        judges::pin(&suite).and_then(|pin| report::for_suite(&suite, &pin, &legs, &record))
+    };
+    if let Some(report) = written {
         let text = serde_json::to_string_pretty(&report).unwrap_or_default();
         if let Err(e) = std::fs::write(out.join("report.json"), text) {
             eprintln!("a2a: the report could not be written: {e}");

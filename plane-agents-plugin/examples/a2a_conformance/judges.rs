@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+use report::{acts_must_score, ActsMustScore};
 
 /// `a2aproject/a2a-itk`, by commit: the ACTS corpus and runner.
 const ITK_REF: &str = "604239c697f03f9b1c012c918caf3bb543c8e4ed";
@@ -213,41 +214,6 @@ impl Acts {
     }
 }
 
-struct ActsMustScore {
-    passed: usize,
-    executed: usize,
-    skipped_on_pass: Option<usize>,
-}
-
-/// The pinned runner prints the number of passed and executed MUST cases for each binding.
-/// The executed denominator excludes skips, which are reported in the suffix.
-fn acts_must_score(stdout: &str, binding: &str) -> Option<ActsMustScore> {
-    let heading = format!("ACTS busbar / {binding} — ");
-    let score = stdout
-        .lines()
-        .skip_while(|line| !line.starts_with(&heading))
-        .skip(1)
-        .take_while(|line| line.starts_with(' '))
-        .find_map(|line| line.trim_start().strip_prefix("MUST "))?;
-    let mut fields = score.split_whitespace();
-    let (passed, executed) = fields.next()?.split_once('/')?;
-    if fields.next()? != "passed" {
-        return None;
-    }
-    let skipped_on_pass = match (fields.next(), fields.next(), fields.next()) {
-        (None, None, None) => Some(0),
-        (Some(count), Some("skipped)"), None) => {
-            count.strip_prefix('(').and_then(|count| count.parse().ok())
-        }
-        _ => None,
-    };
-    Some(ActsMustScore {
-        passed: passed.parse().ok()?,
-        executed: executed.parse().ok()?,
-        skipped_on_pass,
-    })
-}
-
 fn acts_reports(dir: &Path, expected: &[&str], code: i32, stdout: &str) -> Res<Value> {
     let mut per_binding = serde_json::Map::new();
     let mut report_paths = serde_json::Map::new();
@@ -378,6 +344,7 @@ fn acts_reports(dir: &Path, expected: &[&str], code: i32, stdout: &str) -> Res<V
     failed_must.sort();
     Ok(json!({
         "exit": code,
+        "must_counts": report::acts_counts(stdout, expected).map_or(Value::Null, report::counts_value),
         "per_binding": per_binding,
         "failed_must": failed_must,
         "reports": report_paths,
@@ -753,4 +720,22 @@ pub(crate) fn judge(suite: &str, work: &Path) -> Option<(Legs, Counts, String, S
         )
     };
     Some((legs, counts, standard.to_owned(), spec))
+}
+
+/// The pinned suite a `judge` row reports as, for `$CONFORMANCE_OUT/report.json`. a2a-itk has no
+/// release tag: its pin is the commit.
+pub(crate) fn pin(suite: &str) -> Option<report::Pin<'static>> {
+    match suite {
+        "a2a-acts" => Some(report::Pin {
+            name: report::ACTS_NAME,
+            version: ITK_REF,
+            commit: ITK_REF,
+        }),
+        "a2a-compliance" => Some(report::Pin {
+            name: report::COMPLIANCE_NAME,
+            version: COMPLIANCE_VERSION,
+            commit: COMPLIANCE_REFERENCE_REF,
+        }),
+        _ => None,
+    }
 }
