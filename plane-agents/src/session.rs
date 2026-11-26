@@ -5112,7 +5112,18 @@ mod grpc_conformance {
                 Some("hi back"),
                 "{far:?}"
             );
-            assert_eq!(records.last().map(|record| record.tag), Some(tag::END));
+            // END closes the caller's response; the answer's USAGE and task record follow it (not client records).
+            let last_client = records
+                .iter()
+                .rev()
+                .find(|record| {
+                    matches!(
+                        record.tag,
+                        tag::RESPOND | tag::BODY | tag::MSG | tag::TRAILERS | tag::END
+                    )
+                })
+                .map(|record| record.tag);
+            assert_eq!(last_client, Some(tag::END), "{far:?}");
         }
     }
 

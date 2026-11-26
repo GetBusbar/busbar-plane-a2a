@@ -428,7 +428,9 @@ fn a_refusal_before_the_grant_audits_only_the_closed_action_and_the_agent_name()
     let repeated = [pair("Origin", ORIGIN), pair("Origin", EVIL), extra];
     let admitted = [pair("Origin", ORIGIN), extra];
     let run_body: &[u8] = br#"{"threadId":"t","runId":"BODY-BYTES","messages":"none"}"#;
-    let chat_body: &[u8] = br#"{"id":"BODY-BYTES","messages":[]}"#;
+    // Invalid as a useChat request: a role the line does not translate (an empty conversation is a valid chat).
+    let chat_body: &[u8] =
+        br#"{"id":"BODY-BYTES","messages":[{"id":"m1","role":"wizard","parts":[]}]}"#;
     let cases: [(&str, &'static Host, BrowserLine, &[Pair<'_>], &[u8], u32); 7] = [
         (
             "unlisted origin, run",
@@ -854,7 +856,8 @@ fn with_messages_replaces_only_the_messages() {
         .expect("the run has messages");
     assert_eq!(
         replaced,
-        br#"{"threadId":"thread-1","runId":"run-1","messages":[{"id":"m9","role":"user","content":"Bye"}],"tools":[],"context":[],"state":{},"forwardedProps":{}}"#
+        // Every other byte as the browser wrote it, the fixture's trailing newline included.
+        b"{\"threadId\":\"thread-1\",\"runId\":\"run-1\",\"messages\":[{\"id\":\"m9\",\"role\":\"user\",\"content\":\"Bye\"}],\"tools\":[],\"context\":[],\"state\":{},\"forwardedProps\":{}}\n"
     );
     let spaced = br#"{ "runId" : "r",  "messages" : [ 1 ] , "x":{"messages":2} }"#;
     assert_eq!(

@@ -701,8 +701,25 @@ fn translated_grpc_failures_retain_the_transport_refusal() {
 }
 
 #[test]
-fn grpc_error_info_distinguishes_errors_with_the_same_status() {
-    for (code, head) in [(-32008, true), (-32009, false)] {
+fn grpc_error_info_is_dropped_and_the_status_alone_decides_the_error() {
+    // 5105574: the agent's grpc-message and grpc-status-details-bin never reach the caller, so an ErrorInfo
+    // reason does not refine the status: the caller reads the status's own A2A error and its fixed sentence.
+    for (code, head, (expected, http, message)) in [
+        (
+            -32008,
+            true,
+            (
+                -32002,
+                409,
+                "the far end refused the call in its current state",
+            ),
+        ),
+        (
+            -32009,
+            false,
+            (-32004, 400, "the far end does not implement the call"),
+        ),
+    ] {
         let mut trailers = busbar_plugin_abi::records::Reply::new();
         grpc::trailers(&mut trailers, &fail_of(code, "agent refusal")).unwrap();
 
@@ -717,9 +734,9 @@ fn grpc_error_info_distinguishes_errors_with_the_same_status() {
             panic!("a whole answer");
         };
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(status, 400);
-        assert_eq!(body["error"]["code"], code);
-        assert_eq!(body["error"]["message"], "agent refusal");
+        assert_eq!(status, http, "{code}");
+        assert_eq!(body["error"]["code"], expected, "{code}");
+        assert_eq!(body["error"]["message"], message, "{code}");
     }
 }
 
@@ -1390,11 +1407,23 @@ fn each_answer_writer_renders_ir_with_the_source_bytes_withheld() {
         let mut answer = Answer::new(Op::Send, target, REST_V03, None);
         answer.head(200, None, &[]);
         answer.body(&bytes, &mut Vec::new());
+        if target == GRPC_V10 {
+            // A gRPC answer completes only with an explicit grpc-status (5459644).
+            let mut trailers = busbar_plugin_abi::records::Reply::new();
+            busbar_plugin_abi::records::Writer::put_pair(
+                &mut trailers,
+                generic::PAIR,
+                "grpc-status",
+                b"0",
+            )
+            .expect("status");
+            answer.trailers(trailers.as_bytes());
+        }
         let End::Whole {
             body, status: 200, ..
         } = answer.end()
         else {
-            panic!("successful unary reply")
+            panic!("successful unary reply from {target:?}")
         };
         assert_eq!(body, expected, "{target:?}");
     }
