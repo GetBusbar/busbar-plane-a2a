@@ -1,7 +1,10 @@
 # A2A-IR: existing production core/dialect dependencies; resolved rows must be removed.
 card.rs	grpc
+dialect/http_json/mod.rs	proto
+fronted.rs	grpc
 grpc.rs	grpc_model
 grpc.rs	jsonrpc
+grpc.rs	leg
 grpc.rs	proto
 grpc_model.rs	wkt
 leg.rs	Grpc
@@ -35,6 +38,7 @@ push.rs	proto
 session.rs	Grpc
 session.rs	JsonRpc
 session.rs	Rest
+session.rs	ag_ui
 session.rs	grpc
 session.rs	leg
 session.rs	proto
