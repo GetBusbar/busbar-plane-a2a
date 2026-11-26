@@ -71,6 +71,20 @@ impl<'a> RunSubmission<'a> {
         if !fits_id(input.thread_id.as_str()) || !fits_id(input.run_id.as_str()) {
             return Err(StreamError::InvalidRequest);
         }
+        // The SDK's compatibility boundary drops a message whose role it does not know, but the backend is sent
+        // these bytes whole ([`Self::render`]): a dropped message would reach the agent unread by any hook and
+        // uncounted. Every listed message must be one the typed input kept.
+        let listed = crate::json::parse(wire)
+            .ok()
+            .and_then(|root| {
+                root.get("messages")
+                    .and_then(|messages| messages.as_array())
+                    .map(|messages| messages.len())
+            })
+            .unwrap_or(0);
+        if listed != input.messages.len() {
+            return Err(StreamError::InvalidRequest);
+        }
         if matches!(
             PeerVersion::classify(input.protocol_version.as_deref()),
             PeerVersion::UnsupportedMajor(_)
