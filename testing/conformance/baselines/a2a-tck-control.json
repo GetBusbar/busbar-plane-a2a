@@ -1,0 +1,30 @@
+{
+  "schema": "busbar.conformance.baseline/1",
+  "suite": "a2aproject/a2a-tck",
+  "leg": "control",
+  "applies_to": "The control leg only: the pinned TCK run directly against its own unmodified reference SUT (sut/a2a-python), --transport jsonrpc,http_json,grpc --level must. The control holds iff that run fails exactly these cases with these messages and nothing else; it goes red if one stops failing. The subject (Busbar) is never judged against this file: it must pass every MUST with zero failures.",
+  "tck": "38ab89eb41e9b309c1ac0a75c8de4962d08bf546",
+  "sdk": {
+    "name": "a2a-sdk",
+    "version": "1.1.2",
+    "commit": "3e6fa6a41d64f0581202df214a0515a0b0194832"
+  },
+  "evidence": "example-private/busbar-release conformance/instruments/a2a-control-evidence/job122245-tck-control.stdout (product pipeline 35235, job 122245: 2 failed, 186 passed, 47 skipped)",
+  "review": "2A-sec + 2A-move, PM-INBOX 20955 (A2A H2): exact control baseline at the current pin; the re-pin to 5e6f37c is its own change and drops the push case",
+  "cases": [
+    {
+      "case": "tests/compatibility/grpc/test_status_codes.py::TestGrpcStatusCodes::test_push_not_supported_returns_unimplemented",
+      "requirement": "GRPC-ERR-002",
+      "transport": "grpc",
+      "expected": "GRPC-ERR-002 [A2A error types mapped to correct gRPC status codes] failed on grpc: gRPC status mismatch: expected PushNotificationNotSupportedError (UNIMPLEMENTED), got FAILED_PRECONDITION",
+      "why": "the reference SUT answers an unsupported push-notification config with FAILED_PRECONDITION, not UNIMPLEMENTED"
+    },
+    {
+      "case": "tests/compatibility/grpc/test_status_codes.py::TestGrpcStatusCodes::test_version_not_supported_returns_unimplemented",
+      "requirement": "GRPC-ERR-002",
+      "transport": "grpc",
+      "expected": "GRPC-ERR-002 [A2A error types mapped to correct gRPC status codes] failed on grpc: Server MUST return VersionNotSupportedError (UNIMPLEMENTED) for unsupported A2A-Version, but processed the request normally",
+      "why": "sut_agent.py installs no version interceptor, so a2a-version 99.0 is accepted"
+    }
+  ]
+}
