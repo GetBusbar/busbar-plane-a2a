@@ -994,7 +994,18 @@ impl Answer {
             return Some(SameLeg::Refused);
         };
         if repeated_keys(&root) {
-            return Some(SameLeg::Repeated);
+            // An error the translated reader reads is answered as its normalized error (one reading, re-encoded);
+            // anything else it would re-encode as a payload, so it is the invalid answer.
+            let error = root.get("error");
+            let errs = match self.from.binding {
+                Binding::JsonRpc => error.is_some_and(|e| !e.is_null()),
+                Binding::Rest | Binding::Grpc => error.is_some_and(Value::is_object),
+            };
+            return Some(if errs {
+                SameLeg::Refused
+            } else {
+                SameLeg::Repeated
+            });
         }
         let refused = match self.payload(&root, status) {
             Ok(value) => checked_payload(self.op, self.from, value).is_err(),
