@@ -5,6 +5,12 @@
 //! Technology Compatibility Kit, `a2aproject/a2a-tck` at [`TCK_REF`], judging this plane as core
 //! serves it. It writes `$CONFORMANCE_OUT/verdict.json`; `pass` only when every leg held.
 //!
+//!   CONTROL           the TCK directly against its own unmodified reference SUT, run as the subject
+//!                     is (all three bindings, MUST). At this pin the reference fails two of its own
+//!                     gRPC MUST cases, so the control holds iff it fails EXACTLY the cases of
+//!                     `testing/conformance/baselines/a2a-tck-control.json` (keyed on the TCK commit
+//!                     and the reference SDK) and nothing else; it goes red if one stops failing
+//!                     (2A H2). The baseline never touches the subject. See `control.rs`.
 //!   NEGATIVE CONTROL  the TCK's own SUT agent behind a front that answers JSON-RPC 1.0. The TCK must
 //!                     grade it red, with a failed MUST that names the injected version: an
 //!                     instrument that cannot fail a broken peer would make the subject's green
@@ -40,6 +46,7 @@
 //! Its pinned commit is stated here and checked against the image's. A missing or different
 //! instrument is a FAILURE, never a skip. Nothing here builds core.
 
+mod control;
 mod http;
 mod judges;
 mod sign;
@@ -54,9 +61,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// `a2aproject/a2a-tck`, by commit (a tag is mutable; a commit is not). The suite defines what
-/// "conformant" means here, so a silent upgrade would silently change the answer.
-const TCK_REF: &str = "38ab89eb41e9b309c1ac0a75c8de4962d08bf546";
+// `a2aproject/a2a-tck`, by commit (a tag is mutable; a commit is not). The suite defines what
+// "conformant" means here, so a silent upgrade would silently change the answer. The control
+// baseline is keyed on it (control.rs).
+use control::TCK_REF;
+
+/// The subject's MUST run counts (pytest's own summary), for the report.
+static SUBJECT_COUNTS: OnceLock<control::Counts> = OnceLock::new();
 
 /// `a2aproject/a2a-tck` tag `0.3.0.beta6` (the A2A 0.3 line), by commit. `1.0.0.alpha3` is the tag that
 /// contains [`TCK_REF`]; the two kits are different generations of the instrument.
@@ -719,6 +730,35 @@ fn run_tck03(i: &Instrument, dir: &Path, sut_url: &str) -> Res<(i32, Value)> {
 // NEGATIVE CONTROL
 // ------------------------------------------------------------------------------------------------
 
+/// THE CONTROL (2A H2): the pinned TCK directly against its own reference SUT, as the subject is
+/// run. It holds iff the reference fails exactly the baseline's cases (control.rs).
+fn control(i: &Instrument, work: &Path) -> Res<String> {
+    let b = control::baseline(control::BASELINE_TEXT)?;
+    let venv = i
+        .sut_python
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("the reference SUT's interpreter is not in a venv")?;
+    control::keyed(&b, TCK_REF, control::sdk_version(venv).as_deref())?;
+    let dir = work.join("control");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let (_sut, sut) = start_sut(i, &dir)?;
+    let (code, _) = run_tck(
+        i,
+        &dir,
+        &format!("http://127.0.0.1:{sut}"),
+        &["--transport", "jsonrpc,http_json,grpc", "--level", "must"],
+    )?;
+    let log = std::fs::read_to_string(dir.join("tck.txt"))
+        .map_err(|e| format!("the control's TCK log: {e}"))?;
+    control::held(&b, &control::failures(&log)).map(|note| {
+        format!(
+            "{note} (TCK exit {code}; reference a2a-sdk {} at {})",
+            b.sdk_version, b.sdk_commit
+        )
+    })
+}
+
 fn negative_control(i: &Instrument, work: &Path) -> Res<String> {
     let dir = work.join("negative-control");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1341,6 +1381,13 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
             must = Some(run?);
         }
     }
+    if let Some(c) = std::fs::read_to_string(dir.join("tck-must").join("tck.txt"))
+        .ok()
+        .as_deref()
+        .and_then(control::counts)
+    {
+        let _ = SUBJECT_COUNTS.set(c);
+    }
     let (code, report) = must.ok_or("the MUST run did not happen")?;
     // Unlike the 1.0 kit, the 0.3 kit posts its raw JSON-RPC cases directly to
     // --sut-url. Give it the plane's endpoint, not the origin's unrelated `/`
@@ -1411,6 +1458,7 @@ fn main() -> ExitCode {
                 if suite == "a2a-0.3" {
                     legs = tck03::run(&i, &work);
                 } else {
+                    legs.push(("control", control(&i, &work)));
                     legs.push(("negative-control", negative_control(&i, &work)));
                     legs.push(("subject", subject(&i, &work)));
                 }
@@ -1451,7 +1499,7 @@ fn main() -> ExitCode {
     let reason = if pass {
         match &third_party {
             Some(_) => format!("the judge detected the injected JSON-RPC 1.0 in a passing reference case and passed {subject_was}"),
-            None => format!("the TCK graded the broken peer red with the injected violation named, and passed {subject_was}, fronting the TCK's own SUT agent, on every binding"),
+            None => format!("the reference SUT failed exactly its control baseline, the TCK graded the broken peer red with the injected violation named, and passed {subject_was}, fronting the TCK's own SUT agent, on every binding"),
         }
     } else {
         failed.join("; ")
@@ -1466,7 +1514,7 @@ fn main() -> ExitCode {
         "status": if pass { "pass" } else { "fail" },
         "armed": !(profile03 || third_party.is_some()) || controls_held,
         "standard": third_party.as_ref().map_or(if suite == "a2a-0.3" { "Agent2Agent (A2A) protocol, specification v0.3" } else { "Agent2Agent (A2A) protocol, specification v1.0" }, |t| t.0.as_str()),
-        "plan": if profile03 { format!("the full pinned 0.3 kit over jsonrpc,rest against its own unmodified reference directly, a JSON-RPC 1.0 corrupting front of that reference, and {plan_subject} through the credential front; only a passing reference case failing on the injected response proves the negative") } else if third_party.is_some() { format!("the pinned third-party A2A judge against its own reference agent, a JSON-RPC 1.0 corrupting front of that reference, and {plan_subject} through the credential front. The negative control requires a passing reference case to fail with evidence of the injected version. The raw no-credential result is kept in counts.json.") } else { format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; negative control: the same TCK must grade a JSON-RPC 1.0 peer red") },
+        "plan": if profile03 { format!("the full pinned 0.3 kit over jsonrpc,rest against its own unmodified reference directly, a JSON-RPC 1.0 corrupting front of that reference, and {plan_subject} through the credential front; only a passing reference case failing on the injected response proves the negative") } else if third_party.is_some() { format!("the pinned third-party A2A judge against its own reference agent, a JSON-RPC 1.0 corrupting front of that reference, and {plan_subject} through the credential front. The negative control requires a passing reference case to fail with evidence of the injected version. The raw no-credential result is kept in counts.json.") } else { format!("a2aproject/a2a-tck (upstream, from the CI image) against {plan_subject}, fronting the TCK's own SUT agent over JSON-RPC, HTTP+JSON and gRPC; control: the same TCK against its own reference SUT must fail exactly the cases of testing/conformance/baselines/a2a-tck-control.json; negative control: the same TCK must grade a JSON-RPC 1.0 peer red") },
         "spec_version": if profile03 { format!("a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)") } else { third_party.as_ref().map_or_else(|| format!("a2a-tck@{TCK_REF} (A2A 1.0, tag 1.0.0.alpha3); a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta6)"), |t| t.1.clone()) },
         "reason": reason,
     });
@@ -1476,6 +1524,38 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     println!("{text}");
+    // The suite's own counts and both controls, for busbar-conformance gate's row (g5).
+    if suite == "a2a" {
+        let leg = |name: &str| {
+            legs.iter()
+                .find(|(l, _)| *l == name)
+                .map(|(_, r)| r.is_ok())
+        };
+        let control_state = match leg("control") {
+            Some(true) => "pass",
+            Some(false) => "fail",
+            None => "not-run",
+        };
+        let negative = match leg("negative-control") {
+            Some(true) => "graded-red",
+            Some(false) => "not-red",
+            None => "not-run",
+        };
+        let cases = control::baseline(control::BASELINE_TEXT)
+            .ok()
+            .map(|b| b.cases.len());
+        let report = control::report(
+            SUBJECT_COUNTS.get().copied(),
+            control_state,
+            negative,
+            cases,
+        );
+        let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+        if let Err(e) = std::fs::write(out.join("report.json"), text) {
+            eprintln!("a2a: the report could not be written: {e}");
+            return ExitCode::from(2);
+        }
+    }
     if pass {
         ExitCode::SUCCESS
     } else {
