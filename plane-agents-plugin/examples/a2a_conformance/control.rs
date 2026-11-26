@@ -5,7 +5,7 @@
 //!
 //! The control is the pinned a2a-tck run directly against its own unmodified reference SUT
 //! (`sut/a2a-python`), exactly as the subject is run: `--transport jsonrpc,http_json,grpc --level
-//! must`. At this pin the reference fails two of its own gRPC MUST cases (GRPC-ERR-002), so the
+//! must`. At this pin the reference fails one of its own gRPC MUST cases (GRPC-ERR-002), so the
 //! control holds iff that run fails EXACTLY the cases of [`BASELINE_FILE`] with their messages and
 //! nothing else, and it goes red the moment one of them stops failing (the baseline must then drop
 //! it). The baseline is keyed on the TCK commit and the reference SDK; another pin is refused. It
@@ -19,10 +19,10 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-/// `a2aproject/a2a-tck` main by commit, on the 1.0 line (tag `1.0.0.alpha3` contains it).
-pub const TCK_REF: &str = "38ab89eb41e9b309c1ac0a75c8de4962d08bf546";
+/// `a2aproject/a2a-tck` main by commit (past tag `1.0.0.alpha3`; requires Python >=3.15, staged by the gate's a2a-stage.sh).
+pub const TCK_REF: &str = "5e6f37c2d38eb3d7684686243c34d365c83df49b";
 pub const TCK_NAME: &str = "a2aproject/a2a-tck";
-pub const TCK_VERSION: &str = "1.0.0.alpha3";
+pub const TCK_VERSION: &str = "1.0.0";
 /// The control leg's exact baseline, in the repository.
 pub const BASELINE_FILE: &str = "testing/conformance/baselines/a2a-tck-control.json";
 pub const BASELINE_TEXT: &str =
