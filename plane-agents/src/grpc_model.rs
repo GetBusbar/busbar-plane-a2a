@@ -352,12 +352,27 @@ where
     sonic_rs::from_slice(&json).map_err(RpcFail::invalid_params_detail)
 }
 
+/// ProtoJSON read into a pbjson message. pbjson reads every number member through an untagged
+/// "string or number" enum, which serde buffers; under the fleet's `arbitrary_precision` feature
+/// `sonic_rs::from_slice` turns on raw numbers, and a buffered raw number is a one-entry map that
+/// neither arm matches ("data did not match any variant of untagged enum Content"), so every request
+/// or answer with a number member (`historyLength`, a timestamp's nanos) was refused. This reader is
+/// `from_slice` without raw numbers: integers still arrive exact (u64/i64), and the whole input must be
+/// one UTF-8 JSON document, as `from_slice` requires.
+fn from_proto_json<M: serde::de::DeserializeOwned>(json: &[u8]) -> sonic_rs::Result<M> {
+    let text = std::str::from_utf8(json).map_err(<sonic_rs::Error as serde::de::Error>::custom)?;
+    let mut de = sonic_rs::Deserializer::from_str(text);
+    let message = de.deserialize()?;
+    de.end()?;
+    Ok(message)
+}
+
 fn encode<M>(value: &impl serde::Serialize) -> Result<Vec<u8>, RpcFail>
 where
     M: prost::Message + Normal + serde::de::DeserializeOwned,
 {
     let bytes = sonic_rs::to_vec(value).map_err(RpcFail::invalid_params_detail)?;
-    let mut message: M = sonic_rs::from_slice(&bytes)
+    let mut message: M = from_proto_json(&bytes)
         .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
     message
         .normal()
@@ -410,7 +425,7 @@ where
             "the request cannot be stated on the agent's gRPC interface: {why}"
         ))
     };
-    let mut message: M = sonic_rs::from_slice(json).map_err(|e| refused(&e))?;
+    let mut message: M = from_proto_json(json).map_err(|e| refused(&e))?;
     message.normal().map_err(|e| refused(&e))?;
     Ok(message.encode_to_vec())
 }
