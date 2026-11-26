@@ -504,13 +504,15 @@ fn observe_run<W: Writer>(input: &[u8], flags: u32, out: &mut W) -> Result<bool,
     if flags & plane::RQ_PROJECT != 0 {
         let conversation = submission.conversation().map_err(|_| Fail::unsupported())?;
         run_facts(&submission, &conversation, content, out)?;
+        put_tool_count(submission.tools() as u64, out)?;
         out.put(generic::CONVERSATION, &conversation)?;
     }
     Ok(true)
 }
 
 /// The PJ_* facts of a browser run whose CONVERSATION is `conversation` (its messages, as the agent is sent them):
-/// the conversation is the run's whole history, so it is lossless and a rewrite replaces it whole.
+/// the conversation is the run's whole history, so it is lossless and a rewrite replaces it whole. Facts only, so
+/// a `rewrite` answer states them too; the `request` answer adds the tool count ([`put_tool_count`]).
 fn run_facts<W: Writer>(
     submission: &RunSubmission<'_>,
     conversation: &[u8],
@@ -533,11 +535,6 @@ fn run_facts<W: Writer>(
         });
     out.put_fact(fact::PJ_TOTAL_CHARS, text.chars().count() as u64)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, submission.messages())?;
-    out.put_pair(
-        busbar_plugin_abi::plane::tag::PROJECT_FIELD,
-        crate::content::TOOL_COUNT_KEY,
-        submission.tools().to_string().as_bytes(),
-    )?;
     out.put_fact(fact::PJ_SYSTEM_CHARS, system_chars)?;
     out.put_fact(fact::PJ_STREAM, 1)?;
     out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
@@ -1904,6 +1901,7 @@ fn project<'r, W: Writer>(
         return Ok(());
     };
     put_facts(p.total_chars, p.stream, content, out)?;
+    put_tool_count(Projection::TOOLS, out)?;
     out.put(generic::CONVERSATION, &p.conversation)?;
     Ok(())
 }
@@ -1923,7 +1921,8 @@ fn submission<'a>(
     ContentFacts::submission(op, params)
 }
 
-/// The PJ_* size facts of a request whose params are `total_chars` long as JSON text.
+/// The PJ_* size facts of a request whose params are `total_chars` long as JSON text. Facts only: a `rewrite`
+/// answer re-states them, and the `request` answer adds the tool count ([`put_tool_count`]).
 fn put_facts<W: Writer>(
     total_chars: u64,
     stream: bool,
@@ -1932,16 +1931,23 @@ fn put_facts<W: Writer>(
 ) -> Result<(), Fail> {
     out.put_fact(fact::PJ_TOTAL_CHARS, total_chars)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, Projection::MESSAGES)?;
-    out.put_pair(
-        busbar_plugin_abi::plane::tag::PROJECT_FIELD,
-        crate::content::TOOL_COUNT_KEY,
-        Projection::TOOLS.to_string().as_bytes(),
-    )?;
     out.put_fact(fact::PJ_SYSTEM_CHARS, Projection::SYSTEM_CHARS)?;
     out.put_fact(fact::PJ_STREAM, u64::from(stream))?;
     // The params as JSON text, read back whole by `projection::rewritten`: the conversation is lossless.
     out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
     content.project(out)
+}
+
+/// The projection's `tool_count`, the PROJECT_FIELD this plane declares (D_PROJECT_KEY): stated in a `request`
+/// answer under RQ_PROJECT only. Core takes a PROJECT_FIELD in no other answer (a `rewrite` answer stating one is
+/// a plane fault), so the rewrite paths re-state the facts without it.
+fn put_tool_count<W: Writer>(tools: u64, out: &mut W) -> Result<(), Fail> {
+    out.put_pair(
+        busbar_plugin_abi::plane::tag::PROJECT_FIELD,
+        crate::content::TOOL_COUNT_KEY,
+        tools.to_string().as_bytes(),
+    )?;
+    Ok(())
 }
 
 /// A rewrite that does not fit this request: REFUSED R_INVALID, and core keeps the original.
