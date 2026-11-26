@@ -954,7 +954,9 @@ fn native_push_the_callback_is_public_so_the_agents_own_bearer_is_judged_by_the_
     assert_eq!(pushed(&[]).auth, plane::CALLER_PUBLIC);
     assert!(pushed(&[]).identity.is_empty());
     let (_, token) = register!(port, "t1", "far-1");
-    let event = br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#;
+    // A report that moves the task (it is held `working`): the same state again is never pushed (see
+    // native_push_an_event_is_pushed_once_and_never_again_by_the_plane), so only a move shows the delivery.
+    let event = br#"{"id":"far-1","kind":"task","status":{"state":"input-required"}}"#;
 
     // A token busbar never issued: the plane saw it and refuses it in its own words.
     let foreign = push_event!(port, "not-a-busbar-token", event, plane::DEST_ALLOWED);
@@ -1154,6 +1156,23 @@ fn native_push_the_json_rpc_set_never_hands_the_agent_the_callers_callback() {
         0,
         "{:?}",
         log.evs.iter().map(|e| e.0).collect::<Vec<_>>()
+    );
+    // INTERFACE-MOVE row 9 (c481628, 0dc0bda): the set states its held PUSH target, and core answers its reference
+    // (P_PUSH) before the trust book's word; a set whose P_PUSH never came is refused when the word arrives.
+    let targets = log.texts("target");
+    assert_eq!(
+        targets.len(),
+        1,
+        "the set states its held PUSH target: {targets:?}"
+    );
+    piece!(
+        port,
+        session,
+        plane::FROM_CORE,
+        0,
+        plane::P_PUSH,
+        target_held(1).as_bytes(),
+        log
     );
     piece!(
         port,

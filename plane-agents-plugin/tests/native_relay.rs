@@ -461,8 +461,9 @@ fn auth_required_task_and_its_explanation_survive_both_bindings() {
 
 #[test]
 fn cancel_roundtrip_records_terminal_state_once_on_both_bindings() {
-    // core.cancel_semantics / core.cancel_is_idempotent: relay the peer's canceled task on
-    // repeated cancellation. Existing caller records, not an untrusted path hint, select it.
+    // core.cancel_semantics: relay the peer's canceled task and record the transition once; a repeated
+    // cancellation of a task already held terminal is answered TaskNotCancelable locally. Existing caller
+    // records, not an untrusted path hint, select it.
     for rpc in [false, true] {
         let host = harness();
         let port = host.open_plane("native-cancel", CANONICAL).expect("open");
@@ -498,6 +499,30 @@ fn cancel_roundtrip_records_terminal_state_once_on_both_bindings() {
                 "the caller's record is keyed by the task"
             );
             out.handles.clear();
+            if held == "canceled" {
+                // A task the caller's record already holds terminal is not cancelable: answered locally
+                // (9401d37, TaskNotCancelableError), with no trust ask, nothing forwarded and no record written.
+                assert!(out.asks.is_empty(), "no trust ask for a local answer");
+                assert!(out.forwards.is_empty(), "nothing is forwarded");
+                assert_eq!(out.statuses, [409]);
+                assert_eq!(out.ends, 1);
+                let refused: serde_json::Value =
+                    serde_json::from_slice(&out.body).expect("a JSON refusal");
+                if rpc {
+                    assert_eq!(refused["id"], 7, "{refused}");
+                    assert_eq!(refused["error"]["code"], -32002, "{refused}");
+                } else {
+                    assert_eq!(refused["error"]["code"], 409, "{refused}");
+                    assert_eq!(
+                        refused["error"]["details"][0]["reason"], "TASK_NOT_CANCELABLE",
+                        "{refused}"
+                    );
+                }
+                port.end(session, &mut |item| out.take(item)).expect("end");
+                assert!(out.stores.is_empty(), "a refusal records no transition");
+                host.assert_needs_declared("native-cancel");
+                continue;
+            }
             let far = gated!(port, session, out, false);
             // The agent is sent its own id for the task, never busbar's.
             let call = far.call();
@@ -536,14 +561,7 @@ fn cancel_roundtrip_records_terminal_state_once_on_both_bindings() {
             port.end(session, &mut |item| out.take(item)).expect("end");
             out.answered(200, "application/json", &bytes, "far-t1", "t1");
             assert!(out.facts.is_empty(), "cancel does not create a new task");
-            if held == "working" {
-                out.task("t1", "far-t1", "canceled", 300);
-            } else {
-                assert!(
-                    out.stores.is_empty(),
-                    "repeated state is not another transition"
-                );
-            }
+            out.task("t1", "far-t1", "canceled", 300);
             host.assert_needs_declared("native-cancel");
         }
     }
@@ -677,11 +695,14 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
             .expect("split SSE");
         }
         assert_eq!(out.ends, 0, "no premature end between event fragments");
+        // Each delivered state transition is recorded as its whole event arrives (dcffcdd), never from a
+        // fragment: the working task at its first event and the completed one at the final status update, each a
+        // record and one chain entry, all before P_END.
         assert_eq!(
             out.stores.len(),
-            2,
-            "the task is recorded once mid-stream, at its first whole event (never from a fragment): its record \
-             and one chain entry"
+            4,
+            "the task is recorded at its first whole event and again at its terminal event: a record and one \
+             chain entry each"
         );
         port.piece(
             &mut session,

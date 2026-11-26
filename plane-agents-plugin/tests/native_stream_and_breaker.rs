@@ -679,7 +679,10 @@ fn a_retry_after_an_incomplete_event_relays_and_records_the_new_stream() {
             .iter()
             .map(|(class, amount, ..)| (class.clone(), *amount))
             .collect::<Vec<_>>(),
+        // The retried stream's first whole event names the fresh task: counted once (`tasks`, 11f9be7); the
+        // abandoned fragment named none.
         [
+            ("tasks".to_owned(), 1),
             ("a2a.request_bytes".to_owned(), (2 * MESSAGE.len()) as u64),
             (
                 "a2a.response_bytes".to_owned(),

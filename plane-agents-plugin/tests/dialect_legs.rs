@@ -994,9 +994,11 @@ fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
                     b"the%20upstream%20disconnected".to_vec()
                 )
             );
+            // The fresh task its first event names is counted once (`tasks`, 11f9be7), before the bytes.
             assert_eq!(
                 seen.usage,
                 [
+                    ("tasks".to_owned(), 1),
                     ("a2a.request_bytes".to_owned(), sent),
                     (
                         "a2a.response_bytes".to_owned(),
