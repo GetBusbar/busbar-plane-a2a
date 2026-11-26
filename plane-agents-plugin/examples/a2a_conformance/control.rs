@@ -30,6 +30,7 @@ pub const BASELINE_TEXT: &str =
 pub const REPORT_SCHEMA: &str = "busbar.conformance.report/1";
 
 /// One case the reference is expected to fail.
+#[derive(Debug)]
 pub struct Case {
     pub case: String,
     pub requirement: String,
@@ -38,6 +39,7 @@ pub struct Case {
     pub expected: String,
 }
 
+#[derive(Debug)]
 pub struct Baseline {
     pub tck: String,
     pub sdk_version: String,
