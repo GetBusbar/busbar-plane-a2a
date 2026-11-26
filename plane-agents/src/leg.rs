@@ -611,6 +611,17 @@ impl Output {
     }
 }
 
+/// Why the translated reader refuses a screened answer on the caller's own leg (PLUG-A2A-SAME-LEG-SCREEN).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SameLeg {
+    /// The reader refuses it: answered as the translated path answers it.
+    Refused,
+    /// A member name repeats: answered as an invalid answer (the reader would take one of the readings).
+    Repeated,
+}
+
+const REPEATED: &str = "the agent's answer repeats a member name";
+
 /// A failure can carry readable error facts or leave the answer's content unread.
 #[derive(Clone)]
 enum ReadFailure {
@@ -749,9 +760,9 @@ impl Answer {
             let mut searched = self.searched;
             while let Some(len) = crate::session::event_len(&self.held[done..], searched) {
                 let frame = &self.held[done..done + len];
-                if let Some(output) = self.output.as_mut().filter(|_| self.from == self.to) {
-                    output.relay_event(self.from.binding, frame);
-                    events.push(frame.to_vec());
+                if self.output.is_some() && self.from == self.to {
+                    let frame = frame.to_vec();
+                    events.push(self.screened_event(frame));
                 } else if let Some(data) = sse_data(frame) {
                     let event = self.read_event(&data);
                     events.push(event);
@@ -781,13 +792,8 @@ impl Answer {
                     }
                     events.push(self.event(Err(fail)));
                 }
-            } else if let Some(output) = self
-                .output
-                .as_mut()
-                .filter(|_| self.from == self.to && !held.is_empty())
-            {
-                output.relay_event(self.from.binding, &held);
-                events.push(held);
+            } else if self.output.is_some() && self.from == self.to && !held.is_empty() {
+                events.push(self.screened_event(held));
             } else if let Some(data) = sse_data(&held) {
                 events.push(self.read_event(&data));
             }
@@ -812,7 +818,36 @@ impl Answer {
                 }
             }
         }
-        if let Some(output) = self.output.as_mut().filter(|_| same_dialect) {
+        // PLUG-A2A-SAME-LEG-SCREEN (2A-sec ruling a): a screened answer on the caller's own leg is read by the
+        // translated path's reader first. One it refuses (an ambiguous wrapper, an error beside a result, repeated
+        // keys, a malformed error, not one JSON document) is a parser differential: the hook would judge one reading
+        // and the caller read another. It is answered as the translated path answers it (normalized, 502 -32006 for
+        // an unreadable shape) and its output is unread. One it accepts is relayed byte for byte (003f2ac).
+        let rejected = if same_dialect && self.output.is_some() {
+            self.same_leg_rejected(&held, self.status)
+        } else {
+            None
+        };
+        if rejected.is_some() {
+            self.mark_unread();
+        }
+        if rejected == Some(SameLeg::Repeated) {
+            // The translated reader would read one of the repeated members and answer it; the caller might
+            // read the other. Neither reading is relayed.
+            let fail = ReadFailure::invalid(REPEATED);
+            self.project(Err(&fail));
+            let fail = fail.into_rpc();
+            return End::Whole {
+                status: fail.http,
+                content_type: Cow::Borrowed("application/json"),
+                body: self.error_body(&fail),
+            };
+        }
+        if let Some(output) = self
+            .output
+            .as_mut()
+            .filter(|_| same_dialect && rejected.is_none())
+        {
             output.relay_json(self.from.binding, &held);
             let media = self
                 .relay_media
@@ -948,6 +983,49 @@ impl Answer {
         output.unread |= envelope.len() > 3 || error_object.len() > 2;
         self.project(Err(&ReadFailure::Error(rpc_error(error, status))));
         true
+    }
+
+    /// Whether the translated path's reader refuses `bytes` (a whole answer at `status`, or one event's data at 200)
+    /// from the caller's own leg (PLUG-A2A-SAME-LEG-SCREEN, ruling a). Accepted: one JSON document with no repeated
+    /// member name at any depth, whose payload the operation takes ([`checked_payload`]) or which states one
+    /// well-formed error ([`readable_error`]). Unknown members are not a refusal: they travel unread.
+    fn same_leg_rejected(&self, bytes: &[u8], status: u16) -> Option<SameLeg> {
+        let Ok(root) = json::parse(bytes) else {
+            return Some(SameLeg::Refused);
+        };
+        if repeated_keys(&root) {
+            return Some(SameLeg::Repeated);
+        }
+        let refused = match self.payload(&root, status) {
+            Ok(value) => checked_payload(self.op, self.from, value).is_err(),
+            Err(ReadFailure::Unread(_)) => true,
+            Err(ReadFailure::Error(_)) => !readable_error(self.from.binding, &root),
+        };
+        refused.then_some(SameLeg::Refused)
+    }
+
+    /// One whole event of a screened stream on the caller's own leg: relayed unchanged when the translated reader
+    /// accepts its data (or it has none), else the translated path's event and the output unread.
+    fn screened_event(&mut self, frame: Vec<u8>) -> Vec<u8> {
+        let rejected = sse_data(&frame)
+            .and_then(|data| self.same_leg_rejected(&data, 200).map(|why| (data, why)));
+        if let Some((data, why)) = rejected {
+            self.mark_unread();
+            return match why {
+                SameLeg::Refused => self.read_event(&data),
+                SameLeg::Repeated => self.event(Err(ReadFailure::invalid(REPEATED))),
+            };
+        }
+        if let Some(output) = self.output.as_mut() {
+            output.relay_event(self.from.binding, &frame);
+        }
+        frame
+    }
+
+    fn mark_unread(&mut self) {
+        if let Some(output) = &mut self.output {
+            output.unread = true;
+        }
     }
 
     /// One event's data from a JSON agent, as the relay form's event.
@@ -1232,6 +1310,33 @@ fn members(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
         .as_object()
         .into_iter()
         .flat_map(|object| object.iter())
+}
+
+/// Whether a member name repeats in any object of `value`: the parsed object keeps every occurrence, and a caller's
+/// parser may read another one than ours (the bound depth of [`json::parse`] bounds the recursion).
+fn repeated_keys(value: &Value) -> bool {
+    if let Some(object) = value.as_object() {
+        let mut names: Vec<&str> = object.iter().map(|(name, _)| name).collect();
+        names.sort_unstable();
+        return names.windows(2).any(|pair| pair[0] == pair[1])
+            || object.iter().any(|(_, inner)| repeated_keys(inner));
+    }
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().any(repeated_keys))
+}
+
+/// An error answer the screen reads one way only: an `error` object with an integer `code` and a string `message`,
+/// and no payload beside it (JSON-RPC: no `result` member; HTTP+JSON: `error` is the document's only member).
+fn readable_error(binding: Binding, root: &Value) -> bool {
+    let Some(error) = root.get("error").filter(|error| error.is_object()) else {
+        return false;
+    };
+    let alone = match binding {
+        Binding::JsonRpc => root.get("result").is_none(),
+        Binding::Rest | Binding::Grpc => members(root).all(|(name, _)| name == "error"),
+    };
+    alone && error.get("code").as_i64().is_some() && error.get("message").as_str().is_some()
 }
 
 fn extra(value: &Value, known: &[&str]) -> bool {
