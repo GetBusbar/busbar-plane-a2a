@@ -23,10 +23,8 @@ const AGENT_RPC: u32 = 3;
 const AGENT_REST: u32 = 4;
 
 /// The PJ_* keys a one-turn projection answers.
-const SIZE_FACTS: [u32; 7] = [
+const SIZE_FACTS: [u32; 5] = [
     fact::PJ_TOTAL_CHARS,
-    fact::PJ_MESSAGE_COUNT,
-    fact::PJ_SYSTEM_CHARS,
     fact::PJ_STREAM,
     fact::PJ_TEXT_COMPLETE,
     plane::FACT_KEY_FIRST,
@@ -84,14 +82,12 @@ impl Answer {
         }
     }
 
-    /// The projection's numeric facts for `params`: the five PJ_* size facts, then the plane's own message and
+    /// The projection's numeric facts for `params`: the three PJ_* size facts, then the plane's own message and
     /// part counts (`submitted` = (messages, parts): a submission's, (0, 0) for a task verb).
     fn sized(&self, params: &str, stream: bool, submitted: (usize, usize)) {
         // The safe host exposes FactRef through PlaneOut, but does not re-export its variants.
         let values = [
             params.chars().count(),
-            1,
-            0,
             usize::from(stream),
             1,
             submitted.0,
@@ -102,7 +98,7 @@ impl Answer {
             .zip(values)
             .map(|(key, value)| (key, format!("U({value})")))
             .collect();
-        assert_eq!(self.facts, expected, "the seven numeric projection facts");
+        assert_eq!(self.facts, expected, "the five numeric projection facts");
     }
 
     /// A request answer's projection names the one method as its one tool (the declared `tool_count` field).
