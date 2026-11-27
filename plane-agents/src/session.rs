@@ -50,7 +50,7 @@ use busbar_plugin_abi::records::{
 };
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use sonic_rs::{JsonValueTrait, Value};
 
 use crate::attempt::{classify, Verdict};
 use crate::card_verify::{self, Asked};
@@ -503,7 +503,7 @@ fn observe_run<W: Writer>(input: &[u8], flags: u32, out: &mut W) -> Result<bool,
     content.observe(out)?;
     if flags & plane::RQ_PROJECT != 0 {
         let conversation = submission.conversation().map_err(|_| Fail::unsupported())?;
-        run_facts(&submission, &conversation, content, out)?;
+        run_facts(&conversation, content, out)?;
         put_tool_count(submission.tools() as u64, out)?;
         out.put(generic::CONVERSATION, &conversation)?;
     }
@@ -513,29 +513,15 @@ fn observe_run<W: Writer>(input: &[u8], flags: u32, out: &mut W) -> Result<bool,
 /// The PJ_* facts of a browser run whose CONVERSATION is `conversation` (its messages, as the agent is sent them):
 /// the conversation is the run's whole history, so it is lossless and a rewrite replaces it whole. Facts only, so
 /// a `rewrite` answer states them too; the `request` answer adds the tool count ([`put_tool_count`]).
+/// The run's message count is this plane's own declared fact (`message_count`, [`ContentFacts`]), never a
+/// core projection key.
 fn run_facts<W: Writer>(
-    submission: &RunSubmission<'_>,
     conversation: &[u8],
     content: ContentFacts,
     out: &mut W,
 ) -> Result<(), Fail> {
     let text = std::str::from_utf8(conversation).unwrap_or_default();
-    let read = json::parse(conversation).ok();
-    let system_chars: u64 = read
-        .as_ref()
-        .and_then(|root| root.get("messages"))
-        .and_then(|messages| messages.as_array())
-        .map_or(0, |messages| {
-            messages
-                .iter()
-                .filter(|m| matches!(m.get("role").as_str(), Some("system" | "developer")))
-                .filter_map(|m| m.get("content").and_then(Value::as_str))
-                .map(|t| t.chars().count() as u64)
-                .sum()
-        });
     out.put_fact(fact::PJ_TOTAL_CHARS, text.chars().count() as u64)?;
-    out.put_fact(fact::PJ_MESSAGE_COUNT, submission.messages())?;
-    out.put_fact(fact::PJ_SYSTEM_CHARS, system_chars)?;
     out.put_fact(fact::PJ_STREAM, 1)?;
     out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
     content.project(out)
@@ -1562,7 +1548,7 @@ fn rewrite_run<W: Writer>(s: &mut Call, conversation: &[u8], out: &mut W) -> Res
         messages: submission.messages(),
         parts: submission.parts(),
     };
-    run_facts(&submission, &rewritten, content, out)?;
+    run_facts(&rewritten, content, out)?;
     drop(submission);
     s.body = body;
     Ok(())
@@ -1930,8 +1916,6 @@ fn put_facts<W: Writer>(
     out: &mut W,
 ) -> Result<(), Fail> {
     out.put_fact(fact::PJ_TOTAL_CHARS, total_chars)?;
-    out.put_fact(fact::PJ_MESSAGE_COUNT, Projection::MESSAGES)?;
-    out.put_fact(fact::PJ_SYSTEM_CHARS, Projection::SYSTEM_CHARS)?;
     out.put_fact(fact::PJ_STREAM, u64::from(stream))?;
     // The params as JSON text, read back whole by `projection::rewritten`: the conversation is lossless.
     out.put_fact(fact::PJ_TEXT_COMPLETE, 1)?;
