@@ -438,7 +438,7 @@ A tripped agent answers **HTTP `503`** with a `Retry-After` and a JSON-RPC error
 
 The host counts requests in its shared plane request metric families. The A2A plane declares one push-specific counter, `push_callbacks_refused_total`: refusals (`401`) at its callback endpoint, with no labels. See [Observability](/docs/observability/) for request metrics and [Push notifications](#push-notifications) for the audit records of push delivery outcomes.
 
-For incoming send and stream submissions, the plane reports `submitted_messages_total` and `submitted_parts_total` once on ingress. Each entry in the message’s parts array counts once, including a data part that contains its own JSON arrays. Request projections carry the numeric facts `message_count` and `part_count`. A hook rewrite updates those facts. Billing continues to use the existing usage classes.
+For incoming send and stream submissions, the plane reports `submitted_messages_total` and `submitted_parts_total` once on ingress. Each entry in the message’s parts array counts once, including a data part that contains its own JSON arrays. Request projections carry the numeric facts `message_count` and `part_count`. A hook rewrite updates those facts. Billing continues to use the existing usage classes. A session states its task id as the text fact `task_id`, a key the plane declares (`D_FACT_KEY`); core copies it nowhere.
 
 **Diagnostics.** The plane emits three of its nineteen declared codes. Retired codes are reserved for interpreting older logs. The catalogue entries are in `docs/diagnostics.json`.
 

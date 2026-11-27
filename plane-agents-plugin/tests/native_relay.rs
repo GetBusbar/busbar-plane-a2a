@@ -22,6 +22,8 @@ use gate::{ask, head, Ask, Book, FarEnd, CALL_EXCHANGE, GATE};
 use observed::Observed;
 use support::{harness, request, CANONICAL};
 
+/// The task id fact the plane declares (`D_FACT_KEY` `task_id`, the third of its keys).
+const TASK_ID: u32 = plane::FACT_KEY_FIRST + 2;
 const ROOT_RPC: u32 = 5;
 const ROOT_REST: u32 = 6;
 const AGENT_REST: u32 = 4;
@@ -73,7 +75,7 @@ impl Relay {
                 self.wants.push(key);
             }
             PlaneOut::Fact(key, value) => {
-                assert_eq!(key, plane::F_TASK_ID);
+                assert_eq!(key, TASK_ID);
                 self.facts.push(format!("{value:?}"));
             }
             PlaneOut::Entitle { check, grant } => self.grants.push((check, grant.to_owned())),

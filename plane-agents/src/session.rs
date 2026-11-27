@@ -2053,7 +2053,7 @@ fn reject<W: Writer>(h: &Host, s: &mut Call, bytes: &[u8], out: &mut W) -> Resul
         &record,
     )?;
     chain(h, out, &id, None, REJECTED, "", &agent)?;
-    out.put_fact_text(plane::F_TASK_ID, &id)?;
+    out.put_fact_text(crate::content::TASK_ID, &id)?;
     s.recorded = true;
     s.held_state = Some(REJECTED);
     s.stage = Stage::Answered;
@@ -2541,7 +2541,7 @@ fn record_task<W: Writer>(
     s.pending_context = None;
     s.held_at = at;
     if fresh {
-        out.put_fact_text(plane::F_TASK_ID, id)?;
+        out.put_fact_text(crate::content::TASK_ID, id)?;
         // The agent accepted a fresh task: the session's one task, stated once (`recorded` is set below, so a
         // later record of the same task states no more). USAGE is the running total, and this is all of it.
         wire::usage(out, CLASS_TASKS, 1)?;

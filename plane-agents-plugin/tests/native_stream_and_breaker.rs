@@ -36,6 +36,8 @@ use gate::{ask, head, Ask, Book, FarEnd, CALL_EXCHANGE, GATE};
 use serde_json::{json, Value};
 use support::{harness, request, CANONICAL};
 
+/// The task id fact the plane declares (`D_FACT_KEY` `task_id`, the third of its keys).
+const TASK_ID: u32 = plane::FACT_KEY_FIRST + 2;
 const ROOT_RPC: u32 = 5;
 const ROOT_REST: u32 = 6;
 const MESSAGE: &[u8] =
@@ -87,7 +89,7 @@ impl Caller {
             PlaneOut::Forward { stream } => self.forwards.push(stream),
             PlaneOut::Want(key, _) => assert_eq!(key, plane::W_UPSTREAM),
             PlaneOut::Fact(key, value) => {
-                assert_eq!(key, plane::F_TASK_ID);
+                assert_eq!(key, TASK_ID);
                 self.facts.push(format!("{value:?}"));
             }
             PlaneOut::Entitle { check, grant } => self.grants.push((check, grant.to_owned())),
@@ -1279,7 +1281,7 @@ fn a_fresh_task_reports_one_task_once() {
         agent!(port, session, out, plane::P_END, &[]);
         port.end(session, &mut |item| out.take(item)).expect("end");
         assert_eq!(out.tasks(), [ONE_TASK], "one task, stated once");
-        assert_eq!(out.facts.len(), 1, "one F_TASK_ID fact");
+        assert_eq!(out.facts.len(), 1, "one task id fact");
         host.assert_needs_declared("tasks-stream");
 
         // A unary send: counted when the answer that names the task ends.
@@ -1311,7 +1313,7 @@ fn a_fresh_task_reports_one_task_once() {
         port.end(session, &mut |item| out.take(item)).expect("end");
         assert_eq!(out.statuses, [200]);
         assert_eq!(out.tasks(), [ONE_TASK]);
-        assert_eq!(out.facts.len(), 1, "one F_TASK_ID fact");
+        assert_eq!(out.facts.len(), 1, "one task id fact");
         host.assert_needs_declared("tasks-send");
 
         // A send the agent answers with a message: no task was made, so none is counted.
