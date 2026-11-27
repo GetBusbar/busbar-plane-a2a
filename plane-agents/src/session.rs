@@ -205,6 +205,9 @@ pub struct Call {
     base: String,
     sent_bytes: u64,
     received_bytes: u64,
+    /// The request and response bytes already stated as LEDGER rows: each statement adds only what grew.
+    stated_sent: crate::ledger::Stated,
+    stated_received: crate::ledger::Stated,
     grpc_pending: Vec<u8>,
     /// How much of `grpc_pending` was searched without finding an event's end.
     grpc_searched: usize,
@@ -2446,9 +2449,12 @@ fn grpc_unary(s: &mut Call) -> Result<(Vec<u8>, task::Seen), RpcFail> {
     }
 }
 
-fn report_usage<W: Writer>(s: &Call, out: &mut W) -> Result<(), Fail> {
-    wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
-    wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)
+/// The exchange's bytes as LEDGER rows: what grew since the last statement (core sums the rows per request).
+fn report_usage<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
+    s.stated_sent.put(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
+    s.stated_received
+        .put(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
+    Ok(())
 }
 
 /// The operations whose answer names a task the plane keeps a record of: a create (or a message continuing a
@@ -2527,8 +2533,8 @@ fn record_task<W: Writer>(
     if fresh {
         out.put_fact_text(crate::content::TASK_ID, id)?;
         // The agent accepted a fresh task: the session's one task, stated once (`recorded` is set below, so a
-        // later record of the same task states no more). USAGE is the running total, and this is all of it.
-        wire::usage(out, CLASS_TASKS, 1)?;
+        // later record of the same task states no more): one LEDGER row of 1.
+        crate::ledger::put(out, CLASS_TASKS, 1)?;
     }
     if let Some(moved) = moved {
         // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
@@ -5331,7 +5337,7 @@ mod submission_tests {
                         assert!(labels.is_empty());
                         counters.push((obs.id, obs.value));
                     }
-                    tag::USAGE => panic!("submitted content is not a usage class"),
+                    crate::ledger::LEDGER => panic!("submitted content is not a ledger thing"),
                     _ => {}
                 }
             }

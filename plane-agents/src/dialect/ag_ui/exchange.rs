@@ -28,9 +28,9 @@ pub struct RunExchange {
     sent: u64,
     /// Upstream body bytes: what the agent sent, on either line.
     received: u64,
-    /// The (request, response) bytes last stated as USAGE. USAGE is cumulative (the last value per class wins), so
-    /// the running totals are restated whenever they moved; None until the first statement.
-    stated: Option<(u64, u64)>,
+    /// The request and response bytes already stated as LEDGER rows: each statement adds only what grew.
+    stated_sent: crate::ledger::Stated,
+    stated_received: crate::ledger::Stated,
 }
 
 #[derive(Default)]
@@ -96,7 +96,8 @@ impl RunExchange {
             screen,
             chat,
             received: 0,
-            stated: None,
+            stated_sent: crate::ledger::Stated::default(),
+            stated_received: crate::ledger::Stated::default(),
         })
     }
 
@@ -265,15 +266,12 @@ impl RunExchange {
         )
     }
 
-    /// The running totals as USAGE, unless they are the ones last stated.
+    /// The bytes as LEDGER rows: what grew since the last statement, nothing when neither grew.
     fn usage(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
-        let totals = (self.sent, self.received);
-        if self.stated == Some(totals) {
-            return Ok(());
-        }
-        self.stated = Some(totals);
-        wire::usage(out, CLASS_REQUEST_BYTES, self.sent)?;
-        wire::usage(out, CLASS_RESPONSE_BYTES, self.received)
+        self.stated_sent.put(out, CLASS_REQUEST_BYTES, self.sent)?;
+        self.stated_received
+            .put(out, CLASS_RESPONSE_BYTES, self.received)?;
+        Ok(())
     }
 }
 

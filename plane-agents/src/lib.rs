@@ -156,15 +156,11 @@ pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 /// message continuing a task, an answer that names no task and a submission refused before it reached the
 /// agent make none.
 pub(crate) const CLASS_TASKS: &str = "tasks";
-/// The usage classes this plane ledgers (D_USAGE_CLASS), each with its physical unit: its unit set. Each is a
-/// unit in the one list, priced, limited and budgeted under its own name; the plane declares no sum. None states
-/// a finite `expected_units`: a submission makes a task only when the agent's answer names a fresh one, so a
-/// request's count is not known in advance.
-pub(crate) const USAGE_CLASSES: [(u32, &str); 3] = [
-    (plane::UNIT_BYTES, CLASS_REQUEST_BYTES),
-    (plane::UNIT_BYTES, CLASS_RESPONSE_BYTES),
-    (plane::UNIT_COUNT, CLASS_TASKS),
-];
+/// The things this plane counts (generic `D_LEDGER`, SDK rc.2): each is priced, limited and budgeted by core's
+/// rate card under its own name, price-required; the plane declares no sum and states no expectation (core takes a
+/// request's expected use from the operator's config).
+pub(crate) const LEDGER_THINGS: [&str; 3] =
+    [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES, CLASS_TASKS];
 
 /// The routes this plane serves: id, method bits, caller class, path pattern. Core owns the listener, the path
 /// claims and the authentication; the plane only names what it takes.
@@ -574,8 +570,8 @@ impl Open for A2a {
         d.item_text(plane::tag::D_MOUNT, MOUNT);
         d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
-        for (unit, class) in USAGE_CLASSES {
-            d.item(tag::D_USAGE_CLASS, &wire::usage_class_body(unit, class));
+        for thing in LEDGER_THINGS {
+            d.item(ledger::D_LEDGER, &ledger::decl_body(thing, 0));
         }
     }
 }
