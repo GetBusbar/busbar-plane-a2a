@@ -4685,6 +4685,67 @@ mod grpc_conformance {
         },
     );
 
+    /// A fresh task's one LEDGER row (`tasks` 1) is stated once even when the answer carrying it fills
+    /// partway after it (core keeps the rows it took): the next answer for the task states no second row, so
+    /// the session bills one task.
+    #[test]
+    fn a_fresh_task_row_a_partly_filled_answer_carried_is_not_stated_again() {
+        use busbar_plugin_abi::records::Fixed;
+        let fresh = || Call {
+            op: Op::Send,
+            agent: Some("vendor".into()),
+            ids: Some(task::Ids {
+                ours: "task-ours".into(),
+                far: Some("task-far".into()),
+            }),
+            ..Call::default()
+        };
+        let seen = || task::Seen {
+            id: Some("task-far".into()),
+            context: None,
+            state: Some("working"),
+        };
+        let tasks = |records: &[u8]| -> u64 {
+            Records::new(records)
+                .flatten()
+                .filter(|r| r.tag == crate::ledger::LEDGER)
+                .filter_map(|r| crate::ledger::row(r.body))
+                .filter(|(thing, _)| *thing == CLASS_TASKS)
+                .map(|(_, n)| n)
+                .sum()
+        };
+        // The whole answer, and the room up to the end of its task row: a later record does not fit.
+        let mut whole = Reply::new();
+        record_task(&HOST, &mut fresh(), &mut whole, seen(), None).expect("record");
+        assert_eq!(tasks(whole.as_bytes()), 1);
+        let mut upto = Reply::new();
+        let mut later = false;
+        for rec in Records::new(whole.as_bytes()).flatten() {
+            if later {
+                break;
+            }
+            upto.put(rec.tag, rec.body).expect("room");
+            later = rec.tag == crate::ledger::LEDGER;
+        }
+        assert!(
+            upto.as_bytes().len() < whole.as_bytes().len(),
+            "a record follows the task row"
+        );
+
+        let mut call = fresh();
+        let mut room = vec![0u8; upto.as_bytes().len()];
+        let mut partial = Fixed::new(&mut room);
+        assert!(record_task(&HOST, &mut call, &mut partial, seen(), None).is_err());
+        let taken = partial.len();
+        let mut next = Reply::new();
+        record_task(&HOST, &mut call, &mut next, seen(), None).expect("record");
+        assert_eq!(
+            tasks(&room[..taken]) + tasks(next.as_bytes()),
+            1,
+            "one task, stated once"
+        );
+    }
+
     #[test]
     fn a_first_context_compares_the_observed_active_row_before_adopting_it() {
         let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
