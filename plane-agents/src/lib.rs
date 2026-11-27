@@ -571,7 +571,7 @@ impl Open for A2a {
         d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
         for thing in LEDGER_THINGS {
-            d.item(ledger::D_LEDGER, &ledger::decl_body(thing, 0));
+            d.ledger(thing, 0);
         }
     }
 }
