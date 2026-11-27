@@ -50,32 +50,44 @@ fn the_stream_ceiling_is_600_seconds() {
     assert_eq!(crate::task::STREAM_CEILING_S, 600);
 }
 
-/// THE PLANE'S UNIT SET (GENERIC UNITS): every usage class it declares is a unit, priced, limited and
-/// budgeted under its own name with no further item. The set is exactly the two byte classes the exchange
-/// reports, in `UNIT_BYTES`, and `tasks`, the fresh tasks the plane accepted, in `UNIT_COUNT`; each is named
-/// once and none states an expected amount (NaN: a submission's task count is not known before its answer).
+/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): the plane declares the things it counts as
+/// generic `D_LEDGER` items and nothing else money-shaped. The set is exactly the two byte things the exchange
+/// counts and `tasks`, the fresh tasks the plane accepted; each is named once, price-required (flags 0). The
+/// retired plane classes (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8) are never stated.
 #[test]
-fn the_unit_set_is_the_two_byte_classes_and_tasks() {
-    use crate::wire::usage_class_body;
+fn the_ledger_things_are_the_two_byte_classes_and_tasks() {
+    use busbar_plugin_abi::host_side::host_vt;
+    use busbar_plugin_abi::plugin::__rt::{host::OutLease, image::Admitted};
+    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_abi::types::Status;
+
+    let image = Admitted::linked(&crate::PLUGIN).expect("the linked plane");
+    let mut lease = OutLease::new(vec![0; 1 << 16], 1 << 20).expect("a lease");
+    assert_eq!(image.describe(&host_vt::HOST, &mut lease), Status::OK);
+    let (things, retired) = lease.with_answer(|answer| {
+        let recs: Vec<_> = Records::new(answer).map(|r| r.expect("framed")).collect();
+        let things: Vec<(String, u32)> = recs
+            .iter()
+            .filter(|r| r.tag == crate::ledger::D_LEDGER)
+            .map(|r| {
+                let (thing, flags) = crate::ledger::decl(r.body).expect("a D_LEDGER body");
+                (thing.to_owned(), flags)
+            })
+            .collect();
+        let retired = recs
+            .iter()
+            .filter(|r| r.tag == 0x0183 || r.tag == 0x01C8)
+            .count();
+        (things, retired)
+    });
     assert_eq!(
-        crate::USAGE_CLASSES,
+        things,
         [
-            (plane::UNIT_BYTES, "a2a.request_bytes"),
-            (plane::UNIT_BYTES, "a2a.response_bytes"),
-            (plane::UNIT_COUNT, "tasks"),
+            ("a2a.request_bytes".to_owned(), 0),
+            ("a2a.response_bytes".to_owned(), 0),
+            ("tasks".to_owned(), 0),
         ]
     );
+    assert_eq!(retired, 0, "no retired plane money item is described");
     assert_eq!(crate::CLASS_TASKS, "tasks");
-    for (i, (_, class)) in crate::USAGE_CLASSES.iter().enumerate() {
-        for (_, other) in &crate::USAGE_CLASSES[i + 1..] {
-            assert_ne!(class, other, "a class is named once");
-        }
-    }
-    for (unit, class) in crate::USAGE_CLASSES {
-        let body = usage_class_body(unit, class);
-        assert_eq!(body[..4], unit.to_le_bytes(), "{class}");
-        let expected = f64::from_le_bytes(body[8..16].try_into().expect("eight bytes"));
-        assert!(expected.is_nan(), "{class}: no expected amount");
-        assert_eq!(&body[16..], class.as_bytes());
-    }
 }

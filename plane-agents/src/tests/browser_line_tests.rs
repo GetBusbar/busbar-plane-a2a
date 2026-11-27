@@ -14,7 +14,6 @@ use busbar_plugin_abi::host::{Host, HostFns};
 use busbar_plugin_abi::host_side::{entry, host_vt};
 use busbar_plugin_abi::plane::{
     self, pack, slot, tag, AttemptRec, AuditRec, EntitleAns, PlaneReq, RefusalRec, Respond,
-    UsageRec,
 };
 use busbar_plugin_abi::plugin::__rt::{
     host::{OpenAnswer, OutLease, Session},
@@ -252,16 +251,13 @@ fn verdicts(records: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// `(class, amount)` of every USAGE stated.
+/// `(thing, count)` of every LEDGER row stated; no retired USAGE is.
 fn usage(records: &[u8]) -> Vec<(String, u64)> {
-    Records::new(records)
-        .flatten()
-        .filter(|r| r.tag == tag::USAGE)
-        .filter_map(|r| {
-            r.pod_tail::<UsageRec>()
-                .ok()
-                .map(|(u, class)| (String::from_utf8_lossy(class).into_owned(), u.amount))
-        })
+    let recs: Vec<_> = Records::new(records).flatten().collect();
+    assert!(!recs.iter().any(|r| r.tag == 0x0118), "no retired USAGE");
+    recs.iter()
+        .filter(|r| r.tag == crate::ledger::LEDGER)
+        .filter_map(|r| crate::ledger::row(r.body).map(|(t, n)| (t.to_owned(), n)))
         .collect()
 }
 
@@ -593,32 +589,32 @@ fn end_bills_a_cancelled_run() {
         1,
         "the run is committed at its first frame"
     );
-    // USAGE is cumulative (the last value per class wins): what the session stated, through `end`.
+    // LEDGER rows add up: what the session stated, through `end`, sums to its totals.
     let mut billed = usage(&relayed);
     billed.extend(usage(&end(s)));
     assert_eq!(
-        last(&billed, CLASS_REQUEST_BYTES),
+        sum(&billed, CLASS_REQUEST_BYTES),
         Some(RUN.len() as u64),
         "{billed:?}"
     );
     assert_eq!(
-        last(&billed, CLASS_RESPONSE_BYTES),
+        sum(&billed, CLASS_RESPONSE_BYTES),
         Some(part.len() as u64),
         "{billed:?}"
     );
 }
 
-/// The last amount stated for `class` (USAGE is cumulative: a later one replaces an earlier one).
-fn last(stated: &[(String, u64)], class: &str) -> Option<u64> {
+/// The sum of the rows stated for `thing` (LEDGER is additive: core sums every row of the request).
+fn sum(stated: &[(String, u64)], thing: &str) -> Option<u64> {
     stated
         .iter()
-        .rev()
-        .find(|(c, _)| c == class)
-        .map(|(_, amount)| *amount)
+        .filter(|(t, _)| t == thing)
+        .map(|(_, count)| *count)
+        .reduce(|a, b| a + b)
 }
 
-/// F (money): a session core drops without calling `end` (abort, timeout, shutdown) is billed from the USAGE already
-/// answered, so every relayed piece states the running totals. (The run line: the fixture stream answers the run it
+/// F (money): a session core drops without calling `end` (abort, timeout, shutdown) is billed from the LEDGER rows
+/// already answered, so every relayed piece states what grew. (The run line: the fixture stream answers the run it
 /// names; the useChat line's run id is random, and its exchange is covered in exchange_tests.)
 #[test]
 fn a_run_dropped_without_end_is_billed_what_was_relayed() {
@@ -644,12 +640,12 @@ fn a_run_dropped_without_end_is_billed_what_was_relayed() {
     )));
     drop(s);
     assert_eq!(
-        last(&billed, CLASS_REQUEST_BYTES),
+        sum(&billed, CLASS_REQUEST_BYTES),
         Some(RUN.len() as u64),
         "{billed:?}"
     );
     assert_eq!(
-        last(&billed, CLASS_RESPONSE_BYTES),
+        sum(&billed, CLASS_RESPONSE_BYTES),
         Some(cut as u64),
         "{billed:?}"
     );
