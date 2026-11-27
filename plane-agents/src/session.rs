@@ -50,7 +50,7 @@ use busbar_plugin_abi::records::{
 };
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use sonic_rs::{JsonValueTrait, Value};
 
 use crate::attempt::{classify, Verdict};
 use crate::card_verify::{self, Asked};
