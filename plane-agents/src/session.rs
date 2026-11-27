@@ -208,6 +208,9 @@ pub struct Call {
     /// The request and response bytes already stated as LEDGER rows: each statement adds only what grew.
     stated_sent: crate::ledger::Stated,
     stated_received: crate::ledger::Stated,
+    /// The fresh task's one LEDGER row was written (set as soon as it is, so an answer that fills after it never
+    /// leads to a second row).
+    task_stated: bool,
     grpc_pending: Vec<u8>,
     /// How much of `grpc_pending` was searched without finding an event's end.
     grpc_searched: usize,
@@ -2532,9 +2535,13 @@ fn record_task<W: Writer>(
     s.held_at = at;
     if fresh {
         out.put_fact_text(crate::content::TASK_ID, id)?;
-        // The agent accepted a fresh task: the session's one task, stated once (`recorded` is set below, so a
-        // later record of the same task states no more): one LEDGER row of 1.
-        crate::ledger::put(out, CLASS_TASKS, 1)?;
+        // The agent accepted a fresh task: the session's one task, one LEDGER row of 1, stated once. The mark moves
+        // as the row is written, not with `recorded` below: an answer that fills after the row (core keeps
+        // what it took) must not lead to a second row.
+        if !s.task_stated {
+            crate::ledger::put(out, CLASS_TASKS, 1)?;
+            s.task_stated = true;
+        }
     }
     if let Some(moved) = moved {
         // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
