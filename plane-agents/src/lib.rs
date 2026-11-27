@@ -511,6 +511,9 @@ impl Open for A2a {
         for name in HEAD_READ {
             plane::head_read(d, name);
         }
+        // D_REWRITE_KEY (SECURITY, PT2b F13G): a hook's REWRITE is read for its `messages` alone
+        // (`projection::rewritten`, `session::rewrite_run`); core hands this plane no REWRITE carrying any other key.
+        plane::rewrite_key(d, "messages");
         // INTERFACE-MOVE row 9 (DATA-PUSH-HELD-TARGET): a push-config set states a held PUSH target and the agent's
         // callback pushes by its reference (`push`); core assembles held push for this instance only on this item.
         plane::held_push(d);
