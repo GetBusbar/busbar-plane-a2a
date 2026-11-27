@@ -126,9 +126,7 @@ impl Log {
             }
             PlaneOut::UpPath(path) => ("up_path", path.as_bytes().to_vec()),
             PlaneOut::UpBody(bytes) => ("up_body", bytes.to_vec()),
-            PlaneOut::Usage { class, amount, .. } => {
-                ("usage", format!("{class}={amount}").into_bytes())
-            }
+            PlaneOut::Ledger { thing, count } => ("usage", format!("{thing}={count}").into_bytes()),
             _ => ("other", Vec::new()),
         };
         self.evs.push(ev);

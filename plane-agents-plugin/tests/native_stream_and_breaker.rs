@@ -60,7 +60,8 @@ struct Caller {
     lookups: Vec<(u32, u32, Vec<u8>)>,
     stores: Vec<(u32, u64, Vec<u8>, Vec<u8>)>,
     deletes: Vec<Vec<u8>>,
-    usage: Vec<(String, u64, u32, u32)>,
+    /// The LEDGER rows the plane stated: (thing, count), additive.
+    usage: Vec<(String, u64)>,
     attempts: Vec<(u32, u32, u64, String)>,
     audits: Vec<(u32, String, String)>,
     asks: Vec<Ask>,
@@ -109,12 +110,7 @@ impl Caller {
                 .stores
                 .push((flags, ttl_s, key.to_vec(), value.to_vec())),
             PlaneOut::Delete { key, .. } => self.deletes.push(key.to_vec()),
-            PlaneOut::Usage {
-                class,
-                amount,
-                scale,
-                source,
-            } => self.usage.push((class.to_owned(), amount, scale, source)),
+            PlaneOut::Ledger { thing, count } => self.usage.push((thing.to_owned(), count)),
             PlaneOut::Attempt {
                 verdict,
                 class,
@@ -175,12 +171,12 @@ impl Caller {
         id
     }
 
-    /// Every USAGE of the `tasks` class the plane stated: amount, scale, source.
-    fn tasks(&self) -> Vec<(u64, u32, u32)> {
+    /// Every LEDGER row of the `tasks` thing the plane stated: its count.
+    fn tasks(&self) -> Vec<u64> {
         self.usage
             .iter()
-            .filter(|(class, ..)| class == "tasks")
-            .map(|(_, amount, scale, source)| (*amount, *scale, *source))
+            .filter(|(thing, _)| thing == "tasks")
+            .map(|(_, count)| *count)
             .collect()
     }
 
@@ -1239,11 +1235,11 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
 
 // ---- 6. a task is a counted unit ---------------------------------------------------------------------------
 
-/// The one USAGE a fresh task states: `tasks` = 1, scale 0, reported by the plane.
-const ONE_TASK: (u64, u32, u32) = (1, 0, plane::SRC_REPORTED);
+/// The one LEDGER row a fresh task states: `tasks` 1.
+const ONE_TASK: u64 = 1;
 
 /// GENERIC UNITS: `tasks` is a unit an operator can price, limit and budget. A fresh task the agent accepts is
-/// counted once, as the running total 1 (USAGE is cumulative), when the agent's answer first names it: a stream
+/// counted once, one LEDGER row of 1, when the agent's answer first names it: a stream
 /// at its first event (later events and the end state no more), a unary answer when it ends. An answer that
 /// names no task (the agent answered with a message) makes none.
 #[test]
