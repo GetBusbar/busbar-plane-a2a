@@ -23,7 +23,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 agui-sdk = { workspace = true }
-busbar-plugin-sdk = { workspace = true }
+busbar-plugin-sdk = { workspace = true, features = ["json"] }
 # The bag and every wire value (AGREED 223: the plugin parses with its own JSON stack).
 sonic-rs = { workspace = true }
 serde = { workspace = true }

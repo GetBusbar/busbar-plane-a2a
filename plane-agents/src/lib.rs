@@ -586,3 +586,7 @@ busbar_plugin_sdk::plugin!(Plane, A2a, former_names: "agents,a2a,busbar-plane-a2
 #[cfg(test)]
 #[path = "tests/route_record_tests.rs"]
 mod route_record_tests;
+
+#[cfg(test)]
+#[path = "tests/head_read.rs"]
+mod head_read;
