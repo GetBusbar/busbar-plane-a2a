@@ -153,8 +153,8 @@ pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 /// message continuing a task, an answer that names no task and a submission refused before it reached the
 /// agent make none.
 pub(crate) const CLASS_TASKS: &str = "tasks";
-/// The things this plane counts (generic `D_LEDGER`, SDK rc.2): each is priced, limited and budgeted by core's
-/// rate card under its own name, price-required; the plane declares no sum and states no expectation (core takes a
+/// The things this plane counts (generic `D_LEDGER`): each is priced, limited and budgeted by core's
+/// rate card under its own name; the plane declares no sum and states no expectation (core takes a
 /// request's expected use from the operator's config).
 pub(crate) const LEDGER_THINGS: [&str; 3] =
     [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES, CLASS_TASKS];
@@ -569,7 +569,7 @@ impl Open for A2a {
         d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
         for thing in LEDGER_THINGS {
-            d.ledger(thing, 0);
+            d.ledger(thing);
         }
     }
 }

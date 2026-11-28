@@ -39,7 +39,6 @@ pub(crate) fn codec(line: Leg) -> Result<&'static Codec, RpcFail> {
     })
 }
 
-pub(crate) use grpc_v10::request_params as protobuf_params;
 pub(crate) use http_json::{rest_v03, REST_V03_PREFIX};
 pub(crate) use jsonrpc::operation;
 

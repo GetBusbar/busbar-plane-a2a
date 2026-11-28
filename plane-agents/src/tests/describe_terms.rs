@@ -50,23 +50,23 @@ fn the_stream_ceiling_is_600_seconds() {
     assert_eq!(crate::task::STREAM_CEILING_S, 600);
 }
 
-/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): the plane declares the things it counts as
+/// THE PLANE'S LEDGER: the plane declares the things it counts as
 /// generic `D_LEDGER` items and nothing else money-shaped. The set is exactly the two byte things the exchange
-/// counts and `tasks`, the fresh tasks the plane accepted; each is named once, price-required (flags 0). The
+/// counts and `tasks`, the fresh tasks the plane accepted; each is named once. The
 /// retired plane classes (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8) are never stated.
 #[test]
 fn the_ledger_things_are_the_two_byte_classes_and_tasks() {
     assert_eq!(
-        crate::USAGE_CLASSES,
+        crate::LEDGER_THINGS,
         ["a2a.request_bytes", "a2a.response_bytes", "tasks"]
     );
     assert_eq!(crate::CLASS_TASKS, "tasks");
-    for (i, class) in crate::USAGE_CLASSES.iter().enumerate() {
-        for other in &crate::USAGE_CLASSES[i + 1..] {
+    for (i, class) in crate::LEDGER_THINGS.iter().enumerate() {
+        for other in &crate::LEDGER_THINGS[i + 1..] {
             assert_ne!(class, other, "a class is named once");
         }
     }
-    for class in crate::USAGE_CLASSES {
+    for class in crate::LEDGER_THINGS {
         assert!(
             busbar_plugin_sdk::records::ledger::valid_thing(class),
             "{class}: a ledger thing"

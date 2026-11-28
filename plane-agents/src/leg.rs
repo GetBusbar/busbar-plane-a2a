@@ -21,7 +21,7 @@
 
 use std::borrow::Cow;
 
-use sonic_rs::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::records::{tag as generic, Records};

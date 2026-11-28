@@ -14,7 +14,7 @@ use busbar_plugin_sdk::records::{Full, Writer};
 #[cfg(test)]
 pub(crate) use busbar_plugin_sdk::records::ledger::valid_thing;
 #[cfg(test)]
-pub(crate) use busbar_plugin_sdk::records::tag::{D_LEDGER, LEDGER};
+pub(crate) use busbar_plugin_sdk::records::tag::LEDGER;
 
 /// One `LEDGER` row: the request's total so far of `thing`, `count` whole units.
 pub(crate) fn put<W: Writer + ?Sized>(out: &mut W, thing: &str, count: u64) -> Result<(), Full> {
