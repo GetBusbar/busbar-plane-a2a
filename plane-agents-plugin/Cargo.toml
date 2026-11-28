@@ -28,6 +28,7 @@ busbar-plane-agents = { path = "../plane-agents" }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
+busbar-plugin-test = { workspace = true }
 # A2A-IR source architecture guard: parse Rust rather than matching comments and fixtures.
 syn = { workspace = true }
 proc-macro2 = { workspace = true }
