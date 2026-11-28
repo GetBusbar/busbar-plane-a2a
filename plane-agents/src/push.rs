@@ -741,7 +741,10 @@ impl Reg {
             context: context
                 .filter(|context| !context.is_empty())
                 .map(str::to_owned),
-            mac: secret.as_ref().map(|secret| held_of(secret, sha256)).transpose()?,
+            mac: secret
+                .as_ref()
+                .map(|secret| held_of(secret, sha256))
+                .transpose()?,
             id: set.id.clone().unwrap_or_else(|| ours.to_owned()),
             url: url.clone(),
             target: None,
@@ -1389,7 +1392,8 @@ mod budget_tests {
                 None,
                 None,
                 &reference_sha256,
-            ).expect("hashed");
+            )
+            .expect("hashed");
             reservation.hold(reg, false, 0).expect("installed");
             format!("Bearer {}", token("far", &mac))
         };
