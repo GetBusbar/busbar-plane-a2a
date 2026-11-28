@@ -95,7 +95,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=843383a2f092f9fa9ce6ac1d762b29f7314d200c#843383a2f092f9fa9ce6ac1d762b29f7314d200c"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a06ec4ecef9c68e6e90cd377d54725dedaa4e80#4a06ec4ecef9c68e6e90cd377d54725dedaa4e80"
 dependencies = [
  "loom",
  "zerocopy",
@@ -137,8 +137,9 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=843383a2f092f9fa9ce6ac1d762b29f7314d200c#843383a2f092f9fa9ce6ac1d762b29f7314d200c"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a06ec4ecef9c68e6e90cd377d54725dedaa4e80#4a06ec4ecef9c68e6e90cd377d54725dedaa4e80"
 dependencies = [
+ "base64",
  "busbar-ffi",
  "http",
  "idna",
@@ -225,7 +226,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1079,7 +1080,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1288,7 +1289,7 @@ dependencies = [
  "fastrand",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
