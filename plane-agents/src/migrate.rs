@@ -201,7 +201,7 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
         check_name(name)?;
         let mut seen = std::collections::BTreeSet::new();
         for origin in &agent.browser_origins {
-            let authority = busbar_contract::net::url_authority(origin);
+            let authority = busbar_plugin_sdk::net::url_authority(origin);
             if !matches!(authority.scheme, Some("http" | "https"))
                 || authority.userinfo.is_some()
                 || !authority.tail.is_empty()
@@ -210,7 +210,7 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
                     .host_port
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b".-_[]:".contains(&b))
-                || busbar_contract::net::parse_url(origin).is_err()
+                || busbar_plugin_sdk::net::parse_url(origin).is_err()
                 || !seen.insert(origin)
             {
                 return Err(config_error(format!("agents.{name}.browser_origins must contain distinct, exact HTTP or HTTPS origins")));

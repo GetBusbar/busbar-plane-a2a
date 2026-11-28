@@ -9,7 +9,7 @@ use crate::leg::Leg;
 use crate::proto::Binding;
 use sonic_rs::{JsonValueTrait, Value};
 
-pub(crate) use busbar_contract::jsonrpc::origin_admitted;
+pub(crate) use busbar_plugin_sdk::jsonrpc::origin_admitted;
 
 mod ag_ui;
 pub use ag_ui::stream::{RunFrame, RunStream, RunSubmission, StreamError, RUN_PROTOCOL};

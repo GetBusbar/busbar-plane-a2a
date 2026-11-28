@@ -23,10 +23,8 @@ crate-type = ["rlib"]
 
 [dependencies]
 agui-sdk = { workspace = true }
-busbar-plugin-sdk = { workspace = true, features = ["json"] }
+busbar-plugin-sdk = { workspace = true }
 # Shared exact-origin admission, the SSE frame reader, URL parsers, jsonrpc origin check and the crypto seam: not in the sdk yet.
-busbar-contract = { workspace = true }
-# The bag and every wire value (AGREED 223: the plugin parses with its own JSON stack).
 sonic-rs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -41,8 +39,6 @@ pbjson-build = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
-busbar-plugin-sdk = { workspace = true, features = ["host"] }
-busbar-plugin-test = { workspace = true }
 jsonschema = { workspace = true }
 # The reference SHA-256 the connect unit tests hash with in place of the host's crypto (tests only).
 ring = { workspace = true }

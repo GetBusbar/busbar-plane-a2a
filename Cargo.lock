@@ -65,7 +65,7 @@ version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
 dependencies = [
- "bit-vec 0.8.0",
+ "bit-vec",
 ]
 
 [[package]]
@@ -93,11 +93,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
+name = "busbar-ffi"
+version = "1.6.0-rc.2"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=843383a2f092f9fa9ce6ac1d762b29f7314d200c#843383a2f092f9fa9ce6ac1d762b29f7314d200c"
+dependencies = [
+ "zerocopy",
+]
+
+[[package]]
 name = "busbar-plane-agents"
 version = "1.6.0"
 dependencies = [
  "agui-sdk",
- "base64 0.22.1",
+ "base64",
  "busbar-plugin-sdk",
  "jsonschema",
  "pbjson",
@@ -115,7 +123,7 @@ dependencies = [
 name = "busbar-plane-agents-plugin"
 version = "1.6.0"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "busbar-plane-agents",
  "busbar-plane-agents-plugin",
  "busbar-plugin-sdk",
@@ -128,8 +136,18 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=9407440ff0ebce8233c64241cf0f4b31c4c52f67#9407440ff0ebce8233c64241cf0f4b31c4c52f67"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=843383a2f092f9fa9ce6ac1d762b29f7314d200c#843383a2f092f9fa9ce6ac1d762b29f7314d200c"
 dependencies = [
+ "busbar-ffi",
+ "http",
+ "idna",
+ "idna_adapter",
+ "memchr",
+ "percent-encoding",
+ "serde",
+ "serde_path_to_error",
+ "sonic-rs",
+ "sseer",
  "zerocopy",
  "zeroize",
 ]
@@ -145,6 +163,16 @@ name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+
+[[package]]
+name = "bytes-utils"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dafe3a8757b027e2be6e4e5601ed563c55989fcf1546e933c66c8eb3a058d35"
+dependencies = [
+ "bytes",
+ "either",
+]
 
 [[package]]
 name = "cc"
@@ -398,6 +426,15 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
+name = "http"
+version = "1.5.0"
+source = "git+https://github.com/MattJackson/http?rev=7e71322105371bae475f8e68d86324e73f4a11c9#7e71322105371bae475f8e68d86324e73f4a11c9"
+dependencies = [
+ "bytes",
+ "itoa",
+]
 
 [[package]]
 name = "idna"
@@ -720,7 +757,7 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8edd1efdd8ab23ba9cb9ace3d9987a72663d5d7c9f74fa00b51d6213645cf6c"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "serde",
 ]
 
@@ -1022,7 +1059,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted 0.9.0",
+ "untrusted",
  "windows-sys 0.52.0",
 ]
 
@@ -1124,6 +1161,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "shlex"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1150,8 +1198,7 @@ checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
 [[package]]
 name = "sonic-number"
 version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7c350a05f295f922fc153a3af8b443c10db70904a9291a624ddb6058c6110d0"
+source = "git+https://github.com/MattJackson/sonic-rs?rev=1241c129cef83686109f820825206f56ff470f67#1241c129cef83686109f820825206f56ff470f67"
 dependencies = [
  "cfg-if",
 ]
@@ -1159,8 +1206,7 @@ dependencies = [
 [[package]]
 name = "sonic-rs"
 version = "0.5.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1cd78ade69b3f8bb19338beb2f436f7fa85b9bd6330eb0962a1f4b8491515fc"
+source = "git+https://github.com/MattJackson/sonic-rs?rev=1241c129cef83686109f820825206f56ff470f67#1241c129cef83686109f820825206f56ff470f67"
 dependencies = [
  "ahash",
  "bumpalo",
@@ -1180,10 +1226,22 @@ dependencies = [
 [[package]]
 name = "sonic-simd"
 version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f99e664ecd2d85a68c87e3c7a3cfe691f647ea9e835de984aba4d54a41f817d4"
+source = "git+https://github.com/MattJackson/sonic-rs?rev=1241c129cef83686109f820825206f56ff470f67#1241c129cef83686109f820825206f56ff470f67"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "sseer"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b88369a34eb39073aea8c04fb615e91b79cdc9cbfc16469a2dbd8ae7c2ee4a8"
+dependencies = [
+ "bytes",
+ "bytes-utils",
+ "futures-core",
+ "memchr",
+ "pin-project-lite",
 ]
 
 [[package]]

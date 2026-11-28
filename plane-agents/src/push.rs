@@ -608,9 +608,12 @@ pub(crate) fn token(far: &str, secret: &[u8; NONCE_LEN]) -> String {
     out
 }
 
+/// The host's SHA-256 (`connect::sha256`); a test hands in its own.
+pub(crate) type Sha256<'a> = &'a dyn Fn(&[u8]) -> Result<[u8; 32], Fail>;
+
 /// What the plane holds for a token: the SHA-256 of its secret, never the secret.
-fn held_of(secret: &[u8; NONCE_LEN]) -> [u8; MAC_LEN] {
-    busbar_contract::crypto::sha256(secret)
+fn held_of(secret: &[u8; NONCE_LEN], sha256: Sha256<'_>) -> Result<[u8; MAC_LEN], Fail> {
+    sha256(secret)
 }
 
 /// A presented token's task id and secret; None unless it is `<id>.<64 lower-case hex>`.
@@ -731,20 +734,21 @@ impl Reg {
         v1: bool,
         state: Option<&'static str>,
         context: Option<&str>,
-    ) -> Reg {
-        Reg {
+        sha256: Sha256<'_>,
+    ) -> Result<Reg, Fail> {
+        Ok(Reg {
             ours: ours.to_owned(),
             context: context
                 .filter(|context| !context.is_empty())
                 .map(str::to_owned),
-            mac: secret.as_ref().map(held_of),
+            mac: secret.as_ref().map(|secret| held_of(secret, sha256)).transpose()?,
             id: set.id.clone().unwrap_or_else(|| ours.to_owned()),
             url: url.clone(),
             target: None,
             v1,
             state,
             born_ns: 0,
-        }
+        })
     }
 
     /// Whether it has outlived [`HELD_TTL_NS`] at monotonic `now_ns`. A zero sample decides nothing; a registration
@@ -1106,11 +1110,14 @@ pub(crate) fn inbound<'b>(
     body: &[u8],
     now_ns: u64,
     now_s: u64,
+    sha256: Sha256<'_>,
 ) -> Inbound {
     let Some((far, secret)) = token.and_then(presented).and_then(read_token) else {
         return Inbound::refused(401, UNADDRESSED);
     };
-    let mac = held_of(&secret);
+    let Ok(mac) = held_of(&secret, sha256) else {
+        return Inbound::refused(503, "the callback endpoint could not hash the token");
+    };
     for book in books {
         let mut registrations = book.lock();
         // A registration past its bound is forgotten here, so its token is refused like any unknown one.
@@ -1358,6 +1365,12 @@ mod budget_tests {
         SetCfg, HELD_MAX, NONCE_LEN, WINDOW_NS, WINDOW_PUSHES,
     };
 
+    /// The reference SHA-256 a test hashes with in place of the host's crypto.
+    fn reference_sha256(bytes: &[u8]) -> Result<[u8; 32], busbar_plugin_sdk::fail::Fail> {
+        let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+        Ok(digest.as_ref().try_into().expect("a SHA-256 is 32 bytes"))
+    }
+
     #[test]
     fn delete_and_reinstall_preserve_the_task_window() {
         let book = Book::default();
@@ -1375,7 +1388,8 @@ mod budget_tests {
                 false,
                 None,
                 None,
-            );
+                &reference_sha256,
+            ).expect("hashed");
             reservation.hold(reg, false, 0).expect("installed");
             format!("Bearer {}", token("far", &mac))
         };
@@ -1388,6 +1402,7 @@ mod budget_tests {
                 b"{}",
                 now_ns,
                 0,
+                &reference_sha256,
             )
         };
         let first = register([1; NONCE_LEN]);

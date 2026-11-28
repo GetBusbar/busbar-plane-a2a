@@ -617,6 +617,7 @@ fn push_state(a2a: &A2a, mac: u8, state: &str) -> push::Inbound {
         body.as_bytes(),
         1,
         1,
+        &reference_sha256,
     )
 }
 
@@ -647,6 +648,7 @@ fn pushed_under(a2a: &A2a, token: &str) -> push::Inbound {
         br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#,
         1,
         1,
+        &reference_sha256,
     )
 }
 
@@ -771,7 +773,7 @@ fn repeated_push_sets_mint_distinct_tokens_from_the_host_randomness() {
 fn failed_push_token_mint_preserves_the_held_registration() {
     let a2a = configured(PUBLISHED);
     let mut original = admit_push_set(&a2a, CALLBACK);
-    a2a.push_minted(&mut original, Some([7; 32]), &mut Reply::new())
+    a2a.push_minted(&mut original, Some([7; 32]), &mut Reply::new(), &reference_sha256)
         .expect("existing registration");
     super::finish_set(&mut original, &mut Reply::new()).expect("the original set finished");
     let book = &a2a.agents["vendor"].pushes;
@@ -828,7 +830,7 @@ fn a_push_set_reserves_its_task_through_the_mirror_end() {
         }
     };
     assert_busy();
-    a2a.push_minted(&mut active, Some([7; 32]), &mut Reply::new())
+    a2a.push_minted(&mut active, Some([7; 32]), &mut Reply::new(), &reference_sha256)
         .expect("registration held");
     let mut out = Reply::new();
     super::mirror_piece(&mut active, plane::P_HEAD, &mut out).expect("caller answered");
@@ -895,7 +897,7 @@ fn a_colliding_task_cannot_replace_or_retire_the_existing_registration() {
         assert_missing_push_delete(&a2a, &other, RECORD);
 
         let mut out = Reply::new();
-        a2a.push_minted(&mut first, Some([7; 32]), &mut out)
+        a2a.push_minted(&mut first, Some([7; 32]), &mut out, &reference_sha256)
             .expect("the first task installed its registration");
         assert!(tags(&out).contains(&tag::TRUST));
         super::mirror_piece(&mut first, plane::P_HEAD, &mut Reply::new()).expect("mirror head");
@@ -950,7 +952,7 @@ fn a_colliding_task_can_register_after_the_config_is_deleted_or_the_task_ends() 
     for completed in [false, true] {
         let a2a = configured(PUBLISHED);
         let mut first = admit_push_set(&a2a, CALLBACK);
-        a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new())
+        a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new(), &reference_sha256)
             .expect("first config held");
         let book = &a2a.agents["vendor"].pushes;
         if completed {
@@ -976,7 +978,7 @@ fn a_colliding_task_can_register_after_the_config_is_deleted_or_the_task_ends() 
         let out = push_lookup_answer(&a2a, &mut second, "vendor\nworking\nfar-1");
         assert!(tags(&out).contains(&tag::JUDGE));
         awaiting_verdict(&second);
-        a2a.push_minted(&mut second, Some([9; 32]), &mut Reply::new())
+        a2a.push_minted(&mut second, Some([9; 32]), &mut Reply::new(), &reference_sha256)
             .expect("second config held");
         assert_eq!(book.view("far-1", "t2").expect("second config").id, "t2");
         assert!(matches!(
@@ -1003,7 +1005,7 @@ fn two_agents_can_hold_registrations_for_the_same_far_id() {
     assert!(tags(&out).contains(&tag::JUDGE));
     for (call, mac, expected_url) in [(&mut first, 7, CALLBACK), (&mut second, 9, other_url)] {
         awaiting_verdict(call);
-        a2a.push_minted(call, Some([mac; 32]), &mut Reply::new())
+        a2a.push_minted(call, Some([mac; 32]), &mut Reply::new(), &reference_sha256)
             .expect("the agent's config is held");
         let push::Inbound::Taken(Some(onward)) = push_state(&a2a, mac, "input-required") else {
             panic!("each agent's token should deliver");
@@ -1034,7 +1036,7 @@ fn push_install_enforces_instance_capacity_across_agent_books() {
     };
     for index in 0..push::HELD_MAX - 1 {
         let mut s = reserved("vendor", &format!("ours-{index}"), &format!("far-{index}"));
-        a2a.push_minted(&mut s, Some([1; 32]), &mut Reply::new())
+        a2a.push_minted(&mut s, Some([1; 32]), &mut Reply::new(), &reference_sha256)
             .expect("fill an available slot");
     }
     assert_eq!(a2a.pushes_held(), push::HELD_MAX - 1);
@@ -1044,12 +1046,12 @@ fn push_install_enforces_instance_capacity_across_agent_books() {
     let mut second = reserved("travel", "ours-travel", "far-travel");
     awaiting_verdict(&first);
     awaiting_verdict(&second);
-    a2a.push_minted(&mut first, Some([2; 32]), &mut Reply::new())
+    a2a.push_minted(&mut first, Some([2; 32]), &mut Reply::new(), &reference_sha256)
         .expect("the final slot is installed");
     assert_eq!(first.stage, Stage::Trusting);
 
     let mut out = Reply::new();
-    a2a.push_minted(&mut second, Some([3; 32]), &mut out)
+    a2a.push_minted(&mut second, Some([3; 32]), &mut out, &reference_sha256)
         .expect("the second set is answered");
     assert_eq!(response_status(&out), 503);
     assert!(second.mirror.is_none());
@@ -1061,7 +1063,7 @@ fn push_install_enforces_instance_capacity_across_agent_books() {
     let replacement_url = "https://hooks.example.com/replacement";
     replacement.callback = Some(Callback::read(replacement_url).expect("callback"));
     awaiting_verdict(&replacement);
-    a2a.push_minted(&mut replacement, Some([4; 32]), &mut Reply::new())
+    a2a.push_minted(&mut replacement, Some([4; 32]), &mut Reply::new(), &reference_sha256)
         .expect("a replacement is installed at capacity");
     assert_eq!(replacement.stage, Stage::Trusting);
     assert_eq!(
@@ -1115,7 +1117,7 @@ fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_s
         let out = push_lookup_answer(&a2a, &mut first, initial_record);
         assert!(tags(&out).contains(&tag::JUDGE));
         awaiting_verdict(&first);
-        a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new())
+        a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new(), &reference_sha256)
             .expect("original config held");
         super::finish_set(&mut first, &mut Reply::new()).expect("first set finished");
 
@@ -1150,7 +1152,7 @@ fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_s
             }),
         }
         let mut stated = Reply::new();
-        a2a.push_minted(&mut replacement, Some([9; 32]), &mut stated)
+        a2a.push_minted(&mut replacement, Some([9; 32]), &mut stated, &reference_sha256)
             .expect("replacement config held");
         // The replacement's delivery settings are its held PUSH target's (INTERFACE-MOVE row 9): its URL and the
         // new credential go to core in the SET, and the delivery names the reference core answered.
@@ -1222,7 +1224,7 @@ fn completion_during_rotation_invalidates_the_old_token_and_refuses_the_replacem
     for during_lookup in [false, true] {
         let a2a = configured(PUBLISHED);
         let mut first = admit_push_set(&a2a, CALLBACK);
-        a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new())
+        a2a.push_minted(&mut first, Some([7; 32]), &mut Reply::new(), &reference_sha256)
             .expect("original config held");
         super::finish_set(&mut first, &mut Reply::new()).expect("first set finished");
 
@@ -1240,7 +1242,7 @@ fn completion_during_rotation_invalidates_the_old_token_and_refuses_the_replacem
             push_lookup_answer(&a2a, &mut replacement, "vendor\nworking\nfar-1")
         } else {
             let mut out = Reply::new();
-            a2a.push_minted(&mut replacement, Some([9; 32]), &mut out)
+            a2a.push_minted(&mut replacement, Some([9; 32]), &mut out, &reference_sha256)
                 .expect("signing answer handled");
             out
         };
@@ -1322,7 +1324,7 @@ fn a_terminal_observation_retires_a_pending_first_registration() {
     });
 
     let mut out = Reply::new();
-    a2a.push_minted(&mut pending, Some([7; 32]), &mut out)
+    a2a.push_minted(&mut pending, Some([7; 32]), &mut out, &reference_sha256)
         .expect("ended task refused");
     assert_eq!(response_status(&out), 400);
     assert!(book.is_idle());
@@ -1408,6 +1410,7 @@ fn pushed_at(a2a: &A2a, token: &str, body: &[u8], now_ns: u64) -> push::Inbound 
         body,
         now_ns,
         1,
+        &reference_sha256,
     )
 }
 
@@ -1420,7 +1423,7 @@ fn held_set(a2a: &A2a, ours: &str, far: &str, secret: u8, now_ns: u64) {
     awaiting_verdict(&s);
     s.now_ns = now_ns;
     let mut stated = Reply::new();
-    a2a.push_minted(&mut s, Some([secret; push::NONCE_LEN]), &mut stated)
+    a2a.push_minted(&mut s, Some([secret; push::NONCE_LEN]), &mut stated, &reference_sha256)
         .expect("config held");
     answer_target(a2a, &mut s, &stated, 0);
     super::finish_set(&mut s, &mut Reply::new()).expect("set finished");

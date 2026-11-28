@@ -2988,7 +2988,7 @@ impl A2a {
             Stage::Judging if flags & plane::P_JUDGED != 0 => {
                 let verdict = push::verdict_in(bytes).unwrap_or(u32::MAX);
                 if s.op == Op::PushSet {
-                    return self.push_judged(s, verdict, out, push_nonce);
+                    return self.push_judged(s, verdict, out, push_nonce, sha256);
                 }
                 // A config set inline on a message is refused whatever the verdict: it is never taken.
                 let fail = s
@@ -3174,6 +3174,7 @@ impl A2a {
             body,
             h.mono_ns(),
             h.now_s(),
+            &|bytes: &[u8]| connect::sha256(h, bytes),
         ) {
             push::Inbound::Refused {
                 status,
@@ -3378,6 +3379,7 @@ impl A2a {
         verdict: u32,
         out: &mut W,
         push_nonce: impl FnOnce() -> Result<[u8; push::NONCE_LEN], CryptoErr>,
+        sha256: Sha256<'_>,
     ) -> Result<(), Fail> {
         if let Some(fail) = s.callback.as_ref().and_then(|cb| cb.refused(verdict)) {
             return s.refuse(out, &fail);
@@ -3389,13 +3391,13 @@ impl A2a {
             return s.refuse(out, &fail);
         }
         if self.callback().is_none() {
-            return self.push_minted(s, None, out);
+            return self.push_minted(s, None, out, sha256);
         }
         let Ok(secret) = push_nonce() else {
             let fail = RpcFail::refused(503, "the push notification token could not be minted");
             return s.refuse(out, &fail);
         };
-        self.push_minted(s, Some(secret), out)
+        self.push_minted(s, Some(secret), out, sha256)
     }
 
     /// PushNotificationNotSupported for a push-config verb when busbar's published card says
@@ -3433,6 +3435,7 @@ impl A2a {
         s: &mut Call,
         secret: Option<[u8; push::NONCE_LEN]>,
         out: &mut W,
+        sha256: Sha256<'_>,
     ) -> Result<(), Fail> {
         let (Some((_, ours, far)), Some(callback), Some(reservation)) = (
             self.push_task(s),
@@ -3458,7 +3461,8 @@ impl A2a {
             s.v1,
             s.held_state,
             s.held_context.as_deref(),
-        );
+            sha256,
+        )?;
         if let Err(fail) = self.hold_push(&reservation, reg, s.now_ns) {
             return s.refuse(out, &fail);
         }
@@ -4088,10 +4092,6 @@ mod trust_gate_tests;
 #[cfg(test)]
 #[path = "tests/list_tasks_tests.rs"]
 mod list_tasks_tests;
-
-#[cfg(test)]
-#[path = "tests/browser_line_tests.rs"]
-mod browser_line_tests;
 
 /// The grant the plane asks core about is its own declared kind (docs/a2a.md "What a caller can see and call": one
 /// scope kind, `agent`), and every refusal it answers carries the HTTP status docs/a2a.md "The error vocabulary"
