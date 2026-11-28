@@ -273,7 +273,13 @@ impl Seen {
             PlaneOut::Store {
                 flags, key, value, ..
             } => self.stores.push((flags, key.to_vec(), value.to_vec())),
-            PlaneOut::Ledger { thing, count } => self.usage.push((thing.to_owned(), count)),
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
+            } => self.usage.push((
+                thing.to_owned(),
+                total_micros / busbar_plugin_abi::records::ledger::MICROS,
+            )),
             PlaneOut::Attempt {
                 verdict, reason, ..
             } => self.attempts.push((verdict, reason.to_owned())),
@@ -340,29 +346,12 @@ impl Seen {
             .expect("the created task's record")
     }
 
-    /// The response bytes the LEDGER rows add up to.
     fn response_bytes(&self) -> u64 {
-        let rows = self
-            .usage
+        self.usage
             .iter()
-            .filter(|(thing, _)| thing == "a2a.response_bytes");
-        assert!(
-            rows.clone().next().is_some(),
-            "the response bytes are reported"
-        );
-        rows.map(|(_, count)| *count).sum()
-    }
-
-    /// The LEDGER rows summed per thing, in the order each thing was first stated.
-    fn summed(&self) -> Vec<(String, u64)> {
-        let mut sums: Vec<(String, u64)> = Vec::new();
-        for (thing, count) in &self.usage {
-            match sums.iter_mut().find(|(t, _)| t == thing) {
-                Some((_, sum)) => *sum += count,
-                None => sums.push((thing.clone(), *count)),
-            }
-        }
-        sums
+            .find(|(class, _)| class == "a2a.response_bytes")
+            .map(|(_, amount)| *amount)
+            .expect("the response bytes are reported")
     }
 }
 
@@ -927,7 +916,7 @@ fn grpc_streams_retry_before_data_and_bill_a_definitive_error_once() {
                 assert!(seen.attempts.is_empty());
                 assert_eq!(seen.trailers[0], ("grpc-status".to_owned(), b"5".to_vec()));
                 assert_eq!(seen.ends, 1);
-                assert_eq!(seen.summed(), [
+                assert_eq!(seen.usage, [
                     ("a2a.request_bytes".to_owned(), sent),
                     ("a2a.response_bytes".to_owned(), (comment.len() + event.len()) as u64)
                 ]);
@@ -1013,7 +1002,7 @@ fn a_grpc_stream_cut_finishes_once_and_records_the_last_task_state() {
             );
             // The fresh task its first event names is counted once (`tasks`, 11f9be7), before the bytes.
             assert_eq!(
-                seen.summed(),
+                seen.usage,
                 [
                     ("tasks".to_owned(), 1),
                     ("a2a.request_bytes".to_owned(), sent),

@@ -49,7 +49,6 @@ fn a_governed_piece_returns_one_projection_alongside_its_client_bytes() {
             .count(),
         2
     );
-    assert!(!answer.iter().any(|r| r.tag == 0x0118), "no retired USAGE");
 }
 
 fn opened() -> RunExchange {
@@ -121,14 +120,13 @@ fn a_malformed_event_after_commit_ends_with_a_projected_fixed_error() {
     }
 }
 
-/// Each LEDGER row as (thing, count): `LedgerRec { count: u64, _r: u64 }` + thing. No retired USAGE is stated.
+/// Each LEDGER row as (thing, whole count): `LedgerRec { total_micros: u64 }` + thing tail.
 fn usages(out: &Reply) -> Vec<(String, u64)> {
-    let recs: Vec<_> = Records::new(out.as_bytes()).map(Result::unwrap).collect();
-    assert!(!recs.iter().any(|r| r.tag == 0x0118), "no retired USAGE");
-    recs.iter()
+    Records::new(out.as_bytes())
+        .map(Result::unwrap)
         .filter(|r| r.tag == crate::ledger::LEDGER)
         .map(|r| {
-            let (thing, count) = crate::ledger::row(r.body).expect("a LEDGER row");
+            let (thing, count) = crate::ledger::row(r.body).expect("a whole LEDGER count");
             (thing.to_owned(), count)
         })
         .collect()
@@ -174,7 +172,6 @@ fn the_chat_line_answers_a_ui_message_stream() {
             .count(),
         2
     );
-    assert!(!answer.iter().any(|r| r.tag == 0x0118), "no retired USAGE");
 }
 
 #[test]
@@ -230,20 +227,19 @@ fn settle_after_end_states_nothing() {
     assert!(usages(&settled).is_empty());
 }
 
-/// The sum of the rows stated for `thing` (LEDGER is additive: core sums every row of the request).
-fn sum(stated: &[(String, u64)], thing: &str) -> Option<u64> {
+/// The last amount stated for `class` (a LEDGER row is the total so far: a later one replaces an earlier one).
+fn last(stated: &[(String, u64)], class: &str) -> Option<u64> {
     stated
         .iter()
-        .filter(|(t, _)| t == thing)
-        .map(|(_, count)| *count)
-        .reduce(|a, b| a + b)
+        .rev()
+        .find(|(c, _)| c == class)
+        .map(|(_, amount)| *amount)
 }
 
-/// Money: once the client has bytes, every piece states what grew since the last statement (LEDGER deltas),
-/// so a session core drops without `end` (abort, timeout, shutdown) is still billed what the agent sent so far,
-/// and the rows over the session sum to the totals.
+/// Money: once the client has bytes, every piece states the running totals, so a session core drops
+/// without `end` (abort, timeout, shutdown) is still billed what the agent sent so far.
 #[test]
-fn every_committed_piece_states_what_grew() {
+fn every_committed_piece_states_the_running_usage() {
     let mut exchange = opened();
     exchange
         .piece(
@@ -256,9 +252,9 @@ fn every_committed_piece_states_what_grew() {
     let mut first = Reply::new();
     exchange.piece(plane::P_BODY, STARTED, &mut first).unwrap();
     let first = usages(&first);
-    assert_eq!(sum(&first, CLASS_REQUEST_BYTES), Some(request));
+    assert_eq!(last(&first, CLASS_REQUEST_BYTES), Some(request));
     assert_eq!(
-        sum(&first, CLASS_RESPONSE_BYTES),
+        last(&first, CLASS_RESPONSE_BYTES),
         Some(STARTED.len() as u64)
     );
 
@@ -267,27 +263,17 @@ fn every_committed_piece_states_what_grew() {
     let mut second = Reply::new();
     exchange.piece(plane::P_BODY, TEXT, &mut second).unwrap();
     let second = usages(&second);
+    assert_eq!(last(&second, CLASS_REQUEST_BYTES), Some(request));
     assert_eq!(
-        sum(&second, CLASS_REQUEST_BYTES),
-        None,
-        "the request did not grow"
-    );
-    assert_eq!(
-        sum(&second, CLASS_RESPONSE_BYTES),
-        Some(TEXT.len() as u64),
-        "the piece's growth, not the running total"
+        last(&second, CLASS_RESPONSE_BYTES),
+        Some((STARTED.len() + TEXT.len()) as u64),
+        "cumulative, not the piece alone"
     );
 
-    // Nothing new to state: `settle` adds nothing.
+    // Nothing new to state: `settle` adds nothing, and the last value per class stands.
     let mut settled = Reply::new();
     exchange.settle(&mut settled).unwrap();
     assert!(usages(&settled).is_empty());
-    let all: Vec<_> = first.into_iter().chain(second).collect();
-    assert_eq!(sum(&all, CLASS_REQUEST_BYTES), Some(request));
-    assert_eq!(
-        sum(&all, CLASS_RESPONSE_BYTES),
-        Some((STARTED.len() + TEXT.len()) as u64)
-    );
 }
 
 /// An attempt that failed before the client saw a byte states nothing: core retries it or refuses the call,

@@ -251,11 +251,10 @@ fn verdicts(records: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// `(thing, count)` of every LEDGER row stated; no retired USAGE is.
+/// `(thing, whole count)` of every LEDGER row stated.
 fn usage(records: &[u8]) -> Vec<(String, u64)> {
-    let recs: Vec<_> = Records::new(records).flatten().collect();
-    assert!(!recs.iter().any(|r| r.tag == 0x0118), "no retired USAGE");
-    recs.iter()
+    Records::new(records)
+        .flatten()
         .filter(|r| r.tag == crate::ledger::LEDGER)
         .filter_map(|r| crate::ledger::row(r.body).map(|(t, n)| (t.to_owned(), n)))
         .collect()
@@ -589,32 +588,32 @@ fn end_bills_a_cancelled_run() {
         1,
         "the run is committed at its first frame"
     );
-    // LEDGER rows add up: what the session stated, through `end`, sums to its totals.
+    // A LEDGER row is the total so far (the last row per thing wins): what the session stated, through `end`.
     let mut billed = usage(&relayed);
     billed.extend(usage(&end(s)));
     assert_eq!(
-        sum(&billed, CLASS_REQUEST_BYTES),
+        last(&billed, CLASS_REQUEST_BYTES),
         Some(RUN.len() as u64),
         "{billed:?}"
     );
     assert_eq!(
-        sum(&billed, CLASS_RESPONSE_BYTES),
+        last(&billed, CLASS_RESPONSE_BYTES),
         Some(part.len() as u64),
         "{billed:?}"
     );
 }
 
-/// The sum of the rows stated for `thing` (LEDGER is additive: core sums every row of the request).
-fn sum(stated: &[(String, u64)], thing: &str) -> Option<u64> {
+/// The last total stated for `class` (a LEDGER row is the total so far: a later one replaces an earlier one).
+fn last(stated: &[(String, u64)], class: &str) -> Option<u64> {
     stated
         .iter()
-        .filter(|(t, _)| t == thing)
-        .map(|(_, count)| *count)
-        .reduce(|a, b| a + b)
+        .rev()
+        .find(|(c, _)| c == class)
+        .map(|(_, amount)| *amount)
 }
 
-/// F (money): a session core drops without calling `end` (abort, timeout, shutdown) is billed from the LEDGER rows
-/// already answered, so every relayed piece states what grew. (The run line: the fixture stream answers the run it
+/// F (money): a session core drops without calling `end` (abort, timeout, shutdown) is billed from the LEDGER rows already
+/// answered, so every relayed piece states the running totals. (The run line: the fixture stream answers the run it
 /// names; the useChat line's run id is random, and its exchange is covered in exchange_tests.)
 #[test]
 fn a_run_dropped_without_end_is_billed_what_was_relayed() {
@@ -640,12 +639,12 @@ fn a_run_dropped_without_end_is_billed_what_was_relayed() {
     )));
     drop(s);
     assert_eq!(
-        sum(&billed, CLASS_REQUEST_BYTES),
+        last(&billed, CLASS_REQUEST_BYTES),
         Some(RUN.len() as u64),
         "{billed:?}"
     );
     assert_eq!(
-        sum(&billed, CLASS_RESPONSE_BYTES),
+        last(&billed, CLASS_RESPONSE_BYTES),
         Some(cut as u64),
         "{billed:?}"
     );

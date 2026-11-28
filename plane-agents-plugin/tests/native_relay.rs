@@ -43,7 +43,6 @@ struct Relay {
     grants: Vec<(u32, String)>,
     lookups: Vec<(u32, u32, Vec<u8>)>,
     stores: Vec<(u32, u64, Vec<u8>, Vec<u8>)>,
-    /// The LEDGER rows the plane stated: (thing, count), additive.
     usage: Vec<(String, u64)>,
     attempts: Vec<(u32, u32, u64, String)>,
     audits: Vec<(u32, String, String)>,
@@ -91,7 +90,13 @@ impl Relay {
             } => self
                 .stores
                 .push((flags, ttl_s, key.to_vec(), unstamped::unstamped(key, value))),
-            PlaneOut::Ledger { thing, count } => self.usage.push((thing.to_owned(), count)),
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
+            } => self.usage.push((
+                thing.to_owned(),
+                total_micros / busbar_plugin_abi::records::ledger::MICROS,
+            )),
             PlaneOut::Attempt {
                 verdict,
                 class,
@@ -720,9 +725,9 @@ fn split_sse_preserves_task_artifacts_and_terminal_frame_on_both_bindings() {
         assert_eq!(
             out.usage
                 .iter()
-                .filter(|(thing, _)| thing == "a2a.response_bytes")
-                .map(|(_, count)| *count)
-                .sum::<u64>(),
+                .rfind(|(class, _)| class == "a2a.response_bytes")
+                .expect("response usage")
+                .1,
             u64::try_from(bytes.len()).unwrap()
         );
         host.assert_needs_declared("native-sse");
@@ -1360,7 +1365,7 @@ fn hostile_peer_text_and_media_type_lies_are_relayed_as_sent_on_both_bindings() 
         assert!(out
             .usage
             .iter()
-            .all(|(thing, _)| !contains(thing.as_bytes(), CANARY)));
+            .all(|(class, _)| !contains(class.as_bytes(), CANARY)));
         host.assert_needs_declared("native-hostile-peer");
     }
 }
@@ -1509,9 +1514,9 @@ fn an_oversized_streamed_answer_is_relayed_event_by_event_without_being_held_who
     assert_eq!(
         out.usage
             .iter()
-            .filter(|(thing, _)| thing == "a2a.response_bytes")
-            .map(|(_, count)| *count)
-            .sum::<u64>(),
+            .rfind(|(class, _)| class == "a2a.response_bytes")
+            .expect("response usage")
+            .1,
         u64::try_from(bytes.len()).unwrap()
     );
     host.assert_needs_declared("native-oversized");

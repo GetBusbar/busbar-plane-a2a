@@ -167,7 +167,17 @@ impl Log {
             PlaneOut::UpMethod(method) => ("up_method", method.as_bytes().to_vec()),
             PlaneOut::UpPath(path) => ("up_path", path.as_bytes().to_vec()),
             PlaneOut::UpBody(bytes) => ("up_body", bytes.to_vec()),
-            PlaneOut::Ledger { thing, count } => ("usage", format!("{thing}={count}").into_bytes()),
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
+            } => (
+                "usage",
+                format!(
+                    "{thing}={}",
+                    total_micros / busbar_plugin_abi::records::ledger::MICROS
+                )
+                .into_bytes(),
+            ),
             _ => ("other", Vec::new()),
         };
         self.evs.push(ev);

@@ -60,7 +60,6 @@ struct Caller {
     lookups: Vec<(u32, u32, Vec<u8>)>,
     stores: Vec<(u32, u64, Vec<u8>, Vec<u8>)>,
     deletes: Vec<Vec<u8>>,
-    /// The LEDGER rows the plane stated: (thing, count), additive.
     usage: Vec<(String, u64)>,
     attempts: Vec<(u32, u32, u64, String)>,
     audits: Vec<(u32, String, String)>,
@@ -110,7 +109,13 @@ impl Caller {
                 .stores
                 .push((flags, ttl_s, key.to_vec(), value.to_vec())),
             PlaneOut::Delete { key, .. } => self.deletes.push(key.to_vec()),
-            PlaneOut::Ledger { thing, count } => self.usage.push((thing.to_owned(), count)),
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
+            } => self.usage.push((
+                thing.to_owned(),
+                total_micros / busbar_plugin_abi::records::ledger::MICROS,
+            )),
             PlaneOut::Attempt {
                 verdict,
                 class,
@@ -171,12 +176,12 @@ impl Caller {
         id
     }
 
-    /// Every LEDGER row of the `tasks` thing the plane stated: its count.
+    /// Every LEDGER row of the `tasks` thing the plane stated: its whole count.
     fn tasks(&self) -> Vec<u64> {
         self.usage
             .iter()
-            .filter(|(thing, _)| thing == "tasks")
-            .map(|(_, count)| *count)
+            .filter(|(class, ..)| class == "tasks")
+            .map(|(_, amount)| *amount)
             .collect()
     }
 
@@ -1235,11 +1240,11 @@ fn a_fresh_submission_to_a_tripped_agent_is_refused_unsent_with_503_and_reads_re
 
 // ---- 6. a task is a counted unit ---------------------------------------------------------------------------
 
-/// The one LEDGER row a fresh task states: `tasks` 1.
+/// The one LEDGER total a fresh task states: `tasks` 1.
 const ONE_TASK: u64 = 1;
 
 /// GENERIC UNITS: `tasks` is a unit an operator can price, limit and budget. A fresh task the agent accepts is
-/// counted once, one LEDGER row of 1, when the agent's answer first names it: a stream
+/// counted once, as the LEDGER total 1, when the agent's answer first names it: a stream
 /// at its first event (later events and the end state no more), a unary answer when it ends. An answer that
 /// names no task (the agent answered with a message) makes none.
 #[test]
