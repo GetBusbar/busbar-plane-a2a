@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use busbar_plugin_sdk::fail::{refused, Fail};
 use busbar_plugin_sdk::host::Host;
 use busbar_plugin_sdk::need::ChainBytes;
-use busbar_plugin_sdk::plane::{self, tag, DescribeExt as _, REQUIRED};
+use busbar_plugin_sdk::plane::{self, tag, REQUIRED};
 use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_sdk::records::{settled, Full, Out, Writer as _};
 
@@ -41,6 +41,7 @@ mod grpc_model;
 mod health;
 mod ir;
 mod json;
+mod ledger;
 mod leg;
 mod list;
 mod wkt;
@@ -152,10 +153,10 @@ pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 /// message continuing a task, an answer that names no task and a submission refused before it reached the
 /// agent make none.
 pub(crate) const CLASS_TASKS: &str = "tasks";
-/// The ledger things this plane states (D_LEDGER): its unit set. Each is a unit in the one list, priced, limited
-/// and budgeted under its own name (price-required); the plane declares no sum. Core's expectation of a task count
-/// is the operator's (`expected_units`): a submission makes a task only when the agent's answer names a fresh one.
-pub(crate) const USAGE_CLASSES: [&str; 3] =
+/// The things this plane counts (generic `D_LEDGER`, SDK rc.2): each is priced, limited and budgeted by core's
+/// rate card under its own name, price-required; the plane declares no sum and states no expectation (core takes a
+/// request's expected use from the operator's config).
+pub(crate) const LEDGER_THINGS: [&str; 3] =
     [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES, CLASS_TASKS];
 
 /// The routes this plane serves: id, method bits, caller class, path pattern. Core owns the listener, the path
@@ -470,6 +471,7 @@ impl Open for A2a {
     /// `D_SESSION_CEILING_S` is [`task::STREAM_CEILING_S`]: core ends a streamed answer that runs past it, and
     /// the plane ends the stream and its task (`session::cut`).
     fn describe(d: &mut Describe<'_>) {
+        use busbar_plugin_sdk::plane::DescribeExt as _;
         content::describe(d);
         d.metric(
             push::REFUSED_METRIC,
@@ -566,8 +568,8 @@ impl Open for A2a {
         d.item_text(plane::tag::D_MOUNT, MOUNT);
         d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
-        for class in USAGE_CLASSES {
-            d.ledger(class, 0);
+        for thing in LEDGER_THINGS {
+            d.ledger(thing, 0);
         }
     }
 }

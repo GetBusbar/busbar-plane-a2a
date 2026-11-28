@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane::{self, tag, AttemptRec, AuditRec, Forward, Respond};
-use busbar_plugin_sdk::records::{ledger, tag as generic, Records, U32Rec, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Records, U32Rec, Writer};
 
 /// A D_ROUTE body: `RouteRec { route, methods, flags, auth }` (four little-endian u32) then the pattern text.
 pub(crate) fn route_body(
@@ -120,13 +120,6 @@ pub(crate) fn attempt<W: Writer>(
         },
         reason.as_bytes(),
     )?;
-    Ok(())
-}
-
-/// The running total of one billable class (cumulative: a later LEDGER row replaces an earlier one), as the
-/// generic ledger states it: millionths of a unit, one whole unit (a byte, a task) = `MICROS`.
-pub(crate) fn usage<W: Writer>(out: &mut W, class: &str, amount: u64) -> Result<(), Fail> {
-    out.put_ledger(class, amount.saturating_mul(ledger::MICROS))?;
     Ok(())
 }
 

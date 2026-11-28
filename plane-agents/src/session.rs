@@ -2446,9 +2446,11 @@ fn grpc_unary(s: &mut Call) -> Result<(Vec<u8>, task::Seen), RpcFail> {
     }
 }
 
+/// The exchange's running byte totals as LEDGER rows (core keeps the latest total per thing).
 fn report_usage<W: Writer>(s: &Call, out: &mut W) -> Result<(), Fail> {
-    wire::usage(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
-    wire::usage(out, CLASS_RESPONSE_BYTES, s.received_bytes)
+    crate::ledger::put(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
+    crate::ledger::put(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
+    Ok(())
 }
 
 /// The operations whose answer names a task the plane keeps a record of: a create (or a message continuing a
@@ -2526,9 +2528,9 @@ fn record_task<W: Writer>(
     s.held_at = at;
     if fresh {
         out.put_fact_text(crate::content::TASK_ID, id)?;
-        // The agent accepted a fresh task: the session's one task, stated once (`recorded` is set below, so a
-        // later record of the same task states no more). USAGE is the running total, and this is all of it.
-        wire::usage(out, CLASS_TASKS, 1)?;
+        // The agent accepted a fresh task: the session's one task, a LEDGER total of 1 (`recorded` is set below, so a
+        // later record of the same task states no more; a restated total would change nothing anyway).
+        crate::ledger::put(out, CLASS_TASKS, 1)?;
     }
     if let Some(moved) = moved {
         // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
@@ -5327,7 +5329,7 @@ mod submission_tests {
                         assert!(labels.is_empty());
                         counters.push((obs.id, obs.value));
                     }
-                    generic::LEDGER => panic!("submitted content is not a usage class"),
+                    crate::ledger::LEDGER => panic!("submitted content is not a ledger thing"),
                     _ => {}
                 }
             }

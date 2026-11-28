@@ -43,7 +43,10 @@ fn a_governed_piece_returns_one_projection_alongside_its_client_bytes() {
     assert!(answer.iter().any(|r| r.tag == tag::OUTPUT_UNREAD));
     assert!(answer.iter().any(|r| r.tag == tag::END));
     assert_eq!(
-        answer.iter().filter(|r| r.tag == generic::LEDGER).count(),
+        answer
+            .iter()
+            .filter(|r| r.tag == crate::ledger::LEDGER)
+            .count(),
         2
     );
 }
@@ -117,15 +120,14 @@ fn a_malformed_event_after_commit_ends_with_a_projected_fixed_error() {
     }
 }
 
-/// Each LEDGER row as (thing, count): `LedgerRec { total_micros: u64 }` + thing tail, the millionths over `MICROS`.
+/// Each LEDGER row as (thing, whole count): `LedgerRec { total_micros: u64 }` + thing tail.
 fn usages(out: &Reply) -> Vec<(String, u64)> {
     Records::new(out.as_bytes())
         .map(Result::unwrap)
-        .filter(|r| r.tag == generic::LEDGER)
+        .filter(|r| r.tag == crate::ledger::LEDGER)
         .map(|r| {
-            let micros = u64::from_le_bytes(r.body[..8].try_into().unwrap());
-            let class = std::str::from_utf8(&r.body[8..]).unwrap().to_owned();
-            (class, micros / busbar_plugin_sdk::records::ledger::MICROS)
+            let (thing, count) = crate::ledger::row(r.body).expect("a whole LEDGER count");
+            (thing.to_owned(), count)
         })
         .collect()
 }
@@ -164,7 +166,10 @@ fn the_chat_line_answers_a_ui_message_stream() {
     assert!(!body.contains("RUN_STARTED"));
     assert_eq!(answer.iter().filter(|r| r.tag == tag::OUTPUT).count(), 1);
     assert_eq!(
-        answer.iter().filter(|r| r.tag == generic::LEDGER).count(),
+        answer
+            .iter()
+            .filter(|r| r.tag == crate::ledger::LEDGER)
+            .count(),
         2
     );
 }
@@ -222,7 +227,7 @@ fn settle_after_end_states_nothing() {
     assert!(usages(&settled).is_empty());
 }
 
-/// The last amount stated for `class` (USAGE is cumulative: a later one replaces an earlier one).
+/// The last amount stated for `class` (a LEDGER row is the total so far: a later one replaces an earlier one).
 fn last(stated: &[(String, u64)], class: &str) -> Option<u64> {
     stated
         .iter()
