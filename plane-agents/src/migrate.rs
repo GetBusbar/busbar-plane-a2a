@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{refused, Fail};
 use serde::Deserialize;
 use sonic_rs::{json, JsonValueTrait, Value};
 
@@ -260,7 +260,7 @@ fn unmarked(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
 fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Fail> {
     sonic_rs::to_vec(value).map_err(|e| {
         Fail::failed_because(
-            busbar_plugin_abi::fail::failed::F_INTERNAL,
+            busbar_plugin_sdk::fail::failed::F_INTERNAL,
             format!("the a2a plane could not write its settings: {e}"),
         )
     })

@@ -9,9 +9,9 @@
 //! caller's scope ([`ask`]), keeps those on the agent the request names ([`page`]) and answers with Busbar's ids
 //! and the last state it saw, nothing else ([`render`]). The plane keeps no list of its own.
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::plane::{self, tag, LookupHit, LookupRec};
-use busbar_plugin_abi::records::{Records, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::plane::{self, tag, LookupHit, LookupRec};
+use busbar_plugin_sdk::records::{Records, Writer};
 use serde::Serialize;
 use sonic_rs::{JsonValueTrait, Value};
 

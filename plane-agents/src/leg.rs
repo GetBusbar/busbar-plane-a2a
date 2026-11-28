@@ -23,8 +23,8 @@ use std::borrow::Cow;
 
 use sonic_rs::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value};
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::records::{tag as generic, Records};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::records::{tag as generic, Records};
 
 pub(crate) use crate::dialect::Outbound;
 use crate::grpc;

@@ -8,7 +8,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
     Engine as _,
 };
-use busbar_plugin_abi::{
+use busbar_plugin_sdk::{
     fail::Fail,
     plane::{tag, Respond},
     records::{tag as generic, Writer},
@@ -528,8 +528,8 @@ pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcF
 
 #[cfg(test)]
 mod tests {
-    use busbar_plugin_abi::plane::tag;
-    use busbar_plugin_abi::records::{Records, Reply};
+    use busbar_plugin_sdk::plane::tag;
+    use busbar_plugin_sdk::records::{Records, Reply};
 
     #[test]
     fn c_plane_trailers_refusal_has_no_body() {
@@ -553,11 +553,11 @@ mod tests {
             tags,
             [
                 tag::RESPOND,
-                busbar_plugin_abi::records::tag::PAIR,
+                busbar_plugin_sdk::records::tag::PAIR,
                 tag::TRAILERS,
-                busbar_plugin_abi::records::tag::PAIR,
-                busbar_plugin_abi::records::tag::PAIR,
-                busbar_plugin_abi::records::tag::PAIR,
+                busbar_plugin_sdk::records::tag::PAIR,
+                busbar_plugin_sdk::records::tag::PAIR,
+                busbar_plugin_sdk::records::tag::PAIR,
                 tag::END
             ]
         );

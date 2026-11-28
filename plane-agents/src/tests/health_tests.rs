@@ -5,10 +5,10 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::plane::{
+use busbar_plugin_sdk::plane::{
     self, tag, ChainState, LookupHit, LookupRec, CALLER_HOLDER, ROUTE_ADMIN,
 };
-use busbar_plugin_abi::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
 
 use super::{Call, Stage};
 use crate::health::{Health, TASKS_MAX};

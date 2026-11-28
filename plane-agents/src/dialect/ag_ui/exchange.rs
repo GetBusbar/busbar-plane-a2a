@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A selected AG-UI attempt on MIN-3. Routing, entitlement and destination selection precede open.
-use busbar_plugin_abi::fail::{failed, Fail};
-use busbar_plugin_abi::plane::{self, tag};
-use busbar_plugin_abi::records::{tag as generic, Writer};
+use busbar_plugin_sdk::fail::{failed, Fail};
+use busbar_plugin_sdk::plane::{self, tag};
+use busbar_plugin_sdk::records::{tag as generic, Writer};
 use sonic_rs::JsonValueTrait;
 
 use super::chat::Transcoder;

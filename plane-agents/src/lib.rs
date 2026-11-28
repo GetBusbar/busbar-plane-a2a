@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE A2A PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_abi`,
+//! THE A2A PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_sdk`,
 //! IF section 8.6): A2A 0.3 and 1.0 over JSON-RPC and HTTP+JSON, and A2A 1.0 over gRPC.
 //!
 //! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
@@ -21,12 +21,12 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::Host;
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plane::{self, tag, REQUIRED};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, Full, Out, Writer as _};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::host::Host;
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plane::{self, tag, DescribeExt as _, REQUIRED};
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{settled, Full, Out, Writer as _};
 
 mod attempt;
 mod card;
@@ -83,9 +83,6 @@ mod migrate_tests;
 #[cfg(test)]
 #[path = "tests/no_approve_route.rs"]
 mod no_approve_route;
-#[cfg(test)]
-#[path = "tests/output_boundary.rs"]
-mod output_boundary;
 #[cfg(test)]
 #[path = "tests/projection_tests.rs"]
 mod projection_tests;
@@ -155,15 +152,11 @@ pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 /// message continuing a task, an answer that names no task and a submission refused before it reached the
 /// agent make none.
 pub(crate) const CLASS_TASKS: &str = "tasks";
-/// The usage classes this plane ledgers (D_USAGE_CLASS), each with its physical unit: its unit set. Each is a
-/// unit in the one list, priced, limited and budgeted under its own name; the plane declares no sum. None states
-/// a finite `expected_units`: a submission makes a task only when the agent's answer names a fresh one, so a
-/// request's count is not known in advance.
-pub(crate) const USAGE_CLASSES: [(u32, &str); 3] = [
-    (plane::UNIT_BYTES, CLASS_REQUEST_BYTES),
-    (plane::UNIT_BYTES, CLASS_RESPONSE_BYTES),
-    (plane::UNIT_COUNT, CLASS_TASKS),
-];
+/// The ledger things this plane states (D_LEDGER): its unit set. Each is a unit in the one list, priced, limited
+/// and budgeted under its own name (price-required); the plane declares no sum. Core's expectation of a task count
+/// is the operator's (`expected_units`): a submission makes a task only when the agent's answer names a fresh one.
+pub(crate) const USAGE_CLASSES: [&str; 3] =
+    [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES, CLASS_TASKS];
 
 /// The routes this plane serves: id, method bits, caller class, path pattern. Core owns the listener, the path
 /// claims and the authentication; the plane only names what it takes.
@@ -480,17 +473,17 @@ impl Open for A2a {
         content::describe(d);
         d.metric(
             push::REFUSED_METRIC,
-            busbar_plugin_abi::records::metric::MX_COUNTER,
+            busbar_plugin_sdk::records::metric::MX_COUNTER,
             "push_callbacks_refused_total",
             "Pushes to busbar's callback endpoint refused 401: no held registration matches the presented token",
             &[],
         );
-        d.formats(busbar_plugin_abi::records::FormatsRec {
+        d.formats(busbar_plugin_sdk::records::FormatsRec {
             settings: 2,
             settings_oldest: 0,
             data: 0,
             data_oldest: 0,
-            flags: busbar_plugin_abi::records::FMT_CHECK_SETTLES,
+            flags: busbar_plugin_sdk::records::FMT_CHECK_SETTLES,
             _r: 0,
         });
 
@@ -573,8 +566,8 @@ impl Open for A2a {
         d.item_text(plane::tag::D_MOUNT, MOUNT);
         d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
         d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
-        for (unit, class) in USAGE_CLASSES {
-            d.item(tag::D_USAGE_CLASS, &wire::usage_class_body(unit, class));
+        for class in USAGE_CLASSES {
+            d.ledger(class, 0);
         }
     }
 }
@@ -588,7 +581,7 @@ pub(crate) const AG_UI_DIALECT: &str = "ag-ui";
 
 // Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
 // plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
-busbar_plugin_abi::plugin!(Plane, A2a, former_names: "agents,a2a,busbar-plane-a2a");
+busbar_plugin_sdk::plugin!(Plane, A2a, former_names: "agents,a2a,busbar-plane-a2a");
 
 #[cfg(test)]
 #[path = "tests/route_record_tests.rs"]

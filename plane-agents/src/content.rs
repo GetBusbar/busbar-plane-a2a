@@ -2,10 +2,10 @@
 //! Content facts for request hooks and counters for incoming submissions. Retries and hook rewrites
 //! never increment the counters.
 use crate::ir::ContentFacts;
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::plane;
-use busbar_plugin_abi::plugin::Describe;
-use busbar_plugin_abi::records::{metric, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::plugin::Describe;
+use busbar_plugin_sdk::records::{metric, Writer};
 
 const MESSAGES: u32 = plane::FACT_KEY_FIRST;
 const PARTS: u32 = plane::FACT_KEY_FIRST + 1;

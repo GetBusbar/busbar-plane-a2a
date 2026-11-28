@@ -38,11 +38,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::ct_eq;
-use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::plane::{self, tag, JudgeAns, JudgeRec, PushAns, PushRec, PushTargetRec};
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::ct_eq;
+use busbar_plugin_sdk::need::egress;
+use busbar_plugin_sdk::plane::{self, tag, JudgeAns, JudgeRec, PushAns, PushRec, PushTargetRec};
+use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, Writer};
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 

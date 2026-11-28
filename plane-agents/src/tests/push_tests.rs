@@ -6,12 +6,12 @@
 //! read by the plane, judged by core (JUDGE OPEN_WEB, RESOLVE | REFUSE_PRIVATE) and refused in the verdict's own
 //! words; no request carrying one is FORWARDed, so the caller's URL and credential never reach the agent.
 
-use busbar_plugin_abi::host::CryptoErr;
-use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::plane::{
+use busbar_plugin_sdk::host::CryptoErr;
+use busbar_plugin_sdk::need::egress;
+use busbar_plugin_sdk::plane::{
     self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit, PushRec, TrustAns,
 };
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Records, Reply, Writer};
 
 use super::{answered_here, Call, Stage};
 use crate::proto::{parse_rest, Binding, Op, Parsed, RpcFail};
@@ -631,7 +631,7 @@ fn response_status(out: &Reply) -> u32 {
 }
 
 /// The reference SHA-256 a test hashes with in place of the host's crypto.
-fn reference_sha256(bytes: &[u8]) -> Result<[u8; 32], busbar_plugin_abi::fail::Fail> {
+fn reference_sha256(bytes: &[u8]) -> Result<[u8; 32], busbar_plugin_sdk::fail::Fail> {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
     Ok(digest.as_ref().try_into().expect("a SHA-256 is 32 bytes"))
 }
@@ -1539,10 +1539,10 @@ fn a_valid_token_for_one_task_with_a_body_about_another_moves_nothing() {
 mod refused_callbacks {
     use std::sync::Mutex;
 
-    use busbar_plugin_abi::host::{Ctx, Host, HostFns};
-    use busbar_plugin_abi::plane::{self, tag, PlaneReq};
-    use busbar_plugin_abi::records::{metric, tag as generic, MetricObs, Records, Reply};
-    use busbar_plugin_abi::types::{Bytes, Pair, Slice, Str};
+    use busbar_plugin_sdk::host::{Ctx, Host, HostFns};
+    use busbar_plugin_sdk::plane::{self, tag, PlaneReq};
+    use busbar_plugin_sdk::records::{metric, tag as generic, MetricObs, Records, Reply};
+    use busbar_plugin_sdk::types::{Bytes, Pair, Slice, Str};
 
     use super::{configured, held_set, reference_sha256, response_status, PUBLISHED};
     use crate::push;
@@ -1718,7 +1718,7 @@ fn nested_records(tail: &[u8]) -> Vec<(u16, String)> {
                     format!("{name}: {}", String::from_utf8_lossy(value))
                 }
                 tag::PUSH_TRUST => rec
-                    .pod::<busbar_plugin_abi::records::U32Rec>()
+                    .pod::<busbar_plugin_sdk::records::U32Rec>()
                     .map(|handle| handle.value.to_string())
                     .expect("a CA handle"),
                 _ => String::from_utf8_lossy(rec.body).into_owned(),

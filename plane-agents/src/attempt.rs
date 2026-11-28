@@ -4,7 +4,7 @@
 //! The one thing a plane says about an upstream attempt: a fact for core to decide on (IF 8.6 ATTEMPT). Core
 //! retries, reroutes and trips breakers; the plane only classifies what the agent answered.
 
-use busbar_plugin_abi::plane::{
+use busbar_plugin_sdk::plane::{
     ATT_HARD, ATT_OK, ATT_RELAY, ATT_RETRY, FC_AUTH, FC_CLIENT, FC_NONE, FC_OVERLOADED,
     FC_RATE_LIMIT, FC_SERVER, FC_TIMEOUT,
 };

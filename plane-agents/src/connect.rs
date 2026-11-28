@@ -26,10 +26,10 @@
 //! 5. SIGHT (the agent offered one item, `card`, with this digest) and TRUST(TRUST_STATE).
 //! 6. `piece(FROM_CORE, P_TRUST)`: the report is answered.
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::plane::{self, tag, SightRec, TrustAns, TrustItemState, TrustRec};
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::plane::{self, tag, SightRec, TrustAns, TrustItemState, TrustRec};
+use busbar_plugin_sdk::records::{tag as generic, Records, Reply, Writer};
 use sonic_rs::JsonValueTrait;
 
 use crate::card_verify::{self, Asked};

@@ -3,7 +3,7 @@
 
 //! The plane states its root term and, for every route, only the caller class it admits.
 
-use busbar_plugin_abi::plane;
+use busbar_plugin_sdk::plane;
 
 use crate::route;
 use crate::wire::route_caller_body;
@@ -56,26 +56,20 @@ fn the_stream_ceiling_is_600_seconds() {
 /// once and none states an expected amount (NaN: a submission's task count is not known before its answer).
 #[test]
 fn the_unit_set_is_the_two_byte_classes_and_tasks() {
-    use crate::wire::usage_class_body;
     assert_eq!(
         crate::USAGE_CLASSES,
-        [
-            (plane::UNIT_BYTES, "a2a.request_bytes"),
-            (plane::UNIT_BYTES, "a2a.response_bytes"),
-            (plane::UNIT_COUNT, "tasks"),
-        ]
+        ["a2a.request_bytes", "a2a.response_bytes", "tasks"]
     );
     assert_eq!(crate::CLASS_TASKS, "tasks");
-    for (i, (_, class)) in crate::USAGE_CLASSES.iter().enumerate() {
-        for (_, other) in &crate::USAGE_CLASSES[i + 1..] {
+    for (i, class) in crate::USAGE_CLASSES.iter().enumerate() {
+        for other in &crate::USAGE_CLASSES[i + 1..] {
             assert_ne!(class, other, "a class is named once");
         }
     }
-    for (unit, class) in crate::USAGE_CLASSES {
-        let body = usage_class_body(unit, class);
-        assert_eq!(body[..4], unit.to_le_bytes(), "{class}");
-        let expected = f64::from_le_bytes(body[8..16].try_into().expect("eight bytes"));
-        assert!(expected.is_nan(), "{class}: no expected amount");
-        assert_eq!(&body[16..], class.as_bytes());
+    for class in crate::USAGE_CLASSES {
+        assert!(
+            busbar_plugin_sdk::records::ledger::valid_thing(class),
+            "{class}: a ledger thing"
+        );
     }
 }

@@ -5,7 +5,7 @@
 //! a newer or unknown marker is refused R_VERSION, and an unmarked bag naming anything but core's `public_url` is
 //! refused R_VERSION too.
 
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_sdk::fail::refused;
 use serde_json::{json, Value};
 
 use crate::migrate::settle;
@@ -151,7 +151,7 @@ fn protocol_version_and_egress_scopes_are_refused_in_format_2() {
 /// The registration's agents as the plane serves them, from one agent `x` with `fields`.
 fn agents_of(
     fields: Value,
-) -> Result<std::collections::BTreeMap<String, crate::Agent>, busbar_plugin_abi::fail::Fail> {
+) -> Result<std::collections::BTreeMap<String, crate::Agent>, busbar_plugin_sdk::fail::Fail> {
     let bag = json!({"format": 2, "agents": {"x": fields}});
     let s = settle(&serde_json::to_vec(&bag).unwrap()).expect("the bag settles");
     crate::registrations(&s.agents)

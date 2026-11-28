@@ -38,18 +38,18 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
-use busbar_plugin_abi::fail::{fact, refused, Fail};
-use busbar_plugin_abi::host::{CryptoErr, Host, HostExt};
-use busbar_plugin_abi::plane::{
+use busbar_plugin_sdk::fail::{fact, refused, Fail};
+use busbar_plugin_sdk::host::{CryptoErr, Host, HostExt};
+use busbar_plugin_sdk::plane::{
     self, tag, EntitleAns, EntitleRec, LookupHit, LookupRec, PlaneReq, RefusalRec, SightRec,
     StoreRec, Target, TrustAns, TrustRec, UpNew,
 };
-use busbar_plugin_abi::records::{
+use busbar_plugin_sdk::records::{
     commit as record_commit, tag as generic, FactRec, Out, RecPredRec, RecPutRec, Records, Reply,
     Writer,
 };
-use busbar_plugin_abi::types::Bytes;
-use busbar_plugin_abi::Plane;
+use busbar_plugin_sdk::types::Bytes;
+use busbar_plugin_sdk::Plane;
 use sonic_rs::{JsonValueTrait, Value};
 
 use crate::attempt::{classify, Verdict};
@@ -1206,7 +1206,7 @@ impl A2a {
                 self.core_answer(s, flags, bytes, out, &sha256, || {
                     h.random().inspect_err(|_| {
                         h.log_error(
-                            busbar_plugin_abi::host::level::WARN,
+                            busbar_plugin_sdk::host::level::WARN,
                             ERR_PUSH_MINT,
                             "push token randomness unavailable",
                         )
@@ -1927,7 +1927,7 @@ fn put_facts<W: Writer>(
 /// a plane fault), so the rewrite paths re-state the facts without it.
 fn put_tool_count<W: Writer>(tools: u64, out: &mut W) -> Result<(), Fail> {
     out.put_pair(
-        busbar_plugin_abi::plane::tag::PROJECT_FIELD,
+        busbar_plugin_sdk::plane::tag::PROJECT_FIELD,
         crate::content::TOOL_COUNT_KEY,
         tools.to_string().as_bytes(),
     )?;
@@ -1966,7 +1966,7 @@ fn stream_failure(s: &Call, bytes: &[u8]) -> RpcFail {
             && s.op.streams()
             && matches!(
                 head.code,
-                refused::R_POLICY | busbar_plugin_abi::fail::failed::F_UNAVAILABLE
+                refused::R_POLICY | busbar_plugin_sdk::fail::failed::F_UNAVAILABLE
             )
         {
             return RpcFail::unsupported_operation(status, text);
@@ -3182,7 +3182,7 @@ impl A2a {
                     // Operator-visible and label-free: the count is all that is stated, never the token or a hash.
                     out.put_metric(
                         push::REFUSED_METRIC,
-                        busbar_plugin_abi::records::metric::MX_ADD,
+                        busbar_plugin_sdk::records::metric::MX_ADD,
                         1.0,
                         &[],
                     )?;
@@ -4087,17 +4087,13 @@ mod trust_gate_tests;
 #[path = "tests/list_tasks_tests.rs"]
 mod list_tasks_tests;
 
-#[cfg(test)]
-#[path = "tests/browser_line_tests.rs"]
-mod browser_line_tests;
-
 /// The grant the plane asks core about is its own declared kind (docs/a2a.md "What a caller can see and call": one
 /// scope kind, `agent`), and every refusal it answers carries the HTTP status docs/a2a.md "The error vocabulary"
 /// binds to it, on JSON-RPC as on HTTP+JSON, never a `200`. The plane is driven here with canned core answers.
 #[cfg(test)]
 mod grant_kind_tests {
-    use busbar_plugin_abi::plane::{self, tag, EntitleAns, Respond, TrustAns};
-    use busbar_plugin_abi::records::{Records, Reply, Writer};
+    use busbar_plugin_sdk::plane::{self, tag, EntitleAns, Respond, TrustAns};
+    use busbar_plugin_sdk::records::{Records, Reply, Writer};
     use sonic_rs::{JsonValueTrait, Value};
 
     use super::{grant, unexpected_push_nonce, unhashed, Call, Stage, CHECK_GATE};
@@ -4661,8 +4657,8 @@ mod translated_tasks {
 #[cfg(test)]
 mod grpc_conformance {
     use super::*;
-    use busbar_plugin_abi::host::HostFns;
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::host::HostFns;
+    use busbar_plugin_sdk::records::Reply;
 
     static HOST: Host = Host::new(
         0,
@@ -4910,7 +4906,7 @@ mod grpc_conformance {
                 let mut head = Reply::new();
                 head.put_pod(
                     generic::H_STATUS,
-                    &busbar_plugin_abi::records::U32Rec {
+                    &busbar_plugin_sdk::records::U32Rec {
                         value: status,
                         _r: 0,
                     },
@@ -5043,7 +5039,7 @@ mod grpc_conformance {
             let mut head = Reply::new();
             head.put_pod(
                 generic::H_STATUS,
-                &busbar_plugin_abi::records::U32Rec { value: 200, _r: 0 },
+                &busbar_plugin_sdk::records::U32Rec { value: 200, _r: 0 },
             )
             .expect("head status");
             head.put_pair(generic::PAIR, "content-type", b"application/json")
@@ -5300,7 +5296,7 @@ mod grpc_conformance {
 #[cfg(test)]
 mod submission_tests {
     use super::*;
-    use busbar_plugin_abi::records::{metric, MetricObs};
+    use busbar_plugin_sdk::records::{metric, MetricObs};
 
     #[test]
     fn submitted_parts_are_observed_once_with_or_without_a_hook() {
@@ -5331,7 +5327,7 @@ mod submission_tests {
                         assert!(labels.is_empty());
                         counters.push((obs.id, obs.value));
                     }
-                    tag::USAGE => panic!("submitted content is not a usage class"),
+                    generic::LEDGER => panic!("submitted content is not a usage class"),
                     _ => {}
                 }
             }

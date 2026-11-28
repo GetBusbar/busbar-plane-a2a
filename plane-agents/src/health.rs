@@ -9,9 +9,9 @@
 //! head or first break even with a zero hit limit. A nonzero `broken_at` gives the first missing or invalid
 //! entry. When it equals `len` the break is at the tail, with the cause unavailable through the ABI.
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::plane::{self, tag, ChainState, LookupHit, LookupRec};
-use busbar_plugin_abi::records::{Records, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::plane::{self, tag, ChainState, LookupHit, LookupRec};
+use busbar_plugin_sdk::records::{Records, Writer};
 
 use crate::task;
 

@@ -7,9 +7,9 @@
 //! core's: the plane states TRUST(TRUST_VERIFY) with the payload and the signatures and never sees the root,
 //! never picks the algorithm and never decides authenticity.
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::plane::{self, tag, TrustRec};
-use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::plane::{self, tag, TrustRec};
+use busbar_plugin_sdk::records::{Reply, Writer};
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 
 /// The card member that holds its signatures, and is not itself signed.
@@ -355,7 +355,7 @@ fn number(out: &mut String, value: f64) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_sdk::records::Records;
 
     fn payload(card: &[u8]) -> Result<Vec<u8>, &'static str> {
         super::payload(&crate::json::parse(card).map_err(|_| NOT_JSON)?)
