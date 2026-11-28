@@ -205,12 +205,6 @@ pub struct Call {
     base: String,
     sent_bytes: u64,
     received_bytes: u64,
-    /// The request and response bytes already stated as LEDGER rows: each statement adds only what grew.
-    stated_sent: crate::ledger::Stated,
-    stated_received: crate::ledger::Stated,
-    /// The fresh task's one LEDGER row was written (set as soon as it is, so an answer that fills after it never
-    /// leads to a second row).
-    task_stated: bool,
     grpc_pending: Vec<u8>,
     /// How much of `grpc_pending` was searched without finding an event's end.
     grpc_searched: usize,
@@ -2452,11 +2446,10 @@ fn grpc_unary(s: &mut Call) -> Result<(Vec<u8>, task::Seen), RpcFail> {
     }
 }
 
-/// The exchange's bytes as LEDGER rows: what grew since the last statement (core sums the rows per request).
-fn report_usage<W: Writer>(s: &mut Call, out: &mut W) -> Result<(), Fail> {
-    s.stated_sent.put(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
-    s.stated_received
-        .put(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
+/// The exchange's running byte totals as LEDGER rows (core keeps the latest total per thing).
+fn report_usage<W: Writer>(s: &Call, out: &mut W) -> Result<(), Fail> {
+    crate::ledger::put(out, CLASS_REQUEST_BYTES, s.sent_bytes)?;
+    crate::ledger::put(out, CLASS_RESPONSE_BYTES, s.received_bytes)?;
     Ok(())
 }
 
@@ -2535,13 +2528,9 @@ fn record_task<W: Writer>(
     s.held_at = at;
     if fresh {
         out.put_fact_text(crate::content::TASK_ID, id)?;
-        // The agent accepted a fresh task: the session's one task, one LEDGER row of 1, stated once. The mark moves
-        // as the row is written, not with `recorded` below: an answer that fills after the row (core keeps
-        // what it took) must not lead to a second row.
-        if !s.task_stated {
-            crate::ledger::put(out, CLASS_TASKS, 1)?;
-            s.task_stated = true;
-        }
+        // The agent accepted a fresh task: the session's one task, a LEDGER total of 1 (`recorded` is set below, so a
+        // later record of the same task states no more; a restated total would change nothing anyway).
+        crate::ledger::put(out, CLASS_TASKS, 1)?;
     }
     if let Some(moved) = moved {
         // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
@@ -4691,67 +4680,6 @@ mod grpc_conformance {
             service: None,
         },
     );
-
-    /// A fresh task's one LEDGER row (`tasks` 1) is stated once even when the answer carrying it fills
-    /// partway after it (core keeps the rows it took): the next answer for the task states no second row, so
-    /// the session bills one task.
-    #[test]
-    fn a_fresh_task_row_a_partly_filled_answer_carried_is_not_stated_again() {
-        use busbar_plugin_abi::records::Fixed;
-        let fresh = || Call {
-            op: Op::Send,
-            agent: Some("vendor".into()),
-            ids: Some(task::Ids {
-                ours: "task-ours".into(),
-                far: Some("task-far".into()),
-            }),
-            ..Call::default()
-        };
-        let seen = || task::Seen {
-            id: Some("task-far".into()),
-            context: None,
-            state: Some("working"),
-        };
-        let tasks = |records: &[u8]| -> u64 {
-            Records::new(records)
-                .flatten()
-                .filter(|r| r.tag == crate::ledger::LEDGER)
-                .filter_map(|r| crate::ledger::row(r.body))
-                .filter(|(thing, _)| *thing == CLASS_TASKS)
-                .map(|(_, n)| n)
-                .sum()
-        };
-        // The whole answer, and the room up to the end of its task row: a later record does not fit.
-        let mut whole = Reply::new();
-        record_task(&HOST, &mut fresh(), &mut whole, seen(), None).expect("record");
-        assert_eq!(tasks(whole.as_bytes()), 1);
-        let mut upto = Reply::new();
-        let mut later = false;
-        for rec in Records::new(whole.as_bytes()).flatten() {
-            if later {
-                break;
-            }
-            upto.put(rec.tag, rec.body).expect("room");
-            later = rec.tag == crate::ledger::LEDGER;
-        }
-        assert!(
-            upto.as_bytes().len() < whole.as_bytes().len(),
-            "a record follows the task row"
-        );
-
-        let mut call = fresh();
-        let mut room = vec![0u8; upto.as_bytes().len()];
-        let mut partial = Fixed::new(&mut room);
-        assert!(record_task(&HOST, &mut call, &mut partial, seen(), None).is_err());
-        let taken = partial.len();
-        let mut next = Reply::new();
-        record_task(&HOST, &mut call, &mut next, seen(), None).expect("record");
-        assert_eq!(
-            tasks(&room[..taken]) + tasks(next.as_bytes()),
-            1,
-            "one task, stated once"
-        );
-    }
 
     #[test]
     fn a_first_context_compares_the_observed_active_row_before_adopting_it() {
