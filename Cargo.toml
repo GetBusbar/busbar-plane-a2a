@@ -170,3 +170,6 @@ http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
 # END RENDERED by `busbar-release plugin heal`
+
+[workspace.metadata.busbar]
+test-only-features = ["golden"]

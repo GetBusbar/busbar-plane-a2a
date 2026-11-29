@@ -30,6 +30,8 @@ busbar-plugin-sdk = { workspace = true }
 [dev-dependencies]
 syn = { workspace = true }
 proc-macro2 = { workspace = true }
+# The golden recorder drives the logic crate's linked image (test-only feature).
+busbar-plane-agents = { path = "../plane-agents", features = ["golden"] }
 # The suites open this crate's own cdylib WITH the entry on.
 busbar-plane-agents-plugin = { path = ".", features = ["dropped-in"] }
 # The A2A conformance driver (`examples/a2a_conformance`) signs the fronted agent's card (Ed25519 JWS) and the
