@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # RENDERED by `busbar-release plugin heal`, in part: the busbar-plugin-sdk row and the block between the BEGIN
-# and END RENDERED markers in [patch.crates-io]. The row names the engine on the forge by the sdk tag of the
-# `.busbar-ref` revision (git, tag, and version = the tag's version). The block is core's root
-# [patch.crates-io] at that revision, the rows this Cargo.lock reaches, only while the sdk's json or memio
-# feature is on (a patch applies only at the consuming root). Heal rewrites both, so a hand edit is overwritten.
-# Everything else in this file is this repository's own.
+# and END RENDERED markers in [patch.crates-io]. The row names the engine on the forge at the `.busbar-ref`
+# revision: by that commit (rev, the default) or, with `heal --sdk-tag`, by its sdk-v tag; version = the sdk's
+# version there. The block is core's root [patch.crates-io] at that revision, the rows this Cargo.lock reaches,
+# only while the sdk's json or memio feature is on (a patch applies only at the consuming root). Heal rewrites
+# both, so a hand edit is overwritten. Everything else in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: plane` plugin
@@ -164,6 +164,7 @@ ulid = "1"
 
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 5fd40d14220b2f4d366845eaf5e9cfafda4207f5 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# Dependency patches are effective only at the consuming workspace root.
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
 http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
