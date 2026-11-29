@@ -42,3 +42,5 @@ protoc-bin-vendored = { workspace = true }
 jsonschema = { workspace = true }
 # The reference SHA-256 the connect unit tests hash with in place of the host's crypto (tests only).
 ring = { workspace = true }
+# The golden recorder drives the linked image through the SDK host side (tests only).
+busbar-plugin-sdk = { workspace = true, features = ["host"] }
