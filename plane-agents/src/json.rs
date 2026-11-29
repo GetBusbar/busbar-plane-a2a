@@ -40,10 +40,18 @@ impl fmt::Display for Unread {
 /// [`Unread::TooDeep`] for nesting beyond [`MAX_JSON_DEPTH`] (checked before parsing), [`Unread::Invalid`] for
 /// a document that is not JSON.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Value, Unread> {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
     if exceeds_max_depth(bytes, MAX_JSON_DEPTH) {
         return Err(Unread::TooDeep);
     }
     sonic_rs::from_slice(bytes).map_err(Unread::Invalid)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many documents this thread has read (tests count what a request reads).
+    pub(crate) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Every occurrence of a decoded member name in the parsed object.
