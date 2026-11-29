@@ -6,12 +6,13 @@
 //! read by the plane, judged by core (JUDGE OPEN_WEB, RESOLVE | REFUSE_PRIVATE) and refused in the verdict's own
 //! words; no request carrying one is FORWARDed, so the caller's URL and credential never reach the agent.
 
+use crate::sunk::Sunk as Reply;
 use busbar_plugin_sdk::host::CryptoErr;
 use busbar_plugin_sdk::need::egress;
 use busbar_plugin_sdk::plane::{
     self, tag, EntitleAns, JudgeAns, JudgeRec, LookupHit, PushRec, TrustAns,
 };
-use busbar_plugin_sdk::records::{tag as generic, Records, Reply, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Records, Writer};
 
 use super::{answered_here, Call, Stage};
 use crate::proto::{parse_rest, Binding, Op, Parsed, RpcFail};
@@ -1592,10 +1593,11 @@ fn a_valid_token_for_one_task_with_a_body_about_another_moves_nothing() {
 mod refused_callbacks {
     use std::sync::Mutex;
 
+    use crate::sunk::Sunk as Reply;
     use busbar_plugin_sdk::host::{Ctx, Host, HostFns};
-    use busbar_plugin_sdk::plane::{self, tag, PlaneReq};
-    use busbar_plugin_sdk::records::{metric, tag as generic, MetricObs, Records, Reply};
-    use busbar_plugin_sdk::types::{Bytes, Pair, Slice, Str};
+    use busbar_plugin_sdk::plane::tag;
+    use busbar_plugin_sdk::records::{metric, tag as generic, MetricObs, Records};
+    use busbar_plugin_sdk::types::Str;
 
     use super::{configured, held_set, reference_sha256, response_status, PUBLISHED};
     use crate::push;
@@ -1643,29 +1645,11 @@ mod refused_callbacks {
 
     /// The agent's `POST /a2a/push` presenting `value` in `X-A2A-Notification-Token`, answered into a reply.
     fn pushed(a2a: &crate::A2a, value: &str) -> Reply {
-        let headers = [Pair {
-            name: Str::new("X-A2A-Notification-Token"),
-            value: Bytes::new(value.as_bytes()),
-        }];
-        let req = PlaneReq {
-            route: crate::route::PUSH_IN,
-            flags: 0,
-            auth: plane::CALLER_PUBLIC,
-            _r: 0,
-            method: Str::new("POST"),
-            path: Str::new("/a2a/push"),
-            query: Str::EMPTY,
-            headers: Slice::new(&headers[..]),
-            identity: Bytes::EMPTY,
-            request_id: 1,
-            carrier: 0,
-            work: Str::EMPTY,
-            ticket_record: Bytes::EMPTY,
-        };
         let mut out = Reply::new();
         a2a.push_in(
             &LOGGING,
-            &req,
+            Some(value.as_bytes()),
+            0,
             br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#,
             &mut out,
         )

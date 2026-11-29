@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use sonic_rs::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value};
 
 use busbar_plugin_sdk::fail::Fail;
-use busbar_plugin_sdk::records::{tag as generic, Records};
+use busbar_plugin_sdk::typed::plane::{Answer as Core, Answers};
 
 pub(crate) use crate::dialect::Outbound;
 use crate::grpc;
@@ -470,11 +470,8 @@ fn far_status_text(code: u32) -> &'static str {
 fn grpc_status(bytes: &[u8]) -> GrpcStatus {
     let mut code = None;
     let mut message = String::new();
-    for rec in Records::new(bytes).flatten() {
-        if rec.tag != generic::PAIR {
-            continue;
-        }
-        if let Ok((name, value)) = rec.pair() {
+    for record in Answers::new(bytes).flatten() {
+        if let Core::Pair(name, value) = record {
             if name.eq_ignore_ascii_case("grpc-status") {
                 if code.is_some()
                     || (value.len() > 1 && value[0] == b'0')

@@ -6,7 +6,6 @@
 use busbar_plugin_sdk::plane;
 
 use crate::route;
-use crate::wire::route_caller_body;
 
 #[test]
 fn the_root_term_is_agents() {
@@ -33,14 +32,6 @@ fn a_public_route_reads_no_credential_and_every_other_admits_a_holder() {
     assert_eq!(route::PUBLIC, plane::CALLER_PUBLIC);
 }
 
-#[test]
-fn the_caller_record_is_route_then_class() {
-    let body = route_caller_body(9, plane::CALLER_HOLDER);
-    assert_eq!(body.len(), 8);
-    assert_eq!(body[..4], 9u32.to_le_bytes());
-    assert_eq!(body[4..], plane::CALLER_HOLDER.to_le_bytes());
-}
-
 /// The plane states its stream ceiling, 600 seconds (`task::STREAM_CEILING_S`: predev's `RELAY_STREAM_TIMEOUT`,
 /// the site's "A stream runs at most 600 seconds"). Unstated, core would cut an A2A stream at the deployment's
 /// upstream request timeout instead, a number that is not the plane's. The behaviour is proven at the plugin
@@ -57,16 +48,16 @@ fn the_stream_ceiling_is_600_seconds() {
 #[test]
 fn the_ledger_things_are_the_two_byte_classes_and_tasks() {
     assert_eq!(
-        crate::USAGE_CLASSES,
+        crate::LEDGER_THINGS,
         ["a2a.request_bytes", "a2a.response_bytes", "tasks"]
     );
     assert_eq!(crate::CLASS_TASKS, "tasks");
-    for (i, class) in crate::USAGE_CLASSES.iter().enumerate() {
-        for other in &crate::USAGE_CLASSES[i + 1..] {
+    for (i, class) in crate::LEDGER_THINGS.iter().enumerate() {
+        for other in &crate::LEDGER_THINGS[i + 1..] {
             assert_ne!(class, other, "a class is named once");
         }
     }
-    for class in crate::USAGE_CLASSES {
+    for class in crate::LEDGER_THINGS {
         assert!(
             busbar_plugin_sdk::records::ledger::valid_thing(class),
             "{class}: a ledger thing"

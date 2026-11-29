@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::BrowserLine;
+use crate::sunk::Sunk as Reply;
 use crate::{RunExchange, RunSubmission, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 use busbar_plugin_sdk::plane::{self, tag};
-use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Records, U32Rec, Writer};
 
 #[test]
 fn a_governed_piece_returns_one_projection_alongside_its_client_bytes() {
