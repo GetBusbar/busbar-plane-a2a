@@ -145,6 +145,8 @@ pub struct Call {
     tail: String,
     /// The caller's request body, composed to JSON-RPC for gRPC. Hooks read and replace this form.
     body: Vec<u8>,
+    /// `body` as read once by the request, for `go` to prepare the upstream body from; `None` when not read.
+    read: Option<Result<Value, Unread>>,
     /// The accepted copy with task ids rewritten, when different from the caller's body.
     upstream_body: Option<Vec<u8>>,
     #[cfg(test)]
@@ -995,7 +997,7 @@ impl A2a {
         let text = composed.as_deref().unwrap_or(body);
         // Read at most once, and only if something asks: the method, the task a message continues, a push
         // callback and the projection all read this one tree.
-        let root = OnceCell::new();
+        let mut root = OnceCell::new();
         let read = || root.get_or_init(|| json::parse(text));
         let parsed: Result<Parsed, RpcFail> = match (call.binding, req.route) {
             (Binding::Rest, card) if route::is_card(card) => Ok(Parsed {
@@ -1163,6 +1165,7 @@ impl A2a {
         // What the agent is sent. A request that sets a push callback is never forwarded: its body is not kept.
         if call.callback.is_none() {
             call.body = composed.unwrap_or_else(|| body.to_vec());
+            call.read = root.take();
         }
         Ok(call)
     }
@@ -1526,6 +1529,7 @@ fn rewrite_submission<W: Writer>(
     {
         put_facts(chars, s.op.streams(), content, out)?;
     }
+    s.read = Some(read);
     s.body = body;
     s.upstream_body = upstream_body;
     Ok(())
@@ -1565,6 +1569,7 @@ fn rewrite_run<W: Writer>(s: &mut Call, conversation: &[u8], out: &mut W) -> Res
     run_facts(&submission, &rewritten, content, out)?;
     drop(submission);
     s.body = body;
+    s.read = None;
     Ok(())
 }
 
@@ -3769,7 +3774,7 @@ impl A2a {
             return wire::audit(out, plane::AUDIT_REJECTED, action_of(s.op), &name);
         }
         // Prepare the upstream body before admitting the call or initiating a card fetch.
-        s.upstream_body = match s.prepare_body(&s.body, None) {
+        s.upstream_body = match s.prepare_body(&s.body, s.read.as_ref()) {
             Ok(body) => body,
             Err(_) => {
                 s.refuse(out, &RpcFail::invalid_params(TASK_REWRITE_REFUSAL))?;
