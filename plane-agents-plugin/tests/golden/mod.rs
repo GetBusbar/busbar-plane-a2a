@@ -19,9 +19,11 @@ use busbar_plugin_sdk::ffi::host::{Instance, OpenAnswer, OutLease, Session};
 use busbar_plugin_sdk::ffi::image::Admitted;
 use busbar_plugin_sdk::ffi::LinkedPlugin;
 use busbar_plugin_sdk::host::{Ctx, Host, HostFns};
+use busbar_plugin_sdk::host_side::entry;
 use busbar_plugin_sdk::host_side::host_vt::{
     host, CryptoOut, HostCrypto, Req as CryptoReq, StreamDigest,
 };
+use busbar_plugin_sdk::host_side::watch::{ENTRY_DESCRIBE, ENTRY_OPEN};
 use busbar_plugin_sdk::plane::{self as wire, PlaneReq, RefusalRec, Target};
 use busbar_plugin_sdk::records::{tag, Reply, U32Rec, Writer};
 use busbar_plugin_sdk::types::{Bytes, Pair, Slice, Status, Str};
@@ -137,16 +139,29 @@ static HOST: Host = Host::new(
 /// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
-/// One crossing, recorded as a line.
-fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status) {
-    let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
-    let status = f(&mut lease);
+/// The instance slot every crossing runs as. Core runs each entry under the SDK's entry guard
+/// (`entry::guard_fixed`, IF §10.7): the slot is the thread's entry owner for the call, so host `random` and
+/// `crypto` serve it (outside an entry they answer RNG) and their arena is reclaimed at the entry's exit.
+const SLOT: u32 = 1;
+
+/// A method's entry index (its slot), as core's guard records it.
+fn method(slot: usize) -> u8 {
+    u8::try_from(slot).expect("a method slot below 56")
+}
+
+/// One crossing, recorded as a line: `f` runs as entry
+/// `entry_index` of [`SLOT`] inside the entry guard.
+fn cross(log: &mut String, label: &str, entry_index: u8, f: impl FnOnce(&mut OutLease) -> Status) {
+    let mut block = vec![0; MAX_OUT];
+    let (status, bytes) = entry::guard_fixed(SLOT, entry_index, &mut block, |lease| {
+        let status = f(lease);
+        (status, lease.with_answer(<[u8]>::to_vec))
+    })
+    .expect("the entry guard ran");
     let _ = write!(log, "{label} {} ", status.0);
-    lease.with_answer(|bytes| {
-        for b in &recorded(label, bytes) {
-            let _ = write!(log, "{b:02x}");
-        }
-    });
+    for b in &recorded(label, &bytes) {
+        let _ = write!(log, "{b:02x}");
+    }
     log.push('\n');
 }
 
@@ -402,7 +417,9 @@ pub fn plane(
 ) -> String {
     let mut log = String::new();
     let image = Admitted::linked(plugin).expect("a linked image");
-    cross(&mut log, "describe", |lease| image.describe(&HOST, lease));
+    cross(&mut log, "describe", ENTRY_DESCRIBE, |lease| {
+        image.describe(&HOST, lease)
+    });
     let open =
         |flags, lease: &mut OutLease, inst: &mut Option<Instance<wire::Marker>>| match image
             .open::<wire::Marker>(
@@ -418,85 +435,122 @@ pub fn plane(
             OpenAnswer::Chain(_) => Status::FAULT,
         };
     let mut inst = None;
-    cross(&mut log, "check", |lease| {
+    cross(&mut log, "check", ENTRY_OPEN, |lease| {
         open(OPEN_DRY_RUN, lease, &mut None)
     });
-    cross(&mut log, "open", |lease| open(0, lease, &mut inst));
+    cross(&mut log, "open", ENTRY_OPEN, |lease| {
+        open(0, lease, &mut inst)
+    });
     let Some(inst) = inst else { return log };
     let inst = Arc::new(inst);
     for script in scripts {
         let mut session: Option<Session<wire::Marker>> = None;
         let label = script.label;
         match &script.open {
-            Open::Request(req) => cross(&mut log, &format!("{label}.request"), |lease| {
-                req.with(|r| {
-                    wire::pack::request(MONO_NS, r, Bytes::new(req.body), |call| {
-                        let (status, opened) = inst.open_session(wire::slot::request, call, lease);
-                        session = opened;
-                        status
+            Open::Request(req) => cross(
+                &mut log,
+                &format!("{label}.request"),
+                method(wire::slot::request),
+                |lease| {
+                    req.with(|r| {
+                        wire::pack::request(MONO_NS, r, Bytes::new(req.body), |call| {
+                            let (status, opened) =
+                                inst.open_session(wire::slot::request, call, lease);
+                            session = opened;
+                            status
+                        })
                     })
-                })
-            }),
-            Open::Probe(tgt) => cross(&mut log, &format!("{label}.probe"), |lease| {
-                tgt.with(|t| {
-                    wire::pack::probe(MONO_NS, t, |call| {
-                        let (status, opened) = inst.open_session(wire::slot::probe, call, lease);
-                        session = opened;
-                        status
+                },
+            ),
+            Open::Probe(tgt) => cross(
+                &mut log,
+                &format!("{label}.probe"),
+                method(wire::slot::probe),
+                |lease| {
+                    tgt.with(|t| {
+                        wire::pack::probe(MONO_NS, t, |call| {
+                            let (status, opened) =
+                                inst.open_session(wire::slot::probe, call, lease);
+                            session = opened;
+                            status
+                        })
                     })
-                })
-            }),
+                },
+            ),
         }
         for (n, step) in script.steps.iter().enumerate() {
             let Some(s) = session.as_mut() else { break };
             match step {
-                Step::Upstream(tgt) => cross(&mut log, &format!("{label}.{n}.upstream"), |lease| {
-                    tgt.with(|t| {
-                        wire::pack::upstream(MONO_NS, t, |call| {
-                            s.call(wire::slot::upstream, call, lease)
+                Step::Upstream(tgt) => cross(
+                    &mut log,
+                    &format!("{label}.{n}.upstream"),
+                    method(wire::slot::upstream),
+                    |lease| {
+                        tgt.with(|t| {
+                            wire::pack::upstream(MONO_NS, t, |call| {
+                                s.call(wire::slot::upstream, call, lease)
+                            })
                         })
-                    })
-                }),
+                    },
+                ),
                 Step::Piece {
                     from,
                     exchange,
                     flags,
                     bytes,
-                } => cross(&mut log, &format!("{label}.{n}.piece"), |lease| {
-                    wire::pack::piece(
-                        MONO_NS,
-                        *from,
-                        *exchange,
-                        *flags,
-                        Bytes::new(bytes),
-                        |call| s.call(wire::slot::piece, call, lease),
-                    )
-                }),
-                Step::Rewrite(conversation) => {
-                    cross(&mut log, &format!("{label}.{n}.rewrite"), |lease| {
+                } => cross(
+                    &mut log,
+                    &format!("{label}.{n}.piece"),
+                    method(wire::slot::piece),
+                    |lease| {
+                        wire::pack::piece(
+                            MONO_NS,
+                            *from,
+                            *exchange,
+                            *flags,
+                            Bytes::new(bytes),
+                            |call| s.call(wire::slot::piece, call, lease),
+                        )
+                    },
+                ),
+                Step::Rewrite(conversation) => cross(
+                    &mut log,
+                    &format!("{label}.{n}.rewrite"),
+                    method(wire::slot::rewrite),
+                    |lease| {
                         wire::pack::rewrite(MONO_NS, Bytes::new(conversation), |call| {
                             s.call(wire::slot::rewrite, call, lease)
                         })
-                    })
-                }
+                    },
+                ),
                 Step::End => {
                     let s = session.take().expect("an open session");
-                    cross(&mut log, &format!("{label}.{n}.end"), |lease| {
-                        wire::pack::end(MONO_NS, |call| s.end(wire::slot::end, call, lease))
-                    });
+                    cross(
+                        &mut log,
+                        &format!("{label}.{n}.end"),
+                        method(wire::slot::end),
+                        |lease| {
+                            wire::pack::end(MONO_NS, |call| s.end(wire::slot::end, call, lease))
+                        },
+                    );
                 }
             }
         }
         drop(session);
     }
     for render in renders {
-        cross(&mut log, &format!("{}.render", render.label), |lease| {
-            render.req.with(|r| {
-                wire::pack::render(MONO_NS, r, render.what, Bytes::new(&render.arg), |call| {
-                    inst.call(wire::slot::render, call, lease)
+        cross(
+            &mut log,
+            &format!("{}.render", render.label),
+            method(wire::slot::render),
+            |lease| {
+                render.req.with(|r| {
+                    wire::pack::render(MONO_NS, r, render.what, Bytes::new(&render.arg), |call| {
+                        inst.call(wire::slot::render, call, lease)
+                    })
                 })
-            })
-        });
+            },
+        );
     }
     log
 }
