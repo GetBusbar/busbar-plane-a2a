@@ -89,8 +89,6 @@ pub(crate) struct Settled {
     pub config: Option<Vec<u8>>,
     /// The registrations the instance serves.
     pub agents: BTreeMap<String, AgentCfg>,
-    /// The section-level hook names (attached by core; kept so the bag round-trips).
-    pub hooks: Vec<String>,
     /// Core's `public_url`, as bound (None when the bag held none).
     pub public_url: Option<String>,
     /// `agents.push.ca`: the `$trust` handle core bound the operator CA to (D_TRUST_PATH `/push/ca`), which a
@@ -106,8 +104,10 @@ struct Current {
     /// Written by core at D_PUBLIC_URL_PATH.
     #[serde(default)]
     public_url: Option<String>,
-    #[serde(default)]
-    hooks: Vec<String>,
+    /// The section-level hook names: core attaches them; the plane reads none (they round-trip in CONFIG, the bag
+    /// as written), so the shape is checked and the value is not kept.
+    #[serde(default, rename = "hooks")]
+    _hooks: Vec<String>,
     #[serde(default)]
     push: Option<PushCfg>,
     #[serde(default)]
@@ -221,7 +221,6 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
     Ok(Settled {
         config: Some(bag.to_vec()),
         agents: current.agents,
-        hooks: current.hooks,
         public_url: current.public_url,
         push_ca: current.push.map(|push| push.ca.handle),
     })
@@ -251,7 +250,6 @@ fn unmarked(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
     Ok(Settled {
         config: Some(to_bytes(&bag)?),
         agents: BTreeMap::new(),
-        hooks: Vec::new(),
         public_url,
         push_ca: None,
     })

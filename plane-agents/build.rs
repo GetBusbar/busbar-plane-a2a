@@ -116,6 +116,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     generated = generated.replace("&FIELDS)", "FIELDS)");
     // pbjson writes a bytes field through base64's deprecated `encode`, which is the standard engine's
     // `encode`; the generated text calls that directly (same output), so nothing names the deprecated item.
+    // Its borrow of a value that is already a reference (`&v`, which the generator allowed) goes with it.
+    generated = generated.replace(
+        "pbjson::private::base64::encode(&v)",
+        "pbjson::private::base64::Engine::encode(&pbjson::private::base64::engine::general_purpose::STANDARD, v)",
+    );
     generated = generated.replace(
         "pbjson::private::base64::encode(",
         "pbjson::private::base64::Engine::encode(&pbjson::private::base64::engine::general_purpose::STANDARD, ",
@@ -153,11 +158,64 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
     let (messages, _) = without_allows(&messages, "prost-build")?;
+    let (messages, generated) = rename_scheme_variants(&messages, &generated)?;
     std::fs::write(&prost_path, messages)
         .map_err(|e| file_error("write patched messages", &prost_path, e))?;
     std::fs::write(&serde_path, generated)
         .map_err(|e| file_error("write patched serde", &serde_path, e))?;
     Ok(())
+}
+
+/// The `SecurityScheme.scheme` oneof's Rust variants (prost's `security_scheme::Scheme` and pbjson's field enum),
+/// each named after its message (`ApiKeySecurityScheme`, ..): every one ends with the enum's name and all share the
+/// `SecurityScheme` postfix (clippy `enum_variant_names`, which the generators allowed). The Rust names go short;
+/// the wire is untouched (prost encodes by tag, pbjson by the JSON names it writes as strings).
+const SCHEME_VARIANTS: [(&str, &str); 5] = [
+    ("ApiKeySecurityScheme", "ApiKey"),
+    ("HttpAuthSecurityScheme", "HttpAuth"),
+    ("Oauth2SecurityScheme", "Oauth2"),
+    ("OpenIdConnectSecurityScheme", "OpenIdConnect"),
+    ("MtlsSecurityScheme", "Mtls"),
+];
+
+/// `messages` (prost) and `serde` (pbjson) with each `SCHEME_VARIANTS` variant renamed at its definition and every
+/// path naming it; errors when a definition is not found exactly once (the generators' output changed shape).
+fn rename_scheme_variants(messages: &str, serde: &str) -> Result<(String, String), Box<dyn Error>> {
+    let mut messages = messages.to_owned();
+    let mut serde = serde.to_owned();
+    for (from, to) in SCHEME_VARIANTS {
+        let def = format!("{from}(super::");
+        if messages.matches(&def).count() != 1 {
+            return Err(format!("prost's Scheme oneof does not define `{from}` once").into());
+        }
+        messages = messages.replace(&def, &format!("{to}(super::"));
+        messages = messages.replace(&format!("Scheme::{from}"), &format!("Scheme::{to}"));
+        let path = format!("Scheme::{from}");
+        let field = format!("GeneratedField::{from}");
+        if !serde.contains(&path) || !serde.contains(&field) {
+            return Err(format!("pbjson's SecurityScheme serde does not name `{from}`").into());
+        }
+        serde = serde.replace(&path, &format!("Scheme::{to}"));
+        serde = serde.replace(&field, &format!("GeneratedField::{to}"));
+        let mut out = String::with_capacity(serde.len());
+        let mut defs = 0;
+        let def_line = format!("{from},");
+        for line in serde.split_inclusive('\n') {
+            if line.trim() == def_line {
+                defs += 1;
+                out.push_str(&line.replacen(from, to, 1));
+            } else {
+                out.push_str(line);
+            }
+        }
+        if defs != 1 {
+            return Err(
+                format!("pbjson's field enum defines `{from}` {defs} time(s), not once").into(),
+            );
+        }
+        serde = out;
+    }
+    Ok((messages, serde))
 }
 
 /// `text` without its lines that are exactly `needle` (once trimmed), and how many were.

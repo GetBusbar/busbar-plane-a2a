@@ -3028,8 +3028,7 @@ impl A2a {
             &self.push_budgets,
             token,
             body,
-            h.mono_ns(),
-            h.now_s(),
+            (h.mono_ns(), h.now_s()),
             &|bytes: &[u8]| connect::sha256(h, bytes),
         ) {
             push::Inbound::Refused {
@@ -3304,8 +3303,7 @@ impl A2a {
             secret,
             set,
             &callback,
-            s.v1,
-            s.held_state,
+            (s.v1, s.held_state),
             s.held_context.as_deref(),
             sha256,
         )?;

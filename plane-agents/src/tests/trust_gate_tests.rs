@@ -329,7 +329,7 @@ fn card_arrives(
     s: &mut Call,
     status: u16,
     card: &[u8],
-    sha256: &dyn Fn(&[u8]) -> Result<[u8; 32], Fail>,
+    sha256: crate::push::Sha256<'_>,
 ) -> Reply {
     s.look.as_mut().expect("a look is in progress").status = status;
     let mut out = Reply::new();

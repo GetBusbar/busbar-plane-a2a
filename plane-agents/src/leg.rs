@@ -68,7 +68,7 @@ impl Leg {
         };
         Some(Leg {
             binding,
-            v1: code % 2 == 0,
+            v1: code.is_multiple_of(2),
         })
     }
 

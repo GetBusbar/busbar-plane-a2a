@@ -105,10 +105,8 @@ impl RunExchange {
         if self.stream.is_none() {
             return Ok(());
         }
-        if flags & plane::P_HEAD != 0 {
-            if !self.header(bytes, out)? || flags & plane::P_END == 0 {
-                return Ok(());
-            }
+        if flags & plane::P_HEAD != 0 && (!self.header(bytes, out)? || flags & plane::P_END == 0) {
+            return Ok(());
         }
         let mut window = Piece::default();
         let ending = flags & plane::P_END != 0;

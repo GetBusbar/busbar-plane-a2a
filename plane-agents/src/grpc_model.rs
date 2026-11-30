@@ -281,7 +281,7 @@ impl Normal for pb::AgentCapabilities {
 
 impl Normal for pb::SecurityScheme {
     fn normal(&mut self) -> Result<(), MissingPayload> {
-        if let Some(pb::security_scheme::Scheme::Oauth2SecurityScheme(oa)) = &mut self.scheme {
+        if let Some(pb::security_scheme::Scheme::Oauth2(oa)) = &mut self.scheme {
             let flowless = oa.flows.as_ref().is_none_or(|f| f.flow.is_none());
             if flowless {
                 oa.flows = Some(pb::OAuthFlows {

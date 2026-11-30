@@ -28,7 +28,6 @@ fn a_current_visible_bag_is_a_fixed_point_and_always_returns_config() {
         parse(CANONICAL.as_bytes())
     );
     assert_eq!(s.agents.len(), 2);
-    assert_eq!(s.hooks, ["audit"]);
 }
 
 #[test]

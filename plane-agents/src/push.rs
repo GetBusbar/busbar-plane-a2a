@@ -607,7 +607,7 @@ fn read_token(text: &str) -> Option<(&str, [u8; NONCE_LEN])> {
         _ => None,
     };
     let mut secret = [0; NONCE_LEN];
-    for (slot, pair) in secret.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+    for (slot, pair) in secret.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
         *slot = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
     Some((far, secret))
@@ -710,8 +710,7 @@ impl Reg {
         secret: Option<[u8; NONCE_LEN]>,
         set: &SetCfg,
         url: &Callback,
-        v1: bool,
-        state: Option<&'static str>,
+        (v1, state): (bool, Option<&'static str>),
         context: Option<&str>,
         sha256: Sha256<'_>,
     ) -> Result<Reg, Fail> {
@@ -1090,8 +1089,7 @@ pub(crate) fn inbound<'b>(
     budgets: &Mutex<Budgets>,
     token: Option<&[u8]>,
     body: &[u8],
-    now_ns: u64,
-    now_s: u64,
+    (now_ns, now_s): (u64, u64),
     sha256: Sha256<'_>,
 ) -> Inbound {
     let Some((far, secret)) = token.and_then(presented).and_then(read_token) else {
@@ -1367,8 +1365,7 @@ mod budget_tests {
                 Some(mac),
                 &SetCfg::default(),
                 &url,
-                false,
-                None,
+                (false, None),
                 None,
                 &reference_sha256,
             )
@@ -1383,8 +1380,7 @@ mod budget_tests {
                 &budgets,
                 Some(bearer.as_bytes()),
                 b"{}",
-                now_ns,
-                0,
+                (now_ns, 0),
                 &reference_sha256,
             )
         };

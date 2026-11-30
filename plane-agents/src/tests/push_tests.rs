@@ -616,8 +616,7 @@ fn push_state(a2a: &A2a, mac: u8, state: &str) -> push::Inbound {
         &a2a.push_budgets,
         Some(auth.as_bytes()),
         body.as_bytes(),
-        1,
-        1,
+        (1, 1),
         &reference_sha256,
     )
 }
@@ -647,8 +646,7 @@ fn pushed_under(a2a: &A2a, token: &str) -> push::Inbound {
         &a2a.push_budgets,
         Some(auth.as_bytes()),
         br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#,
-        1,
-        1,
+        (1, 1),
         &reference_sha256,
     )
 }
@@ -1454,8 +1452,7 @@ fn pushed_at(a2a: &A2a, token: &str, body: &[u8], now_ns: u64) -> push::Inbound 
         &a2a.push_budgets,
         Some(token.as_bytes()),
         body,
-        now_ns,
-        1,
+        (now_ns, 1),
         &reference_sha256,
     )
 }
@@ -1779,8 +1776,11 @@ fn stated_targets(out: &Reply) -> Vec<(plane::PushTargetRec, Vec<(u16, String)>)
         .collect()
 }
 
+/// One stated PUSH record: its nested records (tag, text), and the whole record's bytes.
+type Stated = (Vec<(u16, String)>, Vec<u8>);
+
 /// The PUSH records `out` states: each one's nested records, and the whole record's bytes.
-fn stated_pushes(out: &Reply) -> Vec<(Vec<(u16, String)>, Vec<u8>)> {
+fn stated_pushes(out: &Reply) -> Vec<Stated> {
     Records::new(out.as_bytes())
         .flatten()
         .filter(|rec| rec.tag == tag::PUSH)
