@@ -6,7 +6,7 @@ use crate::sunk::Sunk as Reply;
 use busbar_plugin_sdk::host::{Host, HostFns};
 use busbar_plugin_sdk::plane::{tag, LookupHit};
 use busbar_plugin_sdk::records::{
-    commit as record_commit, tag as generic, RecPredRec, RecPutRec, Records,
+    commit as record_commit, tag as generic, RecPredRec, RecPutRec, Records, Writer,
 };
 
 static HOST: Host = Host::new(

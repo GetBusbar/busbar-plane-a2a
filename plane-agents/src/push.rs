@@ -42,7 +42,7 @@ use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::ct_eq;
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::typed::egress;
-use busbar_plugin_sdk::typed::plane::{Answer, Answers, Sink, Staged};
+use busbar_plugin_sdk::typed::plane::{Answer as Rec, Answers, Sink, Staged};
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
@@ -337,7 +337,7 @@ pub(crate) fn verdict_in(bytes: &[u8]) -> Option<u32> {
     Answers::new(bytes)
         .flatten()
         .find_map(|answer| match answer {
-            Answer::JudgeAns { check, verdict, .. } if check == CHECK => Some(verdict),
+            Rec::JudgeAns { check, verdict, .. } if check == CHECK => Some(verdict),
             _ => None,
         })
 }
@@ -443,7 +443,7 @@ pub(crate) fn target_answer(bytes: &[u8]) -> Option<String> {
     Answers::new(bytes)
         .flatten()
         .find_map(|answer| match answer {
-            Answer::PushTarget {
+            Rec::PushTarget {
                 check,
                 status,
                 reference,

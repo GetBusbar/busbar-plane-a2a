@@ -11,7 +11,7 @@
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
-use busbar_plugin_sdk::typed::plane::{Answer, Answers, Sink};
+use busbar_plugin_sdk::typed::plane::{Answer as Rec, Answers, Sink};
 use serde::Serialize;
 use sonic_rs::{JsonValueTrait, Value};
 
@@ -294,7 +294,7 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
     let mut count = 0;
     let mut tasks = Vec::new();
     for answer in Answers::new(bytes).flatten() {
-        let Answer::LookupHit { key, value, .. } = answer else {
+        let Rec::LookupHit { key, value, .. } = answer else {
             continue;
         };
         count += 1;

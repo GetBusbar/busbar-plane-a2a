@@ -289,7 +289,6 @@ pub enum Step<'a> {
         bytes: Vec<u8>,
     },
     Rewrite(&'a [u8]),
-    Channel(Tgt<'a>),
     End,
 }
 
@@ -323,16 +322,6 @@ pub fn up(flags: u32, bytes: Vec<u8>) -> Step<'static> {
 pub fn core(flags: u32, bytes: Vec<u8>) -> Step<'static> {
     Step::Piece {
         from: wire::FROM_CORE,
-        exchange: 0,
-        flags,
-        bytes,
-    }
-}
-
-/// A client piece on exchange 0.
-pub fn client(flags: u32, bytes: Vec<u8>) -> Step<'static> {
-    Step::Piece {
-        from: wire::FROM_CLIENT,
         exchange: 0,
         flags,
         bytes,
@@ -463,13 +452,6 @@ pub fn plane(
                         })
                     })
                 }
-                Step::Channel(tgt) => cross(&mut log, &format!("{label}.{n}.channel"), |lease| {
-                    tgt.with(|t| {
-                        wire::pack::channel(MONO_NS, t, |call| {
-                            s.call(wire::slot::channel, call, lease)
-                        })
-                    })
-                }),
                 Step::End => {
                     let s = session.take().expect("an open session");
                     cross(&mut log, &format!("{label}.{n}.end"), |lease| {

@@ -948,7 +948,7 @@ fn a_colliding_task_cannot_replace_or_retire_the_existing_registration() {
 #[test]
 fn cancelling_the_first_set_before_install_releases_the_slot() {
     let a2a = configured(PUBLISHED);
-    let mut first = admit_push_set(&a2a, CALLBACK);
+    let first = admit_push_set(&a2a, CALLBACK);
     awaiting_verdict(&first);
     let mut second = looking_push_set_for(&a2a, "t2", CALLBACK);
     drop(first);

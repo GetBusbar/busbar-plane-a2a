@@ -8,7 +8,6 @@
 //! refusal renders) was recorded from the image before its port to the typed interface, and the image must answer
 //! exactly it. A changed byte fails here with the transcript.
 
-#[allow(dead_code)]
 mod golden;
 
 use busbar_plugin_sdk::fail::refused;

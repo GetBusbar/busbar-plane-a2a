@@ -114,6 +114,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     // pbjson writes its visitors' expectation as `write!(.., "{:?}", &FIELDS)`: the borrow is
     // redundant (`FIELDS` is already a reference), and clippy says so over the included file.
     generated = generated.replace("&FIELDS)", "FIELDS)");
+    // pbjson writes a bytes field through base64's deprecated `encode`, which is the standard engine's
+    // `encode`; the generated text calls that directly (same output), so nothing names the deprecated item.
+    generated = generated.replace(
+        "pbjson::private::base64::encode(",
+        "pbjson::private::base64::Engine::encode(&pbjson::private::base64::engine::general_purpose::STANDARD, ",
+    );
     let variants = generated.matches(INVALID_VARIANT.0).count();
     generated = generated.replace(INVALID_VARIANT.0, INVALID_VARIANT.1);
     if variants == 0 || generated.contains("format!(") {
