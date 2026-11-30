@@ -1,0 +1,107 @@
+# What this plane supports, as claimed (busbar.plane.features/1; busbar-release docs/CONFORMANCE-FEATURES.md).
+# busbar-conformance runs third-party conformance cases for exactly these features. A case judging an unclaimed
+# feature does not count and is published as unclaimed.
+# Ids and claims follow the claimed-surface proposal of 30 Nov (W9X-C) and the owner's rulings that day. A claimed
+# feature no third-party suite exists for stays claimed: busbar-release records it as no_third_party_suite (an absent
+# row stands for it), outside conformance, and our own Rust tests cover it. Features not claimed are listed at the end.
+schema = "busbar.plane.features/1"
+plane = "a2a"
+
+[[feature]]
+id = "a2a.1.0.jsonrpc"
+description = "A2A 1.0 JSON-RPC binding, PascalCase methods"
+claimed_in = ["docs/a2a.md:174-177", "docs/a2a.md:188-202"]
+
+[[feature]]
+id = "a2a.1.0.http_json"
+description = "A2A 1.0 HTTP+JSON routes"
+claimed_in = ["docs/a2a.md:178", "docs/a2a.md:190-202"]
+
+[[feature]]
+id = "a2a.1.0.grpc"
+description = "A2A 1.0 gRPC service lf.a2a.v1.A2AService"
+claimed_in = ["docs/a2a.md:180", "docs/a2a.md:184", "docs/a2a.md:222"]
+
+[[feature]]
+id = "a2a.0.3.jsonrpc"
+description = "A2A 0.3 JSON-RPC slash methods"
+claimed_in = ["README.md:16", "docs/a2a.md:188", "docs/a2a.md:220"]
+
+[[feature]]
+id = "a2a.0.3.http_json"
+description = "A2A 0.3 over HTTP+JSON (legacy /v1/ prefix)"
+claimed_in = ["README.md:16", "docs/a2a.md:220"]
+
+[[feature]]
+id = "a2a.send_message"
+description = "SendMessage / message/send"
+claimed_in = ["docs/a2a.md:192"]
+
+[[feature]]
+id = "a2a.streaming"
+description = "SendStreamingMessage / message/stream"
+claimed_in = ["docs/a2a.md:193"]
+
+[[feature]]
+id = "a2a.get_cancel_task"
+description = "GetTask and CancelTask"
+claimed_in = ["docs/a2a.md:194", "docs/a2a.md:196"]
+
+[[feature]]
+id = "a2a.list_tasks"
+description = "ListTasks answered locally, with paging and sort"
+claimed_in = ["docs/a2a.md:195", "docs/a2a.md:206-218"]
+
+[[feature]]
+id = "a2a.subscribe"
+description = "SubscribeToTask / tasks/resubscribe"
+claimed_in = ["docs/a2a.md:197"]
+
+[[feature]]
+id = "a2a.push_config"
+description = "Push notification config create, get, list and delete, answered by Busbar"
+claimed_in = ["docs/a2a.md:198-201", "docs/a2a.md:204", "README.md:27-35"]
+
+[[feature]]
+id = "a2a.push_delivery"
+description = "Busbar's /a2a/push callback relays to the caller's webhook"
+claimed_in = ["docs/a2a.md:179", "docs/a2a.md:366-423", "README.md:31-34"]
+
+[[feature]]
+id = "a2a.agent_card"
+description = "Busbar's /.well-known/agent-card.json and the fronted card rewrite"
+claimed_in = ["docs/a2a.md:173", "docs/a2a.md:236-238", "docs/a2a.md:287-291"]
+
+[[feature]]
+id = "a2a.auth_audience"
+description = "Audience-bound bearer <public_url>/a2a, scheme busbarA2aInbound"
+claimed_in = ["docs/a2a.md:250-272"]
+
+[[feature]]
+id = "a2a.versioning"
+description = "A2A-Version header and selection by method spelling"
+claimed_in = ["docs/a2a.md:220"]
+
+[[feature]]
+id = "a2a.delegation"
+description = "Busbar dials a registered agent over the binding its verified card declares"
+claimed_in = ["docs/a2a.md:19", "docs/a2a.md:224-234"]
+
+[[feature]]
+id = "a2a.data_model_mapping"
+description = "The 0.3 and 1.0 data models mapped both ways"
+claimed_in = ["docs/a2a.md:234"]
+
+[[feature]]
+id = "a2a.agui.browser"
+description = "/a2a/ag-ui/{agent_id}: AG-UI run relay"
+claimed_in = ["docs/a2a.md:50-87", "docs/a2a.md:500-530"]
+
+[[feature]]
+id = "a2a.ui_message_stream.browser"
+description = "/a2a/ui-message-stream/{agent_id}"
+claimed_in = ["docs/a2a.md:507", "docs/a2a.md:531-541"]
+
+# Not claimed (owner decisions D10 and D11): the 0.3 gRPC binding (a2a.md:222, "Busbar does not translate it"),
+# agent card signing (CARD-SIGN-*, a2a.md:262), the extended agent card (a2a.md:291), outbound gRPC in the default
+# build (a2a.md:242).
