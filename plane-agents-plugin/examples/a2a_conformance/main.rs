@@ -1298,10 +1298,12 @@ fn deploy(
                 );
                 findings.push(format!("GET {direct}: {why} (last answer: {answer})"));
             }
-            if let Err(why) = (!third_party)
-                .then(|| read_the_extended_card(p.data, &bound, &[vendor, sut]))
-                .unwrap_or(Ok(()))
-            {
+            let extended = if third_party {
+                Ok(())
+            } else {
+                read_the_extended_card(p.data, &bound, &[vendor, sut])
+            };
+            if let Err(why) = extended {
                 findings.push(format!("the extended card: {why}"));
             }
         }

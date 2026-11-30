@@ -15,7 +15,7 @@ use busbar_plugin_sdk::plane::{
     self as wire, P_BODY, P_END, P_ENTITLE, P_ERROR, P_EXHAUSTED, P_HEAD, P_JUDGED, P_LOOKUP,
     P_TRUST, RENDER_CATALOG, RENDER_REFUSAL, TGT_SIGHT,
 };
-use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::records::{Reply, Writer};
 use golden::{core, head, refusal, up, Open, Render, Req, Script, Step, Tgt};
 
 /// One ID_SUBJECT record: the verified subject `alice`.
