@@ -182,3 +182,25 @@ fn a_leg_that_did_not_run_is_not_run() {
     assert_eq!(r["controls"]["negative_control"], "not-run");
     assert!(report::for_suite("a2a", &pin, &only_subject, &serde_json::Map::new()).is_none());
 }
+
+/// M10 (conformance-integrity audit, 1 Dec): ACTS reads the behaviours file the A2A project ships beside the itk
+/// agent it judges with (a2a-python `acts/sut-behaviors.yaml`, staged in the a2a-acts bundle at its pinned commit),
+/// unchanged. A copy of ours (which dropped the upstream artifact expectations) is never passed in its place.
+#[test]
+fn acts_reads_the_staged_upstream_behaviours_file_never_a_copy_of_ours() {
+    let judges = include_str!("../examples/a2a_conformance/judges.rs");
+    assert!(
+        judges.contains("\"a2a-python/acts/sut-behaviors.yaml\""),
+        "the judge does not pass the staged upstream behaviours file"
+    );
+    assert!(
+        !judges.contains("include_str!(\"acts-behaviors.yaml\")"),
+        "the judge still embeds a behaviours file of ours"
+    );
+    assert!(
+        !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/a2a_conformance/acts-behaviors.yaml")
+            .exists(),
+        "the hand copy acts-behaviors.yaml still exists"
+    );
+}
