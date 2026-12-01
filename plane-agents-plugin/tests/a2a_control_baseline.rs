@@ -7,11 +7,13 @@
 //! is judged on every MUST with zero failures. The driver's control logic lives in
 //! examples/a2a_conformance/control.rs and is included here as it is.
 
-#[allow(dead_code)]
 #[path = "../examples/a2a_conformance/control.rs"]
 mod control;
+#[path = "../examples/a2a_conformance/tally.rs"]
+mod tally;
 
-use control::{baseline, counts, failures, held, keyed, report, Counts, BASELINE_TEXT, TCK_REF};
+use control::{baseline, counts, failures, held, keyed, report, BASELINE_TEXT, TCK_REF};
+use tally::Counts;
 
 /// The push case the 38ab89eb pin failed on the reference (FAILED_PRECONDITION is an accepted status from 5e6f37c on).
 const PUSH: &str = "tests/compatibility/grpc/test_status_codes.py::TestGrpcStatusCodes::test_push_not_supported_returns_unimplemented";

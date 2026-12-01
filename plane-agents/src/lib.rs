@@ -29,6 +29,8 @@ use busbar_plugin_sdk::typed::{Ctx, Describe, Endpoints, Full, Plugin, Settled};
 mod attempt;
 mod card;
 mod card_verify;
+// The refusal text of rare events, out of line and not on a request's way.
+mod cold;
 mod connect;
 mod content;
 mod dialect;
