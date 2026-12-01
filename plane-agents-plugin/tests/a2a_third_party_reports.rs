@@ -204,3 +204,21 @@ fn acts_reads_the_staged_upstream_behaviours_file_never_a_copy_of_ours() {
         "the hand copy acts-behaviors.yaml still exists"
     );
 }
+
+/// P7 (MR job 251457): ACTS starts its own webhook receiver with the uv it documents as a prerequisite (its
+/// acts_runner runs uvicorn through uv in its own directory) and died `No such file or directory: 'uv'` on every
+/// leg, so no report was written. The judge gives ACTS the bundle's pinned uv on PATH and the bundle's own ACTS venv
+/// and interpreter, frozen and offline, so that receiver runs from what was staged.
+#[test]
+fn acts_runs_with_the_bundles_uv_on_path_for_its_webhook_receiver() {
+    let judges = include_str!("../examples/a2a_conformance/judges.rs");
+    for needed in [
+        "\"uv/bin\"",
+        ".env(\"PATH\"",
+        ".env(\"UV_PROJECT_ENVIRONMENT\"",
+        ".env(\"UV_FROZEN\", \"1\")",
+        ".env(\"UV_OFFLINE\", \"1\")",
+    ] {
+        assert!(judges.contains(needed), "the ACTS run lacks {needed}");
+    }
+}
