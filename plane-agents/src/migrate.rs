@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{refused, Fail};
 use serde::Deserialize;
 use sonic_rs::{json, JsonValueTrait, Value};
 
@@ -89,8 +89,6 @@ pub(crate) struct Settled {
     pub config: Option<Vec<u8>>,
     /// The registrations the instance serves.
     pub agents: BTreeMap<String, AgentCfg>,
-    /// The section-level hook names (attached by core; kept so the bag round-trips).
-    pub hooks: Vec<String>,
     /// Core's `public_url`, as bound (None when the bag held none).
     pub public_url: Option<String>,
     /// `agents.push.ca`: the `$trust` handle core bound the operator CA to (D_TRUST_PATH `/push/ca`), which a
@@ -106,8 +104,10 @@ struct Current {
     /// Written by core at D_PUBLIC_URL_PATH.
     #[serde(default)]
     public_url: Option<String>,
-    #[serde(default)]
-    hooks: Vec<String>,
+    /// The section-level hook names: core attaches them; the plane reads none (they round-trip in CONFIG, the bag
+    /// as written), so the shape is checked and the value is not kept.
+    #[serde(default, rename = "hooks")]
+    _hooks: Vec<String>,
     #[serde(default)]
     push: Option<PushCfg>,
     #[serde(default)]
@@ -201,7 +201,7 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
         check_name(name)?;
         let mut seen = std::collections::BTreeSet::new();
         for origin in &agent.browser_origins {
-            let authority = busbar_contract::net::url_authority(origin);
+            let authority = busbar_plugin_sdk::net::url_authority(origin);
             if !matches!(authority.scheme, Some("http" | "https"))
                 || authority.userinfo.is_some()
                 || !authority.tail.is_empty()
@@ -210,7 +210,7 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
                     .host_port
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b".-_[]:".contains(&b))
-                || busbar_contract::net::parse_url(origin).is_err()
+                || busbar_plugin_sdk::net::parse_url(origin).is_err()
                 || !seen.insert(origin)
             {
                 return Err(config_error(format!("agents.{name}.browser_origins must contain distinct, exact HTTP or HTTPS origins")));
@@ -221,7 +221,6 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
     Ok(Settled {
         config: Some(bag.to_vec()),
         agents: current.agents,
-        hooks: current.hooks,
         public_url: current.public_url,
         push_ca: current.push.map(|push| push.ca.handle),
     })
@@ -251,7 +250,6 @@ fn unmarked(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
     Ok(Settled {
         config: Some(to_bytes(&bag)?),
         agents: BTreeMap::new(),
-        hooks: Vec::new(),
         public_url,
         push_ca: None,
     })
@@ -260,7 +258,7 @@ fn unmarked(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
 fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Fail> {
     sonic_rs::to_vec(value).map_err(|e| {
         Fail::failed_because(
-            busbar_plugin_abi::fail::failed::F_INTERNAL,
+            busbar_plugin_sdk::fail::failed::F_INTERNAL,
             format!("the a2a plane could not write its settings: {e}"),
         )
     })

@@ -12,10 +12,6 @@
 //! This file is the same in every plane: it is the wire layout, not the plane's choices. The
 //! choices are the plane's route table.
 
-/// `D_ROUTE_ADMISSION`: four little-endian words (route, scope, money, callers), then the walk
-/// kind as text (empty when the scope has no walk).
-pub(crate) const D_ROUTE_ADMISSION: u16 = 0x019A;
-
 const SCOPE_NONE: u32 = 1;
 const SCOPE_WALK: u32 = 2;
 const MONEY_NONE: u32 = 1;
@@ -92,8 +88,9 @@ impl Admission {
         self
     }
 
-    /// The body of this route's `D_ROUTE_ADMISSION` item.
-    pub(crate) fn item(&self, route: u32) -> Vec<u8> {
+    /// This route's `D_ROUTE_ADMISSION` words: scope, money, callers, then the walk kind (empty when the scope
+    /// has no walk).
+    pub(crate) fn words(&self) -> (u32, u32, u32, &'static str) {
         let (scope, kind) = match self.scope {
             Scope::None => (SCOPE_NONE, ""),
             Scope::Walk(kind) => (SCOPE_WALK, kind),
@@ -106,6 +103,14 @@ impl Admission {
             Callers::Shared => CALLERS_SHARED,
             Callers::Distinct => CALLERS_DISTINCT,
         };
+        (scope, money, callers, kind)
+    }
+
+    /// The body of the item those words make: four little-endian words (route, scope, money, callers), then the
+    /// kind.
+    #[cfg(test)]
+    pub(crate) fn item(&self, route: u32) -> Vec<u8> {
+        let (scope, money, callers, kind) = self.words();
         let mut body = Vec::with_capacity(16 + kind.len());
         for word in [route, scope, money, callers] {
             body.extend_from_slice(&word.to_le_bytes());

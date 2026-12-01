@@ -1,4 +1,4 @@
-# busbar-plane-agents: the A2A plane on the MIN-3 plugin interface (`busbar_plugin_abi`, IF section 8.6). The thin
+# busbar-plane-agents: the A2A plane on the MIN-3 plugin interface (`busbar_plugin_sdk`, IF section 8.6). The thin
 # cdylib twin `busbar-plane-agents-plugin` exports the same `PLUGIN` header as the image's one symbol.
 [package]
 name = "busbar-plane-agents"
@@ -23,9 +23,8 @@ crate-type = ["rlib"]
 
 [dependencies]
 agui-sdk = { workspace = true }
-busbar-contract = { workspace = true } # shared exact-origin admission
-busbar-plugin-abi = { workspace = true }
-# The bag and every wire value (AGREED 223: the plugin parses with its own JSON stack).
+busbar-plugin-sdk = { workspace = true }
+# Shared exact-origin admission, the SSE frame reader, URL parsers, jsonrpc origin check and the crypto seam: not in the sdk yet.
 sonic-rs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -39,9 +38,11 @@ prost-build = { workspace = true }
 pbjson-build = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 
+[features]
+# TEST-ONLY: the SDK host side the golden recorder (in the plugin crate) drives the linked image through.
+golden = ["busbar-plugin-sdk/host"]
+
 [dev-dependencies]
-# The linked-plugin tests (output_boundary) drive the plugin boundary when this crate is tested on its own.
-busbar-plugin-abi = { workspace = true, features = ["host"] }
 jsonschema = { workspace = true }
 # The reference SHA-256 the connect unit tests hash with in place of the host's crypto (tests only).
 ring = { workspace = true }

@@ -5,16 +5,14 @@
 //! SSE event of one (#23). The nesting depth is bounded before sonic-rs reads a byte, so a hostile document is
 //! refused, never parsed into a stack overflow that aborts the process.
 //!
-//! The bound and the scan are the contract's (`busbar_contract::spans::MAX_JSON_DEPTH` and
-//! `exceeds_max_depth`: strings and their escapes skipped, a stray close saturating at zero). A plugin names
-//! busbar-plugin-abi and no other busbar crate (IF section 15 rule 1), so they are restated here.
+//! The bound and the scan are the sdk's (`json::MAX_JSON_DEPTH` and `json::exceeds_max_depth`: strings and
+//! their escapes skipped, a stray close saturating at zero).
 
 use std::fmt;
 
 use sonic_rs::{JsonContainerTrait, Object, Value};
 
-/// The deepest `{`/`[` nesting read: the contract's `MAX_JSON_DEPTH`.
-pub(crate) const MAX_JSON_DEPTH: usize = 128;
+pub(crate) use busbar_plugin_sdk::json::{exceeds_max_depth, MAX_JSON_DEPTH};
 
 /// Why a document was not read.
 #[derive(Debug)]
@@ -55,37 +53,6 @@ pub(crate) fn members<'a>(value: &'a Value, key: &'a str) -> impl Iterator<Item 
         .filter_map(move |(name, value)| (name == key).then_some(value))
 }
 
-/// Does `bytes` nest `{`/`[` deeper than `max`? Brackets inside strings are not nesting.
-fn exceeds_max_depth(bytes: &[u8], max: usize) -> bool {
-    let mut depth: usize = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    for &b in bytes {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > max {
-                    return true;
-                }
-            }
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::{parse, Unread, MAX_JSON_DEPTH};
@@ -95,7 +62,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bound_is_the_contracts_and_is_inclusive() {
+    fn the_bound_is_the_sdks_and_is_inclusive() {
         assert!(parse(nested(MAX_JSON_DEPTH).as_bytes()).is_ok());
         let refused = parse(nested(MAX_JSON_DEPTH + 1).as_bytes()).expect_err("one past the bound");
         assert!(matches!(refused, Unread::TooDeep));

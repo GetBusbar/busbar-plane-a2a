@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+use super::*;
+use crate::sunk::Sunk as Reply;
+use busbar_plugin_sdk::host::{Host, HostFns};
+use busbar_plugin_sdk::plane::{tag, LookupHit};
+use busbar_plugin_sdk::records::{
+    commit as record_commit, tag as generic, RecPredRec, RecPutRec, Records, Writer,
+};
+
+static HOST: Host = Host::new(
+    0,
+    HostFns {
+        now: None,
+        mono: None,
+        random: None,
+        crypto: None,
+        log: None,
+        log_level: None,
+        grow: None,
+        deployment: None,
+        service: None,
+    },
+);
+
+#[test]
+fn a_first_context_compares_the_observed_active_row_before_adopting_it() {
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+    let key = "task/public";
+    for (stored, at) in [
+        ("TASK_STATE_WORKING", None),
+        ("working\x1f41\x1f", Some(41)),
+    ] {
+        for (op, outcome) in [
+            (Op::GetTask, record_commit::APPLIED),
+            (Op::Subscribe, record_commit::CONFLICT),
+        ] {
+            let previous = format!("{key}vendor\n{stored}\nfar");
+            let mut call = Call {
+                op,
+                stage: Stage::Looking,
+                task: Some("public".into()),
+                ..Call::default()
+            };
+            let mut lookup = Reply::new();
+            lookup
+                .put_pod_tail(
+                    tag::LOOKUP_HIT,
+                    &LookupHit {
+                        lookup: 0,
+                        key_len: key.len() as u32,
+                    },
+                    previous.as_bytes(),
+                )
+                .expect("lookup");
+            a2a.core_answer(
+                &mut call,
+                plane::P_LOOKUP,
+                lookup.as_bytes(),
+                &mut Reply::new(),
+                &unhashed,
+                unexpected_push_nonce,
+            )
+            .expect("lookup answer");
+
+            let observation = |id: Option<&str>| task::Seen {
+                id: id.map(str::to_owned),
+                context: Some("chat".into()),
+                state: Some("working"),
+            };
+            let observe = |call: &mut Call, id| {
+                let mut out = Reply::new();
+                record_task(&HOST, call, &mut out, observation(id), None).expect("observe");
+                assert!(
+                    !Records::new(out.as_bytes())
+                        .flatten()
+                        .any(|r| r.tag == tag::STORE),
+                    "no transition or unconditional write"
+                );
+                out
+            };
+            for id in [None, Some("another")] {
+                let out = observe(&mut call, id);
+                assert!(!Records::new(out.as_bytes())
+                    .flatten()
+                    .any(|r| r.tag == tag::COMMIT));
+            }
+            let out = observe(&mut call, Some("far"));
+            let mut commits = Records::new(out.as_bytes())
+                .flatten()
+                .filter(|r| r.tag == tag::COMMIT);
+            let (commit, ops) = commits
+                .next()
+                .expect("conditional update")
+                .pod_tail::<plane::CommitRec>()
+                .expect("commit header");
+            assert!(commits.next().is_none());
+            let mut ops = Records::new(ops).map(|op| op.expect("commit record"));
+            let pred = ops.next().expect("one predicate");
+            assert_eq!(pred.tag, generic::REC_PRED);
+            let (pred, expected) = pred.pod_tail::<RecPredRec>().expect("predicate");
+            assert_eq!(
+                pred.flags,
+                record_commit::PRED_EQUALS | record_commit::REC_CALLER
+            );
+            assert_eq!(pred.key_len as usize, key.len());
+            assert_eq!(
+                expected,
+                previous.as_bytes(),
+                "compare the exact lookup bytes"
+            );
+            let put = ops.next().expect("one put");
+            assert_eq!(put.tag, generic::REC_PUT);
+            let (put, replacement) = put.pod_tail::<RecPutRec>().expect("put");
+            assert_eq!(
+                (put.flags, put.ttl_s, put.key_len),
+                (record_commit::REC_CALLER, 0, pred.key_len)
+            );
+            let (target, replacement) = replacement.split_at(put.key_len as usize);
+            assert_eq!(target, key.as_bytes());
+            let held = task::held(replacement).expect("new row");
+            assert_eq!(
+                (
+                    held.at,
+                    held.state,
+                    held.context.as_deref(),
+                    held.far.as_deref()
+                ),
+                (at, Some("working"), Some("chat"), Some("far"))
+            );
+            assert!(ops.next().is_none());
+            assert!(call.held_context.is_none());
+
+            let mut answer = Reply::new();
+            answer
+                .put_pod(
+                    tag::COMMITTED,
+                    &plane::CommittedRec {
+                        check: commit.check,
+                        outcome,
+                        failed: 0,
+                        status: 0,
+                    },
+                )
+                .expect("core answer");
+            a2a.core_answer(
+                &mut call,
+                plane::P_COMMITTED,
+                answer.as_bytes(),
+                &mut Reply::new(),
+                &unhashed,
+                unexpected_push_nonce,
+            )
+            .expect("commit answer");
+            assert_eq!(
+                call.held_context.as_deref(),
+                (outcome == record_commit::APPLIED).then_some("chat")
+            );
+            let mut out = Reply::new();
+            record_task(
+                &HOST,
+                &mut call,
+                &mut out,
+                task::Seen {
+                    context: Some("different".into()),
+                    ..observation(Some("far"))
+                },
+                None,
+            )
+            .expect("repeat observation");
+            assert!(!Records::new(out.as_bytes())
+                .flatten()
+                .any(|r| matches!(r.tag, tag::COMMIT | tag::STORE)));
+        }
+    }
+}
+
+#[test]
+fn grpc_checks_the_complete_named_major_version() {
+    use crate::dialect::grpc_version;
+    assert!(grpc_version(None).is_none());
+    for version in [b"".as_slice(), b"1.0", b"1.7.2", b" 1.2 "] {
+        assert!(grpc_version(Some(version)).is_none());
+    }
+    for version in [b"10.0".as_slice(), b"0.3", b"1invalid", b"1."] {
+        let error = grpc_version(Some(version)).expect("unsupported version");
+        assert_eq!(error.code, -32009);
+    }
+}
+
+#[test]
+fn c_plane_trailers_two_messages_then_refusal() {
+    let mut call = Call {
+        binding: Binding::Grpc,
+        op: Op::Stream,
+        ..Call::default()
+    };
+    let event = b"data: {\"result\":{\"task\":{\"id\":\"t\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
+    call.grpc_pending.extend_from_slice(event);
+    call.grpc_pending.extend_from_slice(event);
+    call.grpc_pending
+        .extend_from_slice(b"data: {\"error\":{\"code\":-32001,\"message\":\"task missing\"}}\n\n");
+    let mut out = Reply::new();
+    grpc_events(&HOST, &mut call, &mut out).expect("stream");
+    let records: Vec<_> = Records::new(out.as_bytes())
+        .map(|r| r.expect("record"))
+        .collect();
+    assert_eq!(records.iter().filter(|r| r.tag == tag::BODY).count(), 2);
+    assert_eq!(records.iter().filter(|r| r.tag == tag::TRAILERS).count(), 1);
+    assert_eq!(records.last().expect("end").tag, tag::END);
+    let fields: Vec<_> = records
+        .iter()
+        .filter(|r| r.tag == generic::PAIR)
+        .map(|r| r.pair().expect("pair"))
+        .collect();
+    assert!(fields
+        .iter()
+        .any(|(name, value)| *name == "grpc-status" && *value == b"5"));
+    assert!(fields
+        .iter()
+        .any(|(name, value)| *name == "grpc-message" && *value == b"task%20missing"));
+    assert!(fields
+        .iter()
+        .any(|(name, value)| *name == "grpc-status-details-bin" && !value.is_empty()));
+    assert!(call.grpc_ended);
+}
+
+#[test]
+fn a_screened_stream_operation_can_receive_a_whole_json_rpc_error() {
+    let raw = br#"{
+  "jsonrpc": "2.0",
+  "id": 7,
+
+  "error": {
+"code": -32001,
+"message": "missing",
+"data": {"vendor": "preserved"}
+  }
+}"#;
+    for v1 in [false, true] {
+        for status in [200, 404] {
+            let leg = Leg::new(Binding::JsonRpc, v1);
+            let mut answer = leg::Answer::new(Op::Stream, leg, leg, Some("7"));
+            answer.screen_output();
+            let mut call = Call {
+                binding: Binding::JsonRpc,
+                v1,
+                op: Op::Stream,
+                ids: Some(task::Ids::fresh("ours".to_owned())),
+                answer: Some(answer),
+                ..Call::default()
+            };
+            let mut head = Reply::new();
+            head.put_pod(
+                generic::H_STATUS,
+                &busbar_plugin_sdk::records::U32Rec {
+                    value: status,
+                    _r: 0,
+                },
+            )
+            .expect("head status");
+            head.put_pair(generic::PAIR, "content-type", b"application/json")
+                .expect("head MIME type");
+            let mut out = Reply::new();
+            translated(&HOST, &mut call, plane::P_HEAD, head.as_bytes(), &mut out).expect("head");
+            let (first, rest) = raw.split_at(raw.len() / 2);
+            translated(&HOST, &mut call, plane::P_BODY, first, &mut out).expect("body");
+            assert!(!call.responded);
+            translated(&HOST, &mut call, plane::P_BODY, rest, &mut out).expect("body");
+            assert!(!call.responded);
+            translated(&HOST, &mut call, plane::P_END, &[], &mut out).expect("end");
+
+            let records: Vec<_> = Records::new(out.as_bytes())
+                .map(|record| record.expect("response record"))
+                .filter(|record| {
+                    matches!(
+                        record.tag,
+                        tag::RESPOND | generic::PAIR | tag::BODY | tag::END
+                    )
+                })
+                .collect();
+            let [response, header, body, end] = records.as_slice() else {
+                panic!("one head, one body and one end");
+            };
+            assert_eq!(response.tag, tag::RESPOND);
+            assert_eq!(
+                response.pod::<plane::Respond>().expect("status").status,
+                status
+            );
+            assert_eq!(header.tag, generic::PAIR);
+            assert_eq!(
+                header.pair().expect("header"),
+                ("content-type", b"application/json".as_slice())
+            );
+            assert_eq!(body.tag, tag::BODY);
+            assert_eq!(body.body, raw);
+            assert_eq!(end.tag, tag::END);
+            let output = call
+                .answer
+                .as_mut()
+                .and_then(leg::Answer::take_output)
+                .expect("error projection");
+            assert!(output.unread);
+            let facts: serde_json::Value =
+                serde_json::from_slice(&output.bytes).expect("error facts");
+            assert_eq!(
+                facts,
+                serde_json::json!({"kind": "error", "code": -32001, "message": "missing"})
+            );
+            assert!(call.ids.expect("task ids").far.is_none());
+        }
+    }
+}
+
+#[test]
+fn whole_unary_reply_supplies_task_metadata_past_the_former_capture_limit() {
+    let mut call = Call {
+        op: Op::Send,
+        ids: Some(task::Ids::fresh("ours".to_owned())),
+        withheld: format!(
+            r#"{{"padding":"{}","id":"far","contextId":"context","status":{{"state":"completed"}}}}"#,
+            "a".repeat(300 * 1024)
+        ).into_bytes(),
+        ..Call::default()
+    };
+    let mut seen = task::Seen::default();
+    relay_withheld(&HOST, &mut call, &mut Reply::new(), &mut seen).expect("rewrite");
+    assert_eq!(
+        call.ids.as_ref().and_then(|ids| ids.far.as_deref()),
+        Some("far")
+    );
+    assert_eq!(seen.context.as_deref(), Some("context"));
+    assert_eq!(seen.state, Some("completed"));
+}
+
+#[test]
+fn an_unrenderable_unary_grpc_task_does_not_establish_a_remote_mapping() {
+    let mut call = Call {
+        op: Op::GetTask,
+        ids: Some(task::Ids::fresh("ours".to_owned())),
+        grpc_pending: br#"{"jsonrpc":"2.0","id":1,"result":{"id":"far","status":{"state":"TASK_STATE_COMPLETED","timestamp":"invalid"}}}"#.to_vec(),
+        ..Call::default()
+    };
+    assert!(grpc_unary(&mut call).is_err());
+    assert_eq!(call.ids.and_then(|ids| ids.far), None);
+}
+
+/// XD-A2A-GRPC (loop 40638): a gRPC caller's unary answer, whichever leg the agent answered on, leaves as
+/// one length-prefixed protobuf message in the response BODY under busbar's task id, then `grpc-status: 0`.
+/// The agent's answer is read back into the relay form (A2A 1.0 JSON-RPC) and rendered as protobuf once;
+/// the message is BODY bytes, as the request's was (core drives MSG only on an upgraded session's
+/// message exchange, never on an HTTP response).
+#[test]
+fn a_grpc_callers_unary_answer_is_one_framed_message_in_its_body() {
+    const V03_TASK: &str = r#"{"kind":"task","id":"far-task-1","contextId":"ctx-1","status":{"state":"completed"},"artifacts":[{"artifactId":"a-1","parts":[{"kind":"text","text":"hi back"}]}]}"#;
+    const V10_TASK: &str = r#"{"id":"far-task-1","contextId":"ctx-1","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"a-1","parts":[{"text":"hi back"}]}]}"#;
+    let caller = Leg::new(Binding::Grpc, true);
+    let far_answers = [
+        (
+            Some(Leg::new(Binding::JsonRpc, false)),
+            format!(r#"{{"jsonrpc":"2.0","id":1,"result":{V03_TASK}}}"#),
+        ),
+        (Some(Leg::new(Binding::Rest, false)), V03_TASK.to_owned()),
+        (
+            Some(Leg::new(Binding::Rest, true)),
+            format!(r#"{{"task":{V10_TASK}}}"#),
+        ),
+        // The relay leg itself (A2A 1.0 JSON-RPC): the answer is relayed, not translated.
+        (
+            None,
+            format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"task":{V10_TASK}}}}}"#),
+        ),
+    ];
+    for (far, body) in far_answers {
+        let mut call = Call {
+            binding: Binding::Grpc,
+            v1: true,
+            op: Op::Send,
+            rpc_id: Some("1".to_owned()),
+            ids: Some(task::Ids::fresh("ours".to_owned())),
+            far,
+            answer: far.map(|from| leg::Answer::new(Op::Send, from, caller, Some("1"))),
+            ..Call::default()
+        };
+        let mut head = Reply::new();
+        head.put_pod(
+            generic::H_STATUS,
+            &busbar_plugin_sdk::records::U32Rec { value: 200, _r: 0 },
+        )
+        .expect("head status");
+        head.put_pair(generic::PAIR, "content-type", b"application/json")
+            .expect("head MIME type");
+        let mut out = Reply::new();
+        from_upstream(&HOST, &mut call, plane::P_HEAD, head.as_bytes(), &mut out).expect("head");
+        from_upstream(&HOST, &mut call, plane::P_BODY, body.as_bytes(), &mut out).expect("body");
+        from_upstream(&HOST, &mut call, plane::P_END, &[], &mut out).expect("end");
+
+        let records: Vec<_> = Records::new(out.as_bytes())
+            .map(|record| record.expect("response record"))
+            .collect();
+        assert!(
+            records.iter().all(|record| record.tag != tag::MSG),
+            "{far:?}: no MSG on an HTTP response"
+        );
+        let statuses: Vec<_> = records
+            .iter()
+            .filter(|record| record.tag == generic::PAIR)
+            .filter_map(|record| record.pair().ok())
+            .filter(|(name, _)| *name == "grpc-status")
+            .map(|(_, value)| value.to_vec())
+            .collect();
+        assert_eq!(statuses, [b"0".to_vec()], "{far:?}: one served status");
+        let bodies: Vec<_> = records
+            .iter()
+            .filter(|record| record.tag == tag::BODY)
+            .map(|record| record.body)
+            .collect();
+        let [message] = bodies.as_slice() else {
+            panic!("{far:?}: one BODY, got {}", bodies.len());
+        };
+        assert_eq!(
+            grpc::unframe(message, usize::MAX).expect("uncompressed"),
+            Some((5, message.len())),
+            "{far:?}: exactly one length-prefixed message"
+        );
+        let answer = grpc::answer_message(Op::Send, &message[5..]).expect("a SendMessageResponse");
+        assert_eq!(answer["task"]["id"].as_str(), Some("ours"), "{far:?}");
+        assert_eq!(
+            answer["task"]["status"]["state"].as_str(),
+            Some("TASK_STATE_COMPLETED"),
+            "{far:?}"
+        );
+        assert_eq!(
+            answer["task"]["artifacts"][0]["parts"][0]["text"].as_str(),
+            Some("hi back"),
+            "{far:?}"
+        );
+        // END closes the caller's response; the answer's USAGE and task record follow it (not client records).
+        let last_client = records
+            .iter()
+            .rev()
+            .find(|record| {
+                matches!(
+                    record.tag,
+                    tag::RESPOND | tag::BODY | tag::MSG | tag::TRAILERS | tag::END
+                )
+            })
+            .map(|record| record.tag);
+        assert_eq!(last_client, Some(tag::END), "{far:?}");
+    }
+}
+
+#[test]
+fn same_leg_staging_bounds_each_unit_across_pieces() {
+    let event = b"data: {\"result\":{\"task\":{\"id\":\"t\"}}}\n\n";
+    for binding in [Binding::Grpc, Binding::JsonRpc] {
+        let mut call = Call {
+            binding,
+            op: Op::Subscribe,
+            ids: Some(task::Ids::fresh("ours".to_owned())),
+            ..Call::default()
+        };
+        let mut out = Reply::new();
+        let batch = event.repeat(3);
+        let limit = event.len();
+        assert!(
+            relay_body(&HOST, &mut call, &batch[..limit - 1], limit, &mut out).expect("partial")
+        );
+        assert!(out.as_bytes().is_empty());
+        assert!(
+            relay_body(&HOST, &mut call, &batch[limit - 1..], limit, &mut out).expect("complete")
+        );
+        assert_eq!(Records::new(out.as_bytes()).count(), 3);
+
+        for op in [Op::Subscribe, Op::GetTask] {
+            call.op = op;
+            let mut out = Reply::new();
+            assert!(relay_body(&HOST, &mut call, b"abcd", 4, &mut out).expect("at limit"));
+            assert!(!relay_body(&HOST, &mut call, b"e", 4, &mut out).expect("past limit"));
+            assert!(out.as_bytes().is_empty());
+            assert_eq!(call.grpc_pending.len() + call.withheld.len(), 4);
+            call.withheld.clear();
+            call.withheld_searched = 0;
+            call.grpc_pending.clear();
+            call.grpc_searched = 0;
+        }
+    }
+}
+
+#[test]
+fn grpc_stream_preserves_split_event_boundaries() {
+    let mut call = Call {
+        binding: Binding::Grpc,
+        op: Op::Stream,
+        ..Call::default()
+    };
+    let mut out = Reply::new();
+    call.grpc_pending
+        .extend_from_slice(b"data: {\"result\":{\"task\":{\"id\":\"t\"}}}");
+    grpc_events(&HOST, &mut call, &mut out).expect("partial");
+    assert!(out.as_bytes().is_empty());
+    call.grpc_pending.extend_from_slice(b"\r\n\r\n");
+    grpc_events(&HOST, &mut call, &mut out).expect("complete");
+    assert_eq!(
+        Records::new(out.as_bytes())
+            .next()
+            .expect("message")
+            .expect("record")
+            .tag,
+        tag::BODY
+    );
+}
+
+#[test]
+fn sse_line_endings_preserve_event_order_and_caller_ids_across_chunks() {
+    let events = [
+        ("\r\n\r\n", "TASK_STATE_SUBMITTED"),
+        ("\n\n", "TASK_STATE_WORKING"),
+        ("\r\n\n", "TASK_STATE_INPUT_REQUIRED"),
+        ("\n\r\n", "TASK_STATE_COMPLETED"),
+    ];
+    let stream: String = events
+        .iter()
+        .enumerate()
+        .map(|(index, (end, state))| {
+            format!(
+                "id: event-{index}\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\r\n\
+                 data: {{\"task\":{{\"id\":\"agent-task\",\"status\":{{\"state\":\"{state}\"}}}}}}}}{end}"
+            )
+        })
+        .collect();
+    for split in 0..=stream.len() {
+        let mut http = Call {
+            binding: Binding::JsonRpc,
+            op: Op::Stream,
+            ids: Some(task::Ids::fresh("caller-task".to_owned())),
+            ..Call::default()
+        };
+        let mut rpc = Call {
+            binding: Binding::Grpc,
+            op: Op::Stream,
+            ids: http.ids.clone(),
+            ..Call::default()
+        };
+        let mut http_out = Reply::new();
+        let mut rpc_out = Reply::new();
+        let (head, tail) = stream.as_bytes().split_at(split);
+        for chunk in [head, tail] {
+            http.withheld.extend_from_slice(chunk);
+            relay_events(&HOST, &mut http, &mut http_out).expect("relay event");
+            rpc.grpc_pending.extend_from_slice(chunk);
+            grpc_events(&HOST, &mut rpc, &mut rpc_out).expect("translate event");
+        }
+        let mut bodies = Records::new(http_out.as_bytes());
+        let mut messages = Records::new(rpc_out.as_bytes());
+        for (index, (_, state)) in events.into_iter().enumerate() {
+            let event = bodies.next().expect("SSE event").expect("body record");
+            assert_eq!(event.tag, tag::BODY, "split at {split}");
+            let event = std::str::from_utf8(event.body).expect("SSE text");
+            let mut lines = event.lines();
+            assert_eq!(
+                lines.next(),
+                Some(format!("id: event-{index}").as_str()),
+                "split at {split}"
+            );
+            let data = lines
+                .next()
+                .and_then(|line| line.strip_prefix("data: "))
+                .expect("SSE data");
+            assert_eq!(lines.next(), Some(""));
+            assert_eq!(lines.next(), None);
+            let data: Value = sonic_rs::from_str(data).expect("JSON-RPC answer");
+            assert_eq!(data["id"].as_u64(), Some(7));
+            assert_eq!(data["result"]["task"]["id"].as_str(), Some("caller-task"));
+            assert_eq!(
+                data["result"]["task"]["status"]["state"].as_str(),
+                Some(state)
+            );
+
+            let message = messages
+                .next()
+                .expect("gRPC message")
+                .expect("message record");
+            assert_eq!(message.tag, tag::BODY, "split at {split}");
+            let bytes = grpc::unframe_one(message.body).expect("one length-prefixed message");
+            let data = grpc::answer_message(Op::Stream, bytes).expect("decoded gRPC message");
+            assert_eq!(data["task"]["id"].as_str(), Some("caller-task"));
+            assert_eq!(data["task"]["status"]["state"].as_str(), Some(state));
+        }
+        assert!(bodies.next().is_none(), "split at {split}");
+        assert!(messages.next().is_none(), "split at {split}");
+        assert!(http.withheld.is_empty(), "split at {split}");
+        assert!(rpc.grpc_pending.is_empty(), "split at {split}");
+    }
+}
+
+#[test]
+fn grpc_records_only_events_it_encodes_and_sends() {
+    let mut call = Call {
+        binding: Binding::Grpc,
+        op: Op::Stream,
+        agent: Some("vendor".to_owned()),
+        ids: Some(task::Ids::fresh("ours".to_owned())),
+        ..Call::default()
+    };
+    call.grpc_pending.extend_from_slice(concat!(
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"far\",\"contextId\":\"far\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"far\",\n",
+        "data: \"status\":{\"state\":\"TASK_STATE_INPUT_REQUIRED\"}}}}\n\n",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"far\",\"contextId\":42,\"status\":{\"state\":\"TASK_STATE_COMPLETED\"}}}}\n\n",
+    ).as_bytes());
+    let mut out = Reply::new();
+    grpc_events(&HOST, &mut call, &mut out).expect("stream");
+    let tags: Vec<_> = Records::new(out.as_bytes())
+        .map(|r| r.expect("record").tag)
+        .filter(|tag| matches!(*tag, tag::BODY | tag::STORE | tag::END))
+        .collect();
+    assert_eq!(
+        tags,
+        [
+            tag::BODY,
+            tag::STORE,
+            tag::STORE,
+            tag::BODY,
+            tag::STORE,
+            tag::STORE,
+            tag::END
+        ]
+    );
+    assert_eq!(call.held_context.as_deref(), Some("ours"));
+    assert_eq!(call.held_state, Some("input-required"));
+    assert_eq!(call.delivered_state, Some("input-required"));
+    assert!(call.grpc_ended);
+}

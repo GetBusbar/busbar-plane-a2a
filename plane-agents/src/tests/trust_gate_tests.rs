@@ -8,11 +8,12 @@
 //! every call), exchange 0 is the card fetch: verified by the pin, sighted, the book asked again, and only then is
 //! the call sent. The plane is driven here with canned core answers.
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::plane::{
+use crate::sunk::Sunk as Reply;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::plane::{
     self, tag, AuditRec, EntitleAns, LookupHit, TrustAns, TrustItemState, TrustRec, UpNew,
 };
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Records, Writer};
 
 use super::{
     exchange_zero, rewrite_submission, Call, Look, Stage, Step, CALL_EXCHANGE, CHECK_GATE,
@@ -328,7 +329,7 @@ fn card_arrives(
     s: &mut Call,
     status: u16,
     card: &[u8],
-    sha256: &dyn Fn(&[u8]) -> Result<[u8; 32], Fail>,
+    sha256: crate::push::Sha256<'_>,
 ) -> Reply {
     s.look.as_mut().expect("a look is in progress").status = status;
     let mut out = Reply::new();

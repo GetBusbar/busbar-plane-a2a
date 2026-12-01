@@ -7,7 +7,7 @@ use agui_sdk::diagnostics::{NullSink, Reporter};
 use agui_sdk::pipeline::{enforce::Enforcer, Limits, Processor, Termination};
 use agui_sdk::version::PeerVersion;
 use agui_sdk::{Event, Message, RunAgentInput};
-use busbar_contract::protocol::{sse_lines, SseFrames};
+use busbar_plugin_sdk::protocol::{sse_lines, SseFrames};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::ir::{ContentFacts, OutputAnswer, OutputMessage, OutputPart};

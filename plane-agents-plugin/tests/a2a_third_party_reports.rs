@@ -5,12 +5,10 @@
 //! Each report is built from a captured fixture of the judge's OWN output: pass/total/failed/skipped are
 //! the judge's numbers, never a harness count. The driver's code is included here as it is.
 
-#[allow(dead_code)]
-#[path = "../examples/a2a_conformance/control.rs"]
-mod control;
-#[allow(dead_code)]
 #[path = "../examples/a2a_conformance/report.rs"]
 mod report;
+#[path = "../examples/a2a_conformance/tally.rs"]
+mod tally;
 
 use report::Pin;
 use serde_json::{json, Value};

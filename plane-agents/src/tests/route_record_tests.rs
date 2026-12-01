@@ -3,7 +3,7 @@
 
 //! Every route this plane declares states its record, once, and the record fits the route.
 
-use busbar_plugin_abi::plane;
+use busbar_plugin_sdk::plane;
 
 use crate::proto::{locate, parse_rest, Op};
 use crate::route::{self, ADMISSIONS, KIND_AGENT};

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE A2A PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_abi`,
+//! THE A2A PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface (`busbar_plugin_sdk`,
 //! IF section 8.6): A2A 0.3 and 1.0 over JSON-RPC and HTTP+JSON, and A2A 1.0 over gRPC.
 //!
 //! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, authenticates,
@@ -21,16 +21,16 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::Host;
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plane::{self, tag, REQUIRED};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, Full, Out, Writer as _};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::plane::{self, REQUIRED};
+use busbar_plugin_sdk::typed::plane::{Items, MX_COUNTER};
+use busbar_plugin_sdk::typed::{Ctx, Describe, Endpoints, Full, Plugin, Settled};
 
 mod attempt;
 mod card;
 mod card_verify;
+// The refusal text of rare events, out of line and not on a request's way.
+mod cold;
 mod connect;
 mod content;
 mod dialect;
@@ -41,6 +41,7 @@ mod grpc_model;
 mod health;
 mod ir;
 mod json;
+mod ledger;
 mod leg;
 mod list;
 mod wkt;
@@ -83,9 +84,6 @@ mod migrate_tests;
 #[cfg(test)]
 #[path = "tests/no_approve_route.rs"]
 mod no_approve_route;
-#[cfg(test)]
-#[path = "tests/output_boundary.rs"]
-mod output_boundary;
 #[cfg(test)]
 #[path = "tests/projection_tests.rs"]
 mod projection_tests;
@@ -155,15 +153,11 @@ pub(crate) const CLASS_RESPONSE_BYTES: &str = "a2a.response_bytes";
 /// message continuing a task, an answer that names no task and a submission refused before it reached the
 /// agent make none.
 pub(crate) const CLASS_TASKS: &str = "tasks";
-/// The usage classes this plane ledgers (D_USAGE_CLASS), each with its physical unit: its unit set. Each is a
-/// unit in the one list, priced, limited and budgeted under its own name; the plane declares no sum. None states
-/// a finite `expected_units`: a submission makes a task only when the agent's answer names a fresh one, so a
-/// request's count is not known in advance.
-pub(crate) const USAGE_CLASSES: [(u32, &str); 3] = [
-    (plane::UNIT_BYTES, CLASS_REQUEST_BYTES),
-    (plane::UNIT_BYTES, CLASS_RESPONSE_BYTES),
-    (plane::UNIT_COUNT, CLASS_TASKS),
-];
+/// The things this plane counts (generic `D_LEDGER`, SDK rc.2): each is priced, limited and budgeted by core's
+/// rate card under its own name, price-required; the plane declares no sum and states no expectation (core takes a
+/// request's expected use from the operator's config).
+pub(crate) const LEDGER_THINGS: [&str; 3] =
+    [CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES, CLASS_TASKS];
 
 /// The routes this plane serves: id, method bits, caller class, path pattern. Core owns the listener, the path
 /// claims and the authentication; the plane only names what it takes.
@@ -430,10 +424,12 @@ pub struct A2a {
     pub(crate) push_ca: Option<u32>,
 }
 
-impl Open for A2a {
+impl Plugin for A2a {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
+
     /// The bag is judged on every load path (boot, reload, admin install).
-    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let s = config.with(migrate::settle)?;
+    fn open(_cx: Ctx<'static>, config: &[u8]) -> Result<Self, Fail> {
+        let s = migrate::settle(config)?;
         Ok(A2a {
             agents: registrations(&s.agents)?,
             push_lookups: push::Lookups::default(),
@@ -453,24 +449,28 @@ impl Open for A2a {
     }
 
     /// The canonical settings, written back as CONFIG (round 31).
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+    fn settled(&self, w: &mut Settled<'_, '_>) -> Result<(), Full> {
         let Some(config) = &self.converted else {
             return Ok(());
         };
-        settled::config(w, config)
+        w.config(config)
     }
 
     /// Judge the bag. No endpoint is stated: the plane opens and fetches nothing itself (an agent's url is core's
     /// `upstreams:` entry and core's connector dials it).
-    fn check_settled(_h: &Host, config: &[u8], w: &mut Out<'_>) -> Result<(), Full> {
+    fn check_settled(
+        _cx: Ctx<'static>,
+        config: &[u8],
+        w: &mut Settled<'_, '_>,
+    ) -> Result<(), Full> {
         let converted = migrate::settle(config).map_err(|_| Full)?;
         if let Some(bag) = converted.config {
-            settled::config(w, &bag)?;
+            w.config(&bag)?;
         }
         Ok(())
     }
 
-    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+    fn check(_cx: Ctx<'static>, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         registrations(&migrate::settle(config)?.agents).map(|_| ())
     }
 
@@ -480,26 +480,16 @@ impl Open for A2a {
         content::describe(d);
         d.metric(
             push::REFUSED_METRIC,
-            busbar_plugin_abi::records::metric::MX_COUNTER,
+            MX_COUNTER,
             "push_callbacks_refused_total",
             "Pushes to busbar's callback endpoint refused 401: no held registration matches the presented token",
             &[],
         );
-        d.formats(busbar_plugin_abi::records::FormatsRec {
-            settings: 2,
-            settings_oldest: 0,
-            data: 0,
-            data_oldest: 0,
-            flags: busbar_plugin_abi::records::FMT_CHECK_SETTLES,
-            _r: 0,
-        });
+        d.stated_formats([2, 0], [0, 0], true, false);
 
-        d.item(
-            tag::D_SESSION_CEILING_S,
-            &task::STREAM_CEILING_S.to_le_bytes(),
-        );
+        d.session_ceiling_s(task::STREAM_CEILING_S);
         // Finished tasks are stored `LK_RETAIN`; core keeps this many and deletes the oldest-written past it.
-        d.item(tag::D_RETAIN_MAX, &task::FINISHED_MAX.to_le_bytes());
+        d.retain_max(task::FINISHED_MAX);
         // M_PROBE: core's sighting probe (TGT_SIGHT) of an agent the trust book says is due. No FB_PROBES:
         // the plane runs no health probe.
         d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER | plane::M_PROBE)
@@ -511,67 +501,56 @@ impl Open for A2a {
         for name in HEAD_READ {
             plane::head_read(d, name);
         }
+        // D_REWRITE_KEY (SECURITY, PT2b F13G): a hook's REWRITE is read for its `messages` alone
+        // (`projection::rewritten`, `session::rewrite_run`); core hands this plane no REWRITE carrying any other key.
+        plane::rewrite_key(d, "messages");
         // INTERFACE-MOVE row 9 (DATA-PUSH-HELD-TARGET): a push-config set states a held PUSH target and the agent's
         // callback pushes by its reference (`push`); core assembles held push for this instance only on this item.
         plane::held_push(d);
         // Where this plane's member sets sit in its `agents:` block (`agents.pools.<name>.members`), and the
         // words it names them and its members by. Disjoint from the member path above.
-        d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+        d.group_path(GROUP_PATH);
         for &(slot, word) in METRIC_WORDS {
-            d.item_nested(tag::D_METRIC_LABEL, |n| {
-                n.put_text(tag::ML_SLOT, slot)?;
-                n.put_text(tag::ML_WORD, word)
-            });
+            d.metric_label(slot, word);
         }
         // The provider protocol words: a `providers:` entry with `protocol: a2a` or `protocol: ag-ui` is this plane's.
         // The three bindings are negotiated from the agent's card and stay the plane's business; the plane names no
         // auth concept (the entry's `auth` is core's, and an agent registration never needs an outbound binding
         // filled by the plane).
-        d.item_text(plane::tag::D_PROVIDER_PROTOCOL, UPSTREAM_DIALECT);
-        d.item_text(plane::tag::D_PROVIDER_PROTOCOL, AG_UI_DIALECT);
+        d.provider_protocol(UPSTREAM_DIALECT);
+        d.provider_protocol(AG_UI_DIALECT);
         // An inline registration stating no protocol is an A2A agent (the plane declares two words now, so core
         // would otherwise have to guess). A named registration takes its provider's protocol; core passes the
         // resolved protocol in the registration's lifecycle settings.
-        d.item_text(
-            plane::tag::D_REGISTRATION_DEFAULT_PROTOCOL,
-            UPSTREAM_DIALECT,
-        );
+        d.registration_default_protocol(UPSTREAM_DIALECT);
         // `agents.push.ca`: the operator CA push deliveries are pinned to. Core binds the PEM (`{"$trust": n}`).
         d.trust_path("/push/ca");
         // No route states a mask: its caller class (D_ROUTE_CALLER, below) is the whole statement of who it admits.
         for (id, methods, _, pattern) in route::TABLE {
-            d.item(
-                plane::tag::D_ROUTE,
-                &wire::route_body(*id, *methods, 0, 0, pattern),
-            );
+            d.route_decl(*id, *methods, 0, pattern);
         }
         // An admin verb states no mask: HOLDER on a ROUTE_ADMIN route is the operator's (core's admin chain).
         for (id, methods, pattern) in route::ADMIN {
-            d.item(
-                plane::tag::D_ROUTE,
-                &wire::route_body(*id, *methods, plane::ROUTE_ADMIN, 0, pattern),
-            );
+            d.route_decl(*id, *methods, plane::ROUTE_ADMIN, pattern);
         }
         // Every route states its record, so none can be mounted unadmitted.
         for (id, admission) in route::ADMISSIONS {
-            d.item(route_record::D_ROUTE_ADMISSION, &admission.item(*id));
+            let (scope, money, callers, kind) = admission.words();
+            d.route_admission(*id, scope, money, callers, kind);
         }
         // The caller class of every route: core binds auth to a route from its own config; the plane states
         // only who the route admits.
         for (id, _, class, _) in route::TABLE {
-            d.item(tag::D_ROUTE_CALLER, &wire::route_caller_body(*id, *class));
+            d.route_caller(*id, *class);
         }
         for (id, ..) in route::ADMIN {
-            d.item(
-                tag::D_ROUTE_CALLER,
-                &wire::route_caller_body(*id, route::HOLDER),
-            );
+            d.route_caller(*id, route::HOLDER);
         }
-        d.item_text(plane::tag::D_MOUNT, MOUNT);
-        d.item(tag::D_ROOT_TERM, ROOT_TERM.as_bytes());
-        d.item(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI.as_bytes());
-        for (unit, class) in USAGE_CLASSES {
-            d.item(tag::D_USAGE_CLASS, &wire::usage_class_body(unit, class));
+        d.mount(MOUNT);
+        d.root_term(ROOT_TERM);
+        d.admin_openapi(ADMIN_OPENAPI);
+        for thing in LEDGER_THINGS {
+            d.ledger(thing);
         }
     }
 }
@@ -585,8 +564,16 @@ pub(crate) const AG_UI_DIALECT: &str = "ag-ui";
 
 // Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
 // plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
-busbar_plugin_abi::plugin!(Plane, A2a, former_names: "agents,a2a,busbar-plane-a2a");
+busbar_plugin_sdk::typed_plugin!(Plane, A2a, former_names: "agents,a2a,busbar-plane-a2a");
+
+#[cfg(test)]
+#[path = "tests/sunk.rs"]
+mod sunk;
 
 #[cfg(test)]
 #[path = "tests/route_record_tests.rs"]
 mod route_record_tests;
+
+#[cfg(test)]
+#[path = "tests/head_read.rs"]
+mod head_read;
