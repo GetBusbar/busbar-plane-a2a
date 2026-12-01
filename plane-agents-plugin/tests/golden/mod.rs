@@ -63,6 +63,23 @@ fn out_len(n: u32) -> usize {
     }
 }
 
+/// The length of a push token's secret: the 256 bits a push-config set draws from the host's randomness.
+const NONCE_LEN: usize = 32;
+
+/// The `random` call that last drew a [`NONCE_LEN`]-byte secret (0: none yet).
+static NONCE_CALL: AtomicU64 = AtomicU64::new(0);
+
+/// The push token the plane minted last for the agent's task `far`: `<far>.<64 lower-case hex>` of the secret the
+/// last [`NONCE_LEN`]-byte `random` answered (the golden host's randomness is a counter's mix, so it is recomputed).
+fn minted_token(far: &str) -> String {
+    let call = NONCE_CALL.load(Relaxed);
+    let mut token = format!("{far}.");
+    for b in mix(0x5eed, &[&call.to_le_bytes()], NONCE_LEN) {
+        let _ = write!(token, "{b:02x}");
+    }
+    token
+}
+
 /// Deterministic crypto bodies: a mix of the inputs, as long as the real output.
 struct GoldenCrypto;
 
@@ -100,6 +117,9 @@ impl HostCrypto for GoldenCrypto {
     fn random(out: &mut [u8]) -> Result<(), u32> {
         static CALLS: AtomicU64 = AtomicU64::new(1);
         let call = CALLS.fetch_add(1, Relaxed);
+        if out.len() == NONCE_LEN {
+            NONCE_CALL.store(call, Relaxed);
+        }
         out.copy_from_slice(&mix(0x5eed, &[&call.to_le_bytes()], out.len()));
         Ok(())
     }
@@ -319,6 +339,12 @@ impl Tgt<'_> {
 pub enum Open<'a> {
     Request(Req<'a>),
     Probe(Tgt<'a>),
+    /// A push to the plane's callback endpoint presenting, in `x-a2a-notification-token`, the token the plane
+    /// minted last for the agent's task `far` (after the request's own headers).
+    Minted {
+        req: Req<'a>,
+        far: &'a str,
+    },
 }
 
 /// One call on an open session.
@@ -446,8 +472,24 @@ pub fn plane(
     for script in scripts {
         let mut session: Option<Session<wire::Marker>> = None;
         let label = script.label;
-        match &script.open {
-            Open::Request(req) => cross(
+        let token;
+        let mut headers = Vec::new();
+        // How the session opens: a request (a minted push being one, its token presented), or a probe.
+        let opening: Result<Req<'_>, Tgt<'_>> = match &script.open {
+            Open::Minted { req, far } => {
+                token = minted_token(far);
+                headers.extend_from_slice(req.headers);
+                headers.push(("x-a2a-notification-token", token.as_str()));
+                Ok(Req {
+                    headers: &headers,
+                    ..*req
+                })
+            }
+            Open::Request(req) => Ok(*req),
+            Open::Probe(tgt) => Err(*tgt),
+        };
+        match opening {
+            Ok(req) => cross(
                 &mut log,
                 &format!("{label}.request"),
                 method(wire::slot::request),
@@ -462,7 +504,7 @@ pub fn plane(
                     })
                 },
             ),
-            Open::Probe(tgt) => cross(
+            Err(tgt) => cross(
                 &mut log,
                 &format!("{label}.probe"),
                 method(wire::slot::probe),
