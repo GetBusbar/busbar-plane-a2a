@@ -135,7 +135,6 @@ version = "1.6.0"
 dependencies = [
  "base64",
  "busbar-plane-agents",
- "busbar-plane-agents-plugin",
  "busbar-plugin-sdk",
  "proc-macro2",
  "ring",
