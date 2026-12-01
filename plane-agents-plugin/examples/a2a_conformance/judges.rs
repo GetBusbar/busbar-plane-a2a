@@ -7,7 +7,7 @@
 //!   a2a-acts        the A2A project's own ACTS corpus (`a2aproject/a2a-itk`, its `run_acts.py --sut-url`), over
 //!                   JSON-RPC, gRPC and REST. ACTS needs an agent that answers its `tck-*` behaviours, which a
 //!                   gateway cannot, so the registered agent is the a2a-python SDK's own itk agent. The behaviours
-//!                   file is `acts-behaviors.yaml`, written from the plane's card (plane-agents/src/card.rs).
+//!                   file is that SDK's own `acts/sut-behaviors.yaml`, from the staged bundle, unchanged.
 //!   a2a-compliance  `@a2a-compliance/cli` (UltraSkye/a2a-compliance, MIT): `run <address>`, JSON-RPC 2.0 for A2A
 //!                   0.3 and 1.0, agent-card and security probes. The registered agent is that CLI release's own
 //!                   reference agent; the pinned CLI cannot parse the TCK's proto-first A2A 1.0 card.
@@ -39,7 +39,8 @@ const COMPLIANCE_REFERENCE_REF: &str = "d5415ceb1fefcfcaf522a342cf35d9b67f161e2f
 
 const ACTS_HOME: &str = "/opt/busbar-conformance/a2a-acts";
 const COMPLIANCE_HOME: &str = "/opt/busbar-conformance/a2a-compliance";
-const BEHAVIORS: &str = include_str!("acts-behaviors.yaml");
+/// The behaviours file a2a-python ships beside its itk agent (ACTS section 11), staged in the bundle at the pin.
+const BEHAVIORS: &str = "a2a-python/acts/sut-behaviors.yaml";
 const JUDGE_BUDGET: Duration = Duration::from_secs(40 * 60);
 const ACTS_BINDINGS: &[&str] = &["jsonrpc", "grpc", "rest"];
 const ACTS_ENVELOPE_CASE: &str = "JSONRPC-ENV-001";
@@ -110,6 +111,9 @@ struct Acts {
     python: PathBuf,
     agent_python: PathBuf,
     agent_dir: PathBuf,
+    behaviors: PathBuf,
+    /// The bundle root: its pinned uv (uv/bin), the ACTS venv (itk-venv) and the interpreter both run on.
+    home: PathBuf,
 }
 
 impl Acts {
@@ -122,6 +126,8 @@ impl Acts {
             python: h.join("itk-venv/bin/python"),
             agent_python: h.join("agent-venv/bin/python"),
             agent_dir: h.join("a2a-python/itk"),
+            behaviors: h.join(BEHAVIORS),
+            home: h.clone(),
         };
         for needed in [
             a.runner.join("run_acts.py"),
@@ -129,6 +135,8 @@ impl Acts {
             a.agent_python.clone(),
             a.agent_dir.join("main.py"),
             a.agent_dir.join("pyproto"),
+            a.behaviors.clone(),
+            a.home.join("uv/bin/uv"),
         ] {
             if !needed.exists() {
                 return Err(format!(
@@ -177,8 +185,6 @@ impl Acts {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         // The runner uses its own working directory. Give it absolute artifact paths.
         let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
-        let behaviors = dir.join("sut-behaviors.yaml");
-        std::fs::write(&behaviors, BEHAVIORS).map_err(|e| e.to_string())?;
         let reports = dir.join("reports");
         let mut cmd = Command::new(&self.python);
         cmd.arg("run_acts.py")
@@ -193,10 +199,28 @@ impl Acts {
                 "rust",
             ])
             .arg("--behaviors")
-            .arg(&behaviors)
+            .arg(&self.behaviors)
             .arg("--out")
             .arg(&reports)
             .current_dir(&self.runner);
+        // ACTS starts its own webhook receiver through uv (a prerequisite its README names): the bundle's pinned uv,
+        // first on PATH, running the receiver from the ACTS venv and interpreter staged beside it, frozen, offline and
+        // without re-syncing, so nothing outside the bundle is resolved or fetched.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(self.home.join("uv/bin")).chain(std::env::split_paths(&path)),
+        )
+        .map_err(|e| e.to_string())?;
+        cmd.env("PATH", path)
+            .env("UV_PROJECT_ENVIRONMENT", self.home.join("itk-venv"))
+            .env("UV_PYTHON_INSTALL_DIR", self.home.join("interpreter"))
+            .env("UV_PYTHON_PREFERENCE", "only-managed")
+            .env("UV_PYTHON_DOWNLOADS", "never")
+            .env("UV_FROZEN", "1")
+            .env("UV_OFFLINE", "1")
+            .env("UV_NO_SYNC", "1")
+            .env("UV_NO_CONFIG", "1")
+            .env("UV_CACHE_DIR", dir.join("uv-cache"));
         if let Some((reduced, auth)) = deviation {
             cmd.args(["--reduced-sut-url", &format!("http://127.0.0.1:{reduced}")])
                 .args(["--auth-sut-url", &format!("http://127.0.0.1:{auth}")]);

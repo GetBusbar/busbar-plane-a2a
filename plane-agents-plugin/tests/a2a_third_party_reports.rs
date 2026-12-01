@@ -180,3 +180,43 @@ fn a_leg_that_did_not_run_is_not_run() {
     assert_eq!(r["controls"]["negative_control"], "not-run");
     assert!(report::for_suite("a2a", &pin, &only_subject, &serde_json::Map::new()).is_none());
 }
+
+/// M10 (conformance-integrity audit, 1 Dec): ACTS reads the behaviours file the A2A project ships beside the itk
+/// agent it judges with (a2a-python `acts/sut-behaviors.yaml`, staged in the a2a-acts bundle at its pinned commit),
+/// unchanged. A copy of ours (which dropped the upstream artifact expectations) is never passed in its place.
+#[test]
+fn acts_reads_the_staged_upstream_behaviours_file_never_a_copy_of_ours() {
+    let judges = include_str!("../examples/a2a_conformance/judges.rs");
+    assert!(
+        judges.contains("\"a2a-python/acts/sut-behaviors.yaml\""),
+        "the judge does not pass the staged upstream behaviours file"
+    );
+    assert!(
+        !judges.contains("include_str!(\"acts-behaviors.yaml\")"),
+        "the judge still embeds a behaviours file of ours"
+    );
+    assert!(
+        !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/a2a_conformance/acts-behaviors.yaml")
+            .exists(),
+        "the hand copy acts-behaviors.yaml still exists"
+    );
+}
+
+/// P7 (MR job 251457): ACTS starts its own webhook receiver with the uv it documents as a prerequisite (its
+/// acts_runner runs uvicorn through uv in its own directory) and died `No such file or directory: 'uv'` on every
+/// leg, so no report was written. The judge gives ACTS the bundle's pinned uv on PATH and the bundle's own ACTS venv
+/// and interpreter, frozen and offline, so that receiver runs from what was staged.
+#[test]
+fn acts_runs_with_the_bundles_uv_on_path_for_its_webhook_receiver() {
+    let judges = include_str!("../examples/a2a_conformance/judges.rs");
+    for needed in [
+        "\"uv/bin\"",
+        ".env(\"PATH\"",
+        ".env(\"UV_PROJECT_ENVIRONMENT\"",
+        ".env(\"UV_FROZEN\", \"1\")",
+        ".env(\"UV_OFFLINE\", \"1\")",
+    ] {
+        assert!(judges.contains(needed), "the ACTS run lacks {needed}");
+    }
+}
