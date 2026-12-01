@@ -29,9 +29,9 @@ use busbar_plugin_sdk::records::{tag, Reply, U32Rec, Writer};
 use busbar_plugin_sdk::types::{Bytes, Pair, Slice, Status, Str};
 
 /// The fixed wall clock: 2026-01-01T00:00:00Z in nanoseconds.
-pub const WALL_NS: u64 = 1_767_225_600_000_000_000;
+const WALL_NS: u64 = 1_767_225_600_000_000_000;
 /// The fixed monotonic clock, and the `mono_ns` every call carries.
-pub const MONO_NS: u64 = 1_000_000_000_000;
+const MONO_NS: u64 = 1_000_000_000_000;
 
 /// FNV-1a 64 over `parts`, seeded by `lane`.
 fn lane(seed: u64, parts: &[&[u8]], lane: usize) -> u64 {
