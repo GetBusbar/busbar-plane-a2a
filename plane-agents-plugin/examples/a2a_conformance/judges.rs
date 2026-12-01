@@ -112,6 +112,8 @@ struct Acts {
     agent_python: PathBuf,
     agent_dir: PathBuf,
     behaviors: PathBuf,
+    /// The bundle root: its pinned uv (uv/bin), the ACTS venv (itk-venv) and the interpreter both run on.
+    home: PathBuf,
 }
 
 impl Acts {
@@ -125,6 +127,7 @@ impl Acts {
             agent_python: h.join("agent-venv/bin/python"),
             agent_dir: h.join("a2a-python/itk"),
             behaviors: h.join(BEHAVIORS),
+            home: h.clone(),
         };
         for needed in [
             a.runner.join("run_acts.py"),
@@ -133,6 +136,7 @@ impl Acts {
             a.agent_dir.join("main.py"),
             a.agent_dir.join("pyproto"),
             a.behaviors.clone(),
+            a.home.join("uv/bin/uv"),
         ] {
             if !needed.exists() {
                 return Err(format!(
@@ -199,6 +203,24 @@ impl Acts {
             .arg("--out")
             .arg(&reports)
             .current_dir(&self.runner);
+        // ACTS starts its own webhook receiver through uv (a prerequisite its README names): the bundle's pinned uv,
+        // first on PATH, running the receiver from the ACTS venv and interpreter staged beside it, frozen, offline and
+        // without re-syncing, so nothing outside the bundle is resolved or fetched.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(self.home.join("uv/bin")).chain(std::env::split_paths(&path)),
+        )
+        .map_err(|e| e.to_string())?;
+        cmd.env("PATH", path)
+            .env("UV_PROJECT_ENVIRONMENT", self.home.join("itk-venv"))
+            .env("UV_PYTHON_INSTALL_DIR", self.home.join("interpreter"))
+            .env("UV_PYTHON_PREFERENCE", "only-managed")
+            .env("UV_PYTHON_DOWNLOADS", "never")
+            .env("UV_FROZEN", "1")
+            .env("UV_OFFLINE", "1")
+            .env("UV_NO_SYNC", "1")
+            .env("UV_NO_CONFIG", "1")
+            .env("UV_CACHE_DIR", dir.join("uv-cache"));
         if let Some((reduced, auth)) = deviation {
             cmd.args(["--reduced-sut-url", &format!("http://127.0.0.1:{reduced}")])
                 .args(["--auth-sut-url", &format!("http://127.0.0.1:{auth}")]);
