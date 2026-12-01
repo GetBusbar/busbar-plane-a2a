@@ -1,6 +1,5 @@
 # A2A-IR: existing production core/dialect dependencies; resolved rows must be removed.
 card.rs	grpc
-dialect/http_json/mod.rs	proto
 fronted.rs	grpc
 grpc.rs	grpc_model
 grpc.rs	jsonrpc

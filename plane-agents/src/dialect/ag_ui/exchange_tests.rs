@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::BrowserLine;
+use crate::sunk::Sunk as Reply;
 use crate::{RunExchange, RunSubmission, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
-use busbar_plugin_abi::plane::{self, tag};
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::plane::{self, tag};
+use busbar_plugin_sdk::records::{tag as generic, Records, U32Rec, Writer};
 
 #[test]
 fn a_governed_piece_returns_one_projection_alongside_its_client_bytes() {
@@ -42,7 +43,13 @@ fn a_governed_piece_returns_one_projection_alongside_its_client_bytes() {
     assert_eq!(answer.iter().filter(|r| r.tag == tag::OUTPUT).count(), 1);
     assert!(answer.iter().any(|r| r.tag == tag::OUTPUT_UNREAD));
     assert!(answer.iter().any(|r| r.tag == tag::END));
-    assert_eq!(answer.iter().filter(|r| r.tag == tag::USAGE).count(), 2);
+    assert_eq!(
+        answer
+            .iter()
+            .filter(|r| r.tag == crate::ledger::LEDGER)
+            .count(),
+        2
+    );
 }
 
 fn opened() -> RunExchange {
@@ -114,15 +121,14 @@ fn a_malformed_event_after_commit_ends_with_a_projected_fixed_error() {
     }
 }
 
-/// Each USAGE record as (class, amount): `UsageRec { amount: u64, scale: u32, source: u32 }` + class tail.
+/// Each LEDGER row as (thing, whole count): `LedgerRec { total_micros: u64 }` + thing tail.
 fn usages(out: &Reply) -> Vec<(String, u64)> {
     Records::new(out.as_bytes())
         .map(Result::unwrap)
-        .filter(|r| r.tag == tag::USAGE)
+        .filter(|r| r.tag == crate::ledger::LEDGER)
         .map(|r| {
-            let amount = u64::from_le_bytes(r.body[..8].try_into().unwrap());
-            let class = std::str::from_utf8(&r.body[16..]).unwrap().to_owned();
-            (class, amount)
+            let (thing, count) = crate::ledger::row(r.body).expect("a whole LEDGER count");
+            (thing.to_owned(), count)
         })
         .collect()
 }
@@ -160,7 +166,13 @@ fn the_chat_line_answers_a_ui_message_stream() {
     assert!(body.ends_with("data: [DONE]\n\n"));
     assert!(!body.contains("RUN_STARTED"));
     assert_eq!(answer.iter().filter(|r| r.tag == tag::OUTPUT).count(), 1);
-    assert_eq!(answer.iter().filter(|r| r.tag == tag::USAGE).count(), 2);
+    assert_eq!(
+        answer
+            .iter()
+            .filter(|r| r.tag == crate::ledger::LEDGER)
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -216,7 +228,7 @@ fn settle_after_end_states_nothing() {
     assert!(usages(&settled).is_empty());
 }
 
-/// The last amount stated for `class` (USAGE is cumulative: a later one replaces an earlier one).
+/// The last amount stated for `class` (a LEDGER row is the total so far: a later one replaces an earlier one).
 fn last(stated: &[(String, u64)], class: &str) -> Option<u64> {
     stated
         .iter()

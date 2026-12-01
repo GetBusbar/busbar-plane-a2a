@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Binding/version registry. Shared envelope and path rules are used by both revisions.
-use crate::grpc::{frame, invalid_answer, unframe_one, unpercent, SERVICE};
+use crate::grpc::{frame, unframe_one, unpercent, SERVICE};
 use crate::grpc_model::{read_request, write_answer, write_request};
 use crate::ir::RpcFail;
 use crate::ir::{wire::J, Event, Op, Request};
@@ -9,7 +9,7 @@ use crate::leg::Leg;
 use crate::proto::Binding;
 use sonic_rs::{JsonValueTrait, Value};
 
-pub(crate) use busbar_contract::jsonrpc::origin_admitted;
+pub(crate) use busbar_plugin_sdk::jsonrpc::origin_admitted;
 
 mod ag_ui;
 pub use ag_ui::stream::{RunFrame, RunStream, RunSubmission, StreamError, RUN_PROTOCOL};
@@ -24,7 +24,6 @@ mod jsonrpc;
 pub(crate) struct Codec {
     read: fn(Op, &[u8], &str) -> Result<Input, RpcFail>,
     write: fn(Request<'_>, &str) -> Result<Outbound, RpcFail>,
-    pub(crate) payload: fn(&Value, u16) -> Result<&Value, RpcFail>,
     pub(crate) answer: fn(Op, Event<'_>, &str) -> Result<Vec<u8>, RpcFail>,
 }
 
@@ -39,7 +38,6 @@ pub(crate) fn codec(line: Leg) -> Result<&'static Codec, RpcFail> {
     })
 }
 
-pub(crate) use grpc_v10::request_params as protobuf_params;
 pub(crate) use http_json::{rest_v03, REST_V03_PREFIX};
 pub(crate) use jsonrpc::operation;
 
@@ -117,31 +115,4 @@ pub(crate) struct Outbound {
 
 fn never() -> RpcFail {
     RpcFail::invalid_params("this operation is never sent to an agent")
-}
-
-/// The A2A error a JSON-RPC error code names (A2A 1.0 section 5.4), with the agent's message.
-fn fail_of(code: i64, message: &str) -> RpcFail {
-    let (reason, http) = match code {
-        -32001 => ("TASK_NOT_FOUND", 404),
-        -32002 => ("TASK_NOT_CANCELABLE", 409),
-        -32003 => ("PUSH_NOTIFICATION_NOT_SUPPORTED", 400),
-        -32004 => ("UNSUPPORTED_OPERATION", 400),
-        -32005 => ("CONTENT_TYPE_NOT_SUPPORTED", 415),
-        -32006 => ("INVALID_AGENT_RESPONSE", 502),
-        -32007 => ("EXTENDED_AGENT_CARD_NOT_CONFIGURED", 400),
-        -32008 => ("EXTENSION_SUPPORT_REQUIRED", 400),
-        -32009 => ("VERSION_NOT_SUPPORTED", 400),
-        -32700 => ("PARSE_ERROR", 400),
-        -32600 => ("INVALID_REQUEST", 400),
-        -32601 => ("METHOD_NOT_FOUND", 404),
-        -32602 => ("INVALID_PARAMS", 400),
-        _ => ("INTERNAL", 500),
-    };
-    RpcFail {
-        code,
-        reason,
-        message: message.to_owned(),
-        http,
-        id: None,
-    }
 }

@@ -14,7 +14,7 @@
 
 use serde_json::{json, Value};
 
-use crate::control::{Counts, REPORT_SCHEMA};
+use crate::tally::{Counts, REPORT_SCHEMA};
 
 pub const ACTS_NAME: &str = "a2aproject/a2a-itk";
 pub const COMPLIANCE_NAME: &str = "UltraSkye/a2a-compliance";
@@ -92,7 +92,7 @@ fn counts_of(v: &Value) -> Option<Counts> {
 
 /// a2a-compliance's own summary: `(counts, total)`. `total` is the CLI's, so its `warn` rows stay
 /// in it (they are neither passed nor failed nor skipped).
-pub fn compliance_counts(summary: &Value) -> Option<(Counts, u64)> {
+fn compliance_counts(summary: &Value) -> Option<(Counts, u64)> {
     let n = |k: &str| summary.get(k).and_then(Value::as_u64);
     Some((
         Counts {

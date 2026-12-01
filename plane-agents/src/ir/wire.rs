@@ -15,7 +15,6 @@ pub(crate) enum J<'a> {
     ArtifactUpdate(super::ArtifactUpdate<'a>, bool),
     Configuration(&'a super::Configuration<'a>, bool),
     Request(super::Request<'a>, bool),
-    Str(&'a str),
     Text(String),
     Num(u64),
     Obj(Vec<(&'a str, J<'a>)>),
@@ -32,7 +31,6 @@ impl Serialize for J<'_> {
             J::ArtifactUpdate(value, v1) => super::write::artifact_update(value, *v1, s),
             J::Configuration(value, v1) => super::write::configuration(value, *v1, s),
             J::Request(request, v1) => request.serialize(*v1, s),
-            J::Str(text) => s.serialize_str(text),
             J::Text(text) => s.serialize_str(text),
             J::Num(n) => s.serialize_u64(*n),
             J::Obj(members) => {

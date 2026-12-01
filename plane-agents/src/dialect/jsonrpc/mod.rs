@@ -2,7 +2,6 @@
 //! JSON-RPC request and result envelopes common to both method vocabularies.
 use super::{never, Codec, Input, Outbound};
 use crate::ir::{wire::J, Op, RpcFail};
-use sonic_rs::{JsonValueTrait, Value};
 mod v03;
 mod v10;
 pub(super) const V03: Codec = v03::CODEC;
@@ -45,23 +44,6 @@ fn rpc_input(_: Op, body: &[u8], _: &str) -> Result<Input, RpcFail> {
         .map_err(|e| RpcFail::unread(&e))
 }
 
-fn rpc_payload(value: &Value, status: u16) -> Result<&Value, RpcFail> {
-    if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
-        return Err(rpc_error(error, status));
-    }
-    if !(200..300).contains(&status) {
-        let http = if (400..600).contains(&status) {
-            status
-        } else {
-            502
-        };
-        return Err(RpcFail::refused(http, "the agent refused the request"));
-    }
-    value
-        .get("result")
-        .ok_or_else(|| super::invalid_answer("the agent's JSON-RPC answer carries no result"))
-}
-
 /// `{"jsonrpc":"2.0","id":<id>,<member>:...}`: a request (`member` "method", then `params`) or a response (`member`
 /// "result", `method` None).
 fn envelope(
@@ -84,18 +66,4 @@ fn envelope(
     sonic_rs::to_writer(&mut out, value).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
     out.push(b'}');
     Ok(out)
-}
-
-/// A JSON-RPC `error` member, as the A2A error it names.
-fn rpc_error(error: &Value, status: u16) -> RpcFail {
-    let code = error.get("code").as_i64().unwrap_or(-32603);
-    let message = error
-        .get("message")
-        .and_then(|m| m.as_str())
-        .unwrap_or("the agent refused the request");
-    if code == crate::ir::CODE_REFUSED && (400..600).contains(&status) {
-        RpcFail::refused(status, message)
-    } else {
-        super::fail_of(code, message)
-    }
 }

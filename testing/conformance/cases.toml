@@ -1,0 +1,208 @@
+format = "busbar.conformance.cases/1"
+kind = "plane"
+
+# abi_scan.rs: the engine's R131 scan over every test-reachable file of this repository.
+[source]
+dir = "../.."
+
+[image]
+former_names = ["agents", "a2a", "busbar-plane-a2a"]
+
+[describe]
+name = "busbar-plane-agents"
+
+[[describe.items]]
+tag = 0x01CA
+body = "a2a-extensions"
+
+[[describe.items]]
+tag = 0x01CA
+body = "a2a-version"
+
+[[describe.items]]
+tag = 0x01CA
+body = "content-type"
+
+[[describe.items]]
+tag = 0x01CA
+body = "origin"
+
+[[describe.items]]
+tag = 0x01CA
+body = "x-a2a-notification-token"
+
+[[describe.items]]
+tag = 0x01CF
+body = "messages"
+
+[[describe.items]]
+tag = 0x4002
+body = "/agents/*"
+
+[[describe.items]]
+tag = 0x4003
+body = "/pools/*"
+
+# tests/suites.rs: the plane suite, the hostile-client cases the plane answers itself, the card and push-callback
+# refusals, and busbar's own card where `public_url` is bound. The verified subject is one ID_SUBJECT record.
+[[plane]]
+name = "the plane answers hostile requests itself"
+settings = '''{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}'''
+
+[[plane.cases]]
+route = 5
+auth = 1
+method = "POST"
+path = "/a2a"
+body = "{not json"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 400
+
+[[plane.cases]]
+route = 5
+auth = 1
+method = "POST"
+path = "/a2a"
+body = ""
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 400
+
+[[plane.cases]]
+route = 5
+auth = 1
+method = "POST"
+path = "/a2a"
+body = "[]"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 400
+
+[[plane.cases]]
+route = 5
+auth = 1
+method = "POST"
+path = "/a2a"
+body = '{"jsonrpc":"2.0","id":1,"method":"tasks/launch","params":{}}'
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+[[plane.cases]]
+route = 5
+auth = 1
+method = "POST"
+path = "/a2a"
+body = '{"jsonrpc":"2.0","id":1,"method":"sendMessage","params":{}}'
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+[[plane.cases]]
+route = 6
+auth = 1
+method = "GET"
+path = "/a2a/nothing"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+[[plane.cases]]
+route = 6
+auth = 1
+method = "DELETE"
+path = "/a2a/tasks/t1"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+[[plane.cases]]
+route = 4
+auth = 1
+method = "POST"
+path = "/a2a/agents/nobody/message:send"
+body = '{"message":{"messageId":"m1","parts":[]}}'
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+[[plane.cases]]
+route = 6
+auth = 1
+method = "POST"
+path = "/a2a/message:send"
+body = '{"message":{"messageId":"m1","parts":[]}}'
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 403
+
+[[plane]]
+name = "the plane never relays a card or a client-set push callback"
+settings = '''{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}'''
+
+[plane.needs]
+grants = [{ subject = "alice", grant = "agent:vendor" }]
+
+[[plane.cases]]
+route = 1
+auth = 1
+method = "GET"
+path = "/.well-known/agent-card.json"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+[[plane.cases]]
+route = 2
+auth = 1
+method = "GET"
+path = "/a2a/agents/vendor/.well-known/agent-card.json"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+[[plane.cases]]
+route = 4
+auth = 1
+method = "GET"
+path = "/a2a/agents/vendor/extendedAgentCard"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 400
+
+[[plane.cases]]
+route = 4
+auth = 1
+method = "POST"
+path = "/a2a/agents/vendor/message:send"
+body = '''{"message":{"messageId":"m1","role":"user","parts":[]},
+    "configuration":{"pushNotificationConfig":{"url":"https://hooks.example.com/a2a/cb",
+    "authentication":{"schemes":["Bearer"],"credentials":"caller-secret"}}}}'''
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 400
+
+[[plane]]
+name = "busbar serves its own card where public_url is bound"
+settings = { format = 2, public_url = "https://gw.example", agents = { vendor = { pin = "cert_spki" } } }
+
+[[plane.cases]]
+route = 1
+auth = 1
+method = "GET"
+path = "/.well-known/agent-card.json"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 200
+
+[[plane.cases]]
+route = 2
+auth = 1
+method = "GET"
+path = "/a2a/agents/vendor/.well-known/agent-card.json"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 403
+
+[[migrate]]
+name = "a canonical bag opens with nothing to write back"
+bag = '''{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}'''
+purpose = "canonical"
+expect = { settled = {} }
+
+[[migrate]]
+name = "an unmarked bag naming a registration is refused"
+bag = '''{"vendor": {"url": "https://agent.example.com/a2a",
+    "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}'''
+expect = { refused = "R_VERSION" }
+
+[[migrate]]
+name = "settings newer than the plugin are refused"
+bag = { format = 3, agents = {} }
+expect = { refused = "R_VERSION" }

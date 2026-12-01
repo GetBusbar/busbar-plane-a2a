@@ -9,9 +9,9 @@
 //! head or first break even with a zero hit limit. A nonzero `broken_at` gives the first missing or invalid
 //! entry. When it equals `len` the break is at the tail, with the cause unavailable through the ABI.
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::plane::{self, tag, ChainState, LookupHit, LookupRec};
-use busbar_plugin_abi::records::{Records, Writer};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::typed::plane::{Answer, Answers, Sink};
 
 use crate::task;
 
@@ -35,7 +35,7 @@ enum Phase {
 #[derive(Clone, Copy)]
 enum Slot {
     Missing,
-    Valid(ChainState),
+    Valid { len: u64, broken_at: u64 },
     Invalid,
 }
 
@@ -68,44 +68,36 @@ pub(crate) struct Health {
 
 impl Health {
     /// Begin: ask core for the tasks the caller holds and one extra hit to detect truncation.
-    pub(crate) fn start<W: Writer>(out: &mut W) -> Result<Health, Fail> {
-        out.put_pod_tail(
-            tag::LOOKUP,
-            &LookupRec {
-                flags: plane::LK_PREFIX | plane::LK_CALLER,
-                limit: TASKS_MAX + 1,
-            },
+    pub(crate) fn start<S: Sink>(out: &mut S) -> Result<Health, Fail> {
+        out.lookup(
+            plane::LK_PREFIX | plane::LK_CALLER,
+            TASKS_MAX + 1,
             TASK_PREFIX.as_bytes(),
         )?;
         Ok(Health::default())
     }
 
     /// Take core's lookup answer and ask for the next batch or return the finished report.
-    pub(crate) fn step<W: Writer>(
+    pub(crate) fn step<S: Sink>(
         &mut self,
         bytes: &[u8],
-        out: &mut W,
+        out: &mut S,
     ) -> Result<Option<Vec<u8>>, Fail> {
         match self.phase {
             Phase::Listing => {
                 let mut hits = 0u32;
-                for rec in Records::new(bytes).flatten() {
-                    if rec.tag != tag::LOOKUP_HIT {
+                for answer in Answers::new(bytes).flatten() {
+                    let Answer::LookupHit { key, .. } = answer else {
                         continue;
-                    }
+                    };
                     if hits == TASKS_MAX {
                         self.truncated = true;
                         break;
                     }
                     hits += 1;
-                    if let Ok((head, tail)) = rec.pod_tail::<LookupHit>() {
-                        let key = usize::try_from(head.key_len)
-                            .ok()
-                            .and_then(|n| tail.get(..n))
-                            .map(String::from_utf8_lossy);
-                        if let Some(id) = key.as_deref().and_then(|k| k.strip_prefix(TASK_PREFIX)) {
-                            self.tasks.push(id.to_owned());
-                        }
+                    let key = String::from_utf8_lossy(key);
+                    if let Some(id) = key.strip_prefix(TASK_PREFIX) {
+                        self.tasks.push(id.to_owned());
                     }
                 }
                 self.tasks.sort();
@@ -120,14 +112,7 @@ impl Health {
         for task in &self.tasks[self.cursor..self.batch_end()] {
             let mut tail = task::chain_key(task).into_bytes();
             tail.extend_from_slice(&0u64.to_le_bytes()); // after
-            out.put_pod_tail(
-                tag::LOOKUP,
-                &LookupRec {
-                    flags: plane::LK_CALLER | plane::LK_CHAIN,
-                    limit: 0,
-                },
-                &tail,
-            )?;
+            out.lookup(plane::LK_CALLER | plane::LK_CHAIN, 0, &tail)?;
         }
         Ok(None)
     }
@@ -142,35 +127,31 @@ impl Health {
         let tasks = &self.tasks[self.cursor..end];
         let mut slots = [Slot::Missing; CHAIN_BATCH];
         let slots = &mut slots[..tasks.len()];
-        for rec in Records::new(bytes).flatten() {
-            if rec.tag != tag::CHAIN_STATE {
-                continue;
-            }
-            // A malformed state can still identify the slot by its leading lookup index.
-            let Some((index, _)) = rec.body.split_first_chunk::<4>() else {
-                continue;
-            };
-            let Some(slot) = slots.get_mut(u32::from_le_bytes(*index) as usize) else {
+        for answer in Answers::new(bytes).flatten() {
+            let Answer::ChainState {
+                lookup,
+                len,
+                broken_at,
+            } = answer
+            else {
                 continue;
             };
-            *slot = match rec.pod::<ChainState>() {
-                Ok(state)
-                    if matches!(slot, Slot::Missing)
-                        && state._r == 0
-                        && state.broken_at <= state.len =>
-                {
-                    Slot::Valid(state)
-                }
-                _ => Slot::Invalid,
+            let Some(slot) = slots.get_mut(lookup as usize) else {
+                continue;
+            };
+            *slot = if matches!(slot, Slot::Missing) && broken_at <= len {
+                Slot::Valid { len, broken_at }
+            } else {
+                Slot::Invalid
             };
         }
         for (task, slot) in tasks.iter().zip(slots.iter()) {
             match slot {
-                Slot::Valid(state) if state.broken_at == 0 => self.intact += 1,
-                Slot::Valid(state) => self.breaks.push(Break {
+                Slot::Valid { broken_at: 0, .. } => self.intact += 1,
+                Slot::Valid { len, broken_at } => self.breaks.push(Break {
                     task: task.clone(),
-                    len: state.len,
-                    broken_at: state.broken_at,
+                    len: *len,
+                    broken_at: *broken_at,
                 }),
                 Slot::Missing | Slot::Invalid => self.unread.push(task.clone()),
             }

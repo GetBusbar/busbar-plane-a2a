@@ -9,10 +9,11 @@
 //! LOOKUP of a session that states no caller reference (the anonymous caller without a handle), which reads as a
 //! miss.
 
-use busbar_plugin_abi::plane::{
+use crate::sunk::Sunk as Reply;
+use busbar_plugin_sdk::plane::{
     self, tag, AuditRec, EntitleAns, LookupHit, LookupRec, Respond, TrustAns,
 };
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Records, Writer};
 use prost::Message;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
