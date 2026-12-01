@@ -7,6 +7,7 @@
 //! answers read back into each relay form.
 
 use super::*;
+use busbar_plugin_sdk::records::{tag as generic, Records};
 
 const JSONRPC_V03: Leg = Leg::new(Binding::JsonRpc, false);
 const JSONRPC_V10: Leg = Leg::new(Binding::JsonRpc, true);
@@ -687,7 +688,7 @@ fn translated_grpc_failures_retain_the_transport_refusal() {
                 panic!("a gRPC refusal")
             };
             assert_eq!((fail.code, fail.http), (proto::CODE_REFUSED, http));
-            let mut rendered = Reply::new();
+            let mut rendered = crate::sunk::Sunk::new();
             grpc::trailers(&mut rendered, &fail).unwrap();
             let status = Records::new(rendered.as_bytes())
                 .flatten()
@@ -720,7 +721,7 @@ fn grpc_error_info_is_dropped_and_the_status_alone_decides_the_error() {
             (-32004, 400, "the far end does not implement the call"),
         ),
     ] {
-        let mut trailers = busbar_plugin_sdk::records::Reply::new();
+        let mut trailers = crate::sunk::Sunk::new();
         grpc::trailers(&mut trailers, &fail_of(code, "agent refusal")).unwrap();
 
         let mut answer = Answer::new(Op::Send, GRPC_V10, JSONRPC_V10, Some("7"));

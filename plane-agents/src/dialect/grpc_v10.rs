@@ -4,7 +4,6 @@ use crate::ir::{Event, Op, Request};
 pub(super) const CODEC: super::Codec = super::Codec {
     read,
     write,
-    payload: |value, _| Ok(value),
     answer,
 };
 

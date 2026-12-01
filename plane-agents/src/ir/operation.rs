@@ -72,7 +72,12 @@ pub(crate) struct RpcFail {
 }
 
 impl RpcFail {
-    fn new(code: i64, reason: &'static str, http: u16, message: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        code: i64,
+        reason: &'static str,
+        http: u16,
+        message: impl Into<String>,
+    ) -> Self {
         RpcFail {
             code,
             reason,
@@ -121,9 +126,6 @@ impl RpcFail {
     }
     pub(crate) fn invalid_params(detail: &str) -> Self {
         Self::new(-32602, "INVALID_PARAMS", 400, detail)
-    }
-    pub(crate) fn invalid_params_detail(detail: impl std::fmt::Display) -> Self {
-        Self::new(-32602, "INVALID_PARAMS", 400, detail.to_string())
     }
     pub(crate) fn task_not_found(task: &str) -> Self {
         Self::new(

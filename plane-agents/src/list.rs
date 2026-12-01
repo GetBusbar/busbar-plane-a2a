@@ -10,8 +10,8 @@
 //! and the last state it saw, nothing else ([`render`]). The plane keeps no list of its own.
 
 use busbar_plugin_sdk::fail::Fail;
-use busbar_plugin_sdk::plane::{self, tag, LookupHit, LookupRec};
-use busbar_plugin_sdk::records::{Records, Writer};
+use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::typed::plane::{Answer as Rec, Answers, Sink};
 use serde::Serialize;
 use sonic_rs::{JsonValueTrait, Value};
 
@@ -266,13 +266,10 @@ fn status_of(p: Param<'_>) -> Result<Option<&'static str>, RpcFail> {
 
 /// LOOKUP the task records the caller holds, one more than [`HELD_MAX`] so the bound is judged in one read.
 /// Caller-scoped: core reads only this caller's records (and an anonymous caller, who names no task here, none).
-pub(crate) fn ask<W: Writer>(out: &mut W) -> Result<(), Fail> {
-    out.put_pod_tail(
-        tag::LOOKUP,
-        &LookupRec {
-            flags: plane::LK_PREFIX | plane::LK_CALLER,
-            limit: HELD_MAX + 1,
-        },
+pub(crate) fn ask<S: Sink>(out: &mut S) -> Result<(), Fail> {
+    out.lookup(
+        plane::LK_PREFIX | plane::LK_CALLER,
+        HELD_MAX + 1,
         task::record_key("").as_bytes(),
     )?;
     Ok(())
@@ -296,21 +293,11 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
     let prefix = task::record_key("");
     let mut count = 0;
     let mut tasks = Vec::new();
-    for rec in Records::new(bytes).flatten() {
-        if rec.tag != tag::LOOKUP_HIT {
+    for answer in Answers::new(bytes).flatten() {
+        let Rec::LookupHit { key, value, .. } = answer else {
             continue;
-        }
+        };
         count += 1;
-        let Ok((head, tail)) = rec.pod_tail::<LookupHit>() else {
-            continue;
-        };
-        let Some((key, value)) = usize::try_from(head.key_len)
-            .ok()
-            .filter(|n| *n <= tail.len())
-            .map(|n| tail.split_at(n))
-        else {
-            continue;
-        };
         let id = std::str::from_utf8(key)
             .ok()
             .and_then(|key| key.strip_prefix(prefix.as_str()))

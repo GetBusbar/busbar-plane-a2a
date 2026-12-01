@@ -19,7 +19,6 @@ pub(super) const METHODS: &[(&str, Op)] = &[
 pub(super) const CODEC: super::Codec = super::Codec {
     read: super::rpc_input,
     write,
-    payload: super::rpc_payload,
     answer,
 };
 

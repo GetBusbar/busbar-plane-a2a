@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A selected AG-UI attempt on MIN-3. Routing, entitlement and destination selection precede open.
 use busbar_plugin_sdk::fail::{failed, Fail};
-use busbar_plugin_sdk::plane::{self, tag};
-use busbar_plugin_sdk::records::{tag as generic, Writer};
+use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::typed::plane::Sink;
 use sonic_rs::JsonValueTrait;
 
 use super::chat::Transcoder;
@@ -77,17 +77,17 @@ impl RunExchange {
         line: BrowserLine,
         base: &str,
         screen: bool,
-        out: &mut impl Writer,
+        out: &mut impl Sink,
     ) -> Result<Self, Fail> {
         let chat = match line {
             BrowserLine::Run => None,
             BrowserLine::Chat => Some(Transcoder::new(&run_id(input.render())?)),
         };
-        out.put_text(generic::H_METHOD, "POST")?;
-        out.put_text(generic::H_PATH, if base.is_empty() { "/" } else { base })?;
-        out.put_pair(generic::PAIR, "content-type", b"application/json")?;
-        out.put_pair(generic::PAIR, "accept", SSE.as_bytes())?;
-        out.put(tag::UP_BODY, input.render())?;
+        out.method("POST")?;
+        out.path(if base.is_empty() { "/" } else { base })?;
+        out.pair("content-type", b"application/json")?;
+        out.pair("accept", SSE.as_bytes())?;
+        out.up_body(input.render())?;
         Ok(Self {
             sent: input.render().len() as u64,
             stream: Some(input.into_stream()),
@@ -101,14 +101,12 @@ impl RunExchange {
     }
 
     /// Consume a FROM_UPSTREAM callback. Frames and their output facts travel in the same answer.
-    pub fn piece(&mut self, flags: u32, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
+    pub fn piece(&mut self, flags: u32, bytes: &[u8], out: &mut impl Sink) -> Result<(), Fail> {
         if self.stream.is_none() {
             return Ok(());
         }
-        if flags & plane::P_HEAD != 0 {
-            if !self.header(bytes, out)? || flags & plane::P_END == 0 {
-                return Ok(());
-            }
+        if flags & plane::P_HEAD != 0 && (!self.header(bytes, out)? || flags & plane::P_END == 0) {
+            return Ok(());
         }
         let mut window = Piece::default();
         let ending = flags & plane::P_END != 0;
@@ -164,7 +162,7 @@ impl RunExchange {
             self.commit(out)?;
         }
         if !window.body.is_empty() {
-            out.put(tag::BODY, &window.body)?;
+            out.body(&window.body)?;
         }
         // Once the client has bytes, every piece states the running totals: a session core drops without `end`
         // (abort, timeout, shutdown) is billed from the USAGE it already holds.
@@ -172,7 +170,7 @@ impl RunExchange {
             self.usage(out)?;
         }
         if ending || broken {
-            out.put(tag::END, &[])?;
+            out.end()?;
             self.usage(out)?;
             if self.screen {
                 let terminal = if broken {
@@ -186,9 +184,9 @@ impl RunExchange {
             }
         }
         if self.screen && !window.output.is_empty() {
-            out.put(tag::OUTPUT, &window.output)?;
+            out.output(&window.output)?;
             if window.unread {
-                out.put(tag::OUTPUT_UNREAD, &[])?;
+                out.output_unread()?;
             }
         }
         Ok(())
@@ -197,7 +195,7 @@ impl RunExchange {
     /// State the running request and response bytes, for a client that went away before the run ended.
     /// Totals already stated are not repeated, and an attempt that failed before the client saw anything
     /// (core retries it or refuses the call) states nothing, as at its failure.
-    pub fn settle(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
+    pub fn settle(&mut self, out: &mut impl Sink) -> Result<(), Fail> {
         if self.sent == 0 || (self.stream.is_none() && !self.committed) {
             return Ok(());
         }
@@ -205,17 +203,17 @@ impl RunExchange {
     }
 
     /// RESPOND and the content type at the first client byte; the chat line names its stream.
-    fn commit(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
+    fn commit(&mut self, out: &mut impl Sink) -> Result<(), Fail> {
         let committed = self.committed;
         wire::commit(&mut self.head, &mut self.committed, out)?;
         if !committed && self.committed && self.chat.is_some() {
             let (name, value) = UI_MESSAGE_STREAM;
-            out.put_pair(generic::PAIR, name, value)?;
+            out.pair(name, value)?;
         }
         Ok(())
     }
 
-    fn header(&mut self, bytes: &[u8], out: &mut impl Writer) -> Result<bool, Fail> {
+    fn header(&mut self, bytes: &[u8], out: &mut impl Sink) -> Result<bool, Fail> {
         if let Some((status, media, delay)) = wire::upstream_head(bytes) {
             let verdict = classify(status, delay.as_deref());
             if verdict.verdict != plane::ATT_OK {
@@ -233,7 +231,7 @@ impl RunExchange {
                         failure_output("agent refused the run")
                             .write(&mut doc)
                             .map_err(|_| Fail::unsupported())?;
-                        out.put(tag::OUTPUT, &doc)?;
+                        out.output(&doc)?;
                     }
                     self.usage(out)?;
                 }
@@ -253,7 +251,7 @@ impl RunExchange {
         Ok(false)
     }
 
-    fn attempt_failure(&self, out: &mut impl Writer, class: u32) -> Result<(), Fail> {
+    fn attempt_failure(&self, out: &mut impl Sink, class: u32) -> Result<(), Fail> {
         wire::attempt(
             out,
             Verdict {
@@ -266,7 +264,7 @@ impl RunExchange {
     }
 
     /// The running totals as LEDGER rows, unless they are the ones last stated.
-    fn usage(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
+    fn usage(&mut self, out: &mut impl Sink) -> Result<(), Fail> {
         let totals = (self.sent, self.received);
         if self.stated == Some(totals) {
             return Ok(());

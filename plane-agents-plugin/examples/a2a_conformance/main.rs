@@ -51,6 +51,7 @@ mod http;
 mod judges;
 mod report;
 mod sign;
+mod tally;
 mod tck03;
 
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -68,7 +69,7 @@ use serde_json::{json, Value};
 use control::TCK_REF;
 
 /// The subject's MUST run counts (pytest's own summary), for the report.
-static SUBJECT_COUNTS: OnceLock<control::Counts> = OnceLock::new();
+static SUBJECT_COUNTS: OnceLock<tally::Counts> = OnceLock::new();
 
 /// `a2aproject/a2a-tck` tag `0.3.0.beta6` (the A2A 0.3 line), by commit. `1.0.0.alpha3` is the tag that
 /// contains [`TCK_REF`]; the two kits are different generations of the instrument.
@@ -740,7 +741,7 @@ fn control(i: &Instrument, work: &Path) -> Res<String> {
         .parent()
         .and_then(Path::parent)
         .ok_or("the reference SUT's interpreter is not in a venv")?;
-    control::keyed(&b, TCK_REF, control::sdk_version(venv).as_deref())?;
+    control::keyed(&b, TCK_REF, sdk_version(venv).as_deref())?;
     let dir = work.join("control");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (_sut, sut) = start_sut(i, &dir)?;
@@ -758,6 +759,27 @@ fn control(i: &Instrument, work: &Path) -> Res<String> {
             b.sdk_version, b.sdk_commit
         )
     })
+}
+
+/// The reference SUT venv's installed a2a-sdk version (`lib/python*/site-packages/a2a_sdk-<v>.dist-info`).
+fn sdk_version(venv: &Path) -> Option<String> {
+    let lib = std::fs::read_dir(venv.join("lib")).ok()?;
+    for python in lib.flatten() {
+        let Ok(site) = std::fs::read_dir(python.path().join("site-packages")) else {
+            continue;
+        };
+        for entry in site.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(v) = name
+                .strip_prefix("a2a_sdk-")
+                .and_then(|r| r.strip_suffix(".dist-info"))
+            {
+                return Some(v.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn negative_control(i: &Instrument, work: &Path) -> Res<String> {
@@ -1298,10 +1320,12 @@ fn deploy(
                 );
                 findings.push(format!("GET {direct}: {why} (last answer: {answer})"));
             }
-            if let Err(why) = (!third_party)
-                .then(|| read_the_extended_card(p.data, &bound, &[vendor, sut]))
-                .unwrap_or(Ok(()))
-            {
+            let extended = if third_party {
+                Ok(())
+            } else {
+                read_the_extended_card(p.data, &bound, &[vendor, sut])
+            };
+            if let Err(why) = extended {
                 findings.push(format!("the extended card: {why}"));
             }
         }

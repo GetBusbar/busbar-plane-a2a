@@ -15,19 +15,18 @@
 //! final `N failed, M passed, K skipped` line. The report (`$CONFORMANCE_OUT/report.json`,
 //! busbar.conformance.report/1) is what busbar-conformance gate turns into the row.
 
-use std::path::Path;
-
 use serde_json::{json, Value};
+
+use crate::tally::{Counts, REPORT_SCHEMA};
 
 /// `a2aproject/a2a-tck` main by commit (past tag `1.0.0.alpha3`; requires Python >=3.15, staged by the gate's a2a-stage.sh).
 pub const TCK_REF: &str = "5e6f37c2d38eb3d7684686243c34d365c83df49b";
-pub const TCK_NAME: &str = "a2aproject/a2a-tck";
-pub const TCK_VERSION: &str = "1.0.0";
+const TCK_NAME: &str = "a2aproject/a2a-tck";
+const TCK_VERSION: &str = "1.0.0";
 /// The control leg's exact baseline, in the repository.
-pub const BASELINE_FILE: &str = "testing/conformance/baselines/a2a-tck-control.json";
+const BASELINE_FILE: &str = "testing/conformance/baselines/a2a-tck-control.json";
 pub const BASELINE_TEXT: &str =
     include_str!("../../../testing/conformance/baselines/a2a-tck-control.json");
-pub const REPORT_SCHEMA: &str = "busbar.conformance.report/1";
 
 /// One case the reference is expected to fail.
 #[derive(Debug)]
@@ -119,13 +118,6 @@ pub fn failures(log: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub struct Counts {
-    pub passed: u64,
-    pub failed: u64,
-    pub skipped: u64,
-}
-
 /// pytest's final line (`2 failed, 186 passed, 47 skipped, 30 deselected in 122.38s`, with or
 /// without the `=` rule): the last such line in the log.
 pub fn counts(log: &str) -> Option<Counts> {
@@ -199,27 +191,6 @@ pub fn held(b: &Baseline, failed: &[(String, String)]) -> Result<String, String>
     } else {
         Err(format!("the control does not hold: {}", wrong.join("; ")))
     }
-}
-
-/// The reference SUT venv's installed a2a-sdk version (`lib/python*/site-packages/a2a_sdk-<v>.dist-info`).
-pub fn sdk_version(venv: &Path) -> Option<String> {
-    let lib = std::fs::read_dir(venv.join("lib")).ok()?;
-    for python in lib.flatten() {
-        let Ok(site) = std::fs::read_dir(python.path().join("site-packages")) else {
-            continue;
-        };
-        for entry in site.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if let Some(v) = name
-                .strip_prefix("a2a_sdk-")
-                .and_then(|r| r.strip_suffix(".dist-info"))
-            {
-                return Some(v.to_owned());
-            }
-        }
-    }
-    None
 }
 
 /// `$CONFORMANCE_OUT/report.json`: the subject's MUST counts (pytest's own), both controls, and

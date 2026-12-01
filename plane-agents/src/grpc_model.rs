@@ -20,6 +20,8 @@
     )
 )]
 
+use std::cell::RefCell;
+
 use crate::ir::{Op, Request, RpcFail};
 use crate::wkt::{value::Kind, Struct, Timestamp, Value};
 
@@ -281,7 +283,7 @@ impl Normal for pb::AgentCapabilities {
 
 impl Normal for pb::SecurityScheme {
     fn normal(&mut self) -> Result<(), MissingPayload> {
-        if let Some(pb::security_scheme::Scheme::Oauth2SecurityScheme(oa)) = &mut self.scheme {
+        if let Some(pb::security_scheme::Scheme::Oauth2(oa)) = &mut self.scheme {
             let flowless = oa.flows.as_ref().is_none_or(|f| f.flow.is_none());
             if flowless {
                 oa.flows = Some(pb::OAuthFlows {
@@ -348,8 +350,28 @@ where
     // A message that is not the method's request is the caller's fault: INVALID_ARGUMENT, never INTERNAL.
     let mut message = M::decode(bytes).map_err(RpcFail::invalid_params_detail)?;
     message.normal().map_err(RpcFail::invalid_params_detail)?;
-    let json = sonic_rs::to_vec(&message).map_err(RpcFail::invalid_params_detail)?;
-    sonic_rs::from_slice(&json).map_err(RpcFail::invalid_params_detail)
+    with_json(&message, |json| {
+        sonic_rs::from_slice(json).map_err(RpcFail::invalid_params_detail)
+    })
+}
+
+thread_local! {
+    /// The JSON text a model conversion passes through: one buffer per thread, cleared and refilled by
+    /// every conversion (none runs inside another), so a call writes into capacity an earlier call grew.
+    static JSON: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Serialize `value` into the thread's reused JSON buffer and hand the text to `then`.
+fn with_json<T>(
+    value: &impl serde::Serialize,
+    then: impl FnOnce(&[u8]) -> Result<T, RpcFail>,
+) -> Result<T, RpcFail> {
+    JSON.with(|buffer| {
+        let mut json = buffer.borrow_mut();
+        json.clear();
+        sonic_rs::to_writer(&mut *json, value).map_err(RpcFail::invalid_params_detail)?;
+        then(&json)
+    })
 }
 
 /// ProtoJSON read into a pbjson message. pbjson reads every number member through an untagged
@@ -371,13 +393,14 @@ fn encode<M>(value: &impl serde::Serialize) -> Result<Vec<u8>, RpcFail>
 where
     M: prost::Message + Normal + serde::de::DeserializeOwned,
 {
-    let bytes = sonic_rs::to_vec(value).map_err(RpcFail::invalid_params_detail)?;
-    let mut message: M = from_proto_json(&bytes)
-        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
-    message
-        .normal()
-        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
-    Ok(message.encode_to_vec())
+    with_json(value, |bytes| {
+        let mut message: M = from_proto_json(bytes)
+            .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
+        message
+            .normal()
+            .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
+        Ok(message.encode_to_vec())
+    })
 }
 
 /// Write the typed request as the normalized protobuf message for its service method.
@@ -386,8 +409,7 @@ where
 /// `INVALID_PARAMS` for params the message cannot hold, or an operation that is never relayed.
 pub(crate) fn write_request(request: Request<'_>) -> Result<(&'static str, Vec<u8>), RpcFail> {
     let op = request.op;
-    let json = sonic_rs::to_vec(&request.write(true)).map_err(RpcFail::invalid_params_detail)?;
-    request_json(op, &json)
+    with_json(&request.write(true), |json| request_json(op, json))
 }
 
 /// The call's A2A 1.0 ProtoJSON params as the normalized protobuf request its method takes, and the method's name.

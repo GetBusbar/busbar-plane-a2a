@@ -40,9 +40,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::ct_eq;
-use busbar_plugin_sdk::need::egress;
-use busbar_plugin_sdk::plane::{self, tag, JudgeAns, JudgeRec, PushAns, PushRec, PushTargetRec};
-use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::typed::egress;
+use busbar_plugin_sdk::typed::plane::{Answer as Rec, Answers, Sink, Staged};
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
@@ -322,28 +322,24 @@ impl Callback {
 }
 
 /// Ask core to judge `callback` (IF 8.6 JUDGE: OPEN_WEB, JUDGE_RESOLVE | JUDGE_REFUSE_PRIVATE, the URL as text).
-pub(crate) fn judge<W: Writer>(out: &mut W, callback: &Callback) -> Result<(), Fail> {
-    out.put_pod_tail(
-        tag::JUDGE,
-        &JudgeRec {
-            check: CHECK,
-            class: egress::OPEN_WEB,
-            flags: plane::JUDGE_RESOLVE | plane::JUDGE_REFUSE_PRIVATE,
-            _r: 0,
-        },
-        callback.url.as_bytes(),
+pub(crate) fn judge<S: Sink>(out: &mut S, callback: &Callback) -> Result<(), Fail> {
+    out.judge(
+        CHECK,
+        egress::OPEN_WEB,
+        plane::JUDGE_RESOLVE | plane::JUDGE_REFUSE_PRIVATE,
+        &callback.url,
     )?;
     Ok(())
 }
 
 /// Core's verdict on the callback (P_JUDGED), or None when its answer holds none.
 pub(crate) fn verdict_in(bytes: &[u8]) -> Option<u32> {
-    Records::new(bytes)
+    Answers::new(bytes)
         .flatten()
-        .filter(|rec| rec.tag == tag::JUDGE_ANS)
-        .filter_map(|rec| rec.pod::<JudgeAns>().ok())
-        .find(|ans| ans.check == CHECK)
-        .map(|ans| ans.verdict)
+        .find_map(|answer| match answer {
+            Rec::JudgeAns { check, verdict, .. } if check == CHECK => Some(verdict),
+            _ => None,
+        })
 }
 
 /// Busbar's own callback URL for `public_url`: its origin (scheme and authority, any userinfo dropped) and
@@ -407,39 +403,25 @@ impl SetCfg {
 ///
 /// # Errors
 /// The record does not fit.
-pub(crate) fn set_target<W: Writer>(
-    out: &mut W,
+pub(crate) fn set_target<S: Sink>(
+    out: &mut S,
     callback: &Callback,
     ours: &str,
     credential: Option<Credential>,
     push_ca: Option<u32>,
 ) -> Result<(), Fail> {
-    let mut nested = Reply::new();
-    nested.put_text(generic::H_METHOD, "POST")?;
-    nested.put_text(tag::PUSH_URL, &callback.url)?;
+    let mut nested = Staged::new();
+    nested.method("POST")?;
+    nested.push_url(&callback.url)?;
     if let Some(handle) = push_ca {
-        nested.put_pod(
-            tag::PUSH_TRUST,
-            &U32Rec {
-                value: handle,
-                _r: 0,
-            },
-        )?;
+        nested.push_trust(handle)?;
     }
-    nested.put_text(tag::PUSH_REF, ours)?;
-    nested.put_pair(generic::PAIR, "content-type", b"application/json")?;
+    nested.push_ref(ours)?;
+    nested.pair("content-type", b"application/json")?;
     if let Some(credential) = credential {
-        nested.put_pair(generic::PAIR, "authorization", credential.0.as_bytes())?;
+        nested.pair("authorization", credential.0.as_bytes())?;
     }
-    out.put_pod_tail(
-        tag::PUSH_TARGET,
-        &PushTargetRec {
-            check: TARGET_CHECK,
-            flags: 0,
-            ttl_s: HELD_TTL_S,
-        },
-        nested.as_bytes(),
-    )?;
+    out.push_target(TARGET_CHECK, 0, HELD_TTL_S, &nested)?;
     Ok(())
 }
 
@@ -448,30 +430,27 @@ pub(crate) fn set_target<W: Writer>(
 ///
 /// # Errors
 /// The record does not fit.
-pub(crate) fn delete_target<W: Writer>(out: &mut W, ours: &str) -> Result<(), Fail> {
-    let mut nested = Reply::new();
-    nested.put_text(tag::PUSH_REF, ours)?;
-    out.put_pod_tail(
-        tag::PUSH_TARGET,
-        &PushTargetRec {
-            check: TARGET_CHECK,
-            flags: plane::PT_DELETE,
-            ttl_s: 0,
-        },
-        nested.as_bytes(),
-    )?;
+pub(crate) fn delete_target<S: Sink>(out: &mut S, ours: &str) -> Result<(), Fail> {
+    let mut nested = Staged::new();
+    nested.push_ref(ours)?;
+    out.push_target(TARGET_CHECK, plane::PT_DELETE, 0, &nested)?;
     Ok(())
 }
 
 /// Core's answer (P_PUSH) to a set's PUSH_TARGET: the target's reference when it is held (status 0, 32 lower-case
 /// hex digits); None when core refused it, answered something else, or did not answer it.
 pub(crate) fn target_answer(bytes: &[u8]) -> Option<String> {
-    Records::new(bytes)
+    Answers::new(bytes)
         .flatten()
-        .filter(|rec| rec.tag == tag::PUSH_TARGET)
-        .filter_map(|rec| rec.pod_tail::<PushAns>().ok())
-        .find(|(ans, _)| ans.check == TARGET_CHECK)
-        .filter(|(ans, _)| ans.status == 0)
+        .find_map(|answer| match answer {
+            Rec::PushTarget {
+                check,
+                status,
+                reference,
+            } if check == TARGET_CHECK => Some((status, reference)),
+            _ => None,
+        })
+        .filter(|(status, _)| *status == 0)
         .and_then(|(_, reference)| std::str::from_utf8(reference).ok())
         .filter(|reference| {
             reference.len() == TARGET_REF_LEN
@@ -628,7 +607,7 @@ fn read_token(text: &str) -> Option<(&str, [u8; NONCE_LEN])> {
         _ => None,
     };
     let mut secret = [0; NONCE_LEN];
-    for (slot, pair) in secret.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+    for (slot, pair) in secret.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
         *slot = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
     Some((far, secret))
@@ -731,8 +710,7 @@ impl Reg {
         secret: Option<[u8; NONCE_LEN]>,
         set: &SetCfg,
         url: &Callback,
-        v1: bool,
-        state: Option<&'static str>,
+        (v1, state): (bool, Option<&'static str>),
         context: Option<&str>,
         sha256: Sha256<'_>,
     ) -> Result<Reg, Fail> {
@@ -1111,8 +1089,7 @@ pub(crate) fn inbound<'b>(
     budgets: &Mutex<Budgets>,
     token: Option<&[u8]>,
     body: &[u8],
-    now_ns: u64,
-    now_s: u64,
+    (now_ns, now_s): (u64, u64),
     sha256: Sha256<'_>,
 ) -> Inbound {
     let Some((far, secret)) = token.and_then(presented).and_then(read_token) else {
@@ -1266,7 +1243,7 @@ impl Onward {
     ///
     /// # Errors
     /// The notification could not be rendered or the record does not fit.
-    pub(crate) fn put<W: Writer>(&self, out: &mut W) -> Result<(), Fail> {
+    pub(crate) fn put<S: Sink>(&self, out: &mut S) -> Result<(), Fail> {
         #[derive(Serialize)]
         struct Status<'a> {
             state: &'a str,
@@ -1316,12 +1293,12 @@ impl Onward {
             })
         }
         .map_err(|_| Fail::unsupported())?;
-        let mut nested = Reply::new();
+        let mut nested = Staged::new();
         // The held target's reference and busbar's own task id (never the agent's id or the URL): the tail opens
         // with PUSH_REF, which makes this the held push.
-        nested.put_text(tag::PUSH_REF, &format!("{target}.{}", self.ours))?;
-        nested.put(tag::BODY, &body)?;
-        out.put_pod_tail(tag::PUSH, &PushRec { ttl_s: 0 }, nested.as_bytes())?;
+        nested.push_ref(&format!("{target}.{}", self.ours))?;
+        nested.body(&body)?;
+        out.push(0, &nested)?;
         Ok(())
     }
 }
@@ -1388,8 +1365,7 @@ mod budget_tests {
                 Some(mac),
                 &SetCfg::default(),
                 &url,
-                false,
-                None,
+                (false, None),
                 None,
                 &reference_sha256,
             )
@@ -1404,8 +1380,7 @@ mod budget_tests {
                 &budgets,
                 Some(bearer.as_bytes()),
                 b"{}",
-                now_ns,
-                0,
+                (now_ns, 0),
                 &reference_sha256,
             )
         };

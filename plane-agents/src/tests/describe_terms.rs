@@ -6,7 +6,6 @@
 use busbar_plugin_sdk::plane;
 
 use crate::route;
-use crate::wire::route_caller_body;
 
 #[test]
 fn the_root_term_is_agents() {
@@ -33,14 +32,6 @@ fn a_public_route_reads_no_credential_and_every_other_admits_a_holder() {
     assert_eq!(route::PUBLIC, plane::CALLER_PUBLIC);
 }
 
-#[test]
-fn the_caller_record_is_route_then_class() {
-    let body = route_caller_body(9, plane::CALLER_HOLDER);
-    assert_eq!(body.len(), 8);
-    assert_eq!(body[..4], 9u32.to_le_bytes());
-    assert_eq!(body[4..], plane::CALLER_HOLDER.to_le_bytes());
-}
-
 /// The plane states its stream ceiling, 600 seconds (`task::STREAM_CEILING_S`: predev's `RELAY_STREAM_TIMEOUT`,
 /// the site's "A stream runs at most 600 seconds"). Unstated, core would cut an A2A stream at the deployment's
 /// upstream request timeout instead, a number that is not the plane's. The behaviour is proven at the plugin
@@ -50,9 +41,9 @@ fn the_stream_ceiling_is_600_seconds() {
     assert_eq!(crate::task::STREAM_CEILING_S, 600);
 }
 
-/// THE PLANE'S LEDGER: the plane declares the things it counts as
+/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): the plane declares the things it counts as
 /// generic `D_LEDGER` items and nothing else money-shaped. The set is exactly the two byte things the exchange
-/// counts and `tasks`, the fresh tasks the plane accepted; each is named once. The
+/// counts and `tasks`, the fresh tasks the plane accepted; each is named once, price-required (flags 0). The
 /// retired plane classes (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8) are never stated.
 #[test]
 fn the_ledger_things_are_the_two_byte_classes_and_tasks() {
