@@ -733,7 +733,7 @@ fn repeated_push_sets_mint_distinct_tokens_from_the_host_randomness() {
             plane::P_JUDGED,
             judged(plane::DEST_ALLOWED).as_bytes(),
             &mut out,
-            &super::unhashed,
+            &reference_sha256,
             || Ok(secret),
         )
         .expect("minted");
@@ -1649,6 +1649,7 @@ mod refused_callbacks {
             0,
             br#"{"id":"far-1","kind":"task","status":{"state":"working"}}"#,
             &mut out,
+            &reference_sha256,
         )
         .expect("answered");
         out
@@ -1819,7 +1820,7 @@ fn judged_set(a2a: &A2a, secret: u8) -> (Call, Reply) {
         plane::P_JUDGED,
         judged(plane::DEST_ALLOWED).as_bytes(),
         &mut out,
-        &super::unhashed,
+        &reference_sha256,
         || Ok([secret; push::NONCE_LEN]),
     )
     .expect("verdict processed");

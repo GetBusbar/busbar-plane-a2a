@@ -823,7 +823,8 @@ impl A2a {
                 .headers()
                 .find(|(name, _)| name.eq_ignore_ascii_case(push::TOKEN_FIELD))
                 .map(|(_, value)| value);
-            return self.push_in(h, token, req.flags(), body, out);
+            let sha256 = |bytes: &[u8]| connect::sha256(h, bytes);
+            return self.push_in(h, token, req.flags(), body, out, &sha256);
         }
         if let Some(line) = BrowserLine::at(req.route()) {
             return self.browser_request(h, req, line, body, out);
@@ -3006,7 +3007,8 @@ impl A2a {
     /// agent presenting the per-task token in the protocol's own `X-A2A-Notification-Token` field
     /// ([`push::TOKEN_FIELD`]; `authorization` is core's and never read here). A refusal costs nothing further; a push
     /// that moves its task asks core to judge the caller's callback again before the delivery is queued
-    /// ([`push::inbound`]).
+    /// ([`push::inbound`]). `sha256` is the host's SHA-256 the presented token's secret is hashed with; a test
+    /// hands in its own.
     fn push_in<S: Sink>(
         &self,
         h: &impl HostExt,
@@ -3014,6 +3016,7 @@ impl A2a {
         flags: u32,
         body: &[u8],
         out: &mut S,
+        sha256: Sha256<'_>,
     ) -> Result<Call, Fail> {
         let mut call = Call {
             binding: Binding::Rest,
@@ -3029,7 +3032,7 @@ impl A2a {
             token,
             body,
             (h.mono_ns(), h.now_s()),
-            &|bytes: &[u8]| connect::sha256(h, bytes),
+            sha256,
         ) {
             push::Inbound::Refused {
                 status,
