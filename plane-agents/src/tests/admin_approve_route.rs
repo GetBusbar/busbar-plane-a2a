@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Verifies the plane owns no `/approve` route (core owns approval), exposes root term `agents`,
+//! sights the same `card` digest that `connect` reports, and omits `security` in its admin OpenAPI fragment.
+
+use crate::json::{self, JsonType, Value};
+use crate::route;
+
+#[test]
+fn the_generic_approve_path_under_the_root_term_is_agents_name_approve() {
+    let path = format!("/{}/{{name}}/approve", crate::ROOT_TERM);
+    assert_eq!(path, "/agents/{name}/approve");
+}
+
+#[test]
+fn no_plane_route_owns_the_approve_path() {
+    let approve = format!("/{}/{{name}}/approve", crate::ROOT_TERM);
+    for (id, _, pattern) in route::ADMIN {
+        assert_ne!(*pattern, approve, "admin route {id}");
+        assert!(!pattern.ends_with("/approve"), "admin route {id} {pattern}");
+    }
+    for (id, _, _, pattern) in route::TABLE {
+        assert!(!pattern.ends_with("/approve"), "route {id} {pattern}");
+    }
+}
+
+#[test]
+fn the_item_core_approves_is_the_card_connect_sights() {
+    assert_eq!(crate::connect::ITEM, "card");
+}
+
+fn states_security(value: &Value) -> bool {
+    match value.get_type() {
+        JsonType::Object => value.as_object().is_some_and(|members| {
+            members
+                .iter()
+                .any(|(name, member)| name == "security" || states_security(member))
+        }),
+        JsonType::Array => value
+            .as_array()
+            .is_some_and(|items| items.iter().any(states_security)),
+        _ => false,
+    }
+}
+
+#[test]
+fn the_admin_openapi_fragment_states_no_security() {
+    let doc: Value = json::from_str(crate::ADMIN_OPENAPI).expect("openapi json");
+    assert!(
+        !states_security(&doc),
+        "core injects the admin security scheme; the plane's fragment states none"
+    );
+    // The fragment's operations are exactly the plane's own admin verbs.
+    let paths: Vec<&str> = doc
+        .as_object()
+        .expect("an object")
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| *name != "components")
+        .collect();
+    let mut declared: Vec<&str> = route::ADMIN.iter().map(|(_, _, p)| *p).collect();
+    let mut found = paths;
+    declared.sort_by(Ord::cmp);
+    found.sort_by(Ord::cmp);
+    assert_eq!(found, declared);
+}
