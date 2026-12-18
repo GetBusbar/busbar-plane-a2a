@@ -1,3 +1,14 @@
-# Other plugins the conformance job provides (ci/conformance.yml): one repository per line.
+# Other plugins the conformance job provides (ci/conformance.yml): one repository per line, each handed over as
+# BUSBAR_CONFORMANCE_PACK_<REPO> and dropped in beside this plane by the plugin-CI subject. Core's test-harness
+# build links no store, no secret source, no admin-token provider and no outbound HTTP or gRPC carrier. The gate reads only
+# whole-line `#` comments, so each note sits on the line above its repository.
 # busbar-secret-file: the `file` secret source for auth.signing_key (core declares none of its own).
 busbar-secret-file
+# busbar-store-memory: store { module: memory }
+busbar-store-memory
+# busbar-auth-admin-tokens: identity-providers admin-tokens, the admin API that mints the caller key and approves the agent
+busbar-auth-admin-tokens
+# busbar-transport-http: the http carrier the registered agent is dialled over
+busbar-transport-http
+# busbar-transport-grpc: the framed-messages carrier a gRPC agent is dialled over (the TCK SUT declares gRPC; T_PROTOCOL grpc)
+busbar-transport-grpc

@@ -28,6 +28,7 @@ busbar-plane-agents = { path = "../plane-agents" }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
+httlib-hpack = "0.1.3"
 syn = { workspace = true }
 proc-macro2 = { workspace = true }
 # The golden recorder drives the logic crate's linked image (test-only feature).
@@ -35,7 +36,6 @@ busbar-plane-agents = { path = "../plane-agents", features = ["golden"] }
 # The A2A conformance driver (`examples/a2a_conformance`) signs the fronted agent's card (Ed25519 JWS) and the
 # caller's audience-bound key the way the issuer and the operator do.
 serde_json = { workspace = true }
-ring = { workspace = true }
 base64 = { workspace = true }
 
 # THE A2A CONFORMANCE SUITE (testing/conformance/suites.tsv id `a2a`): a TEST-ONLY driver, never shipped. It boots
@@ -48,3 +48,7 @@ test = false
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_A2A_CDYLIB"]
+
+[[test]]
+name = "a2a_conformance_front"
+path = "examples/a2a_conformance/main.rs"
