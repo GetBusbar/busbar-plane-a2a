@@ -1700,6 +1700,16 @@ fn main() -> ExitCode {
                     legs.push(("control", control(&i, &work, sel)));
                     legs.push(("negative-control", negative_control(&i, &work)));
                     legs.push(("subject", subject(&i, &work, sel)));
+                    if std::env::var_os(PRODUCT_BIN).is_some() {
+                        match write_own_tests(&out, &work) {
+                            Ok(count) => {
+                                eprintln!("a2a: ok  own-tests: recorded {count} plane unit tests");
+                            }
+                            Err(why) => {
+                                eprintln!("a2a: RED own-tests: {why}");
+                            }
+                        }
+                    }
                 }
             }
             Err(why) => {
@@ -1827,6 +1837,88 @@ fn main() -> ExitCode {
 /// Lowercase hex of the SHA-256 of `bytes`: the pin a signed pack is dropped in under.
 fn sha256_hex(bytes: &[u8]) -> String {
     control::sha256_hex(bytes)
+}
+
+/// Parses `cargo test` stdout into `busbar_plane_agents::<path> -> ok`.
+fn parse_own_tests(stdout: &str) -> std::collections::BTreeMap<String, bool> {
+    let mut results = std::collections::BTreeMap::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("test ") else {
+            continue;
+        };
+        let Some((name, outcome)) = rest.split_once(" ... ") else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let ok = match outcome.trim() {
+            "ok" => true,
+            "FAILED" => false,
+            _ => continue,
+        };
+        results.insert(format!("busbar_plane_agents::{name}"), ok);
+    }
+    results
+}
+
+/// Runs the plane's own unit tests against the candidate commit and writes `work/own-tests.tsv`
+/// for `busbar-conformance` (`readers::own_tests_at`: first line `# busbar-plane-a2a <sha>`,
+/// followed by `<test id>\t<ok|failed>`).
+fn write_own_tests(out: &Path, work: &Path) -> Res<usize> {
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("git rev-parse HEAD failed: {e}"))?;
+    let rev = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    if !head.status.success() || rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "git rev-parse HEAD did not yield a 40-hex commit: {}",
+            String::from_utf8_lossy(&head.stderr).trim()
+        ));
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.args(["test", "--color", "never"]);
+    if let Some(cfg) = out
+        .parent()
+        .map(|p| p.join("driver-engine.toml"))
+        .filter(|p| p.is_file())
+    {
+        cmd.arg("--config").arg(cfg);
+    }
+    cmd.args([
+        "-p",
+        "busbar-plane-agents",
+        "--lib",
+        "--",
+        "--color",
+        "never",
+    ])
+    .stdin(Stdio::null());
+    let output = cmd
+        .output()
+        .map_err(|e| format!("cargo test -p busbar-plane-agents --lib failed to start: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let results = parse_own_tests(&stdout);
+    if results.is_empty() {
+        return Err(format!(
+            "cargo test produced no test lines (status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut tsv = format!("# busbar-plane-a2a {rev}\n");
+    for (id, ok) in &results {
+        tsv.push_str(id);
+        tsv.push('\t');
+        tsv.push_str(if *ok { "ok" } else { "failed" });
+        tsv.push('\n');
+    }
+    let dest = work.join("own-tests.tsv");
+    std::fs::write(&dest, tsv).map_err(|e| format!("could not write {}: {e}", dest.display()))?;
+    Ok(results.len())
 }
 
 #[cfg(test)]
@@ -2060,5 +2152,27 @@ mod tests {
             .as_str()
             .expect("reason")
             .contains("not provisioned"));
+    }
+
+    #[test]
+    fn parse_own_tests_reads_passed_failed_and_skips_ignored() {
+        let sample = "\
+running 3 tests
+test adversarial_tests::a_foreign_task_and_an_absent_one_read_the_same ... ok
+test session::kit_untestable_tests::outbound_agent_calls_always_send_a2a_version_header ... FAILED
+test some_mod::skipped_case ... ignored
+
+test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out
+";
+        let got = parse_own_tests(sample);
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got.get("busbar_plane_agents::adversarial_tests::a_foreign_task_and_an_absent_one_read_the_same"),
+            Some(&true)
+        );
+        assert_eq!(
+            got.get("busbar_plane_agents::session::kit_untestable_tests::outbound_agent_calls_always_send_a2a_version_header"),
+            Some(&false)
+        );
     }
 }

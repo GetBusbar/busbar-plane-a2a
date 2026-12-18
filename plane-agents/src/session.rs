@@ -4583,3 +4583,7 @@ mod grpc_conformance;
 #[cfg(test)]
 #[path = "tests/submission_tests.rs"]
 mod submission_tests;
+
+#[cfg(test)]
+#[path = "tests/kit_untestable_tests.rs"]
+mod kit_untestable_tests;
