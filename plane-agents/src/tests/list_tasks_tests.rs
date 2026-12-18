@@ -133,6 +133,8 @@ fn audits(out: &[u8]) -> Vec<(u32, String, String)> {
 struct Core {
     /// `(caller, key length, key then value)`.
     records: Vec<(&'static str, usize, Vec<u8>)>,
+    /// Records core appends after the hits, as written (a malformed LOOKUP_HIT, say).
+    tail: Vec<u8>,
 }
 
 impl Core {
@@ -182,7 +184,9 @@ impl Core {
                 .expect("fits");
             }
         }
-        ans.as_bytes().to_vec()
+        let mut ans = ans.as_bytes().to_vec();
+        ans.extend_from_slice(&self.tail);
+        ans
     }
 }
 
@@ -448,7 +452,12 @@ fn list_tasks_over_the_bound_is_refused_never_truncated() {
     for binding in [Binding::JsonRpc, Binding::Rest] {
         let mut s = listing(binding, "billing");
         let all = drive(&a2a, &mut s, &core, Some("alice"));
-        assert_eq!(status(&all), Some(400), "{binding:?}");
+        let expected = if binding == Binding::JsonRpc {
+            200
+        } else {
+            400
+        };
+        assert_eq!(status(&all), Some(expected), "{binding:?}");
         let answer = body(&all);
         let error = answer.get("error").expect("an error");
         match binding {
@@ -467,6 +476,56 @@ fn list_tasks_over_the_bound_is_refused_never_truncated() {
             )],
             "{binding:?}"
         );
+    }
+}
+
+/// A LOOKUP_HIT core wrote but the plane cannot read (its key runs past its record) is a task record the bound
+/// cannot judge: dropped, it would leave 256 readable records plus one unread answered as a list within the bound,
+/// and one readable record plus one unread answered as a whole list. Either way the list is refused, with one
+/// rejected row before the answer, never answered over what could be read.
+#[test]
+fn list_tasks_with_an_unreadable_task_record_is_refused_never_truncated() {
+    let mut unreadable = Reply::new();
+    unreadable
+        .put_pod_tail(
+            tag::LOOKUP_HIT,
+            &LookupHit {
+                lookup: 0,
+                key_len: 4096,
+            },
+            b"task/cut",
+        )
+        .expect("fits");
+    let a2a = a2a();
+    for readable in [1u16, 256] {
+        let mut core = Core {
+            tail: unreadable.as_bytes().to_vec(),
+            ..Core::default()
+        };
+        for n in 0..readable {
+            let mut random = [9u8; task::MINT_BYTES];
+            random[..2].copy_from_slice(&n.to_be_bytes());
+            let id = task::mint(&random);
+            let agent = if n == 0 { "billing" } else { "travel" };
+            core.holds("alice", &id, agent, Some("working"), "far");
+        }
+        for binding in [Binding::JsonRpc, Binding::Rest] {
+            let mut s = listing(binding, "billing");
+            let all = drive(&a2a, &mut s, &core, Some("alice"));
+            assert_eq!(status(&all), Some(500), "{readable} {binding:?}");
+            let answer = body(&all);
+            assert!(answer.get("error").is_some(), "{readable} {binding:?}");
+            assert!(answer.get("result").is_none(), "{readable} {binding:?}");
+            assert_eq!(
+                audits(&all),
+                [(
+                    plane::AUDIT_REJECTED,
+                    ACTION.to_owned(),
+                    "billing".to_owned()
+                )],
+                "{readable} {binding:?}"
+            );
+        }
     }
 }
 
@@ -893,7 +952,11 @@ fn list_tasks_judges_its_parameters_after_the_grant() {
     )
     .expect("answered");
     let out = out.as_bytes();
-    assert_eq!(status(out), Some(400));
+    assert_eq!(
+        status(out),
+        Some(200),
+        "a JSON-RPC 1.0 caller reads InvalidParams at 200"
+    );
     assert_eq!(count(out, tag::LOOKUP), 0);
     let answer = body(out);
     assert_eq!(

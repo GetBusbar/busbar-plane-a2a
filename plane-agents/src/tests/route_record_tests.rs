@@ -78,11 +78,14 @@ fn a_call_walks_agent_with_a_unit_and_a_card_is_free() {
             assert_eq!(admission.money, Money::None, "{pattern}");
             assert_eq!(admission.callers, Callers::Shared, "{pattern}");
         } else if route::is_card(*id) {
-            // A fronted agent's card: judged under `agent` as a call to it is, for a key holder only, and it moves
-            // no money and creates nothing a caller owns (docs/a2a.md "The three bindings": chain).
+            // A fronted agent's card: judged under `agent` as a call to it is, for a key holder only. Serving it
+            // fetches the card from the agent (a FORWARD), so it opens a unit: core serves a route that moves no
+            // money with no unit and no upstream, and the FORWARD ends the session unanswered (an empty 502). It
+            // creates nothing a caller owns, so its callers share it (docs/a2a.md "The three bindings": chain).
+            assert_eq!(*admission, route::FRONTED_CARD_READ, "{pattern}");
             assert_eq!(*class, route::HOLDER, "{pattern}");
             assert_eq!(admission.scope, Scope::Walk(KIND_AGENT), "{pattern}");
-            assert_eq!(admission.money, Money::None, "{pattern}");
+            assert_eq!(admission.money, Money::Unit, "{pattern}");
             assert_eq!(admission.callers, Callers::Shared, "{pattern}");
         } else {
             assert_eq!(*class, route::HOLDER, "{pattern}");

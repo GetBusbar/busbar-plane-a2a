@@ -10,8 +10,8 @@ use sonic_rs::JsonValueTrait;
 use crate::proto::Op;
 use crate::task::{
     chain_key, event_entry, event_kind, event_to_caller, heard, held, is_terminal, mint, record,
-    record_key, record_stamped, state_word, tail_to_agent, to_agent, to_caller, ttl_for, Ids,
-    RequestRewriteError, Seen, MINT_BYTES, TERMINAL_TTL_S,
+    record_bound, record_key, record_stamped, state_word, tail_to_agent, to_agent, to_caller,
+    ttl_for, Ids, RequestRewriteError, Seen, MINT_BYTES, TERMINAL_TTL_S,
 };
 
 /// What one answer says about its task.
@@ -356,17 +356,15 @@ fn a_stream_event_and_a_continued_task_leave_under_busbars_id() {
         Some("ctx"),
         "a context that is not the agent's task id is the caller's to read"
     );
-    // An answer naming another id of the agent's still leaves as the task this call is about.
+    // Once `ids.far` is bound to `far-1`, an answer naming another upstream id (`far-2`) must NOT
+    // be rewritten into `ours`, while a `contextId` matching `far-1` still maps to `ours`.
     let other = to_caller(
         br#"{"task":{"id":"far-2","contextId":"far-1"}}"#,
         &mut ids,
         None,
     )
     .expect("json");
-    assert_eq!(
-        text_at(&other, &["task", "id"]).as_deref(),
-        Some(ours.as_str())
-    );
+    assert_eq!(text_at(&other, &["task", "id"]).as_deref(), Some("far-2"));
     assert_eq!(
         text_at(&other, &["task", "contextId"]).as_deref(),
         Some(ours.as_str())
@@ -402,8 +400,52 @@ fn record_keeps_status_time_and_context_and_reads_the_old_form() {
     let (key_len, tail) = record("o", "planner", Some("working"), "far");
     let old = held(&tail[key_len..]).expect("an old record");
     assert_eq!(
-        (old.state, old.at, old.context),
-        (Some("working"), None, None)
+        (old.state, old.at, old.context, old.tenant),
+        (Some("working"), None, None, None)
+    );
+}
+
+#[test]
+fn record_bound_round_trips_tenant_and_matches_record_stamped_when_absent() {
+    for tenant in ["tenant-a", "team/a\nb", "100%1F", "x\u{1f}y", ""] {
+        let (key_len, tail) = record_bound(
+            "o",
+            "planner",
+            Some("working"),
+            "far",
+            Some(99),
+            Some("ctx-1"),
+            Some(tenant),
+        );
+        let parsed = held(&tail[key_len..]).expect("record");
+        assert_eq!(parsed.agent, "planner");
+        assert_eq!(parsed.state, Some("working"));
+        assert_eq!(parsed.far.as_deref(), Some("far"));
+        assert_eq!(parsed.at, Some(99));
+        assert_eq!(parsed.context.as_deref(), Some("ctx-1"));
+        assert_eq!(
+            parsed.tenant.as_deref(),
+            Some(tenant).filter(|t| !t.is_empty())
+        );
+    }
+    assert_eq!(
+        record_bound(
+            "o",
+            "planner",
+            Some("working"),
+            "far",
+            Some(42),
+            Some("ctx"),
+            None
+        ),
+        record_stamped(
+            "o",
+            "planner",
+            Some("working"),
+            "far",
+            Some(42),
+            Some("ctx")
+        ),
     );
 }
 
@@ -476,7 +518,7 @@ fn rewrite_body(
     limit: usize,
 ) -> Result<Option<Vec<u8>>, RequestRewriteError> {
     let root = crate::json::parse(body).expect("request JSON");
-    to_agent(op, rpc, &root, named, limit)
+    to_agent(op, rpc, false, &root, named, limit)
 }
 
 #[test]

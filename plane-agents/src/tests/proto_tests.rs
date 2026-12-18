@@ -373,9 +373,22 @@ fn only_an_a2a_error_names_an_error_info_on_rest() {
         fail(-32008, "EXTENSION_SUPPORT_REQUIRED", 400),
         RpcFail::version_not_supported("x"),
     ];
-    for f in &a2a {
+    let words = [
+        "NOT_FOUND",
+        "FAILED_PRECONDITION",
+        "UNIMPLEMENTED",
+        "UNIMPLEMENTED",
+        "INVALID_ARGUMENT",
+        "INTERNAL",
+        "FAILED_PRECONDITION",
+        "FAILED_PRECONDITION",
+        "UNIMPLEMENTED",
+    ];
+    for (f, word) in a2a.iter().zip(words) {
         let v: serde_json::Value =
             serde_json::from_slice(&error_body(Binding::Rest, None, f)).expect("json");
+        assert_eq!(v["error"]["status"], word, "{}: {v}", f.code);
+        assert_eq!(v["error"]["code"], f.http);
         let details = v["error"]["details"].as_array().expect("details");
         assert_eq!(details.len(), 1, "{}: {v}", f.code);
         assert_eq!(

@@ -5,8 +5,9 @@
 //! image (describe, check, open; the conformance cases it answers itself; a call through ENTITLE, TRUST, the card
 //! look and the call's own exchange; task lookups; a denied caller; the failed, exhausted and cut attempts; a
 //! hook's rewrite; the sighting probe; a pushed callback; the browser run line; a cancelled session; and the
-//! refusal renders) was recorded from the image before its port to the typed interface, and the image must answer
-//! exactly it. A changed byte fails here with the transcript.
+//! refusal renders) was recorded from pipeline 68201, job 286048, against engine-green 64b59aaf after the typed port.
+//! The public card's `conf.card` answer (the gateway's own skill) was re-recorded from pipeline 75227, job 313736.
+//! This is a regression record, not historical byte parity with 1.5.5. A changed byte fails with the transcript.
 
 mod golden;
 
@@ -207,9 +208,9 @@ fn flows() -> Vec<Script<'static>> {
             4,
             "POST",
             "/a2a/agents/vendor/message:send",
-            br#"{"message":{"messageId":"m1","role":"user","parts":[{"text":"hello"}]}}"#,
+            br#"{"message":{"messageId":"m1","role":"user","parts":[{"kind":"text","text":"hello"}]}}"#,
         ),
-        br#"{"task":{"id":"far1","contextId":"c1","status":{"state":"TASK_STATE_COMPLETED"}}}"#,
+        RESULT,
     ));
     // A streamed call: the answer arrives as events.
     let mut steps = vec![entitle(1, 1), trust(1, wire::DISTRUST_NONE)];
@@ -1172,4 +1173,63 @@ fn the_wire_is_the_recorded_golden() {
         wire == std::hint::black_box(include_str!("wire_golden.txt")),
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
+}
+
+#[test]
+fn malformed_chain_states_remain_unread_through_the_plugin_entry() {
+    let mut request = health_read("malformed-health", &["a", "b"], &[]);
+    let mut states = Reply::new();
+    for (lookup, reserved) in [(0, 0), (0, 1)] {
+        states
+            .put_pod(
+                wire::tag::CHAIN_STATE,
+                &wire::ChainState {
+                    lookup,
+                    _r: reserved,
+                    len: 3,
+                    broken_at: 0,
+                },
+            )
+            .expect("state");
+    }
+    states
+        .put(wire::tag::CHAIN_STATE, &1_u32.to_le_bytes())
+        .expect("short state");
+    states
+        .put_pod(
+            wire::tag::CHAIN_STATE,
+            &wire::ChainState {
+                lookup: 1,
+                _r: 0,
+                len: 3,
+                broken_at: 0,
+            },
+        )
+        .expect("state");
+    request.steps[1] = core(P_LOOKUP, states.as_bytes().to_vec());
+    let transcript = golden::plane(&busbar_plane_agents::PLUGIN, OPEN, &[request], &[]);
+    let encoded = transcript
+        .lines()
+        .find_map(|line| line.strip_prefix("malformed-health.1.piece 0 "))
+        .expect("successful health response");
+    let bytes: Vec<u8> = encoded
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("hex"), 16).expect("byte"))
+        .collect();
+    let start = bytes
+        .iter()
+        .position(|byte| *byte == b'{')
+        .expect("JSON body");
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte == b'}')
+        .expect("JSON end");
+    let report: serde_json::Value =
+        serde_json::from_slice(&bytes[start..=end]).expect("health JSON");
+    assert_eq!(report["healthy"], false);
+    assert_eq!(report["intact"], 0);
+    assert_eq!(report["unread"], serde_json::json!(["a", "b"]));
 }

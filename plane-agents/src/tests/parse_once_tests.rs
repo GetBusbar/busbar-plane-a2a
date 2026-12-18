@@ -5,72 +5,67 @@
 //! from it does not parse the same bytes again. The upstream body and the refusals stay what a fresh read
 //! of the body gives.
 
-use crate::sunk::Sunk as Reply;
-use busbar_plugin_sdk::host::{crypto_status, Host};
-use busbar_plugin_sdk::host_side::entry;
-use busbar_plugin_sdk::host_side::host_vt::{
-    host, CryptoOut, HostCrypto, Req as CryptoReq, StreamDigest,
-};
-use busbar_plugin_sdk::plane::{self, PlaneReq};
-use busbar_plugin_sdk::types::{Bytes, Slice, Str};
+use busbar_plugin_sdk::host::CryptoErr;
 
-struct TestCrypto;
-
-impl HostCrypto for TestCrypto {
-    fn crypto(_r: &CryptoReq<'_>) -> CryptoOut {
-        CryptoOut::status(crypto_status::UNAVAILABLE)
-    }
-    fn random(out: &mut [u8]) -> Result<(), u32> {
-        out.fill(0x42);
-        Ok(())
-    }
-    fn hmac_sha256_parts(_key: &[u8], _parts: &[&[u8]]) -> Result<[u8; 32], u32> {
-        Err(crypto_status::UNAVAILABLE)
-    }
-    fn digest_stream(_alg: u32) -> Result<Box<dyn StreamDigest>, u32> {
-        Err(crypto_status::UNAVAILABLE)
-    }
-}
-
-static HOST: Host = host::<TestCrypto>();
-
-fn in_entry<R>(f: impl FnOnce() -> R) -> R {
-    let mut block = [0_u8; 4096];
-    entry::guard_fixed(1, 0, &mut block, |_| f()).expect("entry guard")
-}
-
-use super::{Call, Stage, TASK_REWRITE_REFUSAL};
+use super::{Call, Head, Seeds, Stage, TASK_REWRITE_REFUSAL};
 use crate::proto::{Binding, Op};
+use crate::sunk::Sunk as Reply;
+use crate::task::MINT_BYTES;
 use crate::{json, route, A2a};
 
 fn parses() -> usize {
     json::PARSES.with(std::cell::Cell::get)
 }
 
-fn plane() -> A2a {
+pub(super) fn plane() -> A2a {
     super::trust_gate_tests::a2a("cert_spki", "0s")
 }
 
-fn req<'a>(route: u32, path: &'a str) -> PlaneReq<'a> {
-    PlaneReq {
-        route,
-        flags: 0,
-        auth: plane::CALLER_HOLDER,
-        _r: 0,
-        method: Str::new("POST"),
-        path: Str::new(path),
-        query: Str::EMPTY,
-        headers: Slice::EMPTY,
-        identity: Bytes::EMPTY,
-        request_id: 1,
-        carrier: 0,
-        work: Str::EMPTY,
-        ticket_record: Bytes::EMPTY,
+/// A `POST` to `path` on `route`, with no query and no head.
+pub(super) struct Post<'a> {
+    route: u32,
+    path: &'a str,
+}
+
+impl<'a> Head<'a> for Post<'a> {
+    fn route(&self) -> u32 {
+        self.route
+    }
+    fn flags(&self) -> u32 {
+        0
+    }
+    fn method(&self) -> &'a str {
+        "POST"
+    }
+    fn path(&self) -> &'a str {
+        self.path
+    }
+    fn query(&self) -> &'a str {
+        ""
+    }
+    fn headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        std::iter::empty()
     }
 }
 
+/// A host whose clock is fixed and whose randomness always answers, so a fresh task's id is minted.
+pub(super) struct Seeded;
+
+impl Seeds for Seeded {
+    fn mono_ns(&self) -> u64 {
+        1
+    }
+    fn mint(&self) -> Result<[u8; MINT_BYTES], CryptoErr> {
+        Ok([7; MINT_BYTES])
+    }
+}
+
+pub(super) fn req(route: u32, path: &str) -> Post<'_> {
+    Post { route, path }
+}
+
 const RPC: &str = "/a2a/agents/vendor";
-const SEND: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"hello there"}]}}}"#;
+const SEND: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"messageId":"m-1","role":"user","parts":[{"kind":"text","text":"hello there"}]}}}"#;
 
 /// (route, path, body, the caller names task `t1`).
 fn corpus() -> Vec<(u32, &'static str, &'static [u8], bool)> {
@@ -79,15 +74,15 @@ fn corpus() -> Vec<(u32, &'static str, &'static [u8], bool)> {
     let v03 = "/a2a/agents/vendor/v1/message:send";
     vec![
         (route::AGENT_RPC, RPC, SEND, false),
-        (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":7,"method":"message/stream","params":{"message":{"role":"user"}}}"#, false),
-        (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":"a","method":"SendMessage","params":{"message":{"role":"ROLE_USER"}}}"#, false),
-        (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":7,"method":"SendStreamingMessage","params":{"message":{"role":"ROLE_USER"}}}"#, false),
-        (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"taskId":"t1","role":"user"}}}"#, true),
-        (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"taskId":"t1","role":"ROLE_USER"}}}"#, true),
+        (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":7,"method":"message/stream","params":{"message":{"messageId":"m-1","role":"user","parts":[{"kind":"text","text":"hi"}]}}}"#, false),
+        (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":"a","method":"SendMessage","params":{"message":{"messageId":"m-1","role":"ROLE_USER","parts":[{"text":"hi"}]}}}"#, false),
+        (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":7,"method":"SendStreamingMessage","params":{"message":{"messageId":"m-1","role":"ROLE_USER","parts":[{"text":"hi"}]}}}"#, false),
+        (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"messageId":"m-1","taskId":"t1","role":"user","parts":[{"kind":"text","text":"hi"}]}}}"#, true),
+        (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{"message":{"messageId":"m-1","taskId":"t1","role":"ROLE_USER","parts":[{"text":"hi"}]}}}"#, true),
         (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":7,"method":"tasks/get","params":{"id":"t1"}}"#, true),
         (route::AGENT_REST, rest, br#"{"message":{"role":"ROLE_USER"}}"#, false),
         (route::AGENT_REST, stream, br#"{"message":{"taskId":"t1","role":"ROLE_USER"}}"#, true),
-        (route::AGENT_REST, v03, br#"{"message":{"role":"user"}}"#, false),
+        (route::AGENT_REST, v03, br#"{"message":{"messageId":"m-1","role":"user","parts":[{"kind":"text","text":"hi"}]}}"#, false),
         (route::AGENT_RPC, RPC, br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":"#, false),
         (route::AGENT_RPC, RPC, b"", false),
         (route::AGENT_REST, rest, b"not json", false),
@@ -97,8 +92,9 @@ fn corpus() -> Vec<(u32, &'static str, &'static [u8], bool)> {
 /// Read the request, then `go`; `go` must give what a fresh read of the held body prepares.
 fn drive(a2a: &A2a, route: u32, path: &str, body: &[u8], named: bool, limit: Option<usize>) {
     let mut out = Reply::new();
-    let mut call =
-        in_entry(|| a2a.read_request(&HOST, &req(route, path), body, &mut out)).expect("read");
+    let mut call = a2a
+        .read_call(&Seeded, &req(route, path), body, &mut out)
+        .expect("read");
     if call.responded {
         return;
     }
@@ -167,26 +163,30 @@ fn a_read_handed_in_prepares_what_no_read_prepares() {
 
 #[test]
 fn a_send_reads_its_body_once_from_request_to_go() {
-    const NAMED_SEND: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"taskId":"t1","role":"user","parts":[{"kind":"text","text":"hello there"}]}}}"#;
     let a2a = plane();
+    // The call is read through the plane's request seam ([`Head`]).
+    assert_eq!(Head::method(&req(route::AGENT_RPC, RPC)), "POST");
     // Warm anything built once.
-    drive(&a2a, route::AGENT_RPC, RPC, NAMED_SEND, true, None);
+    drive(&a2a, route::AGENT_RPC, RPC, SEND, false, None);
 
     let mut out = Reply::new();
     let p0 = parses();
-    let mut call =
-        in_entry(|| a2a.read_request(&HOST, &req(route::AGENT_RPC, RPC), NAMED_SEND, &mut out))
-            .expect("read");
+    let mut call = a2a
+        .read_call(&Seeded, &req(route::AGENT_RPC, RPC), SEND, &mut out)
+        .expect("read");
     let p1 = parses();
-    call.ids = Some(crate::task::Ids::held(
-        "t1".to_owned(),
-        "agent task".to_owned(),
-    ));
     call.stage = Stage::Trusting;
     let mut go_out = Reply::new();
     a2a.go(&mut call, &mut go_out).expect("go");
     let p2 = parses();
-    assert!(call.upstream_body.is_some());
+    assert!(!call.responded, "the valid send is forwarded");
+    assert_eq!(
+        call.upstream_body
+            .as_deref()
+            .unwrap_or(call.body.as_slice()),
+        SEND,
+        "a send without task replacements preserves its admitted bytes"
+    );
     println!(
         "documents read: request {} + go {} = {}",
         p1 - p0,

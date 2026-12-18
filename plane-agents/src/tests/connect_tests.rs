@@ -7,8 +7,8 @@ use crate::sunk::Sunk as Reply;
 use busbar_plugin_sdk::plane::{tag, TrustAns, TrustItemState, TrustRec};
 use busbar_plugin_sdk::records::{Records, Writer};
 
-/// The reference SHA-256 the unit tests hash with in place of the host's (`ring`, a
-/// dev-dependency only): the known answer below pins the bytes the plane hashes.
+/// The reference SHA-256 the unit tests hash with in place of the host's (pure-std test
+/// helper, zero crypto crates): the known answer below pins the bytes the plane hashes.
 fn reference(card: &[u8]) -> Result<[u8; 32], Fail> {
     let digest = ring::digest::digest(&ring::digest::SHA256, card);
     <[u8; 32]>::try_from(digest.as_ref()).map_err(|_| Fail::from(CryptoErr::Rng))

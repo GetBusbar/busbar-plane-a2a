@@ -50,6 +50,9 @@ fn outbound_sends_keep_only_the_resolved_task_reference() {
                     "role": if v1 { "ROLE_USER" } else { "user" },
                     "parts": [{"text": "hello"}],
                 });
+                if !v1 {
+                    message["parts"][0]["kind"] = serde_json::json!("text");
+                }
                 message[key] = serde_json::json!(["local-task", "another-task"]);
                 if held {
                     message["taskId"] = serde_json::json!("local-task");
@@ -191,5 +194,47 @@ fn encoding_a_resolved_task_uses_the_entire_agent_id() {
                 assert!(sent["params"].get("name").is_none());
             }
         }
+    }
+}
+
+#[test]
+fn v1_send_consumes_unknown_message_fields_before_forwarding() {
+    for binding in [Binding::JsonRpc, Binding::Rest] {
+        let params = serde_json::json!({"futureParameter": 1, "metadata": {"futureParameter": 2}, "message": {
+            "messageId": "one", "role": "ROLE_USER", "parts": [{"text":"hello"}],
+            "futureField": 7, "metadata": {"futureField": 8}
+        }});
+        let body = if binding == Binding::JsonRpc {
+            serde_json::json!({"id":1,"jsonrpc":"2.0","method":"SendMessage","params":params})
+        } else {
+            params
+        };
+        let call = Call {
+            binding,
+            v1: true,
+            op: Op::Send,
+            body: body.to_string().into_bytes(),
+            ..Call::default()
+        };
+        let prepared = call.prepare_body(&call.body, None).expect("prepare");
+        let forwarded: serde_json::Value =
+            serde_json::from_slice(prepared.as_deref().unwrap_or(&call.body)).expect("json");
+        let params = if binding == Binding::JsonRpc {
+            &forwarded["params"]
+        } else {
+            &forwarded
+        };
+        assert!(params.get("futureParameter").is_none());
+        assert_eq!(params["metadata"]["futureParameter"], 2);
+        let message = forwarded
+            .pointer(if binding == Binding::JsonRpc {
+                "/params/message"
+            } else {
+                "/message"
+            })
+            .expect("message");
+        assert!(message.get("futureField").is_none());
+        assert_eq!(message["metadata"]["futureField"], 8);
+        assert_eq!(message["parts"][0]["text"], "hello");
     }
 }

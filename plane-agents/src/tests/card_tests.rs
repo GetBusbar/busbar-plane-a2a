@@ -115,10 +115,34 @@ fn the_card_is_a_v1_agent_card_naming_no_agent_and_no_scheme() {
     ] {
         assert!(c.get(field).is_some(), "the card carries `{field}`");
     }
+    // A2A requires a non-empty `skills` (1.0 proto `REQUIRED`; a2a-compliance `card.schema`: ">=1 items"). The
+    // card states the gateway's own skill and no fronted agent.
+    let skills = c
+        .get("skills")
+        .and_then(|s| s.as_array())
+        .expect("skills is an array");
+    assert_eq!(skills.len(), 1, "exactly the gateway's own skill");
+    let skill = &skills[0];
     assert_eq!(
-        c.get("skills").and_then(|s| s.as_array()).map(|s| s.len()),
-        Some(0),
+        skill.get("id").and_then(|v| v.as_str()),
+        Some(crate::card::GATEWAY_SKILL),
         "the public card enumerates no fronted agent"
+    );
+    for field in ["id", "name", "description"] {
+        assert!(
+            skill
+                .get(field)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty()),
+            "the skill carries a non-empty `{field}`"
+        );
+    }
+    assert!(
+        skill
+            .get("tags")
+            .and_then(|t| t.as_array())
+            .is_some_and(|t| !t.is_empty()),
+        "the skill carries a non-empty `tags`"
     );
     for absent in ["securitySchemes", "securityRequirements", "signatures"] {
         assert!(

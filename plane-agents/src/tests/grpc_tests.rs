@@ -55,13 +55,37 @@ fn c_plane_trailers_status_matches_frozen_mapping() {
     assert_eq!(super::message("a b%é"), "a%20b%25%C3%A9");
 }
 
+#[derive(Clone, PartialEq, prost::Message)]
+struct StatusDetails {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<StatusDetail>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct StatusDetail {
+    #[prost(string, tag = "1")]
+    type_url: String,
+    #[prost(bytes = "vec", tag = "2")]
+    value: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ErrorInfo {
+    #[prost(string, tag = "1")]
+    reason: String,
+    #[prost(string, tag = "2")]
+    domain: String,
+}
+
 #[test]
 fn only_matching_grpc_details_refine_the_transport_status() {
     use base64::Engine as _;
     use prost::Message as _;
-    let detail = |ty: &str, domain: &str, reason: &str| super::StatusDetail {
+    let detail = |ty: &str, domain: &str, reason: &str| StatusDetail {
         type_url: ty.to_owned(),
-        value: super::ErrorInfo {
+        value: ErrorInfo {
             reason: reason.to_owned(),
             domain: domain.to_owned(),
         }
@@ -69,7 +93,7 @@ fn only_matching_grpc_details_refine_the_transport_status() {
     };
     let ty = crate::proto::ERROR_INFO_TYPE;
     let domain = crate::proto::ERROR_INFO_DOMAIN;
-    let mut rich = super::StatusDetails {
+    let mut rich = StatusDetails {
         code: 9,
         details: vec![
             detail("other.Detail", domain, "EXTENSION_SUPPORT_REQUIRED"),
@@ -78,7 +102,7 @@ fn only_matching_grpc_details_refine_the_transport_status() {
             detail(ty, domain, "OTHER_REASON"),
         ],
     };
-    let mapped = |rich: &super::StatusDetails| {
+    let mapped = |rich: &StatusDetails| {
         let data = super::STANDARD.encode(rich.encode_to_vec());
         super::status_fail(9, "refused", Some(data.as_bytes()))
             .unwrap()

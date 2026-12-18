@@ -25,6 +25,59 @@ static HOST: Host = Host::new(
 );
 
 #[test]
+fn grpc_sends_to_a_held_terminal_task_return_unsupported_operation() {
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+    let key = "task/public";
+    for op in [Op::Send, Op::Stream] {
+        for state in ["completed", "failed", "canceled", "rejected"] {
+            let mut call = Call {
+                op,
+                binding: Binding::Grpc,
+                v1: true,
+                stage: Stage::Looking,
+                task: Some("public".into()),
+                ..Call::default()
+            };
+            let mut lookup = Reply::new();
+            lookup
+                .put_pod_tail(
+                    tag::LOOKUP_HIT,
+                    &LookupHit {
+                        lookup: 0,
+                        key_len: key.len() as u32,
+                    },
+                    format!("{key}vendor\n{state}\nfar").as_bytes(),
+                )
+                .expect("terminal task lookup");
+            let mut out = Reply::new();
+            a2a.core_answer(
+                &mut call,
+                plane::P_LOOKUP,
+                lookup.as_bytes(),
+                &mut out,
+                &unhashed,
+                unexpected_push_nonce,
+            )
+            .expect("lookup answer");
+            assert_eq!(call.stage, Stage::Answered, "{op:?} to {state}");
+            let fields: Vec<_> = Records::new(out.as_bytes())
+                .map(|record| record.expect("response record"))
+                .filter(|record| record.tag == generic::PAIR)
+                .map(|record| record.pair().expect("trailer field"))
+                .collect();
+            let details = fields
+                .iter()
+                .find(|(name, _)| *name == "grpc-status-details-bin")
+                .expect("rich error details")
+                .1;
+            assert!(fields.contains(&("grpc-status", b"12".as_slice())));
+            let error = grpc::status_fail(12, "", Some(details)).expect("failure");
+            assert_eq!(error.reason, "UNSUPPORTED_OPERATION");
+        }
+    }
+}
+
+#[test]
 fn a_first_context_compares_the_observed_active_row_before_adopting_it() {
     let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
     let key = "task/public";
@@ -614,7 +667,7 @@ fn grpc_records_only_events_it_encodes_and_sends() {
     grpc_events(&HOST, &mut call, &mut out).expect("stream");
     let tags: Vec<_> = Records::new(out.as_bytes())
         .map(|r| r.expect("record").tag)
-        .filter(|tag| matches!(*tag, tag::BODY | tag::STORE | tag::END))
+        .filter(|tag| matches!(*tag, tag::BODY | tag::STORE | tag::COMMIT | tag::END))
         .collect();
     assert_eq!(
         tags,
@@ -623,7 +676,7 @@ fn grpc_records_only_events_it_encodes_and_sends() {
             tag::STORE,
             tag::STORE,
             tag::BODY,
-            tag::STORE,
+            tag::COMMIT,
             tag::STORE,
             tag::END
         ]
@@ -632,4 +685,272 @@ fn grpc_records_only_events_it_encodes_and_sends() {
     assert_eq!(call.held_state, Some("input-required"));
     assert_eq!(call.delivered_state, Some("input-required"));
     assert!(call.grpc_ended);
+}
+
+#[test]
+fn non_terminal_update_uses_cas_and_never_overwrites_terminal_state() {
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+    let key = "task/public";
+    let previous = format!("{key}vendor\nworking\x1f41\x1fctx\nfar");
+    let mut call = Call {
+        op: Op::Subscribe,
+        stage: Stage::Looking,
+        task: Some("public".into()),
+        ..Call::default()
+    };
+    let mut lookup = Reply::new();
+    lookup
+        .put_pod_tail(
+            tag::LOOKUP_HIT,
+            &LookupHit {
+                lookup: 0,
+                key_len: key.len() as u32,
+            },
+            previous.as_bytes(),
+        )
+        .expect("lookup");
+    a2a.core_answer(
+        &mut call,
+        plane::P_LOOKUP,
+        lookup.as_bytes(),
+        &mut Reply::new(),
+        &unhashed,
+        unexpected_push_nonce,
+    )
+    .expect("lookup answer");
+
+    let mut out = Reply::new();
+    record_task(
+        &HOST,
+        &mut call,
+        &mut out,
+        task::Seen {
+            id: Some("far".into()),
+            context: Some("ctx".into()),
+            state: Some("input-required"),
+        },
+        None,
+    )
+    .expect("non-terminal transition");
+    // The task row update uses CAS (`COMMIT`) against the observed active row, not unconditional `STORE`.
+    let commit = Records::new(out.as_bytes())
+        .flatten()
+        .find(|r| r.tag == tag::COMMIT)
+        .expect("CAS commit for non-terminal state transition");
+    let (commit_rec, ops) = commit
+        .pod_tail::<plane::CommitRec>()
+        .expect("commit header");
+    let mut ops = Records::new(ops).map(|op| op.expect("op"));
+    let pred = ops.next().expect("predicate");
+    assert_eq!(pred.tag, generic::REC_PRED);
+    let (_, expected) = pred.pod_tail::<RecPredRec>().expect("pred");
+    assert_eq!(expected, previous.as_bytes());
+    let put = ops.next().expect("put");
+    assert_eq!(put.tag, generic::REC_PUT);
+    assert!(ops.next().is_none());
+
+    // Simulate a concurrent request completing the task so the CAS conflicts.
+    let mut conflict = Reply::new();
+    conflict
+        .put_pod(
+            tag::COMMITTED,
+            &plane::CommittedRec {
+                check: commit_rec.check,
+                outcome: record_commit::CONFLICT,
+                failed: 0,
+                status: 0,
+            },
+        )
+        .expect("conflict");
+    a2a.core_answer(
+        &mut call,
+        plane::P_COMMITTED,
+        conflict.as_bytes(),
+        &mut Reply::new(),
+        &unhashed,
+        unexpected_push_nonce,
+    )
+    .expect("conflict processed");
+    assert!(call.held_record.is_none());
+
+    // A further stale non-terminal observation must not issue any unconditional `STORE` or `COMMIT`.
+    let mut after = Reply::new();
+    record_task(
+        &HOST,
+        &mut call,
+        &mut after,
+        task::Seen {
+            id: Some("far".into()),
+            context: Some("ctx".into()),
+            state: Some("working"),
+        },
+        None,
+    )
+    .expect("stale non-terminal ignored");
+    assert!(!Records::new(after.as_bytes())
+        .flatten()
+        .any(|r| matches!(r.tag, tag::STORE | tag::COMMIT)));
+}
+
+#[test]
+fn task_lookup_rejects_mismatched_tenant() {
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+    let (key_len, record) = task::record_bound(
+        "public",
+        "vendor",
+        Some("working"),
+        "far",
+        Some(41),
+        Some("ctx"),
+        Some("tenant-a"),
+    );
+    let run_lookup = |tenant: Option<&str>| {
+        let mut call = Call {
+            op: Op::GetTask,
+            v1: true,
+            stage: Stage::Looking,
+            task: Some("public".into()),
+            tenant: tenant.map(str::to_owned),
+            ..Call::default()
+        };
+        let mut lookup = Reply::new();
+        lookup
+            .put_pod_tail(
+                tag::LOOKUP_HIT,
+                &LookupHit {
+                    lookup: 0,
+                    key_len: key_len as u32,
+                },
+                &record,
+            )
+            .expect("lookup");
+        let mut out = Reply::new();
+        a2a.core_answer(
+            &mut call,
+            plane::P_LOOKUP,
+            lookup.as_bytes(),
+            &mut out,
+            &unhashed,
+            unexpected_push_nonce,
+        )
+        .expect("lookup answer");
+        (call, out)
+    };
+
+    let (ok_call, _) = run_lookup(Some("tenant-a"));
+    assert_eq!(ok_call.held_tenant.as_deref(), Some("tenant-a"));
+    assert_eq!(
+        ok_call.ids.as_ref().and_then(|ids| ids.far.as_deref()),
+        Some("far")
+    );
+    assert!(!ok_call.responded);
+
+    for wrong in [Some("tenant-b"), None] {
+        let (bad_call, out) = run_lookup(wrong);
+        assert!(
+            bad_call.responded,
+            "mismatched tenant {wrong:?} must be refused"
+        );
+        assert!(bad_call.ids.is_none());
+        let body = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == tag::BODY)
+            .expect("error body");
+        assert!(
+            std::str::from_utf8(body.body)
+                .expect("utf8")
+                .contains("TASK_NOT_FOUND"),
+            "mismatched tenant {wrong:?} must answer TASK_NOT_FOUND"
+        );
+    }
+}
+
+#[test]
+fn rest_v1_create_then_get_finds_tenanted_task() {
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+    let (key_len, record) = task::record_bound(
+        "public",
+        "vendor",
+        Some("working"),
+        "far",
+        Some(41),
+        Some("ctx"),
+        Some("acme"),
+    );
+    let mut call = Call {
+        op: Op::GetTask,
+        binding: Binding::Rest,
+        v1: true,
+        stage: Stage::Looking,
+        task: Some("public".into()),
+        tail: "/tasks/public".to_owned(),
+        ..Call::default()
+    };
+    let mut lookup = Reply::new();
+    lookup
+        .put_pod_tail(
+            tag::LOOKUP_HIT,
+            &LookupHit {
+                lookup: 0,
+                key_len: key_len as u32,
+            },
+            &record,
+        )
+        .expect("lookup");
+    let mut out = Reply::new();
+    a2a.core_answer(
+        &mut call,
+        plane::P_LOOKUP,
+        lookup.as_bytes(),
+        &mut out,
+        &unhashed,
+        unexpected_push_nonce,
+    )
+    .expect("lookup answer");
+    assert!(
+        !call.responded,
+        "REST v1 GetTask without tenant must find tenanted task"
+    );
+    assert_eq!(call.held_tenant.as_deref(), Some("acme"));
+    assert_eq!(
+        call.ids.as_ref().and_then(|ids| ids.far.as_deref()),
+        Some("far")
+    );
+    let sent = leg::request_bound(
+        Op::GetTask,
+        Leg::new(Binding::Rest, true),
+        Leg::new(Binding::JsonRpc, true),
+        b"",
+        "/tasks/far",
+        Some("7"),
+        Some(leg::TaskBinding {
+            far: "far",
+            tenant: call.held_tenant.as_deref(),
+        }),
+    )
+    .expect("cross-binding REST v1 GetTask must not fail held-tenant mismatch");
+    let rpc: Value = sonic_rs::from_slice(&sent.body).expect("jsonrpc outbound body");
+    assert_eq!(
+        rpc["params"]["tenant"].as_str(),
+        Some("acme"),
+        "JSON-RPC v1 outbound must carry the bound tenant"
+    );
+
+    let rest_sent = leg::request_bound(
+        Op::GetTask,
+        Leg::new(Binding::Rest, true),
+        Leg::new(Binding::Rest, true),
+        b"",
+        "/tasks/far",
+        None,
+        Some(leg::TaskBinding {
+            far: "far",
+            tenant: call.held_tenant.as_deref(),
+        }),
+    )
+    .expect("REST v1 GetTask without tenant must forward bound tenant");
+    assert_eq!(
+        rest_sent.path, "/acme/tasks/far",
+        "REST v1 outbound path must carry the bound tenant"
+    );
 }
