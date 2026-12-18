@@ -11,7 +11,9 @@
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
-use busbar_plugin_sdk::typed::plane::{Answer, Answers, Sink};
+use busbar_plugin_sdk::typed::plane::{Answer, Answers};
+
+use crate::wire::OutSink;
 
 use crate::task;
 
@@ -68,7 +70,7 @@ pub(crate) struct Health {
 
 impl Health {
     /// Begin: ask core for the tasks the caller holds and one extra hit to detect truncation.
-    pub(crate) fn start<S: Sink>(out: &mut S) -> Result<Health, Fail> {
+    pub(crate) fn start(out: &mut dyn OutSink) -> Result<Health, Fail> {
         out.lookup(
             plane::LK_PREFIX | plane::LK_CALLER,
             TASKS_MAX + 1,
@@ -78,10 +80,10 @@ impl Health {
     }
 
     /// Take core's lookup answer and ask for the next batch or return the finished report.
-    pub(crate) fn step<S: Sink>(
+    pub(crate) fn step(
         &mut self,
         bytes: &[u8],
-        out: &mut S,
+        out: &mut dyn OutSink,
     ) -> Result<Option<Vec<u8>>, Fail> {
         match self.phase {
             Phase::Listing => {
@@ -127,23 +129,29 @@ impl Health {
         let tasks = &self.tasks[self.cursor..end];
         let mut slots = [Slot::Missing; CHAIN_BATCH];
         let slots = &mut slots[..tasks.len()];
-        for answer in Answers::new(bytes).flatten() {
-            let Answer::ChainState {
-                lookup,
-                len,
-                broken_at,
-            } = answer
-            else {
-                continue;
-            };
-            let Some(slot) = slots.get_mut(lookup as usize) else {
-                continue;
-            };
-            *slot = if matches!(slot, Slot::Missing) && broken_at <= len {
-                Slot::Valid { len, broken_at }
-            } else {
-                Slot::Invalid
-            };
+        for item in Answers::new(bytes) {
+            match item {
+                Ok(Answer::ChainState {
+                    lookup,
+                    len,
+                    broken_at,
+                }) => {
+                    let Some(slot) = slots.get_mut(lookup as usize) else {
+                        continue;
+                    };
+                    *slot = if matches!(slot, Slot::Missing) && broken_at <= len {
+                        Slot::Valid { len, broken_at }
+                    } else {
+                        Slot::Invalid
+                    };
+                }
+                Err(err) => {
+                    if let Some(slot) = err.lookup.and_then(|l| slots.get_mut(l as usize)) {
+                        *slot = Slot::Invalid;
+                    }
+                }
+                _ => {}
+            }
         }
         for (task, slot) in tasks.iter().zip(slots.iter()) {
             match slot {

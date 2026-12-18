@@ -146,7 +146,10 @@ impl<'a> RunSubmission<'a> {
     pub fn into_stream(self) -> RunStream {
         let config = agui_sdk::pipeline::PipelineConfig::default();
         let reporter = Reporter::new(Arc::new(NullSink), config.limits.max_diagnostics_per_event);
-        let state = self.input.state.unwrap_or_else(|| serde_json::json!({}));
+        let state = self
+            .input
+            .state
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
         let processor = Processor::with_history(config, self.input.messages, state)
             .expecting(self.input.thread_id, self.input.run_id);
         RunStream {
@@ -363,7 +366,9 @@ fn project<'a>(event: &'a Event, raw: &Value) -> (OutputAnswer<'a>, bool) {
     };
     let (answer, keys): (_, &[&str]) = match event {
         Event::RunStarted(_) => (status("working"), &["threadId", "runId", "protocolVersion"]),
-        Event::RunFinished(_) => (OutputAnswer::End, &["threadId", "runId"]),
+        // The run's terminal state, never the response's end: a stream may finish an earlier run before the requested
+        // one, and the exchange states `end` once, when the upstream ends ([`super::exchange`]).
+        Event::RunFinished(_) => (status("completed"), &["threadId", "runId"]),
         Event::TextMessageStart(_) | Event::TextMessageEnd(_) => {
             (status("working"), &["messageId", "role"])
         }

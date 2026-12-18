@@ -8,9 +8,11 @@
 //!                   JSON-RPC, gRPC and REST. ACTS needs an agent that answers its `tck-*` behaviours, which a
 //!                   gateway cannot, so the registered agent is the a2a-python SDK's own itk agent. The behaviours
 //!                   file is that SDK's own `acts/sut-behaviors.yaml`, from the staged bundle, unchanged.
-//!   a2a-compliance  `@a2a-compliance/cli` (UltraSkye/a2a-compliance, MIT): `run <address>`, JSON-RPC 2.0 for A2A
-//!                   0.3 and 1.0, agent-card and security probes. The registered agent is that CLI release's own
-//!                   reference agent; the pinned CLI cannot parse the TCK's proto-first A2A 1.0 card.
+//!   a2a-compliance  UltraSkye/a2a-compliance (MIT), its v0.4.0 release binary: `run <address>`, JSON-RPC 2.0 for
+//!                   A2A 0.2, 0.3 and 1.0, agent-card and security probes, in upstream's local mode
+//!                   (`--skip-security`, as its own e2e runs its reference) plus a `--only sec.cors.wildcardWithCreds`
+//!                   run; the two probes a loopback cleartext subject cannot answer are declared not run (report.rs).
+//!                   The registered agent is that release's own reference agent (an A2A 0.3 JSON-RPC agent).
 //!
 //! Neither tool documents a credential option (read from each tool's own `--help` at its pin: ACTS has
 //! `--sut-url`, `--behaviors`, `--reduced-sut-url`, `--auth-sut-url` and a fixed `Bearer itk-valid-token` of its own;
@@ -32,10 +34,10 @@ use report::{acts_must_score, ActsMustScore};
 const ITK_REF: &str = "604239c697f03f9b1c012c918caf3bb543c8e4ed";
 /// `a2aproject/a2a-python` v1.3.1, by commit: the SDK whose `itk/` agent implements the ACTS behaviours.
 const A2A_PYTHON_REF: &str = "a01d990fba5053e475b2689b2960389051b585f7";
-/// The published `@a2a-compliance/cli` version.
-const COMPLIANCE_VERSION: &str = "0.3.3";
-/// UltraSkye/a2a-compliance v0.3.3, including the unmodified reference peer for that CLI.
-const COMPLIANCE_REFERENCE_REF: &str = "d5415ceb1fefcfcaf522a342cf35d9b67f161e2f";
+/// The UltraSkye/a2a-compliance release whose binary the bundle carries (published only as release binaries).
+const COMPLIANCE_VERSION: &str = "0.4.0";
+/// UltraSkye/a2a-compliance v0.4.0, including the unmodified reference peer for that CLI.
+const COMPLIANCE_REFERENCE_REF: &str = "bef75e08efd24d1522a07b87eabe811f69d8a6db";
 
 const ACTS_HOME: &str = "/opt/busbar-conformance/a2a-acts";
 const COMPLIANCE_HOME: &str = "/opt/busbar-conformance/a2a-compliance";
@@ -303,7 +305,7 @@ fn acts_reports(dir: &Path, expected: &[&str], code: i32, stdout: &str) -> Res<V
         let ActsMustScore {
             passed,
             executed,
-            skipped_on_pass,
+            skipped,
         } = acts_must_score(stdout, binding)
             .ok_or_else(|| error("missing MUST execution tally in acts.out"))?;
         let failures = failed_must.len() - failures_before;
@@ -317,7 +319,7 @@ fn acts_reports(dir: &Path, expected: &[&str], code: i32, stdout: &str) -> Res<V
         }
         let complete_pass = code == 0
             && must_ids.len() == must_rows
-            && skipped_on_pass.and_then(|skipped| executed.checked_add(skipped)) == Some(must_rows);
+            && skipped.and_then(|count| executed.checked_add(count)) == Some(must_rows);
         if complete_pass && passed == must_rows && must_results.len() == 1 {
             // Every named MUST row passed, so its shared label is affirmative in this run.
             all_pass_labels.insert(
@@ -388,7 +390,7 @@ fn exit_of(report: &Value) -> i64 {
 type Legs = Vec<(&'static str, Res<String>)>;
 type Counts = serde_json::Map<String, Value>;
 
-fn acts(work: &Path) -> (Legs, Counts) {
+fn acts(work: &Path, sel: control::Bindings) -> (Legs, Counts) {
     let mut counts = serde_json::Map::new();
     let mut legs: Legs = Vec::new();
     let a = match Acts::find() {
@@ -399,7 +401,9 @@ fn acts(work: &Path) -> (Legs, Counts) {
         }
     };
     let dir = work.join("control");
-    // CONTROL: ACTS against the itk agent directly, with the two deviation instances ACTS asks for.
+    // CONTROL: ACTS against the itk agent directly, with the two deviation instances ACTS asks for. Under
+    // `BINDINGS=grpc` it runs gRPC plus JSON-RPC: the negative control needs a reference pass of JSON-RPC's envelope
+    // case (control.rs `Bindings`).
     let control = (|| -> Res<Value> {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let (_agent, port) = a.agent(&dir, "default", &[])?;
@@ -409,14 +413,21 @@ fn acts(work: &Path) -> (Legs, Counts) {
         a.run(
             &dir,
             &format!("http://127.0.0.1:{port}"),
-            &["all"],
+            sel.acts_control(),
             Some((reduced, auth)),
         )
     })();
     let control_result = control.as_ref().map_err(Clone::clone).and_then(|report| {
         let exit = exit_of(report);
         if exit == 0 {
-            Ok("ACTS passed its own reference agent on every binding".to_owned())
+            Ok(format!(
+                "ACTS passed its own reference agent on {}",
+                if sel == control::Bindings::All {
+                    "every binding"
+                } else {
+                    "the gRPC and JSON-RPC bindings"
+                }
+            ))
         } else {
             Err(format!(
                 "ACTS against its own reference agent exited {exit}; failed MUSTs: {}",
@@ -472,8 +483,8 @@ fn acts(work: &Path) -> (Legs, Counts) {
 
     // SUBJECT.
     let subject = (|| -> Res<String> {
-        let start = |dir: &Path| a.agent(dir, "subject", &[]);
-        let d = deploy(&start, work, true)?;
+        let start = |dir: &Path| a.agent(dir, "subject", &[]).map(split_reference_ports);
+        let d = deploy(&start, work, Judge::Acts)?;
         let Deployed {
             mut busbar,
             ports: p,
@@ -486,24 +497,49 @@ fn acts(work: &Path) -> (Legs, Counts) {
         let raw = a.run(
             &dir.join("acts-raw"),
             &format!("http://127.0.0.1:{}", p.data),
-            &["jsonrpc"],
+            sel.acts_raw(),
             None,
         );
         counts.insert(
-            "subject_raw_no_credential_jsonrpc".to_owned(),
+            format!("subject_raw_no_credential_{}", sel.acts_raw().join("_")),
             raw.unwrap_or_else(|e| json!({ "error": e })),
         );
         busbar.alive()?;
-        let run = a.run(&dir.join("acts"), &base, &["all"], None);
+        // ACTS's reduced-capability and auth MUST cases run only against the two deviation instances its runner
+        // names (`--reduced-sut-url`, `--auth-sut-url`); without them they stay skipped. As the control does, the
+        // subject is given both, each an itk agent in that mode fronted by busbar exactly as the default one is.
+        // A deviation busbar cannot front is the subject's red, never a skipped case read as a pass.
+        let deviation = |mode: &'static str, var: &'static str| {
+            let start = |dir: &Path| {
+                a.agent(dir, &format!("subject-{mode}"), &[(var, "1")])
+                    .map(split_reference_ports)
+            };
+            deploy(&start, &work.join(mode), Judge::Acts)
+        };
+        let mut reduced = deviation("reduced", "ITK_ACTS_REDUCED_CAPABILITIES")?;
+        let mut auth = deviation("auth", "ITK_ACTS_AUTH")?;
+        let run = a.run(
+            &dir.join("acts"),
+            &base,
+            sel.acts(),
+            Some((reduced.ports.public, auth.ports.public)),
+        );
         busbar.alive()?;
+        reduced.busbar.alive()?;
+        auth.busbar.alive()?;
         counts.insert(
             "subject".to_owned(),
             run.clone().unwrap_or_else(|e| json!({ "error": e })),
         );
+        let findings: Vec<String> = findings
+            .into_iter()
+            .chain(reduced.findings.iter().map(|f| format!("reduced: {f}")))
+            .chain(auth.findings.iter().map(|f| format!("auth: {f}")))
+            .collect();
         counts.insert("operator_steps_wrong".to_owned(), json!(findings));
         let run = run?;
         if exit_of(&run) == 0 && findings.is_empty() {
-            Ok("ACTS passed busbar on every binding".to_owned())
+            Ok(format!("ACTS passed busbar on {}", sel.described()))
         } else {
             Err(format!(
                 "ACTS exited {} against busbar; failed MUSTs: {}; operator steps busbar got wrong: {}",
@@ -542,7 +578,7 @@ impl Compliance {
             "a2a-compliance reference agent",
         )?;
         let c = Self {
-            cli: h.join("cli/node_modules/@a2a-compliance/cli/dist/index.js"),
+            cli: h.join("cli/a2a-compliance"),
             reference: h.join("reference/examples/reference-agent/server.js"),
         };
         for needed in [&c.cli, &c.reference] {
@@ -574,25 +610,48 @@ impl Compliance {
         Ok((agent, port))
     }
 
-    /// `a2a-compliance run <base> --json --junit <file>`: its own summary and failed MUST ids.
-    fn run(&self, dir: &Path, base: &str) -> Res<Value> {
-        let junit = dir.join("report.xml");
-        let mut cmd = Command::new("node");
-        cmd.arg(&self.cli)
-            .args(["run", base, "--json", "--fail-on", "must", "--junit"])
-            .arg(&junit);
+    /// One CLI run, `run <base> --json --fail-on must <extra>`, in `dir`: `(exit, its JSON report)`.
+    fn once(&self, dir: &Path, base: &str, extra: &[&str]) -> Res<(i32, Value)> {
+        let mut cmd = Command::new(&self.cli);
+        cmd.args(["run", base, "--json", "--fail-on", "must"])
+            .args(extra);
         let (code, out) = run_tool(cmd, dir, "compliance", JUDGE_BUDGET)?;
-        let report_path = dir.join("compliance.out");
         let report: Value = serde_json::from_str(&out).map_err(|e| {
             format!(
                 "{}: a2a-compliance (exit {code}) wrote no JSON report: {e}",
-                report_path.display()
+                dir.join("compliance.out").display()
             )
         })?;
-        let checks = report
-            .get("checks")
-            .and_then(Value::as_array)
-            .ok_or("the report has no checks")?;
+        Ok((code, report))
+    }
+
+    /// The CLI in upstream's local mode (`--skip-security`, with `--junit <file>`), then `--only
+    /// sec.cors.wildcardWithCreds` in `<dir>/cors`: the one security probe a loopback subject can answer stays judged.
+    /// `sec.tls.https` and `sec.ssrf` are not run (report.rs declares them). Exit: the first nonzero of the two.
+    fn run(&self, dir: &Path, base: &str) -> Res<Value> {
+        let junit = dir.join("report.xml");
+        let junit_arg = junit.to_string_lossy();
+        let (code, report) = self.once(dir, base, &["--skip-security", "--junit", &*junit_arg])?;
+        let cors_dir = dir.join("cors");
+        let (cors_code, cors) =
+            self.once(&cors_dir, base, &["--only", "sec.cors.wildcardWithCreds"])?;
+        let rows = |r: &Value| -> Res<Vec<Value>> {
+            r.get("checks")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| "the report has no checks".to_owned())
+        };
+        let mut checks = rows(&report)?;
+        let cors_rows = rows(&cors)?;
+        if cors_rows.len() != 1 || cors_rows[0]["id"] != "sec.cors.wildcardWithCreds" {
+            return Err(format!(
+                "{}: the --only sec.cors.wildcardWithCreds run reported {} rows, not that probe alone",
+                cors_dir.display(),
+                cors_rows.len()
+            ));
+        }
+        checks.extend(cors_rows);
+        let code = if code == 0 { cors_code } else { code };
         let failed_must: Vec<&str> = checks
             .iter()
             .filter(|c| {
@@ -612,9 +671,12 @@ impl Compliance {
         Ok(json!({
             "exit": code,
             "summary": report.get("summary").cloned().unwrap_or(Value::Null),
+            "cors_summary": cors.get("summary").cloned().unwrap_or(Value::Null),
             "failed_must": failed_must,
             "passed_must": passed_must,
-            "report": report_path.to_string_lossy(),
+            "checks": checks,
+            "report": dir.join("compliance.out").to_string_lossy(),
+            "cors_report": cors_dir.join("compliance.out").to_string_lossy(),
             "junit": junit.is_file().then(|| junit.to_string_lossy()),
         }))
     }
@@ -660,7 +722,7 @@ fn compliance(work: &Path) -> (Legs, Counts) {
     let negative = (|| -> Res<Value> {
         std::fs::create_dir_all(&neg_dir).map_err(|e| e.to_string())?;
         let (_sut, port) = c.agent(&neg_dir)?;
-        let front = front_backend(port, None, true)?;
+        let front = serve_backend(port, port, None, true)?;
         wait_until("the corrupting front serving the card", 30, None, || {
             status(front, CARD, None) == 200
         })?;
@@ -671,9 +733,20 @@ fn compliance(work: &Path) -> (Legs, Counts) {
         if let Err(why) = &control_result {
             return Err(format!("a2a-compliance negative control is inconclusive (exit {exit}): {why}"));
         }
-        // The local evidence for the pinned CLI v0.3.3 establishes diagnostics for
-        // the expected version only. A paired proof needs the observed version too.
-        Err(format!("a2a-compliance negative control is inconclusive (exit {exit}): no report evidence that a passing reference case received JSON-RPC 1.0"))
+        // The CLI's own evidence for a JSON-RPC envelope failure is the schema issue at `jsonrpc` (expected "2.0"): the
+        // only member the front changes. A MUST case that passed on the reference must fail with it, and the CLI must
+        // exit nonzero for it under --fail-on must.
+        let baseline = control.as_ref().map_err(Clone::clone)?;
+        let faulted = report::compliance_version_fault(baseline, red);
+        if exit == 0 || faulted.is_empty() {
+            return Err(format!(
+                "a2a-compliance negative control is inconclusive (exit {exit}): no MUST case that passed on the reference failed at the JSON-RPC version member"
+            ));
+        }
+        Ok(format!(
+            "a2a-compliance detected the injected JSON-RPC 1.0 in {} after the same cases passed on its reference",
+            faulted.join(", ")
+        ))
     });
     legs.push(("negative-control", negative_result));
     counts.insert(
@@ -682,14 +755,14 @@ fn compliance(work: &Path) -> (Legs, Counts) {
     );
 
     let subject = (|| -> Res<String> {
-        let start = |dir: &Path| c.agent(dir);
+        let start = |dir: &Path| c.agent(dir).map(ReferenceAgent::shared);
         let Deployed {
             mut busbar,
             ports: p,
             dir,
             findings,
             _backend,
-        } = deploy(&start, work, true)?;
+        } = deploy(&start, work, Judge::Compliance)?;
         let _ = _backend;
         let raw = c.run(
             &dir.join("compliance-raw"),
@@ -724,9 +797,13 @@ fn compliance(work: &Path) -> (Legs, Counts) {
 }
 
 /// The legs and counts of the third-party judge `suite` names, or `None` for the TCK suite.
-pub(crate) fn judge(suite: &str, work: &Path) -> Option<(Legs, Counts, String, String)> {
+pub(crate) fn judge(
+    suite: &str,
+    work: &Path,
+    sel: control::Bindings,
+) -> Option<(Legs, Counts, String, String)> {
     let (legs, counts) = match suite {
-        "a2a-acts" => acts(work),
+        "a2a-acts" => acts(work, sel),
         "a2a-compliance" => compliance(work),
         _ => return None,
     };
@@ -750,6 +827,11 @@ pub(crate) fn judge(suite: &str, work: &Path) -> Option<(Legs, Counts, String, S
 /// release tag: its pin is the commit.
 pub(crate) fn pin(suite: &str) -> Option<report::Pin<'static>> {
     match suite {
+        "a2a-0.3" => Some(report::Pin {
+            name: "a2aproject/a2a-tck",
+            version: "0.3.0.beta4",
+            commit: super::TCK03_REF,
+        }),
         "a2a-acts" => Some(report::Pin {
             name: report::ACTS_NAME,
             version: ITK_REF,

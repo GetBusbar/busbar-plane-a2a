@@ -4,11 +4,12 @@
 //! A2A gRPC final status and protobuf wire custody.
 
 use crate::proto::RpcFail;
+use crate::wire::OutSink;
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
     Engine as _,
 };
-use busbar_plugin_sdk::{fail::Fail, typed::plane::Sink};
+use busbar_plugin_sdk::fail::Fail;
 use prost::Message as _;
 
 /// The gRPC status of `fail`. A refusal ([`crate::proto::CODE_REFUSED`]) is keyed on its HTTP status (DES-a2a-rq C4):
@@ -64,7 +65,7 @@ fn field(out: &mut Vec<u8>, number: u8, bytes: &[u8]) {
 }
 
 /// The historical google.rpc.Status / Any / ErrorInfo bytes, without a body message.
-pub(crate) fn refuse<S: Sink>(out: &mut S, fail: &RpcFail) -> Result<(), Fail> {
+pub(crate) fn refuse(out: &mut dyn OutSink, fail: &RpcFail) -> Result<(), Fail> {
     out.respond(200, 0)?;
     out.pair("content-type", b"application/grpc")?;
     trailers(out, fail)?;
@@ -73,7 +74,7 @@ pub(crate) fn refuse<S: Sink>(out: &mut S, fail: &RpcFail) -> Result<(), Fail> {
 
 /// [`refuse`], the status details naming busbar's task `task` as a `google.rpc.ResourceInfo` after the
 /// `ErrorInfo` (docs/a2a.md "What a tripped agent returns": a submission ended `rejected` names its task).
-pub(crate) fn refuse_about<S: Sink>(out: &mut S, fail: &RpcFail, task: &str) -> Result<(), Fail> {
+pub(crate) fn refuse_about(out: &mut dyn OutSink, fail: &RpcFail, task: &str) -> Result<(), Fail> {
     let mut info = Vec::new();
     field(&mut info, 1, crate::task::RESOURCE_TYPE.as_bytes());
     field(&mut info, 2, task.as_bytes());
@@ -87,12 +88,12 @@ pub(crate) fn refuse_about<S: Sink>(out: &mut S, fail: &RpcFail, task: &str) -> 
     out.end().map_err(Fail::from)
 }
 
-pub(crate) fn trailers<S: Sink>(out: &mut S, fail: &RpcFail) -> Result<(), Fail> {
+pub(crate) fn trailers(out: &mut dyn OutSink, fail: &RpcFail) -> Result<(), Fail> {
     status_trailers(out, fail, &[])
 }
 
 /// The status trailers of `fail`: its `ErrorInfo`, then `more` (one encoded `Any`) when it is not empty.
-fn status_trailers<S: Sink>(out: &mut S, fail: &RpcFail, more: &[u8]) -> Result<(), Fail> {
+fn status_trailers(out: &mut dyn OutSink, fail: &RpcFail, more: &[u8]) -> Result<(), Fail> {
     let code = code(fail);
     let mut info = Vec::new();
     field(&mut info, 1, fail.reason.as_bytes());
@@ -181,10 +182,12 @@ pub(crate) fn compose(path: &str, body: &[u8]) -> Result<Vec<u8>, RpcFail> {
     let op = crate::proto::op_of(method).ok_or_else(|| RpcFail::method_not_found(method))?;
     let bytes = unframe_one(body)?;
     match op {
+        // A send's and a task read's REQUIRED members are judged on the decoded message, before its defaults are
+        // normalised (docs/a2a.md "The error vocabulary"): a refusal is InvalidParams, INVALID_ARGUMENT here.
         crate::proto::Op::Send | crate::proto::Op::Stream => {
-            compose_message::<pb::SendMessageRequest>(method, bytes)
+            compose_checked(method, bytes, check_send)
         }
-        crate::proto::Op::GetTask => compose_message::<pb::GetTaskRequest>(method, bytes),
+        crate::proto::Op::GetTask => compose_checked(method, bytes, check_get_task),
         crate::proto::Op::ListTasks => compose_message::<pb::ListTasksRequest>(method, bytes),
         crate::proto::Op::CancelTask => compose_message::<pb::CancelTaskRequest>(method, bytes),
         crate::proto::Op::Subscribe => compose_message::<pb::SubscribeToTaskRequest>(method, bytes),
@@ -207,11 +210,31 @@ pub(crate) fn compose(path: &str, body: &[u8]) -> Result<Vec<u8>, RpcFail> {
     }
 }
 
+fn compose_checked<M>(
+    method: &str,
+    bytes: &[u8],
+    check: fn(&M) -> Result<(), RpcFail>,
+) -> Result<Vec<u8>, RpcFail>
+where
+    M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
+{
+    let message: M = decode_message(bytes)?;
+    check(&message)?;
+    compose_decoded(method, message)
+}
+
 fn compose_message<M>(method: &str, bytes: &[u8]) -> Result<Vec<u8>, RpcFail>
 where
     M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
 {
-    let mut message: M = decode_message(bytes)?;
+    let message: M = decode_message(bytes)?;
+    compose_decoded(method, message)
+}
+
+fn compose_decoded<M>(method: &str, mut message: M) -> Result<Vec<u8>, RpcFail>
+where
+    M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
+{
     message
         .normal()
         .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
@@ -508,3 +531,35 @@ pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcF
 #[cfg(test)]
 #[path = "tests/grpc_tests.rs"]
 mod tests;
+
+/// A gRPC `SendMessageRequest`, as decoded: the members the `lf.a2a.v1` proto marks REQUIRED, the rule the JSON
+/// bindings' 1.0 params are judged by (docs/a2a.md "The error vocabulary"). Proto3 reads an absent string as empty
+/// and an absent enum as `ROLE_UNSPECIFIED`. A request with no message at all keeps the refusal normalising it
+/// answers (`MissingPayload`, the same InvalidParams).
+fn check_send(request: &crate::grpc_model::pb::SendMessageRequest) -> Result<(), RpcFail> {
+    use crate::grpc_model::pb::Role;
+    let Some(message) = request.message.as_ref() else {
+        return Ok(());
+    };
+    let refusal = if message.message_id.is_empty() {
+        "message.messageId is required (a non-empty string)"
+    } else if !matches!(Role::try_from(message.role), Ok(Role::User | Role::Agent)) {
+        "message.role is required: \"ROLE_USER\" or \"ROLE_AGENT\""
+    } else if message.parts.is_empty() {
+        "message.parts is required (an array of at least one part)"
+    } else {
+        return Ok(());
+    };
+    Err(RpcFail::invalid_params(refusal))
+}
+
+/// A gRPC `GetTaskRequest`, as decoded: its `history_length`, when set, is non-negative.
+fn check_get_task(request: &crate::grpc_model::pb::GetTaskRequest) -> Result<(), RpcFail> {
+    if request.history_length.is_some_and(|n| n < 0) {
+        Err(RpcFail::invalid_params(
+            "historyLength must be a non-negative integer",
+        ))
+    } else {
+        Ok(())
+    }
+}

@@ -47,6 +47,7 @@ use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::proto::{Binding, Op, RpcFail};
+use crate::wire::OutSink;
 
 use crate::task;
 
@@ -322,7 +323,7 @@ impl Callback {
 }
 
 /// Ask core to judge `callback` (IF 8.6 JUDGE: OPEN_WEB, JUDGE_RESOLVE | JUDGE_REFUSE_PRIVATE, the URL as text).
-pub(crate) fn judge<S: Sink>(out: &mut S, callback: &Callback) -> Result<(), Fail> {
+pub(crate) fn judge(out: &mut dyn OutSink, callback: &Callback) -> Result<(), Fail> {
     out.judge(
         CHECK,
         egress::OPEN_WEB,
@@ -403,8 +404,8 @@ impl SetCfg {
 ///
 /// # Errors
 /// The record does not fit.
-pub(crate) fn set_target<S: Sink>(
-    out: &mut S,
+pub(crate) fn set_target(
+    out: &mut dyn OutSink,
     callback: &Callback,
     ours: &str,
     credential: Option<Credential>,
@@ -430,7 +431,7 @@ pub(crate) fn set_target<S: Sink>(
 ///
 /// # Errors
 /// The record does not fit.
-pub(crate) fn delete_target<S: Sink>(out: &mut S, ours: &str) -> Result<(), Fail> {
+pub(crate) fn delete_target(out: &mut dyn OutSink, ours: &str) -> Result<(), Fail> {
     let mut nested = Staged::new();
     nested.push_ref(ours)?;
     out.push_target(TARGET_CHECK, plane::PT_DELETE, 0, &nested)?;
@@ -1243,7 +1244,7 @@ impl Onward {
     ///
     /// # Errors
     /// The notification could not be rendered or the record does not fit.
-    pub(crate) fn put<S: Sink>(&self, out: &mut S) -> Result<(), Fail> {
+    pub(crate) fn put(&self, out: &mut dyn OutSink) -> Result<(), Fail> {
         #[derive(Serialize)]
         struct Status<'a> {
             state: &'a str,

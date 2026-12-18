@@ -9,15 +9,64 @@
     "version": "1.1.2",
     "commit": "3e6fa6a41d64f0581202df214a0515a0b0194832"
   },
-  "evidence": "Derived from the kit's source at 5e6f37c against the reference SDK 1.1.2 (tests/compatibility/grpc/test_status_codes.py, tck/requirements/base.py); the earlier run at 38ab89eb is example-private/busbar-release conformance/instruments/a2a-control-evidence/job122245-tck-control.stdout (product pipeline 35235, job 122245: 2 failed, 186 passed, 47 skipped). No run at 5e6f37c is captured yet: the first control run at this pin confirms or corrects this file.",
-  "review": "2A-sec + 2A-move, PM-INBOX 20955 (A2A H2): the re-pin to 5e6f37c is its own change and drops the push case: the kit now accepts FAILED_PRECONDITION for PushNotificationNotSupportedError (alternate gRPC status), which the reference SDK answers with that ErrorInfo reason. The version case stays: the reference installs no version interceptor, so a2a-version 99.0 is still accepted; the case is renamed upstream (..._returns_expected_error) and its message now names FAILED_PRECONDITION.",
+  "evidence": "Captured from the control leg at 5e6f37c against reference a2a-sdk 1.1.2 (pipeline 118756, job 560712: 8 failed, 175 passed, 46 skipped, 34 deselected).",
+  "review": "Captured control baseline at 5e6f37c against reference a2a-sdk 1.1.2: the reference fails CORE-SEND-003 (3 transports), STREAM-SUB-003 (3 transports), GRPC-ERR-002 (grpc), and HTTP_JSON-STATUS-001 (http_json).",
   "cases": [
+    {
+      "case": "tests/compatibility/core_operations/test_requirements.py::test_must_requirement[CORE-SEND-003-grpc]",
+      "requirement": "CORE-SEND-003",
+      "transport": "grpc",
+      "expected": "CORE-SEND-003 [SendMessage returns ContentTypeNotSupportedError for unsupported media] failed on grpc: Expected ContentTypeNotSupportedError but operation succeeded",
+      "why": "reference sut_agent.py accepts unsupported media types instead of returning ContentTypeNotSupportedError"
+    },
+    {
+      "case": "tests/compatibility/core_operations/test_requirements.py::test_must_requirement[CORE-SEND-003-jsonrpc]",
+      "requirement": "CORE-SEND-003",
+      "transport": "jsonrpc",
+      "expected": "CORE-SEND-003 [SendMessage returns ContentTypeNotSupportedError for unsupported media] failed on jsonrpc: Expected ContentTypeNotSupportedError but operation succeeded",
+      "why": "reference sut_agent.py accepts unsupported media types instead of returning ContentTypeNotSupportedError"
+    },
+    {
+      "case": "tests/compatibility/core_operations/test_requirements.py::test_must_requirement[CORE-SEND-003-http_json]",
+      "requirement": "CORE-SEND-003",
+      "transport": "http_json",
+      "expected": "CORE-SEND-003 [SendMessage returns ContentTypeNotSupportedError for unsupported media] failed on http_json: Expected ContentTypeNotSupportedError but operation succeeded",
+      "why": "reference sut_agent.py accepts unsupported media types instead of returning ContentTypeNotSupportedError"
+    },
+    {
+      "case": "tests/compatibility/core_operations/test_task_lifecycle.py::TestSubscribeLifecycle::test_subscribe_rejects_terminal_task[grpc]",
+      "requirement": "STREAM-SUB-003",
+      "transport": "grpc",
+      "expected": "STREAM-SUB-003 [SubscribeToTask rejects terminal tasks] failed on grpc: gRPC status mismatch: expected UnsupportedOperationError (FAILED_PRECONDITION, UNIMPLEMENTED), got INVALID_ARGUMENT",
+      "why": "reference a2a-sdk 1.1.2 returns INVALID_ARGUMENT instead of UnsupportedOperationError when subscribing to a terminal task"
+    },
+    {
+      "case": "tests/compatibility/core_operations/test_task_lifecycle.py::TestSubscribeLifecycle::test_subscribe_rejects_terminal_task[jsonrpc]",
+      "requirement": "STREAM-SUB-003",
+      "transport": "jsonrpc",
+      "expected": "STREAM-SUB-003 [SubscribeToTask rejects terminal tasks] failed on jsonrpc: Expected error code -32004 (UnsupportedOperationError), got -32602",
+      "why": "reference a2a-sdk 1.1.2 returns -32602 instead of -32004 when subscribing to a terminal task"
+    },
+    {
+      "case": "tests/compatibility/core_operations/test_task_lifecycle.py::TestSubscribeLifecycle::test_subscribe_rejects_terminal_task[http_json]",
+      "requirement": "STREAM-SUB-003",
+      "transport": "http_json",
+      "expected": "STREAM-SUB-003 [SubscribeToTask rejects terminal tasks] failed on http_json: AIP-193 status does not match UnsupportedOperationError",
+      "why": "reference a2a-sdk 1.1.2 returns wrong AIP-193 status instead of UnsupportedOperationError when subscribing to a terminal task"
+    },
     {
       "case": "tests/compatibility/grpc/test_status_codes.py::TestGrpcStatusCodes::test_version_not_supported_returns_expected_error",
       "requirement": "GRPC-ERR-002",
       "transport": "grpc",
       "expected": "GRPC-ERR-002 [A2A error types mapped to correct gRPC status codes] failed on grpc: Server MUST return VersionNotSupportedError (FAILED_PRECONDITION) for unsupported A2A-Version, but processed the request normally",
       "why": "sut_agent.py installs no version interceptor, so a2a-version 99.0 is accepted"
+    },
+    {
+      "case": "tests/compatibility/http_json/test_http_status.py::TestHttpJsonStatusCodes::test_content_type_not_supported_returns_expected_error",
+      "requirement": "HTTP_JSON-STATUS-001",
+      "transport": "http_json",
+      "expected": "HTTP_JSON-STATUS-001 [A2A errors map to correct HTTP status codes] failed on http_json: Status code mismatch: expected ContentTypeNotSupportedError (400, 415), got 200",
+      "why": "reference HTTP+JSON handler returns 200 instead of 400/415 for unsupported Content-Type"
     }
   ]
 }

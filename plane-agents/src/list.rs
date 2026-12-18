@@ -11,7 +11,9 @@
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
-use busbar_plugin_sdk::typed::plane::{Answer as Rec, Answers, Sink};
+use busbar_plugin_sdk::typed::plane::{Answer as Rec, Answers};
+
+use crate::wire::OutSink;
 use serde::Serialize;
 use sonic_rs::{JsonValueTrait, Value};
 
@@ -266,7 +268,7 @@ fn status_of(p: Param<'_>) -> Result<Option<&'static str>, RpcFail> {
 
 /// LOOKUP the task records the caller holds, one more than [`HELD_MAX`] so the bound is judged in one read.
 /// Caller-scoped: core reads only this caller's records (and an anonymous caller, who names no task here, none).
-pub(crate) fn ask<S: Sink>(out: &mut S) -> Result<(), Fail> {
+pub(crate) fn ask(out: &mut dyn OutSink) -> Result<(), Fail> {
     out.lookup(
         plane::LK_PREFIX | plane::LK_CALLER,
         HELD_MAX + 1,
@@ -289,12 +291,14 @@ pub(crate) struct Listed {
 /// What core's LOOKUP answer holds for `agent`: every task the caller holds there, and how many task records the
 /// caller holds across all agents. A record that names no agent's id holds a task nothing may be done with
 /// (A2A-TASKIDS: `GetTask` on it is `TASK_NOT_FOUND`), so it is not listed; it still counts toward the bound.
-pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
+/// None when a record of the answer cannot be read: it may be a task record, and one dropped would let a list over
+/// the bound, or missing a task, be answered as whole ([`unreadable`]).
+pub(crate) fn held(bytes: &[u8], agent: &str) -> Option<(usize, Vec<Listed>)> {
     let prefix = task::record_key("");
     let mut count = 0;
     let mut tasks = Vec::new();
-    for answer in Answers::new(bytes).flatten() {
-        let Rec::LookupHit { key, value, .. } = answer else {
+    for answer in Answers::new(bytes) {
+        let Rec::LookupHit { key, value, .. } = answer.ok()? else {
             continue;
         };
         count += 1;
@@ -314,7 +318,16 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> (usize, Vec<Listed>) {
             });
         }
     }
-    (count, tasks)
+    Some((count, tasks))
+}
+
+/// Core's answer held a record the plane cannot read: refused, never answered over the records that could be read.
+pub(crate) fn unreadable() -> RpcFail {
+    RpcFail::refused(
+        500,
+        "a task record core answered for this caller could not be read: Busbar refuses rather than answer a list \
+         it cannot bound; read each task with GetTask",
+    )
 }
 
 /// The list over the bound: refused, never answered truncated.

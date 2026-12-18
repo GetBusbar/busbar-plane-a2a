@@ -250,6 +250,12 @@ fn grant_kind_every_refusal_carries_its_documented_status() {
             };
             let mut out = Reply::new();
             s.refuse(&mut out, fail).expect("answered");
+            // On JSON-RPC an A2A or JSON-RPC error is a served response (`200`); a refusal keeps its status.
+            let expected = if binding == Binding::JsonRpc && fail.code != CODE_REFUSED {
+                200
+            } else {
+                expected
+            };
             assert_eq!(
                 status(&out),
                 Some(u32::from(expected)),

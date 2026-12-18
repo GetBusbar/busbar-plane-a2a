@@ -14,6 +14,8 @@
 //!   * `corrupt_version`: every JSON-RPC `"jsonrpc":"2.0"` in an answer rewritten to `"1.0"` (the
 //!     negative control's injected violation; the same length, so no framing changes).
 
+mod acts_grpc;
+
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -48,24 +50,38 @@ fn bad(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.to_owned())
 }
 
-/// Read up to the end of a message head: the head's text and the bytes already read past it.
-fn read_head(stream: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
-    let mut buf = Vec::new();
+/// Read up to the end of a message head, starting from any buffered bytes already read.
+/// Returns `Ok(None)` on a clean EOF before any byte of the next head arrives.
+fn read_head_from(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<(String, Vec<u8>)>> {
     let mut chunk = [0u8; 8192];
     loop {
-        if let Some(i) = find(&buf, b"\r\n\r\n") {
+        if let Some(i) = find(buf, b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..i]).into_owned();
-            return Ok((head, buf[i + 4..].to_vec()));
+            let rest = buf.split_off(i + 4);
+            buf.clear();
+            return Ok(Some((head, rest)));
         }
         if buf.len() > HEAD_CAP {
             return Err(bad("the message head is over 64 KiB"));
         }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
             return Err(bad("the stream ended inside the message head"));
         }
         buf.extend_from_slice(&chunk[..n]);
     }
+}
+
+/// Read up to the end of a message head: the head's text and the bytes already read past it.
+fn read_head(stream: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    read_head_from(stream, &mut buf)?.ok_or_else(|| bad("the stream ended inside the message head"))
 }
 
 fn dechunk(mut raw: &[u8]) -> io::Result<Vec<u8>> {
@@ -170,12 +186,14 @@ pub(crate) type CardFn = dyn Fn() -> Result<Vec<u8>, String> + Send + Sync;
 
 pub(crate) struct Front {
     pub(crate) upstream: u16,
+    pub(crate) grpc_upstream: u16,
     pub(crate) bearer: Option<String>,
     pub(crate) card: Option<Box<CardFn>>,
     pub(crate) corrupt_version: bool,
     /// Drop a credential the caller itself sends on an HTTP/1.1 request, so `bearer` is the only one (a tool that
     /// has a fixed token of its own and no option to change it). Not applied to HTTP/2.
     pub(crate) replace_authorization: bool,
+    pub(crate) acts_grpc: bool,
 }
 
 /// Serve `front` on `listener` for the life of the process.
@@ -194,89 +212,185 @@ pub(crate) fn serve(listener: TcpListener, front: Front) {
     });
 }
 
-fn carry(mut client: TcpStream, front: &Front) -> io::Result<()> {
-    let (head, early) = read_head(&mut client)?;
-    let mut lines = head.split("\r\n");
-    let start = lines.next().unwrap_or_default().to_owned();
-    if start == "PRI * HTTP/2.0" {
-        return carry_h2(client, front, early);
+/// Read exactly `need` body bytes from `early` (leaving any pipelined tail in `pending`) and `stream`.
+fn take_exact_body(
+    stream: &mut TcpStream,
+    early: Vec<u8>,
+    need: usize,
+    pending: &mut Vec<u8>,
+) -> io::Result<Vec<u8>> {
+    if early.len() >= need {
+        let mut body = early;
+        *pending = body.split_off(need);
+        return Ok(body);
     }
-    let mut words = start.split(' ');
-    let (method, target) = (
-        words.next().unwrap_or_default(),
-        words.next().unwrap_or_default(),
-    );
-    let path = target.split('?').next().unwrap_or_default();
-    if let Some(card) = &front.card {
-        if method == "GET" && CARD_PATHS.contains(&path) {
-            let whole = match card() {
-                Ok(body) => answer(200, &body),
-                Err(why) => answer(502, why.as_bytes()),
-            };
-            client.write_all(&whole)?;
-            return client.shutdown(Shutdown::Both);
-        }
-    }
-    let mut out = format!("{start}\r\n");
-    let mut authorized = false;
-    for line in lines {
-        let Some((name, _)) = line.split_once(':') else {
-            continue;
-        };
-        match name.trim().to_ascii_lowercase().as_str() {
-            "host" | "connection" | "keep-alive" | "proxy-connection" => continue,
-            "authorization" if front.replace_authorization && front.bearer.is_some() => continue,
-            "authorization" => authorized = true,
-            _ => {}
-        }
-        out.push_str(line);
-        out.push_str("\r\n");
-    }
-    out.push_str(&format!(
-        "host: 127.0.0.1:{}\r\nconnection: close\r\n",
-        front.upstream
-    ));
-    if let (Some(token), false) = (&front.bearer, authorized) {
-        out.push_str(&format!("authorization: Bearer {token}\r\n"));
-    }
-    out.push_str("\r\n");
-    let mut upstream = TcpStream::connect((Ipv4Addr::LOCALHOST, front.upstream))?;
-    upstream.write_all(out.as_bytes())?;
-    upstream.write_all(&early)?;
-    let (mut up_writer, mut client_reader) = (upstream.try_clone()?, client.try_clone()?);
-    std::thread::spawn(move || {
-        let _ = io::copy(&mut client_reader, &mut up_writer);
-        let _ = up_writer.shutdown(Shutdown::Write);
-    });
-    let carried = carry_answer(&mut upstream, &mut client, front.corrupt_version);
-    let _ = client.shutdown(Shutdown::Both);
-    let _ = upstream.shutdown(Shutdown::Both);
-    carried
+    let mut body = Vec::with_capacity(need);
+    body.extend_from_slice(&early);
+    body.resize(need, 0);
+    stream.read_exact(&mut body[early.len()..])?;
+    Ok(body)
 }
 
-/// The upstream's answer to the client: its head with `connection: close`, then its body.
-fn carry_answer(upstream: &mut TcpStream, client: &mut TcpStream, corrupt: bool) -> io::Result<()> {
+fn carry(mut client: TcpStream, front: &Front) -> io::Result<()> {
+    let mut pending = Vec::new();
+    let mut first = true;
+    loop {
+        let Some((head, early)) = read_head_from(&mut client, &mut pending)? else {
+            return Ok(());
+        };
+        let mut lines = head.split("\r\n");
+        let start = lines.next().unwrap_or_default().to_owned();
+        if first && start == "PRI * HTTP/2.0" {
+            return carry_h2(client, front, early);
+        }
+        first = false;
+        let mut words = start.split(' ');
+        let (method, target, version) = (
+            words.next().unwrap_or_default(),
+            words.next().unwrap_or_default(),
+            words.next().unwrap_or_default(),
+        );
+        let path = target.split('?').next().unwrap_or_default();
+        if let Some(card) = &front.card {
+            if method == "GET" && CARD_PATHS.contains(&path) {
+                let whole = match card() {
+                    Ok(body) => answer(200, &body),
+                    Err(why) => answer(502, why.as_bytes()),
+                };
+                client.write_all(&whole)?;
+                let _ = client.flush();
+                let _ = client.shutdown(Shutdown::Write);
+                return Ok(());
+            }
+        }
+        let mut out = format!("{start}\r\n");
+        let mut authorized = false;
+        let mut content_length: Option<usize> = None;
+        let mut chunked_req = false;
+        let mut client_wants_close = version.eq_ignore_ascii_case("HTTP/1.0");
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let lower = name.trim().to_ascii_lowercase();
+            let val = value.trim();
+            match lower.as_str() {
+                "host" | "keep-alive" | "proxy-connection" => continue,
+                "connection" => {
+                    if val
+                        .split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+                    {
+                        client_wants_close = true;
+                    }
+                    continue;
+                }
+                "authorization" if front.replace_authorization && front.bearer.is_some() => {
+                    continue;
+                }
+                "authorization" => authorized = true,
+                "content-length" => {
+                    content_length = val.parse::<usize>().ok();
+                }
+                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
+                    chunked_req = true;
+                }
+                _ => {}
+            }
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+        out.push_str(&format!(
+            "host: 127.0.0.1:{}\r\nconnection: close\r\n",
+            front.upstream
+        ));
+        if let (Some(token), false) = (&front.bearer, authorized) {
+            out.push_str(&format!("authorization: Bearer {token}\r\n"));
+        }
+        out.push_str("\r\n");
+        let mut upstream = TcpStream::connect((Ipv4Addr::LOCALHOST, front.upstream))?;
+        upstream.write_all(out.as_bytes())?;
+        let framed_request = !chunked_req;
+        if framed_request {
+            let body_len = content_length.unwrap_or(0);
+            let body = take_exact_body(&mut client, early, body_len, &mut pending)?;
+            if !body.is_empty() {
+                upstream.write_all(&body)?;
+            }
+        } else {
+            upstream.write_all(&early)?;
+            let (mut up_writer, mut client_reader) = (upstream.try_clone()?, client.try_clone()?);
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut client_reader, &mut up_writer);
+                let _ = up_writer.shutdown(Shutdown::Write);
+            });
+        }
+        let allow_keep_alive = framed_request && !client_wants_close && !front.corrupt_version;
+        let keep_alive = carry_answer(
+            &mut upstream,
+            &mut client,
+            front.corrupt_version,
+            allow_keep_alive,
+        )?;
+        let _ = client.flush();
+        let _ = upstream.shutdown(Shutdown::Both);
+        if !keep_alive {
+            let _ = client.shutdown(Shutdown::Write);
+            let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut drain = [0u8; 256];
+            while matches!(client.read(&mut drain), Ok(n) if n > 0) {}
+            return Ok(());
+        }
+    }
+}
+
+/// The upstream's answer to the client: keeps the client connection alive when the response is
+/// explicitly framed (`content-length` or `transfer-encoding: chunked`) and `allow_keep_alive` is set;
+/// otherwise writes `connection: close`. Returns whether the connection stays open for another request.
+fn carry_answer(
+    upstream: &mut TcpStream,
+    client: &mut TcpStream,
+    corrupt: bool,
+    allow_keep_alive: bool,
+) -> io::Result<bool> {
     let (head, early) = read_head(upstream)?;
     let mut lines = head.split("\r\n");
-    let mut out = format!("{}\r\n", lines.next().unwrap_or_default());
+    let status_line = lines.next().unwrap_or_default();
+    let mut out = format!("{status_line}\r\n");
+    let mut has_framing = false;
+    let mut is_sse = false;
     for line in lines {
-        if let Some((name, _)) = line.split_once(':') {
+        if let Some((name, value)) = line.split_once(':') {
             let name = name.trim().to_ascii_lowercase();
+            let val = value.trim().to_ascii_lowercase();
             if name == "connection" || name == "keep-alive" {
                 continue;
+            }
+            if name == "content-length" || (name == "transfer-encoding" && val.contains("chunked"))
+            {
+                has_framing = true;
+            }
+            if name == "content-type" && val.contains("text/event-stream") {
+                is_sse = true;
             }
         }
         out.push_str(line);
         out.push_str("\r\n");
     }
-    out.push_str("connection: close\r\n\r\n");
+    let keep_alive = allow_keep_alive && has_framing && !is_sse;
+    if keep_alive {
+        out.push_str("connection: keep-alive\r\n\r\n");
+    } else {
+        out.push_str("connection: close\r\n\r\n");
+    }
     client.write_all(out.as_bytes())?;
     if corrupt {
-        copy_corrupting(upstream, client, early)
+        copy_corrupting(upstream, client, early)?;
     } else {
         client.write_all(&early)?;
-        io::copy(upstream, client).map(|_| ())
+        io::copy(upstream, client)?;
     }
+    Ok(keep_alive)
 }
 
 fn corrupt_in_place(buf: &mut [u8]) {
@@ -449,17 +563,23 @@ fn carry_h2(mut client: TcpStream, front: &Front, mut early: Vec<u8>) -> io::Res
         return Err(bad("not an HTTP/2 connection preface"));
     }
     let frames = early.split_off(H2_PREFACE_TAIL.len());
-    let mut upstream = TcpStream::connect((Ipv4Addr::LOCALHOST, front.upstream))?;
+    let mut upstream = TcpStream::connect((Ipv4Addr::LOCALHOST, front.grpc_upstream))?;
     upstream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")?;
     let (up_writer, client_reader) = (upstream.try_clone()?, client.try_clone()?);
+    let dispatcher = front
+        .bearer
+        .as_ref()
+        .filter(|_| front.acts_grpc)
+        .map(|token| format!("Bearer {token}"));
     let field = front
         .bearer
         .as_ref()
         .map(|token| hpack_field("authorization", &format!("Bearer {token}")));
     std::thread::spawn(move || {
-        let carried = match field {
-            Some(field) => inject_h2(client_reader, up_writer, frames, &field),
-            None => pipe(client_reader, up_writer, &frames),
+        let carried = match (dispatcher, field) {
+            (Some(bound), _) => acts_grpc::carry(client_reader, up_writer, frames, &bound),
+            (None, Some(field)) => inject_h2(client_reader, up_writer, frames, &field),
+            (None, None) => pipe(client_reader, up_writer, &frames),
         };
         if let Err(e) = carried {
             eprintln!("a2a: HTTP/2 front: {e}");
@@ -469,4 +589,55 @@ fn carry_h2(mut client: TcpStream, front: &Front, mut early: Vec<u8>) -> io::Res
     let _ = client.shutdown(Shutdown::Both);
     let _ = upstream.shutdown(Shutdown::Both);
     carried
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grpc_front_preserves_an_unrecognized_authorization_without_adding_another() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("upstream");
+        let port = listener.local_addr().expect("address").port();
+        let front = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("front");
+        let address = front.local_addr().expect("address");
+        serve(
+            front,
+            Front {
+                upstream: port,
+                grpc_upstream: port,
+                bearer: Some("bound-test-value".into()),
+                replace_authorization: true,
+                acts_grpc: true,
+                card: None,
+                corrupt_version: false,
+            },
+        );
+        let mut client = TcpStream::connect(address).expect("client");
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .expect("preface");
+        let field = hpack_field("authorization", "Bearer other-test-value");
+        let mut headers = vec![
+            0,
+            0,
+            field.len() as u8,
+            H2_HEADERS,
+            H2_END_HEADERS,
+            0,
+            0,
+            0,
+            1,
+        ];
+        headers.extend_from_slice(&field);
+        client.write_all(&headers).expect("headers");
+        client.shutdown(Shutdown::Write).expect("finish");
+        let (mut upstream, _) = listener.accept().expect("upstream connection");
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut wire = Vec::new();
+        upstream.read_to_end(&mut wire).expect("request");
+        assert_eq!(wire.get(24..), Some(headers.as_slice()));
+    }
 }

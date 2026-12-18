@@ -231,10 +231,12 @@ pub(crate) mod route {
     const CALL: Admission = Admission::walk(KIND_AGENT).distinct();
 
     /// A read of one fronted agent's card (docs/a2a.md "The three bindings": `chain`): judged under
-    /// `agent` exactly as a call to that agent is, but it moves no money and creates nothing a
-    /// caller owns, so its callers share it. On the wire this is the record a listing states
-    /// (scope walk, money none). Its 401 is core's, naming the same resource metadata as a call's.
-    const CARD_READ: Admission = Admission::listing(KIND_AGENT);
+    /// `agent` exactly as a call to that agent is, and it opens a unit: serving it fetches the card
+    /// from the agent (a FORWARD), and core serves a route that moves no money with no unit and no
+    /// upstream, so the FORWARD would end the session unanswered (an empty 502). It creates nothing
+    /// a caller owns, so its callers share it. Its 401 is core's, naming the same resource metadata
+    /// as a call's.
+    pub(crate) const FRONTED_CARD_READ: Admission = Admission::walk(KIND_AGENT);
 
     /// Every route's record, by id: the data routes and the admin verbs. Busbar's own card is public
     /// and an admin verb is the operator's: scope none, money none.
@@ -243,8 +245,8 @@ pub(crate) mod route {
         (BrowserLine::CHAT_ID, CALL),
         (GRPC, CALL),
         (CARD_ROOT, Admission::free()),
-        (CARD, CARD_READ),
-        (AGENT_CARD, CARD_READ),
+        (CARD, FRONTED_CARD_READ),
+        (AGENT_CARD, FRONTED_CARD_READ),
         (AGENT_RPC, CALL),
         (AGENT_REST, CALL),
         (ROOT_RPC, CALL),
@@ -298,6 +300,8 @@ const REVERIFY_DEFAULT_NS: u64 = 5_000_000_000;
 struct VerifiedCard {
     at: u64,
     legs: u64,
+    /// The paths the same card's interfaces declare ([`leg::Paths`]).
+    paths: leg::Paths,
 }
 
 /// One registration as the plane serves it: what its card must prove, how long one verification of the card is
@@ -395,11 +399,33 @@ pub(crate) fn registrations(
 pub(crate) struct Published {
     /// Busbar's own agent card for `/.well-known/agent-card.json`.
     pub(crate) card: Vec<u8>,
+    pub(crate) etag: String,
     /// `<public_url origin>/a2a/push`, the callback busbar registers with an agent; `None` unless `public_url` is
     /// `https` (busbar then registers no callback of its own, and a push config is held but never delivered).
     pub(crate) callback: Option<String>,
     /// `<public_url origin>/a2a/agents/`: a fronted agent's busbar address is this and its name.
     pub(crate) agents_at: String,
+}
+
+impl Published {
+    fn at(
+        url: Option<&str>,
+        hash: impl FnOnce(&[u8]) -> Result<[u8; 32], Fail>,
+    ) -> Result<Option<Self>, Fail> {
+        let Some((url, card)) = url.and_then(|u| Some((u, card::own(u)?))) else {
+            return Ok(None);
+        };
+        let Some(agents_at) = card::agents_at(url) else {
+            return Ok(None);
+        };
+        let etag = format!("\"{}\"", connect::hex(&hash(&card)?));
+        Ok(Some(Self {
+            card,
+            etag,
+            callback: push::callback_at(url),
+            agents_at,
+        }))
+    }
 }
 
 /// The A2A plane: the registrations it serves, by name (urls, pin keys and credentials are core's).
@@ -428,20 +454,16 @@ impl Plugin for A2a {
     const SCHEMA: &'static str = SETTINGS_SCHEMA;
 
     /// The bag is judged on every load path (boot, reload, admin install).
-    fn open(_cx: Ctx<'static>, config: &[u8]) -> Result<Self, Fail> {
+    fn open(cx: Ctx<'static>, config: &[u8]) -> Result<Self, Fail> {
         let s = migrate::settle(config)?;
         Ok(A2a {
             agents: registrations(&s.agents)?,
             push_lookups: push::Lookups::default(),
             push_budgets: Mutex::default(),
             push_installs: Mutex::default(),
-            card: s.public_url.as_deref().and_then(|url| {
-                Some(Published {
-                    card: card::own(url)?,
-                    callback: push::callback_at(url),
-                    agents_at: card::agents_at(url)?,
-                })
-            }),
+            card: Published::at(s.public_url.as_deref(), |card| {
+                connect::sha256(cx.services(), card)
+            })?,
             resource_metadata: s.public_url.as_deref().and_then(card::protected_resource),
             converted: s.config,
             push_ca: s.push_ca,

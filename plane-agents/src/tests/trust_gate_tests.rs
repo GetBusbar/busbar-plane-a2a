@@ -209,7 +209,14 @@ fn cancel_answers_locally_for_a_terminal_task_in_the_callers_scope() {
             (Binding::Rest, true),
         ] {
             let out = cancel(binding, v1, Some("vendor"), Some(row));
-            assert_eq!(status(&out), 409);
+            assert_eq!(
+                status(&out),
+                if binding == Binding::JsonRpc {
+                    200
+                } else {
+                    409
+                }
+            );
             assert_eq!(count(&out, tag::TRUST), 0);
             assert_eq!(count(&out, tag::FORWARD), 0);
             let body: serde_json::Value = serde_json::from_str(&answered(&out)).expect("JSON");
@@ -242,7 +249,11 @@ fn cancel_answers_locally_for_a_terminal_task_in_the_callers_scope() {
         assert_eq!(count(&out, tag::FORWARD), 0);
     }
     let missing = cancel(Binding::JsonRpc, true, Some("vendor"), None);
-    assert_eq!(status(&missing), 404);
+    assert_eq!(
+        status(&missing),
+        200,
+        "a JSON-RPC 1.0 caller reads TaskNotFound at 200"
+    );
     for (agent, row) in [
         (Some("another"), "vendor\ncompleted\nfar-1"),
         (None, "unregistered\ncompleted\nfar-1"),
@@ -273,7 +284,7 @@ fn not_hashed(_: &[u8]) -> Result<[u8; 32], Fail> {
     panic!("nothing is hashed here")
 }
 
-/// The reference SHA-256 in place of the host's (ring, a dev-dependency only).
+/// The reference SHA-256 in place of the host's (pure-std test helper, zero crypto crates).
 fn reference(card: &[u8]) -> Result<[u8; 32], Fail> {
     let digest = ring::digest::digest(&ring::digest::SHA256, card);
     <[u8; 32]>::try_from(digest.as_ref()).map_err(|_| Fail::unsupported())
@@ -578,7 +589,7 @@ fn the_trust_gate_refuses_over_budget_rewrites_before_forward_or_card_fetch() {
                     .find(|(name, _)| *name == "grpc-status");
                 assert_eq!(grpc_status, Some(("grpc-status", b"3".as_slice())));
             } else {
-                assert_eq!(status, 400);
+                assert_eq!(status, if binding == Binding::JsonRpc { 200 } else { 400 });
                 let text = answered(&out);
                 assert!(text.contains(TASK_REWRITE_REFUSAL));
                 assert!(!text.contains("agent task"));

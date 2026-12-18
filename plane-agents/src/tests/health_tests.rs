@@ -256,6 +256,61 @@ fn indexed_states_are_matched_in_task_order_and_faults_are_unread() {
     );
 }
 
+/// A malformed CHAIN_STATE names its LOOKUP slot (the SDK's `AnswerErr::lookup`): that chain is unread, whether
+/// a valid state for the slot came before it or after it.
+#[test]
+fn a_malformed_chain_state_leaves_its_slot_unread_around_a_valid_one() {
+    let mut out = Reply::new();
+    let mut health = Health::start(&mut out).expect("starts");
+    let mut listing = Reply::new();
+    for task in ["a", "b"] {
+        let key = format!("task/{task}");
+        listing
+            .put_pod_tail(
+                tag::LOOKUP_HIT,
+                &LookupHit {
+                    lookup: 0,
+                    key_len: u32::try_from(key.len()).expect("short"),
+                },
+                key.as_bytes(),
+            )
+            .expect("fits");
+    }
+    out = Reply::new();
+    assert!(health
+        .step(listing.as_bytes(), &mut out)
+        .expect("steps")
+        .is_none());
+    assert_eq!(Records::new(out.as_bytes()).count(), 2);
+
+    let state = |lookup, reserved| ChainState {
+        lookup,
+        _r: reserved,
+        len: 3,
+        broken_at: 0,
+    };
+    let mut ans = Reply::new();
+    // Slot 0 ("a"): a valid state, then the same slot with a nonzero reserved field.
+    ans.put_pod(tag::CHAIN_STATE, &state(0, 0)).expect("fits");
+    ans.put_pod(tag::CHAIN_STATE, &state(0, 1)).expect("fits");
+    // Slot 1 ("b"): a record too short to be a state that still names its slot, then a valid state.
+    ans.put(tag::CHAIN_STATE, &1u32.to_le_bytes())
+        .expect("fits");
+    ans.put_pod(tag::CHAIN_STATE, &state(1, 0)).expect("fits");
+    out = Reply::new();
+    let body = health
+        .step(ans.as_bytes(), &mut out)
+        .expect("steps")
+        .expect("finished");
+    assert!(out.as_bytes().is_empty());
+    let report: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(report["healthy"], false);
+    assert_eq!(report["tasks"], 2);
+    assert_eq!(report["intact"], 0);
+    assert_eq!(report["unread"], serde_json::json!(["a", "b"]));
+    assert_eq!(report["chain_breaks"], serde_json::json!([]));
+}
+
 #[test]
 fn a_planted_break_is_reported_from_chain_state() {
     let mut core = Core::default().with("t1", 1_000_000, 500_000);

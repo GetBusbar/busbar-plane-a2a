@@ -97,12 +97,14 @@ pub struct Timestamp {
 }
 
 impl Serialize for Struct {
+    #[inline(never)]
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         self.fields.serialize(ser)
     }
 }
 
 impl<'de> Deserialize<'de> for Struct {
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct StructVisitor;
         impl<'de> Visitor<'de> for StructVisitor {
@@ -172,6 +174,7 @@ impl<'de> Deserialize<'de> for Value {
 }
 
 impl Serialize for value::Kind {
+    #[inline(never)]
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         use value::Kind;
         match self {
@@ -198,6 +201,7 @@ impl Serialize for value::Kind {
 }
 
 impl<'de> Deserialize<'de> for value::Kind {
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(KindVisitor)
     }
@@ -568,12 +572,14 @@ impl std::str::FromStr for Timestamp {
 }
 
 impl Serialize for Timestamp {
+    #[inline(never)]
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         ser.collect_str(&self.rfc3339().map_err(ser::Error::custom)?)
     }
 }
 
 impl<'de> Deserialize<'de> for Timestamp {
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct TimestampVisitor;
         impl Visitor<'_> for TimestampVisitor {

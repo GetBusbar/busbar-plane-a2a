@@ -84,13 +84,8 @@ fn configured(bag: &[u8]) -> A2a {
     let s = crate::migrate::settle(bag).expect("the canonical bag settles");
     A2a {
         agents: crate::registrations(&s.agents).expect("the registrations are read"),
-        card: s.public_url.as_deref().and_then(|url| {
-            Some(crate::Published {
-                card: crate::card::own(url)?,
-                callback: push::callback_at(url),
-                agents_at: crate::card::agents_at(url)?,
-            })
-        }),
+        card: crate::Published::at(s.public_url.as_deref(), reference_sha256)
+            .expect("published card"),
         resource_metadata: None,
         converted: None,
         push_ca: None,
@@ -116,7 +111,12 @@ fn response_json(out: &Reply) -> serde_json::Value {
         .flatten()
         .find(|r| r.tag == tag::BODY)
         .expect("the client got a body");
-    serde_json::from_slice(body.body).expect("the body is JSON")
+    // An A2A 0.3 JSON-RPC stream verb's error is the stream's one event (`data: <error>`).
+    let json = body
+        .body
+        .strip_prefix(b"data: ")
+        .map_or(body.body, |event| event.trim_ascii_end());
+    serde_json::from_slice(json).expect("the body is JSON")
 }
 
 /// The error the client was answered with (HTTP+JSON shape).
@@ -1444,6 +1444,82 @@ fn every_push_config_verb_is_not_supported_when_the_card_says_false() {
     assert!(a2a().push_unsupported(Op::PushGet).is_none());
 }
 
+/// The same card makes a message carrying an inline push config answer PushNotificationNotSupported (-32003) on
+/// every spelling and binding (a2a TCK CORE-CAP-001, JSONRPC-SSE-002), never the callback's scheme refusal
+/// (InvalidParams): the gateway serves no push notification at all.
+#[test]
+fn an_inline_push_config_is_not_supported_when_the_card_says_false() {
+    use super::parse_once_tests::{req, Seeded};
+    use crate::route;
+    // Every case is read through the plane's request seam ([`super::Head`]).
+    assert_eq!(
+        super::Head::method(&req(route::AGENT_RPC, "/a2a/agents/vendor")),
+        "POST"
+    );
+    let bag = br#"{"format": 2, "public_url": "http://gw.example.com", "agents": {"vendor": {"pin": "cert_spki"}}}"#;
+    let http = configured(bag);
+    let message =
+        r#""message":{"messageId":"m1","role":"user","parts":[{"kind":"text","text":"hi"}]}"#;
+    let v1_message = r#""message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hi"}]}"#;
+    let config =
+        r#""configuration":{"pushNotificationConfig":{"url":"http://client.example/hook"}}"#;
+    let rpc_path = "/a2a/agents/vendor";
+    let cases: Vec<(u32, &str, Vec<u8>)> = vec![
+        (
+            route::AGENT_RPC,
+            rpc_path,
+            rpc("message/send", &format!("{{{message},{config}}}")),
+        ),
+        (
+            route::AGENT_RPC,
+            rpc_path,
+            rpc("message/stream", &format!("{{{message},{config}}}")),
+        ),
+        (
+            route::AGENT_RPC,
+            rpc_path,
+            rpc("SendMessage", &format!("{{{v1_message},{config}}}")),
+        ),
+        (
+            route::AGENT_RPC,
+            rpc_path,
+            rpc(
+                "SendStreamingMessage",
+                &format!("{{{v1_message},{config}}}"),
+            ),
+        ),
+    ];
+    for (route, path, body) in cases {
+        let mut out = Reply::new();
+        let call = http
+            .read_call(&Seeded, &req(route, path), &body, &mut out)
+            .expect("read");
+        let shown = String::from_utf8_lossy(&body);
+        assert!(call.responded, "{shown}");
+        assert!(!tags(&out).contains(&tag::FORWARD), "{shown}");
+        assert!(!tags(&out).contains(&tag::JUDGE), "{shown}");
+        assert_eq!(client_error(&out)["code"], -32003, "{shown}");
+    }
+    let rest = format!("{{{v1_message},{config}}}");
+    let mut out = Reply::new();
+    let call = http
+        .read_call(
+            &Seeded,
+            &req(route::AGENT_REST, "/a2a/agents/vendor/message:send"),
+            rest.as_bytes(),
+            &mut out,
+        )
+        .expect("read");
+    assert!(call.responded);
+    let e = client_error(&out);
+    assert!(
+        e["details"]
+            .to_string()
+            .contains("PUSH_NOTIFICATION_NOT_SUPPORTED"),
+        "{e}"
+    );
+}
+
 /// The agent pushes `body` for its task under `token` (in `X-A2A-Notification-Token`) at monotonic `now_ns`.
 fn pushed_at(a2a: &A2a, token: &str, body: &[u8], now_ns: u64) -> push::Inbound {
     push::inbound(
@@ -2129,3 +2205,59 @@ fn a_set_whose_target_answer_never_came_is_refused_when_the_trust_word_arrives()
     assert!(s.mirror.is_none() && s.push_reservation.is_none());
     assert!(a2a.agents["vendor"].pushes.view("far-1", "t1").is_none());
 }
+
+#[test]
+fn disabled_push_is_refused_before_its_task_parameters_are_read() {
+    use super::parse_once_tests::{req, Seeded};
+    let http = configured(br#"{"format":2,"public_url":"http://gw.example.com","agents":{}}"#);
+    for method in [
+        "CreateTaskPushNotificationConfig",
+        "GetTaskPushNotificationConfig",
+        "ListTaskPushNotificationConfigs",
+        "DeleteTaskPushNotificationConfig",
+    ] {
+        let mut out = Reply::new();
+        http.read_call(
+            &Seeded,
+            &req(crate::route::ROOT_RPC, "/a2a"),
+            &rpc(method, r#"{"task_id":"t"}"#),
+            &mut out,
+        )
+        .expect("read");
+        let body = response_json(&out);
+        assert_eq!(body["error"]["code"], -32003, "{method}");
+        assert_eq!(body["id"], 7);
+    }
+}
+
+#[test]
+fn the_root_card_etag_tracks_the_published_representation() {
+    use super::parse_once_tests::{req, Seeded};
+    let etag = |url: &str| {
+        let bag = serde_json::json!({"format":2,"public_url":url,"agents":{}});
+        let plane = configured(bag.to_string().as_bytes());
+        let mut out = Reply::new();
+        plane
+            .read_call(
+                &Seeded,
+                &req(crate::route::CARD_ROOT, "/.well-known/agent-card.json"),
+                b"",
+                &mut out,
+            )
+            .expect("card");
+        Records::new(out.as_bytes())
+            .flatten()
+            .filter(|r| r.tag == generic::PAIR)
+            .filter_map(|r| r.pair().ok())
+            .find(|(name, _)| *name == "etag")
+            .map(|(_, value)| value.to_vec())
+            .expect("card ETag")
+    };
+    let tag = etag("https://one.example");
+    assert!(tag.starts_with(b"\"") && tag.ends_with(b"\""));
+    assert_eq!(tag, etag("https://one.example"));
+    assert_ne!(tag, etag("https://two.example"));
+}
+
+#[path = "push_token_lifetime_tests.rs"]
+mod push_token_lifetime_tests;

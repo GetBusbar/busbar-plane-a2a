@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The 0.3 kit's own peer, unchanged, and three independent runs of the same full suite.
+//! Upstream's 0.3 reference (a2a-java's tck server), unchanged, and three independent runs of the same full suite.
 use super::*;
 
 type Reports = Vec<(String, Value)>;
@@ -10,18 +10,7 @@ fn reports(dir: &Path) -> Res<Reports> {
     let mut reports = Vec::new();
     let report_dir = dir.join(TCK03_TREE).join("reports");
     // These are the nine files run_all_categories writes for jsonrpc,rest at TCK03_REF.
-    let stems = [
-        "mandatory_jsonrpc",
-        "capabilities_jsonrpc",
-        "quality_jsonrpc",
-        "features_jsonrpc",
-        "mandatory_rest",
-        "capabilities_rest",
-        "quality_rest",
-        "features_rest",
-        "transport-equivalence",
-    ];
-    for stem in stems {
+    for stem in report::TCK03_CATEGORIES {
         let path = report_dir.join(format!("{stem}_results.json"));
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let report: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -50,17 +39,29 @@ fn reports(dir: &Path) -> Res<Reports> {
 
 fn start_reference(i: &Instrument, dir: &Path) -> Res<Proc> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    // Upstream hardcodes both its card URL and listener. Refuse a collision; never rewrite it
+    // Upstream's 0.3 reference, as its own TCK job runs it (a2a-java run-tck.yml): the tck server on port 9999,
+    // its card naming http://localhost:9999 for JSON-RPC, gRPC and HTTP+JSON. Refuse a collision; never rewrite it
     // or mistake an already running peer for this child. CI runs this suite in its own job.
     let available = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 9999))
         .map_err(|e| format!("the unmodified 0.3 reference requires port 9999: {e}"))?;
-    let entry = i.tck03.join("python-sut/tck_core_agent/__main__.py");
-    if !entry.is_file() || !i.sut_python03.is_file() {
-        return Err("the 0.3 reference or its pinned Python 3.13 environment is absent".into());
+    let stated = std::fs::read_to_string(&i.java_ref).unwrap_or_default();
+    if stated.trim() != A2A_JAVA_REF {
+        return Err(format!(
+            "the bundle's 0.3 reference is a2a-java `{}`, this suite pins {A2A_JAVA_REF}",
+            stated.trim()
+        ));
     }
-    let mut cmd = Command::new(&i.sut_python03);
-    cmd.arg(entry)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
+    if !i.java_tck.is_file() || !i.java.is_file() {
+        return Err("the 0.3 reference (a2a-java tck server) or its pinned JDK is absent".into());
+    }
+    let url = "http://localhost:9999";
+    let mut cmd = Command::new(&i.java);
+    cmd.arg("-Dquarkus.http.port=9999")
+        .arg("-jar")
+        .arg(&i.java_tck)
+        .env("SUT_JSONRPC_URL", url)
+        .env("SUT_GRPC_URL", url)
+        .env("SUT_REST_URL", url)
         .current_dir(dir);
     drop(available);
     let mut peer = Proc::spawn(cmd, "the unmodified 0.3 TCK reference", dir.join("sut.log"))?;
@@ -104,7 +105,7 @@ fn control(i: &Instrument, work: &Path) -> Res<String> {
 fn negative(i: &Instrument, work: &Path) -> Res<String> {
     let dir = work.join("negative-control03");
     let mut peer = start_reference(i, &dir)?;
-    let front = front_backend(9999, None, true)?;
+    let front = serve_backend(9999, 9999, None, true)?;
     let (exit, _) = run_tck03(i, &dir, &format!("http://127.0.0.1:{front}/"))?;
     peer.alive()?;
     let positive = reports(&work.join("control03"))?;
@@ -161,15 +162,26 @@ fn binding_passes(reports: &Reports, binding: &str) -> usize {
         .count()
 }
 
-fn subject(i: &Instrument, work: &Path) -> Res<String> {
-    // Preserve the product's registered backend and operator flow. Only the selected kit changes.
+fn subject(
+    i: &Instrument,
+    work: &Path,
+    counts: &mut serde_json::Map<String, Value>,
+) -> Res<String> {
+    // The product's operator flow (register, connect, approve, the credential front) before upstream's 0.3 reference
+    // agent (a2a-java's tck server), unmodified: the agent upstream runs the kit's task-lifecycle cases against
+    // (a task that is still running when it is cancelled, continued or read; PM ruling 1 Dec).
+    // Port 9999 is free again: the control legs ended.
     let Deployed {
         mut busbar,
         ports,
         dir,
         findings,
         _backend,
-    } = deploy(&|dir| start_sut(i, dir), work, false)?;
+    } = deploy(
+        &|dir| start_reference(i, dir).map(|peer| ReferenceAgent::shared((peer, 9999))),
+        work,
+        Judge::Tck03,
+    )?;
     let (exit, summary) = run_tck03(
         i,
         &dir.join("tck03"),
@@ -179,9 +191,8 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     let emitted_failure = summary["failed"]
         .as_array()
         .is_none_or(|rows| !rows.is_empty());
-    let mut counts = serde_json::Map::new();
     counts.insert("v0_3".into(), summary);
-    write_counts(&counts);
+    write_counts(counts);
     let reports = reports(&dir.join("tck03"))?;
     let failed = reports.iter().any(|(_, report)| {
         report["tests"]
@@ -209,11 +220,15 @@ fn subject(i: &Instrument, work: &Path) -> Res<String> {
     Ok("the full 0.3 kit passed the product".into())
 }
 
-pub(super) fn run(i: &Instrument, work: &Path) -> Vec<(&'static str, Res<String>)> {
+pub(super) fn run(
+    i: &Instrument,
+    work: &Path,
+    counts: &mut serde_json::Map<String, Value>,
+) -> Vec<(&'static str, Res<String>)> {
     // A reference failure must not prevent either of the other legs from producing evidence.
     vec![
         ("control", control(i, work)),
         ("negative-control", negative(i, work)),
-        ("subject", subject(i, work)),
+        ("subject", subject(i, work, counts)),
     ]
 }

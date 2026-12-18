@@ -20,7 +20,9 @@
     )
 )]
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
+
+use busbar_plugin_sdk::secure::SecureVec;
 
 use crate::ir::{Op, Request, RpcFail};
 use crate::wkt::{value::Kind, Struct, Timestamp, Value};
@@ -324,53 +326,86 @@ impl Normal for pb::AgentCard {
     }
 }
 
-/// Decode the method-specific prost model once and apply the SDK normalization before reading IR fields.
-pub(crate) fn read_request(op: Op, bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail> {
+/// Decode the method-specific prost model once, normalize it, and append its ProtoJSON object to `out`.
+pub(crate) fn write_request_json(
+    op: Op,
+    bytes: &[u8],
+    out: &mut dyn std::io::Write,
+) -> Result<(), RpcFail> {
     match op {
-        Op::Send | Op::Stream => read_model::<pb::SendMessageRequest>(bytes),
-        Op::GetTask => read_model::<pb::GetTaskRequest>(bytes),
-        Op::ListTasks => read_model::<pb::ListTasksRequest>(bytes),
-        Op::CancelTask => read_model::<pb::CancelTaskRequest>(bytes),
-        Op::Subscribe => read_model::<pb::SubscribeToTaskRequest>(bytes),
-        Op::PushSet => read_model::<pb::TaskPushNotificationConfig>(bytes),
-        Op::PushGet => read_model::<pb::GetTaskPushNotificationConfigRequest>(bytes),
-        Op::PushList => read_model::<pb::ListTaskPushNotificationConfigsRequest>(bytes),
-        Op::PushDelete => read_model::<pb::DeleteTaskPushNotificationConfigRequest>(bytes),
-        Op::ExtendedCard => read_model::<pb::GetExtendedAgentCardRequest>(bytes),
+        Op::Send | Op::Stream => write_model::<pb::SendMessageRequest>(bytes, out),
+        Op::GetTask => write_model::<pb::GetTaskRequest>(bytes, out),
+        Op::ListTasks => write_model::<pb::ListTasksRequest>(bytes, out),
+        Op::CancelTask => write_model::<pb::CancelTaskRequest>(bytes, out),
+        Op::Subscribe => write_model::<pb::SubscribeToTaskRequest>(bytes, out),
+        Op::PushSet => write_model::<pb::TaskPushNotificationConfig>(bytes, out),
+        Op::PushGet => write_model::<pb::GetTaskPushNotificationConfigRequest>(bytes, out),
+        Op::PushList => write_model::<pb::ListTaskPushNotificationConfigsRequest>(bytes, out),
+        Op::PushDelete => write_model::<pb::DeleteTaskPushNotificationConfigRequest>(bytes, out),
+        Op::ExtendedCard => write_model::<pb::GetExtendedAgentCardRequest>(bytes, out),
         Op::Card => Err(RpcFail::invalid_params(
             "this operation is never sent to an agent",
         )),
     }
 }
 
-fn read_model<M>(bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail>
+/// Decode the method-specific prost model once and apply the SDK normalization before reading IR fields.
+pub(crate) fn read_request(op: Op, bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail> {
+    with_scratch(|json| {
+        write_request_json(op, bytes, json)?;
+        if crate::json::exceeds_max_depth(json.as_slice(), crate::json::MAX_JSON_DEPTH) {
+            return Err(RpcFail::invalid_params("JSON nesting depth exceeded"));
+        }
+        sonic_rs::from_slice(json.as_slice()).map_err(RpcFail::invalid_params_detail)
+    })
+}
+
+fn write_model<M>(bytes: &[u8], out: &mut dyn std::io::Write) -> Result<(), RpcFail>
 where
     M: prost::Message + Default + Normal + serde::Serialize,
 {
     // A message that is not the method's request is the caller's fault: INVALID_ARGUMENT, never INTERNAL.
     let mut message = M::decode(bytes).map_err(RpcFail::invalid_params_detail)?;
     message.normal().map_err(RpcFail::invalid_params_detail)?;
-    with_json(&message, |json| {
-        sonic_rs::from_slice(json).map_err(RpcFail::invalid_params_detail)
+    sonic_rs::to_writer_io(out, &message).map_err(RpcFail::invalid_params_detail)
+}
+
+/// Peak capacity retained on the thread-local JSON conversion buffer; larger spikes are released on exit.
+const JSON_BUF_KEEP_CAP: usize = 16 * 1024;
+
+thread_local! {
+    /// The JSON text a model conversion passes through: one wiping buffer per thread, cleared and
+    /// bounded on exit (none runs inside another), so payload bytes never linger and peak spikes
+    /// are released back to the allocator.
+    static JSON: RefCell<SecureVec> = RefCell::new(SecureVec::new());
+}
+
+/// Wipes and bounds the thread-local JSON buffer on every exit path (normal return, error, or unwind).
+struct WipeOnExit<'a>(RefMut<'a, SecureVec>);
+
+impl Drop for WipeOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+        self.0.shrink_when_empty(JSON_BUF_KEEP_CAP);
+    }
+}
+
+fn with_scratch<T>(then: impl FnOnce(&mut SecureVec) -> Result<T, RpcFail>) -> Result<T, RpcFail> {
+    JSON.with(|buffer| {
+        let mut guard = WipeOnExit(buffer.borrow_mut());
+        guard.0.clear();
+        then(&mut guard.0)
     })
 }
 
-thread_local! {
-    /// The JSON text a model conversion passes through: one buffer per thread, cleared and refilled by
-    /// every conversion (none runs inside another), so a call writes into capacity an earlier call grew.
-    static JSON: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Serialize `value` into the thread's reused JSON buffer and hand the text to `then`.
+/// Serialize `value` into the thread's reused wiping JSON buffer and hand the text to `then`.
 fn with_json<T>(
     value: &impl serde::Serialize,
     then: impl FnOnce(&[u8]) -> Result<T, RpcFail>,
 ) -> Result<T, RpcFail> {
-    JSON.with(|buffer| {
-        let mut json = buffer.borrow_mut();
-        json.clear();
-        sonic_rs::to_writer(&mut *json, value).map_err(RpcFail::invalid_params_detail)?;
-        then(&json)
+    with_scratch(|json| {
+        sonic_rs::to_writer_io(&mut *json, value).map_err(RpcFail::invalid_params_detail)?;
+        then(json.as_slice())
     })
 }
 
@@ -382,6 +417,11 @@ fn with_json<T>(
 /// `from_slice` without raw numbers: integers still arrive exact (u64/i64), and the whole input must be
 /// one UTF-8 JSON document, as `from_slice` requires.
 fn from_proto_json<M: serde::de::DeserializeOwned>(json: &[u8]) -> sonic_rs::Result<M> {
+    if crate::json::exceeds_max_depth(json, crate::json::MAX_JSON_DEPTH) {
+        return Err(<sonic_rs::Error as serde::de::Error>::custom(
+            "JSON nesting exceeds limit",
+        ));
+    }
     let text = std::str::from_utf8(json).map_err(<sonic_rs::Error as serde::de::Error>::custom)?;
     let mut de = sonic_rs::Deserializer::from_str(text);
     let message = de.deserialize()?;
@@ -389,18 +429,16 @@ fn from_proto_json<M: serde::de::DeserializeOwned>(json: &[u8]) -> sonic_rs::Res
     Ok(message)
 }
 
-fn encode<M>(value: &impl serde::Serialize) -> Result<Vec<u8>, RpcFail>
+fn encode_json<M>(bytes: &[u8]) -> Result<Vec<u8>, RpcFail>
 where
     M: prost::Message + Normal + serde::de::DeserializeOwned,
 {
-    with_json(value, |bytes| {
-        let mut message: M = from_proto_json(bytes)
-            .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
-        message
-            .normal()
-            .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
-        Ok(message.encode_to_vec())
-    })
+    let mut message: M = from_proto_json(bytes)
+        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
+    message
+        .normal()
+        .map_err(|_| RpcFail::refused(500, "the answer could not be rendered as ProtoJSON"))?;
+    Ok(message.encode_to_vec())
 }
 
 /// Write the typed request as the normalized protobuf message for its service method.
@@ -452,16 +490,59 @@ where
     Ok(message.encode_to_vec())
 }
 
+fn write_answer_json(op: Op, json: &[u8]) -> Result<Vec<u8>, RpcFail> {
+    match op {
+        Op::Send => encode_json::<pb::SendMessageResponse>(json),
+        Op::Stream | Op::Subscribe => encode_json::<pb::StreamResponse>(json),
+        Op::GetTask | Op::CancelTask => encode_json::<pb::Task>(json),
+        Op::ListTasks => encode_json::<pb::ListTasksResponse>(json),
+        Op::PushSet | Op::PushGet => encode_json::<pb::TaskPushNotificationConfig>(json),
+        Op::PushList => encode_json::<pb::ListTaskPushNotificationConfigsResponse>(json),
+        Op::ExtendedCard | Op::Card => encode_json::<pb::AgentCard>(json),
+        Op::PushDelete => Ok(Vec::new()),
+    }
+}
+
 /// Render either typed event fields or the relay's strict ProtoJSON reply with the same prost model.
 pub(crate) fn write_answer(op: Op, value: &impl serde::Serialize) -> Result<Vec<u8>, RpcFail> {
-    match op {
-        Op::Send => encode::<pb::SendMessageResponse>(value),
-        Op::Stream | Op::Subscribe => encode::<pb::StreamResponse>(value),
-        Op::GetTask | Op::CancelTask => encode::<pb::Task>(value),
-        Op::ListTasks => encode::<pb::ListTasksResponse>(value),
-        Op::PushSet | Op::PushGet => encode::<pb::TaskPushNotificationConfig>(value),
-        Op::PushList => encode::<pb::ListTaskPushNotificationConfigsResponse>(value),
-        Op::ExtendedCard | Op::Card => encode::<pb::AgentCard>(value),
-        Op::PushDelete => Ok(Vec::new()),
+    if op == Op::PushDelete {
+        return Ok(Vec::new());
+    }
+    with_json(value, |json| write_answer_json(op, json))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_proto_json_refuses_excessive_nesting_depth() {
+        let deep = format!(
+            "{{\"metadata\":{{\"x\":{}{}}}}}",
+            "[".repeat(crate::json::MAX_JSON_DEPTH + 1),
+            "]".repeat(crate::json::MAX_JSON_DEPTH + 1)
+        );
+        assert!(from_proto_json::<pb::SendMessageRequest>(deep.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn with_json_wipes_and_shrinks_thread_local_buffer_on_exit() {
+        let payload = "s".repeat(JSON_BUF_KEEP_CAP * 4);
+        let res: Result<usize, RpcFail> = with_json(&payload, |bytes| Ok(bytes.len()));
+        assert!(res.unwrap() > JSON_BUF_KEEP_CAP * 4);
+        JSON.with(|buf| {
+            let b = buf.borrow();
+            assert!(b.is_empty());
+            assert!(b.capacity() <= JSON_BUF_KEEP_CAP);
+        });
+
+        let err: Result<(), RpcFail> =
+            with_json(&payload, |_| Err(RpcFail::invalid_params("boom")));
+        assert!(err.is_err());
+        JSON.with(|buf| {
+            let b = buf.borrow();
+            assert!(b.is_empty());
+            assert!(b.capacity() <= JSON_BUF_KEEP_CAP);
+        });
     }
 }

@@ -222,6 +222,20 @@ fn a_task_verb_names_its_task_by_path_on_http_json_and_by_params_elsewhere() {
         (subscribe.method, subscribe.path.as_str()),
         ("POST", "/tasks/far%20task:subscribe")
     );
+    let subscribe_v03 = request(
+        Op::Subscribe,
+        JSONRPC_V03,
+        REST_V03,
+        br#"{"jsonrpc":"2.0","id":3,"method":"tasks/resubscribe","params":{"id":"far task"}}"#,
+        "",
+        Some("3"),
+        None,
+    )
+    .expect("spelled");
+    assert_eq!(
+        (subscribe_v03.method, subscribe_v03.path.as_str()),
+        ("POST", "/v1/tasks/far%20task:subscribe")
+    );
 }
 
 #[test]
@@ -248,6 +262,60 @@ fn translated_tenant_is_one_path_segment_on_the_v1_http_binding() {
     }
     let bad = br#"{"params":{"tenant":"..","id":"remote"}}"#;
     assert!(request(Op::GetTask, JSONRPC_V10, REST_V10, bad, "", Some("7"), None).is_err());
+}
+
+#[test]
+fn request_bound_refuses_cross_tenant_substitution() {
+    let binding = Some(crate::leg::TaskBinding {
+        far: "far-1",
+        tenant: Some("tenant-a"),
+    });
+    let same = br#"{"params":{"tenant":"tenant-a","name":"tasks/ours"}}"#;
+    let ok = crate::leg::request_bound(
+        Op::GetTask,
+        JSONRPC_V10,
+        REST_V10,
+        same,
+        "",
+        Some("1"),
+        binding,
+    )
+    .expect("matching tenant passes");
+    assert_eq!(ok.path, "/tenant-a/tasks/far-1");
+
+    for wrong in [
+        br#"{"params":{"tenant":"tenant-b","id":"ours"}}"#.as_slice(),
+        br#"{"params":{"id":"ours"}}"#.as_slice(),
+    ] {
+        let err = crate::leg::request_bound(
+            Op::GetTask,
+            JSONRPC_V10,
+            REST_V10,
+            wrong,
+            "",
+            Some("1"),
+            binding,
+        )
+        .expect_err("mismatched or stripped tenant must be refused");
+        assert_eq!(err.reason, "TASK_NOT_FOUND");
+    }
+
+    let untenanted = Some(crate::leg::TaskBinding {
+        far: "far-1",
+        tenant: None,
+    });
+    let injected = br#"{"params":{"tenant":"tenant-b","id":"ours"}}"#;
+    let err = crate::leg::request_bound(
+        Op::GetTask,
+        JSONRPC_V10,
+        REST_V10,
+        injected,
+        "",
+        Some("1"),
+        untenanted,
+    )
+    .expect_err("injecting a tenant onto an untenanted task must be refused");
+    assert_eq!(err.reason, "TASK_NOT_FOUND");
 }
 
 #[test]
@@ -382,9 +450,10 @@ fn translated_task_verbs_use_the_rewritten_resource_name_or_the_explicit_id() {
             let root = json::parse(&body).expect("request");
             let parsed = proto::parse_rpc(&root).expect("task");
             assert_eq!(parsed.task.as_deref(), Some(held_task));
-            let spliced = crate::task::to_agent(op, true, &root, Some((held_task, far_task)), 1024)
-                .expect("in budget")
-                .expect("rewritten to agent task");
+            let spliced =
+                crate::task::to_agent(op, true, true, &root, Some((held_task, far_task)), 1024)
+                    .expect("in budget")
+                    .expect("rewritten to agent task");
             let send =
                 |to| request(op, JSONRPC_V10, to, &spliced, "", Some("1"), None).expect("spelled");
 
@@ -449,6 +518,35 @@ fn a_send_s_configuration_maps_blocking_to_return_immediately() {
     );
 }
 
+/// An A2A 0.3 part names its kind (A2A 0.3.0 section 6.5): one that names none, or another word, is refused
+/// InvalidParams, never read by the members it carries into another version's part (a2a-tck 0.3
+/// `test_unsupported_part_kind`).
+#[test]
+fn an_a2a_0_3_part_that_names_no_kind_is_invalid_params() {
+    for part in [
+        r#"{"type":"unsupported_type","text":"x"}"#,
+        r#"{"kind":"image","text":"x"}"#,
+        r#"{}"#,
+    ] {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"message/send","params":{{"message":{{"kind":"message","messageId":"m","role":"user","parts":[{part}]}}}}}}"#
+        );
+        let fail = request(
+            Op::Send,
+            JSONRPC_V03,
+            REST_V10,
+            body.as_bytes(),
+            "",
+            Some("1"),
+            None,
+        )
+        .expect_err(part);
+        assert_eq!((fail.http, fail.code), (400, -32602), "{part}");
+    }
+    let tagged = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","messageId":"m","role":"user","parts":[{"kind":"text","text":"x"},{"kind":"data","data":{"a":1}}]}}}"#;
+    assert!(request(Op::Send, JSONRPC_V03, REST_V10, tagged, "", Some("1"), None).is_ok());
+}
+
 #[test]
 fn unary_sends_carry_the_callers_default_across_versions() {
     for (source, to, key) in [
@@ -472,7 +570,7 @@ fn unary_sends_carry_the_callers_default_across_versions() {
     // Proto3 drops an explicitly false scalar when the request is decoded back to ProtoJSON.
     let (_, frame) = grpc::request_frame(
         Op::Send,
-        br#"{"message":{},"configuration":{"returnImmediately":false}}"#,
+        br#"{"message":{"messageId":"m-1","role":"ROLE_USER","parts":[{"text":"hi"}]},"configuration":{"returnImmediately":false}}"#,
     )
     .expect("frame");
     let rpc = grpc::compose("/lf.a2a.v1.A2AService/SendMessage", &frame).expect("gRPC caller");
@@ -484,7 +582,8 @@ fn unary_sends_carry_the_callers_default_across_versions() {
 
 #[test]
 fn part_data_null_survives_both_grpc_encoders_as_a_selected_oneof() {
-    let message = br#"{"message":{"parts":[{"data":null},{}]}}"#;
+    let message =
+        br#"{"message":{"messageId":"m-1","role":"ROLE_USER","parts":[{"data":null},{}]}}"#;
     let (_, frame) = grpc::request_frame(Op::Send, message).expect("request frame");
     let rpc = grpc::compose("/lf.a2a.v1.A2AService/SendMessage", &frame).expect("gRPC caller");
     let params: serde_json::Value = serde_json::from_slice(&rpc).expect("JSON");
@@ -614,7 +713,10 @@ fn rest_error_selects_a_recognized_a2a_error_info() {
         "@type":"type.googleapis.com/google.rpc.ErrorInfo", "domain":"a2a-protocol.org", "reason":"TASK_NOT_FOUND"
     }));
     let (status, answered) = translate(&refusal);
-    assert_eq!(status, 404);
+    assert_eq!(
+        status, 200,
+        "a JSON-RPC 1.0 caller reads an A2A error at 200"
+    );
     assert_eq!(answered["error"]["code"], -32001);
 }
 
@@ -659,7 +761,10 @@ fn a_grpc_agent_s_status_is_the_caller_s_a2a_error() {
     let End::Whole { status, body, .. } = answer.end() else {
         panic!("a whole answer");
     };
-    assert_eq!(status, 404);
+    assert_eq!(
+        status, 200,
+        "a JSON-RPC 1.0 caller reads an A2A error at 200"
+    );
     let answered: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
     assert_eq!(answered["error"]["code"], -32001);
     assert_eq!(
@@ -735,7 +840,10 @@ fn grpc_error_info_is_dropped_and_the_status_alone_decides_the_error() {
             panic!("a whole answer");
         };
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(status, http, "{code}");
+        assert_eq!(
+            status, 200,
+            "{code}: a JSON-RPC 1.0 caller reads the error at 200, not {http}"
+        );
         assert_eq!(body["error"]["code"], expected, "{code}");
         assert_eq!(body["error"]["message"], message, "{code}");
     }
@@ -915,7 +1023,7 @@ fn grpc_task_answers_use_the_method_envelope() {
             );
             assert!(!answer.take_output().unwrap().unread);
         } else {
-            assert_eq!(status, 502);
+            assert_eq!(status, 200);
             assert_eq!(body["error"]["code"], -32006);
             assert_unread_answer(&mut answer);
         }
@@ -1005,7 +1113,7 @@ fn grpc_answers_need_valid_completion_status_after_complete_messages() {
             assert_eq!(status, 200);
             assert_eq!(body["result"]["id"], "t");
         } else {
-            assert_eq!(status, 502);
+            assert_eq!(status, 200);
             assert_eq!(body["error"]["code"], -32006);
         }
 
@@ -1498,7 +1606,10 @@ fn same_leg_unknown_fields_and_malformed_json_are_explicitly_unread() {
     let End::Whole { status, body, .. } = answer.end() else {
         panic!("whole reply")
     };
-    assert_eq!(status, 502);
+    assert_eq!(
+        status, 200,
+        "an A2A 1.0 JSON-RPC caller reads InvalidAgentResponse at 200"
+    );
     let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON-RPC error");
     assert_eq!(body["error"]["code"], -32006);
     assert!(body.get("result").is_none());
@@ -1518,7 +1629,7 @@ fn same_leg_screen_refuses_repeated_keys_and_ambiguous_events() {
         panic!("whole reply")
     };
     assert_ne!(body, whole);
-    assert_eq!(status, 502);
+    assert_eq!(status, 200);
     assert!(answer.take_output().unwrap().unread);
 
     let mut stream = Answer::new(Op::Stream, JSONRPC_V10, JSONRPC_V10, Some("7"));
@@ -1644,7 +1755,7 @@ fn output_gate_projects_rejected_wrappers_as_unread() {
             panic!("a whole answer");
         };
         let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON-RPC answer");
-        assert_eq!(status, 502, "{payload}");
+        assert_eq!(status, 200, "{payload}");
         assert_eq!(body["error"]["code"], -32006, "{payload}");
         assert!(body.get("result").is_none());
         assert_unread_answer(&mut answer);
@@ -1713,3 +1824,6 @@ fn a_grpc_agent_s_message_never_reaches_the_caller() {
         }
     }
 }
+
+#[path = "grpc_only_agent_tests.rs"]
+mod grpc_only_agent_tests;

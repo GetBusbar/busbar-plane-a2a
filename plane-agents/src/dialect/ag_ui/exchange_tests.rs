@@ -298,3 +298,74 @@ fn an_attempt_failed_before_commit_states_no_usage() {
     exchange.settle(&mut settled).unwrap();
     assert!(usages(&settled).is_empty());
 }
+
+/// Every `{"kind":"end"}` line the OUTPUT records in `out` state.
+fn ends(out: &Reply) -> usize {
+    Records::new(out.as_bytes())
+        .map(Result::unwrap)
+        .filter(|r| r.tag == tag::OUTPUT)
+        .map(|r| {
+            std::str::from_utf8(r.body)
+                .unwrap()
+                .matches(r#"{"kind":"end"}"#)
+                .count()
+        })
+        .sum()
+}
+
+/// The OUTPUT a hook screens states the response's end once, at its end: a RUN_FINISHED (of an earlier run in the
+/// same stream, or of the requested run in a piece before the upstream's end) is the run's completed state, never a
+/// second end.
+#[test]
+fn the_projection_states_end_once_at_the_end_of_the_response() {
+    let mut exchange = opened();
+    let mut out = Reply::new();
+    exchange
+        .piece(
+            plane::P_HEAD,
+            head("text/event-stream").as_bytes(),
+            &mut out,
+        )
+        .unwrap();
+    exchange
+        .piece(
+            plane::P_BODY | plane::P_END,
+            include_bytes!("fixtures/events.sse"),
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(ends(&out), 1, "two runs finished, one response ended");
+    let output: Vec<u8> = Records::new(out.as_bytes())
+        .map(Result::unwrap)
+        .filter(|r| r.tag == tag::OUTPUT)
+        .flat_map(|r| r.body.to_vec())
+        .collect();
+    let text = std::str::from_utf8(&output).unwrap();
+    assert!(text.trim_end().ends_with(r#"{"kind":"end"}"#), "{text}");
+
+    let mut exchange = opened();
+    exchange
+        .piece(
+            plane::P_HEAD,
+            head("text/event-stream").as_bytes(),
+            &mut Reply::new(),
+        )
+        .unwrap();
+    let mut body = Reply::new();
+    exchange
+        .piece(
+            plane::P_BODY,
+            b"data: {\"type\":\"RUN_STARTED\",\"threadId\":\"thread-1\",\"runId\":\"run-1\"}\n\n\
+              data: {\"type\":\"RUN_FINISHED\",\"threadId\":\"thread-1\",\"runId\":\"run-1\"}\n\n",
+            &mut body,
+        )
+        .unwrap();
+    let mut end = Reply::new();
+    exchange.piece(plane::P_END, b"", &mut end).unwrap();
+    assert_eq!(
+        ends(&body),
+        0,
+        "the run finished; the response has not ended"
+    );
+    assert_eq!(ends(&end), 1, "the response ended once");
+}
