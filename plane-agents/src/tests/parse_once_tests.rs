@@ -5,10 +5,10 @@
 //! from it does not parse the same bytes again. The upstream body and the refusals stay what a fresh read
 //! of the body gives.
 
-use busbar_plugin_abi::host_side::host_vt;
-use busbar_plugin_abi::plane::{self, PlaneReq};
-use busbar_plugin_abi::records::Reply;
-use busbar_plugin_abi::types::{Bytes, Slice, Str};
+use busbar_plugin_sdk::host_side::host_vt;
+use busbar_plugin_sdk::plane::{self, PlaneReq};
+use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::types::{Bytes, Slice, Str};
 
 use super::{Call, Stage, TASK_REWRITE_REFUSAL};
 use crate::proto::{Binding, Op};
