@@ -5,10 +5,46 @@
 //! from it does not parse the same bytes again. The upstream body and the refusals stay what a fresh read
 //! of the body gives.
 
-use busbar_plugin_sdk::host_side::host_vt;
+use crate::sunk::Sunk as Reply;
+use busbar_plugin_sdk::host::{crypto_status, CryptoRet, Ctx, Host, HostFns};
 use busbar_plugin_sdk::plane::{self, PlaneReq};
-use busbar_plugin_sdk::records::Reply;
 use busbar_plugin_sdk::types::{Bytes, Slice, Str};
+
+static RANDOM_BYTES: [u8; 64] = [0x42; 64];
+
+extern "C" fn fixed_mono(_: Ctx<'_>) -> u64 {
+    1_000_000_000
+}
+
+extern "C" fn fixed_random<'e>(_ctx: Ctx<'e>, len: usize) -> CryptoRet<'e> {
+    if len == 0 || len > RANDOM_BYTES.len() {
+        return CryptoRet {
+            status: crypto_status::INVALID,
+            _r: 0,
+            out: Bytes::EMPTY,
+        };
+    }
+    CryptoRet {
+        status: crypto_status::OK,
+        _r: 0,
+        out: Bytes::new(&RANDOM_BYTES[..len]),
+    }
+}
+
+static HOST: Host = Host::new(
+    0,
+    HostFns {
+        now: None,
+        mono: Some(fixed_mono),
+        random: Some(fixed_random),
+        crypto: None,
+        log: None,
+        log_level: None,
+        grow: None,
+        deployment: None,
+        service: None,
+    },
+);
 
 use super::{Call, Stage, TASK_REWRITE_REFUSAL};
 use crate::proto::{Binding, Op};
@@ -69,12 +105,7 @@ fn corpus() -> Vec<(u32, &'static str, &'static [u8], bool)> {
 fn drive(a2a: &A2a, route: u32, path: &str, body: &[u8], named: bool, limit: Option<usize>) {
     let mut out = Reply::new();
     let mut call = a2a
-        .read_request(
-            &host_vt::HOST,
-            &req(route, path),
-            Bytes::new(body),
-            &mut out,
-        )
+        .read_request(&HOST, &req(route, path), body, &mut out)
         .expect("read");
     if call.responded {
         return;
@@ -151,12 +182,7 @@ fn a_send_reads_its_body_once_from_request_to_go() {
     let mut out = Reply::new();
     let p0 = parses();
     let mut call = a2a
-        .read_request(
-            &host_vt::HOST,
-            &req(route::AGENT_RPC, RPC),
-            Bytes::new(SEND),
-            &mut out,
-        )
+        .read_request(&HOST, &req(route::AGENT_RPC, RPC), SEND, &mut out)
         .expect("read");
     let p1 = parses();
     call.stage = Stage::Trusting;
