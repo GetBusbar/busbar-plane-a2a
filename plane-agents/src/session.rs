@@ -582,7 +582,7 @@ impl A2a {
     fn browser_request(
         &self,
         h: &impl HostExt,
-        req: &Req<'_>,
+        req: &impl RequestHead,
         line: BrowserLine,
         body: &[u8],
         out: &mut impl Sink,
@@ -812,11 +812,66 @@ fn verb(method: &str) -> Option<&'static str> {
         .find(|verb| method.eq_ignore_ascii_case(verb))
 }
 
+pub(crate) trait RequestHead {
+    fn route(&self) -> u32;
+    fn flags(&self) -> u32;
+    fn method(&self) -> &str;
+    fn path(&self) -> &str;
+    fn query(&self) -> &str;
+    fn headers(&self) -> impl Iterator<Item = (&str, &[u8])>;
+}
+
+impl RequestHead for Req<'_> {
+    fn route(&self) -> u32 {
+        Req::route(self)
+    }
+    fn flags(&self) -> u32 {
+        Req::flags(self)
+    }
+    fn method(&self) -> &str {
+        Req::method(self)
+    }
+    fn path(&self) -> &str {
+        Req::path(self)
+    }
+    fn query(&self) -> &str {
+        Req::query(self)
+    }
+    fn headers(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        Req::headers(self)
+    }
+}
+
+#[cfg(test)]
+impl RequestHead for plane::PlaneReq<'_> {
+    fn route(&self) -> u32 {
+        self.route
+    }
+    fn flags(&self) -> u32 {
+        self.flags
+    }
+    fn method(&self) -> &str {
+        self.method.get()
+    }
+    fn path(&self) -> &str {
+        self.path.get()
+    }
+    fn query(&self) -> &str {
+        self.query.get()
+    }
+    fn headers(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.headers
+            .get()
+            .iter()
+            .map(|p| (p.name.get(), p.value.get()))
+    }
+}
+
 impl A2a {
     fn read_request<S: Sink>(
         &self,
         h: &impl HostExt,
-        req: &Req<'_>,
+        req: &impl RequestHead,
         body: &[u8],
         out: &mut S,
     ) -> Result<Call, Fail> {
