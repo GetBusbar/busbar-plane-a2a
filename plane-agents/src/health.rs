@@ -127,23 +127,31 @@ impl Health {
         let tasks = &self.tasks[self.cursor..end];
         let mut slots = [Slot::Missing; CHAIN_BATCH];
         let slots = &mut slots[..tasks.len()];
-        for answer in Answers::new(bytes).flatten() {
-            let Answer::ChainState {
-                lookup,
-                len,
-                broken_at,
-            } = answer
-            else {
-                continue;
-            };
-            let Some(slot) = slots.get_mut(lookup as usize) else {
-                continue;
-            };
-            *slot = if matches!(slot, Slot::Missing) && broken_at <= len {
-                Slot::Valid { len, broken_at }
-            } else {
-                Slot::Invalid
-            };
+        for answer in Answers::new(bytes) {
+            match answer {
+                Ok(Answer::ChainState {
+                    lookup,
+                    len,
+                    broken_at,
+                }) => {
+                    let Some(slot) = slots.get_mut(lookup as usize) else {
+                        continue;
+                    };
+                    *slot = if matches!(slot, Slot::Missing) && broken_at <= len {
+                        Slot::Valid { len, broken_at }
+                    } else {
+                        Slot::Invalid
+                    };
+                }
+                Ok(_) => {}
+                Err(ans) => {
+                    if let Some(lookup) = ans.lookup {
+                        if let Some(slot) = slots.get_mut(lookup as usize) {
+                            *slot = Slot::Invalid;
+                        }
+                    }
+                }
+            }
         }
         for (task, slot) in tasks.iter().zip(slots.iter()) {
             match slot {
