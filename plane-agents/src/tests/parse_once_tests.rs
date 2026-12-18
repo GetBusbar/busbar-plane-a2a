@@ -167,16 +167,21 @@ fn a_read_handed_in_prepares_what_no_read_prepares() {
 
 #[test]
 fn a_send_reads_its_body_once_from_request_to_go() {
+    const NAMED_SEND: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"taskId":"t1","role":"user","parts":[{"kind":"text","text":"hello there"}]}}}"#;
     let a2a = plane();
     // Warm anything built once.
-    drive(&a2a, route::AGENT_RPC, RPC, SEND, false, None);
+    drive(&a2a, route::AGENT_RPC, RPC, NAMED_SEND, true, None);
 
     let mut out = Reply::new();
     let p0 = parses();
     let mut call =
-        in_entry(|| a2a.read_request(&HOST, &req(route::AGENT_RPC, RPC), SEND, &mut out))
+        in_entry(|| a2a.read_request(&HOST, &req(route::AGENT_RPC, RPC), NAMED_SEND, &mut out))
             .expect("read");
     let p1 = parses();
+    call.ids = Some(crate::task::Ids::held(
+        "t1".to_owned(),
+        "agent task".to_owned(),
+    ));
     call.stage = Stage::Trusting;
     let mut go_out = Reply::new();
     a2a.go(&mut call, &mut go_out).expect("go");
