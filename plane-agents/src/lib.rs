@@ -588,7 +588,6 @@ pub(crate) const AG_UI_DIALECT: &str = "ag-ui";
 // plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
 busbar_plugin_sdk::typed_plugin!(Plane, A2a, former_names: "agents,a2a,busbar-plane-a2a");
 
-
 #[cfg(test)]
 #[path = "tests/sunk.rs"]
 mod sunk;
