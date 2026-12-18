@@ -7,14 +7,16 @@
 //! words are the engine's (`Sink::ledger`, `Describe::ledger`); this module adds only the plane's whole-count
 //! scaling, and the tests read rows back with the engine's layout.
 
-use busbar_plugin_sdk::typed::plane::{Sink, MICROS};
+use busbar_plugin_sdk::typed::plane::MICROS;
 use busbar_plugin_sdk::typed::Full;
+
+use crate::wire::OutSink;
 
 #[cfg(test)]
 pub(crate) use tests::{row, LEDGER};
 
 /// One `LEDGER` row: the request's total so far of `thing`, `count` whole units.
-pub(crate) fn put<S: Sink>(out: &mut S, thing: &str, count: u64) -> Result<(), Full> {
+pub(crate) fn put(out: &mut dyn OutSink, thing: &str, count: u64) -> Result<(), Full> {
     out.ledger(thing, count.saturating_mul(MICROS))
 }
 

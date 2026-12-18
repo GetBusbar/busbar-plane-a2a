@@ -56,7 +56,8 @@ method = "POST"
 path = "/a2a"
 body = "{not json"
 identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
-status = 400
+# A JSON-RPC parse error is a served JSON-RPC response: 200, -32700 in the body (docs/a2a.md "The error vocabulary").
+status = 200
 
 [[plane.cases]]
 route = 5
@@ -65,7 +66,7 @@ method = "POST"
 path = "/a2a"
 body = ""
 identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
-status = 400
+status = 200
 
 [[plane.cases]]
 route = 5
@@ -74,7 +75,7 @@ method = "POST"
 path = "/a2a"
 body = "[]"
 identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
-status = 400
+status = 200
 
 [[plane.cases]]
 route = 5
@@ -83,7 +84,9 @@ method = "POST"
 path = "/a2a"
 body = '{"jsonrpc":"2.0","id":1,"method":"tasks/launch","params":{}}'
 identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
-status = 404
+# OURS: an A2A 0.3 slash-spelled JSON-RPC error uses HTTP 200;
+# tck03_tests pins the error envelope and -32601 code independently.
+status = 200
 
 [[plane.cases]]
 route = 5
@@ -92,7 +95,8 @@ method = "POST"
 path = "/a2a"
 body = '{"jsonrpc":"2.0","id":1,"method":"sendMessage","params":{}}'
 identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
-status = 404
+# An unknown A2A 1.0 method: MethodNotFound (-32601), answered 200 on JSON-RPC.
+status = 200
 
 [[plane.cases]]
 route = 6

@@ -8,12 +8,19 @@
 //! core's configuration, never this plane's. A fronted agent's own card is never relayed as the agent sent it: it
 //! is served rewritten to busbar's address ([`agents_at`], [`crate::fronted`]).
 
+/// Media types accepted by the gateway skill on its published interfaces.
+pub(crate) const INPUT_MODES: [&str; 2] = ["text/plain", "application/json"];
+
 /// The path every HTTP binding is published at, under `public_url`'s origin (the plane's `/a2a` routes).
 const MOUNT: &str = "/a2a";
 
 /// The A2A protocol version the published interfaces state: the card is written in v1.0's shape
 /// (`supportedInterfaces`), and gRPC is v1.0's `lf.a2a.v1` service only.
 const PROTOCOL_VERSION: &str = "1.0";
+
+/// The id of the gateway's own skill, the one skill busbar's card states (A2A requires a non-empty `skills`). It names
+/// no fronted agent.
+pub(crate) const GATEWAY_SKILL: &str = "busbar-gateway";
 
 /// The `cache-control` the card is served with (A2A v1.0 section 8.6).
 pub(crate) const CACHE_CONTROL: &str = "public, max-age=3600";
@@ -110,9 +117,17 @@ pub(crate) fn own(public_url: &str) -> Option<Vec<u8>> {
             "pushNotifications": scheme.eq_ignore_ascii_case("https"),
             "extendedAgentCard": false,
         },
-        "defaultInputModes": ["text/plain", "application/json"],
+        "defaultInputModes": INPUT_MODES,
         "defaultOutputModes": ["text/plain", "application/json"],
-        "skills": [],
+        // A2A requires at least one skill. This is the gateway's own: relaying a task to a fronted agent the
+        // caller is authorised for. It names no fronted agent.
+        "skills": [{
+            "id": GATEWAY_SKILL,
+            "name": "A2A gateway",
+            "description": "Relays A2A tasks to the agents busbar fronts for the authorised caller, \
+                            metering and recording every task.",
+            "tags": ["gateway", "a2a"],
+        }],
     });
     sonic_rs::to_vec(&card).ok()
 }

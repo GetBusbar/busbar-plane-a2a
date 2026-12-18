@@ -155,6 +155,14 @@ impl RpcFail {
             format!("the request body must be application/json, not {media}"),
         )
     }
+    pub(crate) fn unsupported_part_media(media: &str) -> Self {
+        Self::new(
+            -32005,
+            "CONTENT_TYPE_NOT_SUPPORTED",
+            415,
+            format!("unsupported message part media type: {media}"),
+        )
+    }
     /// PushNotificationNotSupported: busbar holds and relays no push notification config.
     pub(crate) fn push_not_supported(detail: &str) -> Self {
         Self::new(-32003, "PUSH_NOTIFICATION_NOT_SUPPORTED", 400, detail)

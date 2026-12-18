@@ -10,6 +10,7 @@ use super::stream::{failure_output, RunFrame, RunStream, RunSubmission, RUN_ERRO
 use super::BrowserLine;
 use crate::attempt::{classify, Verdict};
 use crate::ir::OutputAnswer;
+use crate::wire::OutSink;
 use crate::{json, wire, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
 const SSE: &str = "text/event-stream";
@@ -77,7 +78,7 @@ impl RunExchange {
         line: BrowserLine,
         base: &str,
         screen: bool,
-        out: &mut impl Sink,
+        out: &mut dyn OutSink,
     ) -> Result<Self, Fail> {
         let chat = match line {
             BrowserLine::Run => None,
@@ -102,6 +103,11 @@ impl RunExchange {
 
     /// Consume a FROM_UPSTREAM callback. Frames and their output facts travel in the same answer.
     pub fn piece(&mut self, flags: u32, bytes: &[u8], out: &mut impl Sink) -> Result<(), Fail> {
+        self.piece_dyn(flags, bytes, out)
+    }
+
+    #[inline(never)]
+    fn piece_dyn(&mut self, flags: u32, bytes: &[u8], out: &mut dyn OutSink) -> Result<(), Fail> {
         if self.stream.is_none() {
             return Ok(());
         }
@@ -196,6 +202,10 @@ impl RunExchange {
     /// Totals already stated are not repeated, and an attempt that failed before the client saw anything
     /// (core retries it or refuses the call) states nothing, as at its failure.
     pub fn settle(&mut self, out: &mut impl Sink) -> Result<(), Fail> {
+        self.settle_dyn(out)
+    }
+
+    fn settle_dyn(&mut self, out: &mut dyn OutSink) -> Result<(), Fail> {
         if self.sent == 0 || (self.stream.is_none() && !self.committed) {
             return Ok(());
         }
@@ -203,7 +213,7 @@ impl RunExchange {
     }
 
     /// RESPOND and the content type at the first client byte; the chat line names its stream.
-    fn commit(&mut self, out: &mut impl Sink) -> Result<(), Fail> {
+    fn commit(&mut self, out: &mut dyn OutSink) -> Result<(), Fail> {
         let committed = self.committed;
         wire::commit(&mut self.head, &mut self.committed, out)?;
         if !committed && self.committed && self.chat.is_some() {
@@ -213,7 +223,7 @@ impl RunExchange {
         Ok(())
     }
 
-    fn header(&mut self, bytes: &[u8], out: &mut impl Sink) -> Result<bool, Fail> {
+    fn header(&mut self, bytes: &[u8], out: &mut dyn OutSink) -> Result<bool, Fail> {
         if let Some((status, media, delay)) = wire::upstream_head(bytes) {
             let verdict = classify(status, delay.as_deref());
             if verdict.verdict != plane::ATT_OK {
@@ -251,7 +261,7 @@ impl RunExchange {
         Ok(false)
     }
 
-    fn attempt_failure(&self, out: &mut impl Sink, class: u32) -> Result<(), Fail> {
+    fn attempt_failure(&self, out: &mut dyn OutSink, class: u32) -> Result<(), Fail> {
         wire::attempt(
             out,
             Verdict {
@@ -264,7 +274,7 @@ impl RunExchange {
     }
 
     /// The running totals as LEDGER rows, unless they are the ones last stated.
-    fn usage(&mut self, out: &mut impl Sink) -> Result<(), Fail> {
+    fn usage(&mut self, out: &mut dyn OutSink) -> Result<(), Fail> {
         let totals = (self.sent, self.received);
         if self.stated == Some(totals) {
             return Ok(());

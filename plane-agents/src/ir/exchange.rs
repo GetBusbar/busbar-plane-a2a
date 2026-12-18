@@ -9,11 +9,25 @@ use super::{
 };
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
+pub(crate) enum TenantValue<'a> {
+    Raw(&'a Value),
+    Resolved(String),
+}
+
+impl TenantValue<'_> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Raw(v) => v.as_str(),
+            Self::Resolved(s) => Some(s.as_str()),
+        }
+    }
+}
+
 pub(crate) struct Request<'a> {
     pub(crate) op: Op,
     params: Params<'a>,
     /// The tenant an HTTP+JSON route names in its path rather than its body.
-    route_tenant: Option<&'a Value>,
+    route_tenant: Option<TenantValue<'a>>,
 }
 
 enum Params<'a> {
@@ -30,11 +44,14 @@ enum Field<'a> {
     HistoryLength(&'a Value),
     Metadata(&'a Value),
     Tenant(&'a Value),
+    /// The bound tenant recovered from a caller's task record when a REST v1 path omitted it.
+    ResolvedTenant(String),
 }
 
 impl<'a> Request<'a> {
     /// `source_v1` is the caller's version and `target_v1` the agent's: a unary send that changes version states
-    /// its execution mode explicitly, since the two versions default it differently.
+    /// its execution mode explicitly, since the two versions default it differently. An A2A 0.3 message whose part
+    /// names no 0.3 kind is refused InvalidParams ([`v03_parts_tagged`]).
     pub(crate) fn read(
         op: Op,
         params: Option<&'a Value>,
@@ -69,11 +86,20 @@ impl<'a> Request<'a> {
                         Field::Id(v)
                     }
                     "historyLength" if op == Op::GetTask => Field::HistoryLength(v),
-                    "tenant" => Field::Tenant(v),
+                    "tenant" if source_v1 => Field::Tenant(v),
                     _ => return None,
                 })
             })
             .collect();
+        if !source_v1
+            && fields
+                .iter()
+                .any(|f| matches!(f, Field::Message(m) if !v03_parts_tagged(m)))
+        {
+            return Err(RpcFail::invalid_params(
+                "an A2A 0.3 message part names its kind: text, file or data",
+            ));
+        }
         if include_default && !fields.iter().any(|f| matches!(f, Field::Configuration(_))) {
             fields.push(Field::Configuration(read_configuration(
                 None, source_v1, true,
@@ -124,13 +150,36 @@ impl<'a> Request<'a> {
         }
     }
 
+    /// The tenant named in the request's fields or route, if any.
+    pub(crate) fn tenant(&self) -> Option<&'a Value> {
+        match &self.route_tenant {
+            Some(TenantValue::Raw(v)) => Some(*v),
+            _ => self.fields().iter().find_map(|f| match f {
+                Field::Tenant(v) => Some(*v),
+                _ => None,
+            }),
+        }
+    }
+
+    /// Carry the bound tenant recovered from a caller's task record onto outbound translations.
+    pub(crate) fn resolve_tenant(&mut self, tenant: String) {
+        if let Params::Fields(fields) = &mut self.params {
+            fields.retain(|f| !matches!(f, Field::Tenant(_) | Field::ResolvedTenant(_)));
+            fields.push(Field::ResolvedTenant(tenant));
+        }
+    }
+
     /// Move the body's tenant to the route (`keep`), or drop it: an HTTP+JSON agent takes it in its path only.
     pub(crate) fn tenant_to_route(&mut self, keep: bool) {
         if let Params::Fields(fields) = &mut self.params {
             let mut tenant = None;
-            fields.retain(|f| match f {
+            fields.retain_mut(|f| match f {
                 Field::Tenant(v) => {
-                    tenant = Some(*v);
+                    tenant = Some(TenantValue::Raw(v));
+                    false
+                }
+                Field::ResolvedTenant(s) => {
+                    tenant = Some(TenantValue::Resolved(std::mem::take(s)));
                     false
                 }
                 _ => true,
@@ -140,8 +189,8 @@ impl<'a> Request<'a> {
     }
 
     /// The tenant the route names, if any.
-    pub(crate) fn route_tenant(&self) -> Option<&'a Value> {
-        self.route_tenant
+    pub(crate) fn route_tenant(&self) -> Option<&TenantValue<'a>> {
+        self.route_tenant.as_ref()
     }
 
     pub(crate) fn history_length(&self) -> Option<u64> {
@@ -190,7 +239,8 @@ impl<'a> Request<'a> {
                 Field::HistoryLength(v) => map.serialize_entry("historyLength", v)?,
                 Field::Metadata(v) => map.serialize_entry("metadata", v)?,
                 Field::Tenant(v) if v1 => map.serialize_entry("tenant", v)?,
-                Field::Tenant(_) => {}
+                Field::ResolvedTenant(t) if v1 => map.serialize_entry("tenant", t)?,
+                Field::Tenant(_) | Field::ResolvedTenant(_) => {}
             }
         }
         map.end()
@@ -248,6 +298,18 @@ pub(crate) const PAYLOAD_ARMS: [(&str, Payload); 4] = [
     ("statusUpdate", Payload::StatusUpdate),
     ("artifactUpdate", Payload::ArtifactUpdate),
 ];
+
+/// Every part of an A2A 0.3 message names its kind, `text`, `file` or `data` (A2A 0.3.0 section 6.5: `Part` is the
+/// union of the three, each tagged by its `kind`). A part with no kind, or another word, is no part of the version
+/// the caller spoke: it is refused, never read by whichever members it happens to carry.
+fn v03_parts_tagged(message: &Message<'_>) -> bool {
+    message.0.iter().all(|field| match field {
+        MessageField::Parts(parts) => parts
+            .iter()
+            .all(|part| matches!(part.tag, Some("text" | "file" | "data"))),
+        _ => true,
+    })
+}
 
 pub(crate) fn payload_of(value: &Value) -> (Payload, &Value) {
     for (name, payload) in PAYLOAD_ARMS {

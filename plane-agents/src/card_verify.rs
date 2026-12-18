@@ -12,6 +12,8 @@ use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::typed::plane::{Sink, Staged};
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 
+use crate::wire::OutSink;
+
 /// The card member that holds its signatures, and is not itself signed.
 const SIGNATURES: &str = "signatures";
 
@@ -71,8 +73,8 @@ fn signatures<'a>(parsed: &Value, card: &'a [u8]) -> Result<sonic_rs::LazyValue<
 /// State TRUST(TRUST_VERIFY) for `agent`'s `card` under `check`: TR_PARTY the agent, TR_PAYLOAD
 /// [`payload`], TR_SIGNATURES [`signatures`]. Nothing is stated for a card that cannot be verified
 /// ([`Asked::Refused`]): a card with no signatures is a failed sighting without asking.
-pub(crate) fn ask<S: Sink>(
-    out: &mut S,
+pub(crate) fn ask(
+    out: &mut dyn OutSink,
     agent: &str,
     card: &[u8],
     parsed: &Value,

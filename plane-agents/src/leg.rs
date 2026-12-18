@@ -8,8 +8,9 @@
 //!
 //! * [`declared`] reads the interfaces a card declares into one word an agent keeps beside its verification
 //!   (`crate::Agent::legs`): only a card the trust book just served is ever read for it, so the leg a call goes out on
-//!   is always one a verified card named. A card's interface URLs are never dialled: core dials the registration's
-//!   configured `url`, as for every call.
+//!   is always one a verified card named. Core dials the registration's configured origin, as for every call; a card
+//!   can only name the path under it ([`Paths`]: an `http`/`https` interface URL's path, taken only when it lies
+//!   under the registration's base path), never another host.
 //! * [`reach`] picks the leg: the caller's own when the card declares it, else the plane's relay form, else the
 //!   card's first, in the card's order.
 //! * [`request`] spells a call (the relay form's body, or an HTTP+JSON tail) on a leg; [`mirror`] spells busbar's own
@@ -195,6 +196,101 @@ pub(crate) fn reach(word: u64, caller: Leg, relay: Leg) -> Reach {
     legs(word).next().map_or(Reach::Unreachable, Reach::Over)
 }
 
+/// The path each leg a verified card declares is served at, read from the first interface of that leg whose URL is an
+/// absolute `http`/`https` URL ([`interface_path`]). Only the path is kept: core dials the registration's
+/// configured origin, always, so a card can name where under that origin its interface listens, never another
+/// host. A leg whose interface names no path (a bare gRPC authority) keeps the registration's own base.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Paths([Option<Box<str>>; 6]);
+
+impl Paths {
+    /// The paths `root`'s interfaces declare, by the same reading as [`declared`].
+    pub(crate) fn of(root: &Value) -> Paths {
+        let mut paths = Paths::default();
+        let mut add = |binding: Option<&str>, v1: Option<bool>, url: Option<&str>| {
+            let (Some(binding), Some(v1)) = (binding.and_then(binding_of), v1) else {
+                return;
+            };
+            let slot = &mut paths.0[Leg::new(binding, v1).code() as usize - 1];
+            if slot.is_none() {
+                *slot = url.and_then(interface_path).map(Box::from);
+            }
+        };
+        let listed = root
+            .get("supportedInterfaces")
+            .and_then(|list| list.as_array())
+            .filter(|list| !list.is_empty());
+        if let Some(list) = listed {
+            for interface in list.iter() {
+                add(
+                    interface.get("protocolBinding").as_str(),
+                    version_v1(interface.get("protocolVersion"), true),
+                    interface.get("url").as_str(),
+                );
+            }
+        } else {
+            let v1 = version_v1(root.get("protocolVersion"), false);
+            add(
+                Some(root.get("preferredTransport").as_str().unwrap_or("JSONRPC")),
+                v1,
+                root.get("url").as_str(),
+            );
+            let more = root
+                .get("additionalInterfaces")
+                .and_then(|list| list.as_array());
+            for interface in more.into_iter().flat_map(|list| list.iter()) {
+                add(
+                    interface.get("transport").as_str(),
+                    v1,
+                    interface.get("url").as_str(),
+                );
+            }
+        }
+        paths
+    }
+
+    /// The path the card declared for `leg`, if any.
+    pub(crate) fn get(&self, leg: Leg) -> Option<&str> {
+        self.0[leg.code() as usize - 1].as_deref()
+    }
+}
+
+/// The path of an absolute `http`/`https` interface URL (its query and fragment dropped). A URL with no
+/// authority, no path, a `..` segment or a byte outside printable ASCII names none.
+pub(crate) fn interface_path(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return None;
+    }
+    let at = rest.find('/')?;
+    let (authority, path) = rest.split_at(at);
+    if authority.is_empty() || authority.contains(['?', '#']) {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let printable = path.bytes().all(|b| b.is_ascii_graphic());
+    if !printable || path.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    Some(path)
+}
+
+/// The base a call is dialled at: the declared interface path when it lies under the registration's base path
+/// (`base`), else `base` itself.
+pub(crate) fn dial_base<'a>(declared: Option<&'a str>, base: &'a str) -> &'a str {
+    let root = base.trim_end_matches('/');
+    match declared {
+        Some(path)
+            if path
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) =>
+        {
+            path
+        }
+        _ => base,
+    }
+}
+
 /// What one answer or event carries. A2A 1.0 and A2A 0.3 REST use oneof wrappers for sends and streams.
 /// A2A 0.3 JSON-RPC uses bare `kind`-tagged objects, which the legacy REST reader also accepts. The answer is
 /// checked against its operation and version before the dialect writes it.
@@ -282,6 +378,8 @@ fn checked_payload(op: Op, from: Leg, value: &Value) -> Result<(Payload, &Value)
     Ok((kind, inner))
 }
 
+pub(crate) use crate::dialect::TaskBinding;
+
 /// The call `op` the caller made, held in its `relay` form (`body`, and for HTTP+JSON its `tail`: the path after
 /// the agent, the agent's own task id in it), as the agent's leg `to` takes it. `rpc_id` is the caller's JSON-RPC
 /// id as JSON text (a call that had none is sent id `1`). `resolved_task` is the agent's opaque id from the
@@ -298,15 +396,29 @@ pub(crate) fn request(
     rpc_id: Option<&str>,
     resolved_task: Option<&str>,
 ) -> Result<Outbound, RpcFail> {
-    crate::dialect::translate(
+    request_bound(
         op,
         relay,
         to,
         body,
         tail,
-        rpc_id.unwrap_or("1"),
-        resolved_task,
+        rpc_id,
+        resolved_task.map(|far| TaskBinding { far, tenant: None }),
     )
+}
+
+/// Like [`request`], enforcing `resolved`'s bound tenant when translating a request for an existing task so a
+/// caller cannot swap A2A 1.0 tenants on a resolved task id.
+pub(crate) fn request_bound(
+    op: Op,
+    relay: Leg,
+    to: Leg,
+    body: &[u8],
+    tail: &str,
+    rpc_id: Option<&str>,
+    resolved: Option<TaskBinding<'_>>,
+) -> Result<Outbound, RpcFail> {
+    crate::dialect::translate_bound(op, relay, to, body, tail, rpc_id.unwrap_or("1"), resolved)
 }
 
 /// Busbar's own push-callback registration for the agent's task `far`, on the agent's leg. The per-task token
@@ -835,7 +947,7 @@ impl Answer {
             self.project(Err(&fail));
             let fail = fail.into_rpc();
             return End::Whole {
-                status: fail.http,
+                status: self.fail_status(&fail),
                 content_type: Cow::Borrowed("application/json"),
                 body: self.error_body(&fail),
             };
@@ -868,7 +980,7 @@ impl Answer {
             Ok(response) => response,
             Err(fail) if self.to.binding == Binding::Grpc => End::GrpcFailure(fail),
             Err(fail) => End::Whole {
-                status: fail.http,
+                status: self.fail_status(&fail),
                 content_type: Cow::Borrowed("application/json"),
                 body: self.error_body(&fail),
             },
@@ -1127,6 +1239,17 @@ impl Answer {
             .map_err(|fail| grpc::invalid_answer(&fail.message))
     }
 
+    /// The HTTP status of a translated error answered whole to the caller: on an A2A 1.0 JSON-RPC caller's verb that
+    /// answers whole, [`proto::answer_status`] (`200` unless busbar's own refusal); otherwise the error's own status.
+    /// A stream verb's keeps its own: a `2xx` whole answer to a stream verb is relayed as the stream's one event.
+    fn fail_status(&self, fail: &RpcFail) -> u16 {
+        if self.to.v1 && !self.op.streams() {
+            proto::answer_status(self.to.binding, fail)
+        } else {
+            fail.http
+        }
+    }
+
     fn error_body(&self, fail: &RpcFail) -> Vec<u8> {
         let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
         let binding = match self.to.binding {
@@ -1172,6 +1295,10 @@ fn sse_data(event: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 #[path = "tests/leg_tests.rs"]
 mod leg_tests;
+
+#[cfg(test)]
+#[path = "tests/interface_path_tests.rs"]
+mod interface_path_tests;
 
 #[cfg(test)]
 mod ir_mapping_tests {

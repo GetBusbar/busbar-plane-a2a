@@ -156,6 +156,7 @@ pub(crate) fn record(ours: &str, agent: &str, state: Option<&str>, far: &str) ->
 /// Encode the task record with its optional status timestamp (UNIX seconds) and context id for listing.
 /// They ride in the state field after a unit separator (`<state>\x1f<seconds>\x1f<context>`, the context with `%`,
 /// line feed and unit separator percent-escaped), so a record from an earlier build still reads.
+#[cfg(test)]
 pub(crate) fn record_stamped(
     ours: &str,
     agent: &str,
@@ -164,22 +165,36 @@ pub(crate) fn record_stamped(
     at: Option<u64>,
     context: Option<&str>,
 ) -> (usize, Vec<u8>) {
+    record_bound(ours, agent, state, far, at, context, None)
+}
+
+/// Encode the task record with its optional status timestamp, context id, and bound A2A 1.0 tenant.
+/// When `tenant` is non-empty, it rides as a fourth unit-separated field
+/// (`<state>\x1f<seconds>\x1f<context>\x1f<tenant>`, percent-escaped like `context`), keeping records
+/// without a tenant byte-identical to [`record_stamped`].
+pub(crate) fn record_bound(
+    ours: &str,
+    agent: &str,
+    state: Option<&str>,
+    far: &str,
+    at: Option<u64>,
+    context: Option<&str>,
+    tenant: Option<&str>,
+) -> (usize, Vec<u8>) {
     let mut tail = record_key(ours).into_bytes();
     let key_len = tail.len();
     let mut state = state.unwrap_or_default().to_owned();
-    if at.is_some() || context.is_some() {
+    let tenant = tenant.filter(|t| !t.is_empty());
+    if at.is_some() || context.is_some() || tenant.is_some() {
         state.push(UNIT);
         if let Some(at) = at {
             state.push_str(&at.to_string());
         }
         state.push(UNIT);
-        for c in context.unwrap_or_default().chars() {
-            match c {
-                '%' => state.push_str("%25"),
-                '\n' => state.push_str("%0A"),
-                UNIT => state.push_str("%1F"),
-                c => state.push(c),
-            }
+        escape_unit(&mut state, context.unwrap_or_default());
+        if let Some(tenant) = tenant {
+            state.push(UNIT);
+            escape_unit(&mut state, tenant);
         }
     }
     tail.reserve(agent.len() + state.len() + far.len() + 2);
@@ -189,6 +204,23 @@ pub(crate) fn record_stamped(
     tail.push(b'\n');
     tail.extend_from_slice(far.as_bytes());
     (key_len, tail)
+}
+
+fn escape_unit(out: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\n' => out.push_str("%0A"),
+            UNIT => out.push_str("%1F"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn unescape_unit(text: &str) -> String {
+    text.replace("%0A", "\n")
+        .replace("%1F", "\u{1f}")
+        .replace("%25", "%")
 }
 
 /// What a task's record holds: the agent that holds the task, the last state seen, and the agent's own id. A
@@ -203,6 +235,8 @@ pub(crate) struct Held {
     pub at: Option<u64>,
     /// The task's context id as the agent named it, busbar's id where it is the task's own (None: none known).
     pub context: Option<String>,
+    /// The A2A 1.0 upstream tenant the task was created under (None: default / untenanted).
+    pub tenant: Option<String>,
 }
 
 /// The separator of the state field's parts ([`record_stamped`]).
@@ -213,17 +247,14 @@ pub(crate) fn held(value: &[u8]) -> Option<Held> {
     let text = std::str::from_utf8(value).ok()?;
     let mut fields = text.splitn(3, '\n');
     let agent = fields.next().filter(|agent| !agent.is_empty())?;
-    let mut parts = fields.next().unwrap_or_default().splitn(3, UNIT);
+    let mut parts = fields.next().unwrap_or_default().splitn(4, UNIT);
     let state = match parts.next().unwrap_or_default() {
         "" => None,
         word => Some(state_word(word)?),
     };
     let at = parts.next().and_then(|at| at.parse().ok());
-    let context = parts.next().filter(|c| !c.is_empty()).map(|c| {
-        c.replace("%0A", "\n")
-            .replace("%1F", "\u{1f}")
-            .replace("%25", "%")
-    });
+    let context = parts.next().filter(|c| !c.is_empty()).map(unescape_unit);
+    let tenant = parts.next().filter(|t| !t.is_empty()).map(unescape_unit);
     let far = fields
         .next()
         .filter(|far| !far.is_empty())
@@ -234,6 +265,7 @@ pub(crate) fn held(value: &[u8]) -> Option<Held> {
         far,
         at,
         context,
+        tenant,
     })
 }
 
@@ -251,6 +283,7 @@ pub(crate) enum RequestRewriteError {
 pub(crate) fn to_agent(
     op: Op,
     rpc: bool,
+    v1: bool,
     root: &Value,
     named: Option<(&str, &str)>,
     limit: usize,
@@ -258,7 +291,12 @@ pub(crate) fn to_agent(
     if !matches_admitted_task(root, op, rpc, named.map(|(ours, _)| ours)) {
         return Err(RequestRewriteError::AmbiguousTask);
     }
-    let scope = if rpc { Scope::Envelope } else { Scope::Params };
+    let v1_send = v1 && op.creates_task();
+    let scope = if rpc {
+        Scope::Envelope(v1_send)
+    } else {
+        Scope::Params(v1_send)
+    };
     let request = RequestValue::object(root, scope, named);
     let mut remaining = limit;
     if !request.check_replacements(&mut remaining)? {
@@ -349,9 +387,34 @@ fn debit(remaining: &mut usize, bytes: usize) -> Result<(), RequestRewriteError>
 
 #[derive(Clone, Copy)]
 enum Scope {
-    Envelope,
-    Params,
-    Message,
+    Envelope(bool),
+    Params(bool),
+    Message(bool),
+}
+
+impl Scope {
+    // A2A 1.0 Message has a closed protobuf schema. Its metadata and part contents are opaque.
+    fn omits(self, key: &str) -> bool {
+        if matches!(self, Self::Params(true)) {
+            return !matches!(key, "tenant" | "message" | "configuration" | "metadata");
+        }
+        matches!(self, Self::Message(true))
+            && !matches!(
+                key,
+                "messageId"
+                    | "message_id"
+                    | "contextId"
+                    | "context_id"
+                    | "taskId"
+                    | "task_id"
+                    | "role"
+                    | "parts"
+                    | "metadata"
+                    | "extensions"
+                    | "referenceTaskIds"
+                    | "reference_task_ids"
+            )
+    }
 }
 
 /// An immutable view of the rewrite. Sonic's mutable objects collapse duplicate members. Iterating the parsed
@@ -377,15 +440,15 @@ impl<'a> RequestValue<'a> {
 
     fn field(value: &'a Value, scope: Scope, key: &str, named: Option<(&'a str, &'a str)>) -> Self {
         match (scope, key) {
-            (Scope::Envelope, "params") => Self::object(value, Scope::Params, named),
-            (Scope::Params, "message") => Self::object(value, Scope::Message, named),
-            (Scope::Params, "id" | "taskId") | (Scope::Message, "taskId" | "contextId") => {
+            (Scope::Envelope(v1), "params") => Self::object(value, Scope::Params(v1), named),
+            (Scope::Params(v1), "message") => Self::object(value, Scope::Message(v1), named),
+            (Scope::Params(_), "id" | "taskId") | (Scope::Message(_), "taskId" | "contextId") => {
                 match named {
                     Some((ours, far)) if value.as_str() == Some(ours) => Self::TaskId(far),
                     _ => Self::Original(value),
                 }
             }
-            (Scope::Params, "name") => {
+            (Scope::Params(_), "name") => {
                 if let (Some((ours, far)), Some(rest)) = (
                     named,
                     value
@@ -399,14 +462,16 @@ impl<'a> RequestValue<'a> {
                 }
                 Self::Original(value)
             }
-            (Scope::Message, "referenceTaskIds" | "reference_task_ids") => match value.as_array() {
-                Some(refs) if !refs.is_empty() => match named {
-                    Some((ours, far)) => Self::References(refs, ours, far),
-                    None => Self::EmptyReferences,
-                },
-                None if !value.is_null() => Self::EmptyReferences,
-                _ => Self::Original(value),
-            },
+            (Scope::Message(_), "referenceTaskIds" | "reference_task_ids") => {
+                match value.as_array() {
+                    Some(refs) if !refs.is_empty() => match named {
+                        Some((ours, far)) => Self::References(refs, ours, far),
+                        None => Self::EmptyReferences,
+                    },
+                    None if !value.is_null() => Self::EmptyReferences,
+                    _ => Self::Original(value),
+                }
+            }
             _ => Self::Original(value),
         }
     }
@@ -417,6 +482,10 @@ impl<'a> RequestValue<'a> {
             Self::Object(fields, scope, named) => {
                 let mut changed = false;
                 for (key, value) in fields.iter() {
+                    if scope.omits(key) {
+                        changed = true;
+                        continue;
+                    }
                     changed |=
                         Self::field(value, scope, key, named).check_replacements(remaining)?;
                 }
@@ -447,8 +516,11 @@ impl Serialize for RequestValue<'_> {
         match *self {
             Self::Original(value) => value.serialize(serializer),
             Self::Object(fields, scope, named) => {
-                let mut object = serializer.serialize_map(Some(fields.len()))?;
+                let mut object = serializer.serialize_map(None)?;
                 for (key, value) in fields.iter() {
+                    if scope.omits(key) {
+                        continue;
+                    }
                     object.serialize_entry(key, &Self::field(value, scope, key, named))?;
                 }
                 object.end()
@@ -490,8 +562,9 @@ pub(crate) fn tail_to_agent(tail: &str, ours: &str, far: &str) -> Option<String>
     let mut out = String::with_capacity(prefix.len() + tail.len() + 3 * far.len());
     out.push_str(prefix);
     out.push_str("/tasks/");
+    let dot_segment = far == "." || far == "..";
     for b in far.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+        if !dot_segment && (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')) {
             out.push(char::from(b));
         } else {
             out.push('%');
@@ -522,6 +595,33 @@ pub(crate) fn to_caller(json: &[u8], ids: &mut Ids, seen: Option<&mut Seen>) -> 
     sonic_rs::to_vec(&root).ok()
 }
 
+/// Split an SSE event into lines on `\r\n`, `\n`, or bare `\r` per WHATWG EventSource framing.
+fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        match rest.find(['\r', '\n']) {
+            Some(i) => {
+                let line = &rest[..i];
+                rest = if rest.as_bytes()[i] == b'\r' && rest.as_bytes().get(i + 1) == Some(&b'\n')
+                {
+                    &rest[i + 2..]
+                } else {
+                    &rest[i + 1..]
+                };
+                Some(line)
+            }
+            None => {
+                let line = rest;
+                rest = "";
+                Some(line)
+            }
+        }
+    })
+}
+
 /// One server-sent event of an agent's stream as the caller reads it: its data, read as one JSON text, is
 /// [`to_caller`]'s, stated on one `data:` line where its first data line stood; every other line is kept, and
 /// the event ends with its blank line. An event whose data is not JSON is relayed as it came.
@@ -530,7 +630,7 @@ pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids, seen: Option<&mut See
         return event.to_vec();
     };
     let mut data: Option<Cow<'_, str>> = None;
-    for line in text.lines() {
+    for line in sse_lines(text) {
         if let Some(part) = line.strip_prefix("data:") {
             let part = part.strip_prefix(' ').unwrap_or(part);
             match data.as_mut() {
@@ -548,7 +648,7 @@ pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids, seen: Option<&mut See
     };
     let mut out = Vec::with_capacity(event.len() + json.len());
     let mut stated = false;
-    for line in text.lines() {
+    for line in sse_lines(text) {
         if line.starts_with("data:") {
             if !stated {
                 out.extend_from_slice(b"data: ");
@@ -596,6 +696,7 @@ fn payload(holder: &mut Value, ids: &mut Ids) {
 }
 
 /// A slot that names the task: busbar's id, the agent's held when it was not known.
+/// Once `ids.far` is bound to an upstream task id, a different upstream id is never rewritten into `ids.ours`.
 fn task_slot(slot: Option<&mut Value>, ids: &mut Ids) {
     let Some(slot) = slot else {
         return;
@@ -603,8 +704,10 @@ fn task_slot(slot: Option<&mut Value>, ids: &mut Ids) {
     let Some(text) = slot.as_str().filter(|text| !text.is_empty()) else {
         return;
     };
-    if ids.far.is_none() {
-        ids.far = Some(text.to_owned());
+    match ids.far.as_deref() {
+        None => ids.far = Some(text.to_owned()),
+        Some(expected) if expected != text => return,
+        Some(_) => {}
     }
     *slot = Value::from(ids.ours.as_str());
 }

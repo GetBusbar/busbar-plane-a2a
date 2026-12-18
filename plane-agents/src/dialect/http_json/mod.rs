@@ -5,7 +5,9 @@ use crate::ir::{wire::J, Op, Request, RpcFail};
 use sonic_rs::{JsonValueTrait, Value};
 mod v03;
 mod v10;
-pub(crate) use v03::{rest_v03, REST_V03_PREFIX};
+pub(crate) use v03::{
+    rest_v03, send_body as send_body_v03, send_body_proto as send_body_v03_proto, REST_V03_PREFIX,
+};
 
 pub(super) const V03: Codec = v03::CODEC;
 pub(super) const V10: Codec = v10::CODEC;

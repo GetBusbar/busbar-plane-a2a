@@ -20,6 +20,8 @@ mod grpc_v03;
 mod grpc_v10;
 mod http_json;
 mod jsonrpc;
+mod params_v03;
+mod params_v10;
 
 pub(crate) struct Codec {
     read: fn(Op, &[u8], &str) -> Result<Input, RpcFail>,
@@ -38,8 +40,14 @@ pub(crate) fn codec(line: Leg) -> Result<&'static Codec, RpcFail> {
     })
 }
 
-pub(crate) use http_json::{rest_v03, REST_V03_PREFIX};
+pub(crate) use http_json::{rest_v03, send_body_v03, send_body_v03_proto, REST_V03_PREFIX};
 pub(crate) use jsonrpc::operation;
+pub(crate) use params_v03::{
+    check as check_params_v03, check_history_query as check_history_query_v03,
+};
+pub(crate) use params_v10::{
+    check as check_params_v10, check_history_query as check_history_query_v10,
+};
 
 /// The refusal of a gRPC call that names an A2A version other than 1.x in `a2a-version` (docs/a2a.md "The three
 /// bindings"): the line serves `lf.a2a.v1`, A2A 1.0, only. A call that names none is a 1.0 call.
@@ -64,14 +72,21 @@ impl Input {
     }
 }
 
-pub(crate) fn translate(
+/// The upstream task id and bound A2A 1.0 tenant resolved from a caller's task record.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TaskBinding<'a> {
+    pub(crate) far: &'a str,
+    pub(crate) tenant: Option<&'a str>,
+}
+
+pub(crate) fn translate_bound(
     op: Op,
     from: Leg,
     to: Leg,
     body: &[u8],
     tail: &str,
     id: &str,
-    resolved_task: Option<&str>,
+    resolved: Option<TaskBinding<'_>>,
 ) -> Result<Outbound, RpcFail> {
     let (source, target) = (from, to);
     let from = codec(from)?;
@@ -79,9 +94,32 @@ pub(crate) fn translate(
     let input = (from.read)(op, body, tail)?;
     let params = input.params();
     let mut request = Request::read(op, params, source.v1, target.v1)?;
+    if let Some(binding) = resolved {
+        let actual = match request.tenant() {
+            None => None,
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| RpcFail::invalid_params("tenant must be a string"))?;
+                (!text.is_empty()).then_some(text)
+            }
+        };
+        let rest_without_tenant = source.binding == Binding::Rest && source.v1 && actual.is_none();
+        if !rest_without_tenant && actual != binding.tenant {
+            return Err(RpcFail::task_not_found(binding.far));
+        }
+        if rest_without_tenant {
+            if let Some(tenant) = binding.tenant {
+                request.resolve_tenant(tenant.to_owned());
+            }
+        }
+    }
     // Resource names may have child segments, so the opaque id from the task record is preferred to parsing the
     // rewritten name.
-    if let Some(task) = resolved_task.or_else(|| params.and_then(crate::proto::task_reference)) {
+    if let Some(task) = resolved
+        .map(|b| b.far)
+        .or_else(|| params.and_then(crate::proto::task_reference))
+    {
         request.resolve_id(task.to_owned());
     }
     if target.binding == Binding::Rest {

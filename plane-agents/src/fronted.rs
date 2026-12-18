@@ -339,6 +339,12 @@ impl BackendHosts {
         if self.mentions_address(url.authority) || self.contains_authority(url.authority) {
             return true;
         }
+        if url.authority.contains('%') {
+            let decoded = crate::grpc::unpercent(url.authority.as_bytes());
+            if self.mentions_address(&decoded) || self.contains_authority(&decoded) {
+                return true;
+            }
+        }
         // A link in a documentation query can percent-encode the separators before
         // its host. Inspect that spelling too, while keeping the published URL intact.
         self.mentions_in_url_tail(url.tail)

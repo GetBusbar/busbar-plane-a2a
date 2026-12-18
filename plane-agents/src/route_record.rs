@@ -73,16 +73,6 @@ impl Admission {
         }
     }
 
-    /// A principal's request that core's walk judges under `kind` and that moves no money: a read
-    /// of a fronted agent's card.
-    pub(crate) const fn listing(kind: &'static str) -> Self {
-        Self {
-            scope: Scope::Walk(kind),
-            money: Money::None,
-            callers: Callers::Shared,
-        }
-    }
-
     pub(crate) const fn distinct(mut self) -> Self {
         self.callers = Callers::Distinct;
         self

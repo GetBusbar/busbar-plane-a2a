@@ -4,8 +4,10 @@
 use crate::ir::ContentFacts;
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
-use busbar_plugin_sdk::typed::plane::{Items, Sink, MX_ADD, MX_COUNTER};
+use busbar_plugin_sdk::typed::plane::{Items, MX_ADD, MX_COUNTER};
 use busbar_plugin_sdk::typed::Describe;
+
+use crate::wire::OutSink;
 
 const MESSAGES: u32 = plane::FACT_KEY_FIRST;
 const PARTS: u32 = plane::FACT_KEY_FIRST + 1;
@@ -40,13 +42,13 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
 }
 
 impl ContentFacts {
-    pub(crate) fn project(self, out: &mut impl Sink) -> Result<(), Fail> {
+    pub(crate) fn project(self, out: &mut dyn OutSink) -> Result<(), Fail> {
         out.fact(MESSAGES, self.messages)?;
         out.fact(PARTS, self.parts)?;
         Ok(())
     }
 
-    pub(crate) fn observe(self, out: &mut impl Sink) -> Result<(), Fail> {
+    pub(crate) fn observe(self, out: &mut dyn OutSink) -> Result<(), Fail> {
         if self.messages != 0 {
             out.metric(MESSAGES, MX_ADD, self.messages as f64, &[])?;
             out.metric(PARTS, MX_ADD, self.parts as f64, &[])?;

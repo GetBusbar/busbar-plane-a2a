@@ -34,6 +34,7 @@ use sonic_rs::JsonValueTrait;
 
 use crate::card_verify::{self, Asked};
 use crate::migrate::Mechanism;
+use crate::wire::OutSink;
 
 /// The audit action of the verb.
 pub(crate) const AUDIT_ACTION: &str = "a2a.connect";
@@ -99,7 +100,7 @@ pub(crate) fn sha256(h: &impl HostExt, card: &[u8]) -> Result<[u8; 32], Fail> {
     <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| Fail::from(CryptoErr::Rng))
 }
 
-fn hex(digest: &[u8; 32]) -> String {
+pub(crate) fn hex(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for byte in digest {
@@ -190,7 +191,7 @@ fn answer_to(bytes: &[u8], check: u32) -> Option<(u32, Answers<'_>)> {
 
 impl Connect {
     /// Begin: FORWARD pinned to `agent`, stated as the operator's sighting fetch (`W_SIGHT`).
-    pub(crate) fn start<S: Sink>(out: &mut S, agent: &str) -> Result<Connect, Fail> {
+    pub(crate) fn start(out: &mut dyn OutSink, agent: &str) -> Result<Connect, Fail> {
         crate::wire::forward(out, agent, false)?;
         out.fact(plane::W_SIGHT, 1)?;
         Ok(Connect {
@@ -210,7 +211,7 @@ impl Connect {
     }
 
     /// Exchange 0: fetch the card afresh. `base` is the agent's configured base path.
-    pub(crate) fn encode<S: Sink>(&mut self, base: &str, out: &mut S) -> Result<(), Fail> {
+    pub(crate) fn encode(&mut self, base: &str, out: &mut dyn OutSink) -> Result<(), Fail> {
         self.status = 0;
         self.card.clear();
         self.report_card = sonic_rs::Value::default();
@@ -244,9 +245,9 @@ impl Connect {
     /// else is reported now (`Ok(Some(status, body))`). `sha256` hashes the card (the host's,
     /// [`sha256`]); it is called only for a card that is sighted or unpinned, and when it fails
     /// nothing is told to the trust book.
-    pub(crate) fn finish<S: Sink>(
+    pub(crate) fn finish(
         &mut self,
-        out: &mut S,
+        out: &mut dyn OutSink,
         sha256: impl FnOnce(&[u8]) -> Result<[u8; 32], Fail>,
     ) -> Result<Option<(u16, Vec<u8>)>, Fail> {
         if !(200..300).contains(&self.status) {
@@ -301,7 +302,7 @@ impl Connect {
 
     /// SIGHT: this plane saw the agent offer its card with this digest (a digest that drifts from
     /// the approved one quarantines the agent in the trust book); then TRUST(TRUST_STATE).
-    fn sight<S: Sink>(&mut self, out: &mut S, digest: [u8; 32]) -> Result<(), Fail> {
+    fn sight(&mut self, out: &mut dyn OutSink, digest: [u8; 32]) -> Result<(), Fail> {
         self.digest = Some(digest);
         let mut tail = Staged::new();
         tail.tr_party(&self.agent)?;
@@ -318,9 +319,9 @@ impl Connect {
     /// Core's answer (`piece(FROM_CORE, P_TRUST)`). A `SIGNED_VERIFIED` verdict on the card goes on
     /// to SIGHT and TRUST(TRUST_STATE) (`Ok(None)`: the report follows); otherwise the report
     /// when these records end the verb ([`Connect::trust`]). `sha256` as in [`Connect::finish`].
-    pub(crate) fn answer<S: Sink>(
+    pub(crate) fn answer(
         &mut self,
-        out: &mut S,
+        out: &mut dyn OutSink,
         bytes: &[u8],
         sha256: impl FnOnce(&[u8]) -> Result<[u8; 32], Fail>,
     ) -> Result<Option<Vec<u8>>, Fail> {
