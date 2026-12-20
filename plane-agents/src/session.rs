@@ -3028,7 +3028,7 @@ fn record_event(
     }
     let state = seen.state;
     record_task(h, s, out, seen, None)?;
-    if state.is_some() && state == s.held_state {
+    if state.is_some() && state == s.pending_state.or(s.held_state) {
         s.delivered_state = state;
     }
     Ok(())
