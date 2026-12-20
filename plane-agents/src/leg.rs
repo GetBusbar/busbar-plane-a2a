@@ -1620,3 +1620,12 @@ fn output_answer(kind: Payload, value: &Value) -> crate::output::Answer<'_> {
         },
     }
 }
+
+#[cfg(test)]
+mod sse_data_tests {
+    #[test]
+    fn bare_cr_separates_metadata_and_multiline_data() {
+        let event = b"id: a\rdata: {\rdata: }\r\r";
+        assert_eq!(super::sse_data(event).as_deref(), Some(&b"{\n}"[..]));
+    }
+}
