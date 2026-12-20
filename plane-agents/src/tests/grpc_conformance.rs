@@ -299,6 +299,7 @@ fn a_screened_stream_operation_can_receive_a_whole_json_rpc_error() {
             let mut call = Call {
                 binding: Binding::JsonRpc,
                 v1,
+                rpc03: !v1,
                 op: Op::Stream,
                 ids: Some(task::Ids::fresh("ours".to_owned())),
                 answer: Some(answer),
@@ -337,17 +338,31 @@ fn a_screened_stream_operation_can_receive_a_whole_json_rpc_error() {
                 panic!("one head, one body and one end");
             };
             assert_eq!(response.tag, tag::RESPOND);
-            assert_eq!(
-                response.pod::<plane::Respond>().expect("status").status,
-                status
-            );
-            assert_eq!(header.tag, generic::PAIR);
-            assert_eq!(
-                header.pair().expect("header"),
-                ("content-type", b"application/json".as_slice())
-            );
-            assert_eq!(body.tag, tag::BODY);
-            assert_eq!(body.body, raw);
+            if v1 {
+                assert_eq!(
+                    response.pod::<plane::Respond>().expect("status").status,
+                    status
+                );
+                assert_eq!(header.tag, generic::PAIR);
+                assert_eq!(
+                    header.pair().expect("header"),
+                    ("content-type", b"application/json".as_slice())
+                );
+                assert_eq!(body.tag, tag::BODY);
+                assert_eq!(body.body, raw);
+            } else {
+                assert_eq!(
+                    response.pod::<plane::Respond>().expect("status").status,
+                    200
+                );
+                assert_eq!(header.tag, generic::PAIR);
+                assert_eq!(
+                    header.pair().expect("header"),
+                    ("content-type", b"text/event-stream".as_slice())
+                );
+                assert_eq!(body.tag, tag::BODY);
+                assert_eq!(body.body, sse_event(raw));
+            }
             assert_eq!(end.tag, tag::END);
             let output = call
                 .answer
@@ -940,21 +955,27 @@ fn rest_v1_create_then_get_finds_tenanted_task() {
         "JSON-RPC v1 outbound must carry the bound tenant"
     );
 
-    let rest_sent = leg::request_bound(
-        Op::GetTask,
-        Leg::new(Binding::Rest, true),
-        Leg::new(Binding::Rest, true),
-        b"",
-        "/tasks/far",
-        None,
-        Some(leg::TaskBinding {
-            far: "far",
-            tenant: call.held_tenant.as_deref(),
-        }),
+    let card: Value = sonic_rs::from_slice(
+        br#"{"supportedInterfaces":[{"url":"https://agent.example/a2a","protocolBinding":"HTTP+JSON","protocolVersion":"1.0"}]}"#,
     )
-    .expect("REST v1 GetTask without tenant must forward bound tenant");
+    .expect("REST 1.0 card");
+    call.http_method = "GET";
+    call.take_leg(leg::declared(&card), &leg::Paths::of(&card))
+        .expect("declared REST 1.0 interface must match relay leg");
+    assert!(
+        call.far.is_none(),
+        "matching REST 1.0 interface stays on the relay leg"
+    );
+    let mut rest_out = Reply::new();
+    encode_call(&mut call, "/a2a", &mut rest_out, true)
+        .expect("encode_call REST v1 GetTask must forward bound tenant");
+    let outbound_path = Records::new(rest_out.as_bytes())
+        .flatten()
+        .find(|record| record.tag == generic::H_PATH)
+        .map(|record| String::from_utf8_lossy(record.body).into_owned());
     assert_eq!(
-        rest_sent.path, "/acme/tasks/far",
-        "REST v1 outbound path must carry the bound tenant"
+        outbound_path.as_deref(),
+        Some("/a2a/acme/tasks/far"),
+        "REST v1 outbound H_PATH must carry /acme/tasks/far"
     );
 }
