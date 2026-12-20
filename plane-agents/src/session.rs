@@ -2674,8 +2674,15 @@ fn relayed(
 
         report_usage(s, out)?;
         if !s.op.streams() {
-            s.delivered_state = seen.state;
-            record_task(h, s, out, seen, None)?;
+            let far_mismatch = s
+                .ids
+                .as_ref()
+                .and_then(|ids| ids.far.as_deref())
+                .is_some_and(|far| seen.id.as_deref().is_some_and(|id| id != far));
+            if !far_mismatch {
+                s.delivered_state = seen.state;
+                record_task(h, s, out, seen, None)?;
+            }
         }
     }
     Ok(())
@@ -2798,7 +2805,7 @@ fn record_task(
                 task::record_bound(id, agent, state, far, s.held_at, Some(context), tenant);
             handle(out, id)?;
             let check = s.context_check.wrapping_add(1);
-            commit_record(out, check, key_len, previous, &record)?;
+            commit_record(out, check, 0, key_len, previous, &record)?;
             s.context_check = check;
             s.pending_context = Some(context.to_owned());
             s.pending_context_record = Some(record);
@@ -2813,7 +2820,7 @@ fn record_task(
     let at = Some(h.now_s());
     let (key_len, record) = task::record_bound(id, agent, state, far, at, context, tenant);
     let terminal = state.is_some_and(task::is_terminal);
-    if fresh || terminal {
+    if fresh {
         store(
             out,
             task::record_flags(state),
@@ -2821,9 +2828,7 @@ fn record_task(
             task::ttl_for(state),
             &record,
         )?;
-        if fresh {
-            s.held_tenant.clone_from(&s.tenant);
-        }
+        s.held_tenant.clone_from(&s.tenant);
         if terminal {
             s.held_record = None;
             s.context_basis = None;
@@ -2832,13 +2837,19 @@ fn record_task(
             s.context_basis = context.is_none().then_some(record);
         }
     } else if let Some(previous) = s.held_record.as_deref() {
-        // Non-terminal updates on an existing task compare against the last observed active row so a
-        // stale concurrent request cannot overwrite a terminal state (`completed`/`failed`/`canceled`/`rejected`).
+        // Updates on an existing task (both non-terminal and terminal) compare against the last
+        // observed active row so a stale concurrent request cannot overwrite a terminal state
+        // (`completed`/`failed`/`canceled`/`rejected`).
         let check = next_record_check(s.record_check);
-        commit_record(out, check, key_len, previous, &record)?;
+        commit_record(out, check, task::ttl_for(state), key_len, previous, &record)?;
         s.record_check = check;
-        s.held_record = Some(record.clone());
-        s.context_basis = context.is_none().then_some(record);
+        if terminal {
+            s.held_record = None;
+            s.context_basis = None;
+        } else {
+            s.held_record = Some(record.clone());
+            s.context_basis = context.is_none().then_some(record);
+        }
     } else {
         s.context_basis = None;
         return Ok(());
@@ -2917,6 +2928,7 @@ fn request_tenant(
 fn commit_record(
     out: &mut dyn OutSink,
     check: u32,
+    ttl_s: u64,
     key_len: usize,
     previous: &[u8],
     record: &[u8],
@@ -2929,7 +2941,7 @@ fn commit_record(
     };
     let mut ops = Staged::new();
     ops.rec_pred(PRED_EQUALS | REC_CALLER, held_key, held_value)?;
-    ops.rec_put(REC_CALLER, 0, new_key, new_value)?;
+    ops.rec_put(REC_CALLER, ttl_s, new_key, new_value)?;
     out.commit(check, &ops)?;
     Ok(())
 }

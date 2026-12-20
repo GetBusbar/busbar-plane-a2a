@@ -442,12 +442,11 @@ impl<'a> RequestValue<'a> {
         match (scope, key) {
             (Scope::Envelope(v1), "params") => Self::object(value, Scope::Params(v1), named),
             (Scope::Params(v1), "message") => Self::object(value, Scope::Message(v1), named),
-            (Scope::Params(_), "id" | "taskId") | (Scope::Message(_), "taskId" | "contextId") => {
-                match named {
-                    Some((ours, far)) if value.as_str() == Some(ours) => Self::TaskId(far),
-                    _ => Self::Original(value),
-                }
-            }
+            (Scope::Params(_), "id" | "taskId")
+            | (Scope::Message(_), "taskId" | "contextId" | "context_id") => match named {
+                Some((ours, far)) if value.as_str() == Some(ours) => Self::TaskId(far),
+                _ => Self::Original(value),
+            },
             (Scope::Params(_), "name") => {
                 if let (Some((ours, far)), Some(rest)) = (
                     named,
