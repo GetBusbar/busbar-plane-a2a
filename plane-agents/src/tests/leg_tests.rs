@@ -1238,7 +1238,8 @@ fn batched_wire_events_each_get_the_full_payload_limit() {
         assert!(answer.head(200, Some(content_type), &[]));
         let mut events = Vec::new();
         let batch = event.repeat(3);
-        let split = event.len() - 1;
+        // Split before the final `\r\n` (so SSE `\r\n\r` does not already complete the first event).
+        let split = event.len() - 2;
         answer.body_limited(&batch[..split], &mut events, max);
         assert!(events.is_empty());
         answer.body_limited(&batch[split..], &mut events, max);

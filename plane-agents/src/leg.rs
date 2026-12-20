@@ -641,6 +641,7 @@ pub(crate) struct Answer {
     stream: bool,
     held: Vec<u8>,
     searched: usize,
+    sse_after_cr: bool,
     grpc: GrpcStatus,
     over: bool,
     output: Option<Output>,
@@ -711,7 +712,7 @@ impl Output {
 
     fn relay_event(&mut self, binding: Binding, event: &[u8]) {
         self.unread |= event
-            .split(|b| *b == b'\n')
+            .split(|b| matches!(*b, b'\r' | b'\n'))
             .any(|line| !line.trim_ascii().is_empty() && !line.starts_with(b"data:"));
         match sse_data(event) {
             Some(data) => self.relay_json(binding, &data),
@@ -762,6 +763,7 @@ impl Answer {
             stream: false,
             held: Vec::new(),
             searched: 0,
+            sse_after_cr: false,
             grpc: GrpcStatus::Missing,
             over: false,
             output: None,
@@ -866,6 +868,7 @@ impl Answer {
                 }
             }
         } else {
+            done = crate::session::sse_start(&self.held, &mut self.sse_after_cr);
             let mut searched = self.searched;
             while let Some(len) = crate::session::event_len(&self.held[done..], searched) {
                 let frame = &self.held[done..done + len];
@@ -878,6 +881,9 @@ impl Answer {
                 }
                 done += len;
                 searched = 0;
+            }
+            if done > 0 {
+                self.sse_after_cr = done == self.held.len() && self.held[done - 1] == b'\r';
             }
         }
         self.held.drain(..done);
@@ -1275,8 +1281,7 @@ impl Answer {
 /// A server-sent event's data: its `data:` lines joined by line breaks; `None` when it has none.
 fn sse_data(event: &[u8]) -> Option<Vec<u8>> {
     let mut data: Option<Vec<u8>> = None;
-    for line in event.split(|b| *b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+    for line in event.split(|b| matches!(*b, b'\r' | b'\n')) {
         let Some(part) = line.strip_prefix(b"data:") else {
             continue;
         };
@@ -1618,5 +1623,14 @@ fn output_answer(kind: Payload, value: &Value) -> crate::output::Answer<'_> {
             },
             None => Answer::Unread,
         },
+    }
+}
+
+#[cfg(test)]
+mod sse_data_tests {
+    #[test]
+    fn bare_cr_separates_metadata_and_multiline_data() {
+        let event = b"id: a\rdata: {\rdata: }\r\r";
+        assert_eq!(super::sse_data(event).as_deref(), Some(&b"{\n}"[..]));
     }
 }

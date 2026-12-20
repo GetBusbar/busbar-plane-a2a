@@ -196,6 +196,8 @@ pub struct Call {
     withheld: Vec<u8>,
     /// How much of `withheld` was searched without finding an event's end.
     withheld_searched: usize,
+    /// A final CR may be followed by the LF of the same delimiter on the next piece.
+    sse_after_cr: bool,
     /// The `health` read in progress.
     health: Option<Health>,
     /// The `connect` in progress.
@@ -1551,6 +1553,7 @@ impl Plane for A2a {
             s.held_head = None;
             s.answer = None;
             s.withheld.clear();
+            s.sse_after_cr = false;
             s.withheld_searched = 0;
             s.grpc_pending.clear();
             s.grpc_searched = 0;
@@ -3032,7 +3035,7 @@ fn end_broken(
 /// ([`task::event_to_caller`]); what follows them waits for more, and is searched for its end only from where the
 /// last search stopped.
 fn relay_events(h: &impl HostExt, s: &mut Call, out: &mut dyn OutSink) -> Result<(), Fail> {
-    let mut done = 0;
+    let mut done = sse_start(&s.withheld, &mut s.sse_after_cr);
     let mut searched = s.withheld_searched;
     while let Some(len) = event_len(&s.withheld[done..], searched) {
         let Some(ids) = s.ids.as_mut() else {
@@ -3045,6 +3048,9 @@ fn relay_events(h: &impl HostExt, s: &mut Call, out: &mut dyn OutSink) -> Result
         record_event(h, s, out, seen)?;
         done += len;
         searched = 0;
+    }
+    if done > 0 {
+        s.sse_after_cr = done == s.withheld.len() && s.withheld[done - 1] == b'\r';
     }
     s.withheld.drain(..done);
     s.withheld_searched = s.withheld.len();
@@ -4502,22 +4508,25 @@ fn grpc_message(out: &mut dyn OutSink, bytes: &[u8]) -> Result<(), Fail> {
     out.body(&grpc::frame(bytes)).map_err(Fail::from)
 }
 
-/// End of the first blank SSE line, including its LF, CRLF, or CR terminator. Resume just
-/// before the last search stopped so delimiters split across pieces are recognized.
+/// Consume the optional LF when the previous piece ended on the blank line's CR.
+pub(crate) fn sse_start(bytes: &[u8], after_cr: &mut bool) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    usize::from(std::mem::take(after_cr) && bytes[0] == b'\n')
+}
+
+/// A line ending followed by a blank line. CRLF is one terminator, including across pieces.
 pub(crate) fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
     let from = searched.saturating_sub(2);
-    let tail = bytes.get(from..)?;
-    for (i, byte) in tail.iter().enumerate() {
-        if *byte == b'\n' {
-            let rest = &tail[i + 1..];
-            if rest.starts_with(b"\n") {
-                return Some(from + i + 2);
+    for (i, pair) in bytes.get(from..)?.windows(2).enumerate() {
+        match pair {
+            b"\n\n" => return Some(from + i + 2),
+            b"\n\r" | b"\r\r" => {
+                let end = from + i + 2;
+                return Some(end + usize::from(bytes.get(end) == Some(&b'\n')));
             }
-            if rest.starts_with(b"\r\n") {
-                return Some(from + i + 3);
-            }
-        } else if *byte == b'\r' && tail.get(i + 1) == Some(&b'\r') {
-            return Some(from + i + 2);
+            _ => {}
         }
     }
     None
@@ -4526,17 +4535,16 @@ pub(crate) fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
 /// Relay every whole event the agent's stream holds so far as one gRPC message; what follows them waits for
 /// more, and is searched for its end only from where the last search stopped.
 fn grpc_events(h: &impl HostExt, s: &mut Call, out: &mut dyn OutSink) -> Result<(), Fail> {
-    let mut done = 0;
+    let mut done = sse_start(&s.grpc_pending, &mut s.sse_after_cr);
     let mut searched = s.grpc_searched;
     while let Some(len) = event_len(&s.grpc_pending[done..], searched) {
-        let text = String::from_utf8_lossy(&s.grpc_pending[done..done + len]);
+        let text = String::from_utf8_lossy(&s.grpc_pending[done..done + len]).into_owned();
         done += len;
         searched = 0;
         // The event's data lines, joined by line breaks: one line is lent, not copied.
-        let mut lines = text
-            .lines()
+        let mut lines = task::sse_lines(&text)
             .filter_map(|line| line.strip_prefix("data:"))
-            .map(str::trim_start);
+            .map(|line| line.strip_prefix(' ').unwrap_or(line));
         let data = match (lines.next(), lines.next()) {
             (None, _) => continue,
             (Some(only), None) => Cow::Borrowed(only),
@@ -4578,6 +4586,9 @@ fn grpc_events(h: &impl HostExt, s: &mut Call, out: &mut dyn OutSink) -> Result<
     if s.grpc_ended {
         s.grpc_pending = Vec::new();
     } else {
+        if done > 0 {
+            s.sse_after_cr = done == s.grpc_pending.len() && s.grpc_pending[done - 1] == b'\r';
+        }
         s.grpc_pending.drain(..done);
     }
     s.grpc_searched = s.grpc_pending.len();

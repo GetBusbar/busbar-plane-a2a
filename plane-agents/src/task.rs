@@ -595,7 +595,7 @@ pub(crate) fn to_caller(json: &[u8], ids: &mut Ids, seen: Option<&mut Seen>) -> 
 }
 
 /// Split an SSE event into lines on `\r\n`, `\n`, or bare `\r` per WHATWG EventSource framing.
-fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
         if rest.is_empty() {

@@ -568,7 +568,10 @@ fn grpc_stream_preserves_split_event_boundaries() {
 #[test]
 fn sse_line_endings_preserve_event_order_and_caller_ids_across_chunks() {
     let events = [
-        ("\r\n\r\n", "TASK_STATE_SUBMITTED"),
+        ("\r\r", "TASK_STATE_SUBMITTED"),
+        ("\r\r\n", "TASK_STATE_WORKING"),
+        ("\n\r", "TASK_STATE_WORKING"),
+        ("\r\n\r\n", "TASK_STATE_WORKING"),
         ("\n\n", "TASK_STATE_WORKING"),
         ("\r\n\n", "TASK_STATE_INPUT_REQUIRED"),
         ("\n\r\n", "TASK_STATE_COMPLETED"),
@@ -578,7 +581,7 @@ fn sse_line_endings_preserve_event_order_and_caller_ids_across_chunks() {
         .enumerate()
         .map(|(index, (end, state))| {
             format!(
-                "id: event-{index}\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\r\n\
+                "id: event-{index}\rdata: {{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\r\
                  data: {{\"task\":{{\"id\":\"agent-task\",\"status\":{{\"state\":\"{state}\"}}}}}}}}{end}"
             )
         })
