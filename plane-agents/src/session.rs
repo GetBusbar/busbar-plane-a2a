@@ -188,6 +188,12 @@ pub struct Call {
     context_check: u32,
     /// Monotonic check id for non-terminal state CAS commits.
     record_check: u32,
+    /// Latest proposed state across in-flight CAS commits (not yet applied by core).
+    pending_state: Option<&'static str>,
+    /// State transitions awaiting `P_COMMITTED(APPLIED)` before updating `held_state` and chain.
+    pending_records: std::collections::BTreeMap<u32, PendingRecord>,
+    /// Whether the current upstream attempt answered with `application/json` (whole JSON error).
+    upstream_json: bool,
     /// The task's id on each side (docs/a2a.md "Task ids"): busbar's minted for a create, or the one the caller
     /// named with the agent's from its record. Set, the agent's answer is held back until whole and leaves under
     /// busbar's id.
@@ -260,6 +266,20 @@ pub struct Call {
     mirror_of: Option<(String, String, String)>,
     /// A browser line's AG-UI attempt in progress (a new one per attempt): it owns the run's stream and its usage.
     run: Option<Run>,
+}
+
+/// One A2A state transition whose CAS commit is in flight, applied to `held_state` and the event
+/// chain only once core confirms `APPLIED`.
+#[derive(Debug)]
+struct PendingRecord {
+    id: String,
+    agent: String,
+    from_state: Option<&'static str>,
+    state: Option<&'static str>,
+    moved: Option<&'static str>,
+    context: Option<String>,
+    chain_context: String,
+    at: u64,
 }
 
 /// One AG-UI attempt ([`RunExchange`]) a browser line's [`Call`] holds.
@@ -460,12 +480,28 @@ fn rpc03_error(out: &mut dyn OutSink, stream: bool, body: &[u8]) -> Result<(), F
     wire::respond(out, 200, "application/json", body)
 }
 
-/// One server-sent event carrying `body` as its data.
+/// One server-sent event carrying `body` as its data, prefixing every physical line with `data: `.
 fn sse_event(body: &[u8]) -> Vec<u8> {
-    let mut event = Vec::with_capacity(body.len() + 8);
-    event.extend_from_slice(b"data: ");
-    event.extend_from_slice(body);
-    event.extend_from_slice(b"\n\n");
+    let mut event = Vec::with_capacity(body.len() + 16);
+    let mut rest = body;
+    loop {
+        event.extend_from_slice(b"data: ");
+        let mut i = 0;
+        while i < rest.len() && rest[i] != b'\n' && rest[i] != b'\r' {
+            i += 1;
+        }
+        event.extend_from_slice(&rest[..i]);
+        event.push(b'\n');
+        if i == rest.len() {
+            break;
+        }
+        if rest[i] == b'\r' && rest.get(i + 1) == Some(&b'\n') {
+            rest = &rest[i + 2..];
+        } else {
+            rest = &rest[i + 1..];
+        }
+    }
+    event.push(b'\n');
     event
 }
 
@@ -928,6 +964,20 @@ fn rest_version(header: Option<&[u8]>, query: &str) -> Result<bool, RpcFail> {
     }
 }
 
+/// Reject an unsupported `A2A-Version` header on the JSON-RPC binding before the outbound call
+/// normalizes the header to the selected relay leg's version.
+fn jsonrpc_version(header: Option<&[u8]>) -> Result<(), RpcFail> {
+    let Some(named) = header.map(<[u8]>::trim_ascii).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    match proto::version_major(named) {
+        Some(b"0" | b"1") => Ok(()),
+        _ => Err(RpcFail::version_not_supported(
+            "the A2A version named is not served on the JSON-RPC binding",
+        )),
+    }
+}
+
 /// The query of a REST tail (`<path>?<query>`); empty when it has none.
 fn query_of(tail: &str) -> &str {
     tail.split_once('?').map_or("", |(_, query)| query)
@@ -1258,7 +1308,13 @@ impl A2a {
         // (header or query, A2A 1.0 section 3.6), none being 0.3.
         call.v1 = match call.binding {
             Binding::Grpc => true,
-            Binding::JsonRpc => read().as_ref().is_ok_and(spelled_v1),
+            Binding::JsonRpc => {
+                if let Err(fail) = jsonrpc_version(call.version.as_deref()) {
+                    call.refuse(out, &fail)?;
+                    return Ok(call);
+                }
+                read().as_ref().is_ok_and(spelled_v1)
+            }
             Binding::Rest if proto::rest_v03(loc.rest) => false,
             Binding::Rest => match rest_version(call.version.as_deref(), query) {
                 Ok(v1) => v1,
@@ -1557,6 +1613,7 @@ impl Plane for A2a {
             s.withheld_searched = 0;
             s.grpc_pending.clear();
             s.grpc_searched = 0;
+            s.upstream_json = false;
             s.delivered_state = None;
         }
         exchange_zero(s, target.base_path(), out)
@@ -1977,7 +2034,7 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
         (s.far, s.mirror_of.as_ref(), s.mirror.is_some())
     {
         // Busbar's own callback registration, on the agent's leg. No usage is reported for it.
-        let sent = leg::mirror(to, far_task, at, token)?;
+        let sent = leg::mirror_bound(to, far_task, s.held_tenant.as_deref(), at, token)?;
         return put_outbound(out, base, &sent, to, opening, "application/json", None);
     }
     let body = s.upstream_body.as_deref().unwrap_or(s.body.as_slice());
@@ -2033,12 +2090,9 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
 
         return Ok(());
     }
-    // Plain HTTP fallback from gRPC is a composed 1.0 JSON-RPC call, including when gRPC omitted its version.
-    let wire_version = if s.binding == Binding::Grpc {
-        Some(Leg::new(Binding::JsonRpc, true).version())
-    } else {
-        s.version.as_deref()
-    };
+    // Derive the outbound A2A-Version from the selected relay leg, matching put_outbound.
+    let wire_version = s.relay().version();
+    let rest_tenant = s.v1.then_some(s.held_tenant.as_deref()).flatten();
     if let Some(mirror) = &s.mirror {
         // Busbar's own callback registration, never the caller's request: the set verb's path (the agent's task
         // id in it) on HTTP+JSON, the agent's endpoint on JSON-RPC. No usage is reported for it.
@@ -2048,7 +2102,9 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
                 out.path(if base.is_empty() { "/" } else { base })?;
             }
             Binding::Rest => {
-                let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
+                let tail = named.and_then(|(ours, far)| {
+                    task::tail_to_agent_bound(&s.tail, ours, far, rest_tenant)
+                });
                 out.path_parts(&[
                     base.trim_end_matches('/').as_bytes(),
                     b"/".as_slice(),
@@ -2061,9 +2117,7 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
         }
         out.pair("accept", b"application/json")?;
         out.pair("content-type", b"application/json")?;
-        if let Some(version) = wire_version {
-            out.pair("a2a-version", version)?;
-        }
+        out.pair("a2a-version", wire_version)?;
         out.up_body(mirror)?;
         return Ok(());
     }
@@ -2081,7 +2135,8 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
         }
         // The agent's base joined to the request's tail with exactly one `/` between, written in place.
         Binding::Rest => {
-            let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
+            let tail = named
+                .and_then(|(ours, far)| task::tail_to_agent_bound(&s.tail, ours, far, rest_tenant));
             out.method(s.http_method)?;
             out.path_parts(&[
                 base.trim_end_matches('/').as_bytes(),
@@ -2102,9 +2157,7 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
     if !body.is_empty() {
         out.pair("content-type", b"application/json")?;
     }
-    if let Some(version) = wire_version {
-        out.pair("a2a-version", version)?;
-    }
+    out.pair("a2a-version", wire_version)?;
     if let Some(extensions) = &s.extensions {
         out.pair("a2a-extensions", extensions)?;
     }
@@ -2517,10 +2570,7 @@ fn translated(
                     && (s.binding == Binding::Grpc || s.far.is_some())
                 {
                     // A stream verb the agent answered whole: one event, the stream's only.
-                    let mut event = Vec::with_capacity(body.len() + 8);
-                    event.extend_from_slice(b"data: ");
-                    event.extend_from_slice(&body);
-                    event.extend_from_slice(b"\n\n");
+                    let event = sse_event(&body);
                     head_ok(s, 200, "text/event-stream", out)?;
                     relayed(h, s, plane::P_BODY, &event, out)?;
                 } else {
@@ -2584,6 +2634,7 @@ fn relayed(
             }
         }
         let content_type = content_type.as_deref().unwrap_or("application/json");
+        s.upstream_json = proto::json_media(content_type.as_bytes());
         return head_ok(s, status, content_type, out);
     }
     if flags & plane::P_ERROR != 0 {
@@ -2655,7 +2706,14 @@ fn relayed(
                     }
                 }
             } else if !s.grpc_pending.is_empty() {
-                let fail = RpcFail::refused(500, "the agent ended an incomplete event");
+                let fail = if s.upstream_json {
+                    match grpc::answer(s.op, &s.grpc_pending) {
+                        Err(fail) => fail,
+                        Ok(_) => RpcFail::refused(500, "the agent ended an incomplete event"),
+                    }
+                } else {
+                    RpcFail::refused(500, "the agent ended an incomplete event")
+                };
                 if s.screen_output {
                     state_error(out, &fail)?;
                 }
@@ -2716,9 +2774,11 @@ fn relay_body(
         bytes = rest;
         if s.op.streams() {
             if s.binding == Binding::Grpc {
-                grpc_events(h, s, out)?;
-                if s.grpc_ended {
-                    break;
+                if !s.upstream_json {
+                    grpc_events(h, s, out)?;
+                    if s.grpc_ended {
+                        break;
+                    }
                 }
             } else {
                 relay_events(h, s, out)?;
@@ -2788,10 +2848,11 @@ fn record_task(
     };
     let fresh = s.op.creates_task() && s.task.is_none() && !s.recorded;
     // The transition rules also preserve a terminal state already recorded before a cut.
+    let base_state = s.pending_state.or(s.held_state);
     let moved = ended
         .or(seen.state)
-        .filter(|state| task::moves(s.held_state, state));
-    let state = moved.or(s.held_state);
+        .filter(|state| task::moves(base_state, state));
+    let state = moved.or(base_state);
     let seen_context = seen
         .context
         .as_deref()
@@ -2820,7 +2881,8 @@ fn record_task(
     }
     handle(out, id)?;
     let context = s.held_context.as_deref().or(seen_context);
-    let at = Some(h.now_s());
+    let at_s = h.now_s();
+    let at = Some(at_s);
     let (key_len, record) = task::record_bound(id, agent, state, far, at, context, tenant);
     let terminal = state.is_some_and(task::is_terminal);
     if fresh {
@@ -2839,10 +2901,35 @@ fn record_task(
             s.held_record = Some(record.clone());
             s.context_basis = context.is_none().then_some(record);
         }
+        // An acknowledgement for an earlier row must not change the new state snapshot.
+        s.pending_context = None;
+        s.pending_context_record = None;
+        s.held_at = at;
+        out.fact_text(crate::content::TASK_ID, id)?;
+        // The agent accepted a fresh task: the session's one task, a LEDGER total of 1 (`recorded` is set below, so a
+        // later record of the same task states no more; a restated total would change nothing anyway).
+        crate::ledger::put(out, CLASS_TASKS, 1)?;
+        if let Some(moved) = moved {
+            // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
+            // that is the agent's task id is busbar's, as the caller read it.
+            let context = if s.op.streams() {
+                context
+            } else {
+                seen_context
+            }
+            .unwrap_or_default();
+            chain(h, out, id, s.held_state, moved, context, agent)?;
+        }
+        s.held_state = state;
+        if s.held_context.is_none() {
+            s.held_context = seen_context.map(str::to_owned);
+        }
+        s.recorded = true;
     } else if let Some(previous) = s.held_record.as_deref() {
         // Updates on an existing task (both non-terminal and terminal) compare against the last
         // observed active row so a stale concurrent request cannot overwrite a terminal state
-        // (`completed`/`failed`/`canceled`/`rejected`).
+        // (`completed`/`failed`/`canceled`/`rejected`). Proposed state and chain entry stay
+        // pending until core confirms `APPLIED`.
         let check = next_record_check(s.record_check);
         commit_record(out, check, task::ttl_for(state), key_len, previous, &record)?;
         s.record_check = check;
@@ -2853,36 +2940,33 @@ fn record_task(
             s.held_record = Some(record.clone());
             s.context_basis = context.is_none().then_some(record);
         }
-    } else {
-        s.context_basis = None;
-        return Ok(());
-    }
-    // An acknowledgement for an earlier row must not change the new state snapshot.
-    s.pending_context = None;
-    s.pending_context_record = None;
-    s.held_at = at;
-    if fresh {
-        out.fact_text(crate::content::TASK_ID, id)?;
-        // The agent accepted a fresh task: the session's one task, a LEDGER total of 1 (`recorded` is set below, so a
-        // later record of the same task states no more; a restated total would change nothing anyway).
-        crate::ledger::put(out, CLASS_TASKS, 1)?;
-    }
-    if let Some(moved) = moved {
-        // One entry of the task's event chain (STORE `LK_CHAIN`: ttl 0, core frames and seals it). A context
-        // that is the agent's task id is busbar's, as the caller read it.
-        let context = if s.op.streams() {
+        s.pending_context = None;
+        s.pending_context_record = None;
+        let chain_context = if s.op.streams() {
             context
         } else {
             seen_context
         }
-        .unwrap_or_default();
-        chain(h, out, id, s.held_state, moved, context, agent)?;
+        .unwrap_or_default()
+        .to_owned();
+        s.pending_state = state;
+        s.pending_records.insert(
+            check,
+            PendingRecord {
+                id: id.to_owned(),
+                agent: agent.to_owned(),
+                from_state: base_state,
+                state,
+                moved,
+                context: seen_context.map(str::to_owned),
+                chain_context,
+                at: at_s,
+            },
+        );
+    } else {
+        s.context_basis = None;
+        return Ok(());
     }
-    s.held_state = state;
-    if s.held_context.is_none() {
-        s.held_context = seen_context.map(str::to_owned);
-    }
-    s.recorded |= fresh;
     Ok(())
 }
 
@@ -2964,7 +3048,7 @@ fn record_event(
     }
     let state = seen.state;
     record_task(h, s, out, seen, None)?;
-    if state.is_some() && state == s.held_state {
+    if state.is_some() && state == s.pending_state.or(s.held_state) {
         s.delivered_state = state;
     }
     Ok(())
@@ -2980,10 +3064,22 @@ fn chain(
     context: &str,
     agent: &str,
 ) -> Result<(), Fail> {
+    chain_at(h.now_s(), out, id, from, state, context, agent)
+}
+
+fn chain_at(
+    now_s: u64,
+    out: &mut dyn OutSink,
+    id: &str,
+    from: Option<&str>,
+    state: &str,
+    context: &str,
+    agent: &str,
+) -> Result<(), Fail> {
     let mut entry = task::chain_key(id).into_bytes();
     let key_len = entry.len();
     entry.extend_from_slice(&task::event_entry(
-        h.now_s(),
+        now_s,
         task::event_kind(from, state),
         context,
         agent,
@@ -3185,6 +3281,31 @@ impl A2a {
                         } else {
                             s.held_record = None;
                             s.context_basis = None;
+                        }
+                    } else if let Some(pending) = s.pending_records.remove(&check) {
+                        if outcome == APPLIED {
+                            s.held_at = Some(pending.at);
+                            if let Some(moved) = pending.moved {
+                                chain_at(
+                                    pending.at,
+                                    out,
+                                    &pending.id,
+                                    pending.from_state,
+                                    moved,
+                                    &pending.chain_context,
+                                    &pending.agent,
+                                )?;
+                            }
+                            s.held_state = pending.state;
+                            if s.held_context.is_none() {
+                                s.held_context = pending.context;
+                            }
+                        } else {
+                            s.held_record = None;
+                            s.context_basis = None;
+                        }
+                        if s.pending_records.is_empty() {
+                            s.pending_state = None;
                         }
                     } else if s.record_check != 0 && check == s.record_check && outcome != APPLIED {
                         s.held_record = None;
@@ -3847,7 +3968,14 @@ impl A2a {
         } else {
             s.binding
         };
-        let mirror = leg::mirror(Leg::new(binding, s.v1), &far, at, &token)?.body;
+        let mirror = leg::mirror_bound(
+            Leg::new(binding, s.v1),
+            &far,
+            s.held_tenant.as_deref(),
+            at,
+            &token,
+        )?
+        .body;
         serves(out, s.agent.as_deref().unwrap_or_default(), CHECK_GATE)?;
         s.mirror = Some(mirror);
         // Spelled again on the agent's own leg once its card is read, when that is another ([`encode_call`]).

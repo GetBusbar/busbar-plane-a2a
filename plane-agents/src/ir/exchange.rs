@@ -171,20 +171,26 @@ impl<'a> Request<'a> {
 
     /// Move the body's tenant to the route (`keep`), or drop it: an HTTP+JSON agent takes it in its path only.
     pub(crate) fn tenant_to_route(&mut self, keep: bool) {
-        if let Params::Fields(fields) = &mut self.params {
-            let mut tenant = None;
-            fields.retain_mut(|f| match f {
-                Field::Tenant(v) => {
-                    tenant = Some(TenantValue::Raw(v));
-                    false
-                }
-                Field::ResolvedTenant(s) => {
-                    tenant = Some(TenantValue::Resolved(std::mem::take(s)));
-                    false
-                }
-                _ => true,
-            });
-            self.route_tenant = tenant.filter(|_| keep);
+        match &mut self.params {
+            Params::Fields(fields) => {
+                let mut tenant = None;
+                fields.retain_mut(|f| match f {
+                    Field::Tenant(v) => {
+                        tenant = Some(TenantValue::Raw(v));
+                        false
+                    }
+                    Field::ResolvedTenant(s) => {
+                        tenant = Some(TenantValue::Resolved(std::mem::take(s)));
+                        false
+                    }
+                    _ => true,
+                });
+                self.route_tenant = tenant.filter(|_| keep);
+            }
+            Params::Registration(config) => {
+                let tenant = config.tenant.take();
+                self.route_tenant = tenant.filter(|_| keep).map(TenantValue::Raw);
+            }
         }
     }
 

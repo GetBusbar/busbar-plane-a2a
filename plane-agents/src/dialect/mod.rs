@@ -134,7 +134,11 @@ pub(crate) fn registration(
     to: Leg,
     config: crate::ir::PushConfig<'_>,
 ) -> Result<Outbound, RpcFail> {
-    (codec(to)?.write)(Request::registration(config), "1")
+    let mut request = Request::registration(config);
+    if to.binding == Binding::Rest {
+        request.tenant_to_route(to.v1);
+    }
+    (codec(to)?.write)(request, "1")
 }
 
 pub(crate) fn bytes_of(j: &J<'_>) -> Result<Vec<u8>, RpcFail> {
