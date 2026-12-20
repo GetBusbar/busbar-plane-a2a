@@ -1841,7 +1841,9 @@ fn rewrite_submission(
     {
         put_facts(chars, s.op.streams(), content, out)?;
     }
-    s.read = Some(read);
+    // `rewrite_submission` only runs after `go()` (`Stage::Forwarded`) and has already prepared
+    // `upstream_body`, so release the rewritten DOM rather than retaining it across upstream RTT.
+    s.read = None;
     s.body = body;
     s.upstream_body = upstream_body;
     Ok(())
@@ -4255,8 +4257,10 @@ impl A2a {
             s.refuse(out, &speaks_ag_ui(&name))?;
             return wire::audit(out, plane::AUDIT_REJECTED, action_of(s.op), &name);
         }
-        // Prepare the upstream body before admitting the call or initiating a card fetch.
-        s.upstream_body = match s.prepare_body(&s.body, s.read.as_ref()) {
+        // Prepare the upstream body before admitting the call or initiating a card fetch,
+        // releasing the cached request DOM immediately so it is not retained across RTT/streaming.
+        let parsed = s.read.take();
+        s.upstream_body = match s.prepare_body(&s.body, parsed.as_ref()) {
             Ok(body) => body,
             Err(_) => {
                 s.refuse(out, &RpcFail::invalid_params(TASK_REWRITE_REFUSAL))?;
