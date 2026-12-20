@@ -964,6 +964,20 @@ fn rest_version(header: Option<&[u8]>, query: &str) -> Result<bool, RpcFail> {
     }
 }
 
+/// Reject an unsupported `A2A-Version` header on the JSON-RPC binding before the outbound call
+/// normalizes the header to the selected relay leg's version.
+fn jsonrpc_version(header: Option<&[u8]>) -> Result<(), RpcFail> {
+    let Some(named) = header.map(<[u8]>::trim_ascii).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    match proto::version_major(named) {
+        Some(b"0" | b"1") => Ok(()),
+        _ => Err(RpcFail::version_not_supported(
+            "the A2A version named is not served on the JSON-RPC binding",
+        )),
+    }
+}
+
 /// The query of a REST tail (`<path>?<query>`); empty when it has none.
 fn query_of(tail: &str) -> &str {
     tail.split_once('?').map_or("", |(_, query)| query)
@@ -1294,7 +1308,13 @@ impl A2a {
         // (header or query, A2A 1.0 section 3.6), none being 0.3.
         call.v1 = match call.binding {
             Binding::Grpc => true,
-            Binding::JsonRpc => read().as_ref().is_ok_and(spelled_v1),
+            Binding::JsonRpc => {
+                if let Err(fail) = jsonrpc_version(call.version.as_deref()) {
+                    call.refuse(out, &fail)?;
+                    return Ok(call);
+                }
+                read().as_ref().is_ok_and(spelled_v1)
+            }
             Binding::Rest if proto::rest_v03(loc.rest) => false,
             Binding::Rest => match rest_version(call.version.as_deref(), query) {
                 Ok(v1) => v1,
