@@ -543,12 +543,32 @@ impl Serialize for RequestValue<'_> {
     }
 }
 
-/// An HTTP+JSON request's path (and query) as the agent is sent it: `/tasks/<ours>...` (A2A 0.3.0's
-/// `/v1/tasks/<ours>...` too) names `/tasks/<far>...`, the agent's id percent-encoded as one path segment. None: the
-/// path names no task by `ours`.
-pub(crate) fn tail_to_agent(tail: &str, ours: &str, far: &str) -> Option<String> {
+fn push_path_segment(out: &mut String, segment: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let (prefix, tail) = if crate::proto::rest_v03(tail) {
+    let dot_segment = segment == "." || segment == "..";
+    for b in segment.bytes() {
+        if !dot_segment && (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')) {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+    }
+}
+
+/// An HTTP+JSON request's path (and query) as the agent is sent it: `/tasks/<ours>...` (A2A 0.3.0's
+/// `/v1/tasks/<ours>...` too) names `/tasks/<far>...`, the agent's id percent-encoded as one path segment.
+/// When `tenant` is given for an A2A 1.0 path, the bound tenant segment is prepended before `/tasks/`.
+/// None: the path names no task by `ours`.
+pub(crate) fn tail_to_agent_bound(
+    tail: &str,
+    ours: &str,
+    far: &str,
+    tenant: Option<&str>,
+) -> Option<String> {
+    let is_v03 = crate::proto::rest_v03(tail);
+    let (prefix, tail) = if is_v03 {
         tail.split_at(crate::proto::REST_V03_PREFIX.len())
     } else {
         ("", tail)
@@ -558,21 +578,24 @@ pub(crate) fn tail_to_agent(tail: &str, ours: &str, far: &str) -> Option<String>
     if id != ours {
         return None;
     }
-    let mut out = String::with_capacity(prefix.len() + tail.len() + 3 * far.len());
+    let tenant = tenant.filter(|t| !is_v03 && !t.is_empty());
+    let mut out = String::with_capacity(
+        prefix.len() + tail.len() + 3 * far.len() + tenant.map_or(0, |t| 1 + 3 * t.len()),
+    );
     out.push_str(prefix);
-    out.push_str("/tasks/");
-    let dot_segment = far == "." || far == "..";
-    for b in far.bytes() {
-        if !dot_segment && (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')) {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0f)]));
-        }
+    if let Some(tenant) = tenant {
+        out.push('/');
+        push_path_segment(&mut out, tenant);
     }
+    out.push_str("/tasks/");
+    push_path_segment(&mut out, far);
     out.push_str(after);
     Some(out)
+}
+
+/// An HTTP+JSON request's path (and query) as the agent is sent it without a tenant segment.
+pub(crate) fn tail_to_agent(tail: &str, ours: &str, far: &str) -> Option<String> {
+    tail_to_agent_bound(tail, ours, far, None)
 }
 
 /// An agent's answer (a JSON body, or one event's data) as the caller reads it: every task id it states, in
@@ -974,24 +997,30 @@ fn note(root: &Value, seen: &mut Seen, loose: Option<&mut Option<String>>) {
     };
     // v1.0 wraps the payload in a one-member object; v0.3 tags it with `kind`. Each names its task in its own member.
     let named = if let Some(task) = holder.get("task") {
-        Some((task, "id"))
+        Some((task, "id", None, true))
     } else if let Some(update) = holder.get("statusUpdate") {
-        Some((update, "taskId"))
-    } else if holder.get("message").is_some() || holder.get("artifactUpdate").is_some() {
-        None
+        Some((update, "taskId", Some("task_id"), true))
+    } else if let Some(message) = holder.get("message") {
+        Some((message, "taskId", Some("task_id"), false))
+    } else if let Some(update) = holder.get("artifactUpdate") {
+        Some((update, "taskId", Some("task_id"), false))
     } else {
         match holder.get("kind").and_then(|k| k.as_str()) {
-            Some("status-update") => Some((holder, "taskId")),
-            Some("message" | "artifact-update") => None,
-            _ => Some((holder, "id")),
+            Some("status-update") => Some((holder, "taskId", Some("task_id"), true)),
+            Some("message" | "artifact-update") => Some((holder, "taskId", Some("task_id"), false)),
+            _ => Some((holder, "id", None, true)),
         }
     };
-    let id = named.and_then(|(payload, key)| text(payload.get(key)));
-    if let Some((payload, _)) = named {
-        if seen.context.is_none() {
-            seen.context = text(payload.get("contextId")).map(str::to_owned);
+    let id = named.and_then(|(payload, k1, k2, _)| {
+        text(payload.get(k1)).or_else(|| k2.and_then(|k| text(payload.get(k))))
+    });
+    if let Some((payload, _, _, has_status)) = named {
+        if (has_status || id.is_some()) && seen.context.is_none() {
+            seen.context = text(payload.get("contextId"))
+                .or_else(|| text(payload.get("context_id")))
+                .map(str::to_owned);
         }
-        if seen.state.is_none() {
+        if has_status && seen.state.is_none() {
             seen.state =
                 text(payload.get("status").and_then(|s| s.get("state"))).and_then(state_word);
         }

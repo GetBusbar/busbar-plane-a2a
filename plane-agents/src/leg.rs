@@ -427,10 +427,22 @@ pub(crate) fn request_bound(
 ///
 /// # Errors
 /// The registration could not be written.
+#[cfg(test)]
 pub(crate) fn mirror(to: Leg, far: &str, callback: &str, token: &str) -> Result<Outbound, Fail> {
+    mirror_bound(to, far, None, callback, token)
+}
+
+pub(crate) fn mirror_bound(
+    to: Leg,
+    far: &str,
+    tenant: Option<&str>,
+    callback: &str,
+    token: &str,
+) -> Result<Outbound, Fail> {
     let id = format!("busbar-{far}");
+    let tenant_value = tenant.filter(|t| to.v1 && !t.is_empty()).map(Value::from);
     let config = ir::PushConfig {
-        tenant: None,
+        tenant: tenant_value.as_ref(),
         task_id: Some(far),
         id: Some(&id),
         url: callback,
@@ -520,9 +532,17 @@ fn rpc_error(error: &Value, status: u16) -> RpcFail {
     }
 }
 
-/// An HTTP+JSON error (`google.rpc.Status` as JSON, A2A 1.0 section 11.6) at `status`, as the A2A error its
-/// `ErrorInfo.reason` names; one that names none is a refusal at the agent's status.
-fn rest_error(root: &Value, status: u16) -> RpcFail {
+/// An HTTP+JSON error (`google.rpc.Status` as JSON, A2A 1.0 section 11.6, or A2A 0.3's legacy
+/// string-typed `TaskNotCancelableError`) at `status`, as the A2A error its `ErrorInfo.reason` names;
+/// one that names none is a refusal at the agent's status.
+fn rest_error(root: &Value, status: u16, source_v1: bool) -> RpcFail {
+    if !source_v1 && root.get("error").and_then(|e| e.as_str()) == Some("TaskNotCancelableError") {
+        let message = root
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("the task cannot be canceled");
+        return fail_of(-32002, message);
+    }
     let error = root.get("error").filter(|e| e.is_object());
     let message = error
         .and_then(|e| e.get("message"))
@@ -1197,9 +1217,13 @@ impl Answer {
                 })
             }
             Binding::Rest | Binding::Grpc => {
-                if !(200..300).contains(&status) || root.get("error").is_some_and(Value::is_object)
+                if !(200..300).contains(&status)
+                    || root.get("error").is_some_and(Value::is_object)
+                    || (!self.from.v1
+                        && root.get("error").and_then(|e| e.as_str())
+                            == Some("TaskNotCancelableError"))
                 {
-                    return Err(ReadFailure::Error(rest_error(root, status)));
+                    return Err(ReadFailure::Error(rest_error(root, status, self.from.v1)));
                 }
                 Ok(root)
             }
@@ -1257,6 +1281,9 @@ impl Answer {
     }
 
     fn error_body(&self, fail: &RpcFail) -> Vec<u8> {
+        if !self.to.v1 && self.to.binding == Binding::Rest && fail.code == -32002 {
+            return proto::rest03_task_not_cancelable_body(fail);
+        }
         let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
         let binding = match self.to.binding {
             Binding::Rest => Binding::Rest,
