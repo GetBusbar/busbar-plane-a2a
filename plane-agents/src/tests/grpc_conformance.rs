@@ -680,12 +680,13 @@ fn grpc_records_only_events_it_encodes_and_sends() {
             tag::STORE,
             tag::BODY,
             tag::COMMIT,
-            tag::STORE,
             tag::END
         ]
     );
     assert_eq!(call.held_context.as_deref(), Some("ours"));
-    assert_eq!(call.held_state, Some("input-required"));
+    assert_eq!(call.held_state, Some("working"));
+    assert_eq!(call.pending_state, Some("input-required"));
+    assert_eq!(call.pending_records.len(), 1);
     assert_eq!(call.delivered_state, Some("input-required"));
     assert!(call.grpc_ended);
 }
