@@ -361,7 +361,7 @@ where
     // A message that is not the method's request is the caller's fault: INVALID_ARGUMENT, never INTERNAL.
     let mut message = M::decode(bytes).map_err(RpcFail::invalid_params_detail)?;
     message.normal().map_err(RpcFail::invalid_params_detail)?;
-    sonic_rs::to_writer_io(out, &message).map_err(RpcFail::invalid_params_detail)
+    busbar_plugin_sdk::json::to_writer(out, &message).map_err(RpcFail::invalid_params_detail)
 }
 
 const JSON_BUF_KEEP_CAP: usize = 16 * 1024;
@@ -393,7 +393,8 @@ pub(crate) fn with_json<T>(
     then: impl FnOnce(&[u8]) -> Result<T, RpcFail>,
 ) -> Result<T, RpcFail> {
     with_scratch(|json| {
-        sonic_rs::to_writer_io(&mut *json, value).map_err(RpcFail::invalid_params_detail)?;
+        busbar_plugin_sdk::json::to_writer(&mut *json, value)
+            .map_err(RpcFail::invalid_params_detail)?;
         then(json.as_slice())
     })
 }

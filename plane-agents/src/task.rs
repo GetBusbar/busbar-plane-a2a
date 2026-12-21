@@ -251,21 +251,24 @@ pub(crate) fn to_agent(
     }
 
     // Count the actual JSON bytes, including escaping and syntax, before allocating the output.
-    let mut count = RewriteCount { remaining: limit };
-    sonic_rs::to_writer_io(&mut count, &request).map_err(|error| {
-        if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+    let mut count = RewriteCount {
+        remaining: limit,
+        exceeded: false,
+    };
+    if busbar_plugin_sdk::json::to_writer(&mut count, &request).is_err() {
+        return Err(if count.exceeded {
             RequestRewriteError::Limit
         } else {
             RequestRewriteError::Serialization
-        }
-    })?;
+        });
+    }
     let len = limit - count.remaining;
     let mut out = Vec::new();
     out.try_reserve_exact(len)
         .map_err(|_| RequestRewriteError::Allocation)?;
     out.resize(len, 0);
     let mut remaining = out.as_mut_slice();
-    sonic_rs::to_writer_io(&mut remaining, &request)
+    busbar_plugin_sdk::json::to_writer(&mut remaining, &request)
         .map_err(|_| RequestRewriteError::Serialization)?;
     if !remaining.is_empty() {
         return Err(RequestRewriteError::Serialization);
@@ -308,12 +311,15 @@ fn all_name_task<'a>(
 
 struct RewriteCount {
     remaining: usize,
+    exceeded: bool,
 }
 
 impl io::Write for RewriteCount {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        debit(&mut self.remaining, bytes.len())
-            .map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge))?;
+        if debit(&mut self.remaining, bytes.len()).is_err() {
+            self.exceeded = true;
+            return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+        }
         Ok(bytes.len())
     }
 
