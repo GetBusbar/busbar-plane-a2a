@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single AG-UI upstream exchange after routing, entitlement, and destination selection.
-use busbar_plugin_sdk::fail::{failed, Fail};
+use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::typed::plane::Sink;
-use sonic_rs::JsonValueTrait;
 
 use super::chat::Transcoder;
 use super::stream::{failure_output, RunFrame, RunStream, RunSubmission, RUN_ERROR};
@@ -11,7 +10,7 @@ use super::BrowserLine;
 use crate::attempt::{classify, Verdict};
 use crate::ir::OutputAnswer;
 use crate::wire::OutSink;
-use crate::{json, wire, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
+use crate::{wire, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
 const SSE: &str = "text/event-stream";
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
@@ -54,7 +53,7 @@ impl Piece {
     fn frame(&mut self, frame: RunFrame<'_>, screen: bool, chat: Option<&mut Transcoder>) {
         self.seen = true;
         match chat {
-            Some(chat) => self.body.extend_from_slice(&chat.frame(frame.event)),
+            Some(chat) => chat.push_events(frame.events, &mut self.body),
             None => self.body.extend_from_slice(frame.wire),
         }
         if screen {
@@ -73,7 +72,7 @@ impl RunExchange {
     ) -> Result<Self, Fail> {
         let chat = match line {
             BrowserLine::Run => None,
-            BrowserLine::Chat => Some(Transcoder::new(&run_id(input.render())?)),
+            BrowserLine::Chat => Some(Transcoder::new(input.run_id())),
         };
         out.method("POST")?;
         out.path(if base.is_empty() { "/" } else { base })?;
@@ -270,19 +269,4 @@ impl RunExchange {
         self.stated = Some(totals);
         Ok(())
     }
-}
-
-fn run_id(input: &[u8]) -> Result<String, Fail> {
-    json::parse(input)
-        .ok()
-        .and_then(|root| {
-            root.get("runId")
-                .and_then(|id| id.as_str().map(str::to_owned))
-        })
-        .ok_or_else(|| {
-            Fail::failed_because(
-                failed::F_INTERNAL,
-                "the AG-UI run input has no runId to answer the useChat line with",
-            )
-        })
 }

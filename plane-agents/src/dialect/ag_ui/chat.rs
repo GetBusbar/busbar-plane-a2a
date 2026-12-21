@@ -2,6 +2,8 @@
 //! Sans-I/O translation between Vercel AI SDK useChat (UI message stream v1) and AG-UI runs.
 //! Refuses non-text request parts (never drops them) and sanitizes upstream error text.
 
+use agui_sdk::pipeline::Processed;
+use agui_sdk::Event;
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
@@ -125,9 +127,7 @@ enum Chunk<'a> {
 impl Chunk<'_> {
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(b"data: ");
-        out.extend_from_slice(
-            &sonic_rs::to_vec(self).expect("a chunk of strings serializes to JSON"),
-        );
+        sonic_rs::to_writer(&mut *out, self).expect("a chunk of strings serializes to JSON");
         out.extend_from_slice(b"\n\n");
     }
 }
@@ -153,54 +153,64 @@ impl Transcoder {
         }
     }
 
-    pub(crate) fn frame(&mut self, event: Option<&Value>) -> Vec<u8> {
-        let mut out = Vec::new();
-        if matches!(self.phase, Phase::Failed | Phase::Closed) {
-            return out;
+    pub(crate) fn push_events(&mut self, events: &[Processed], out: &mut Vec<u8>) {
+        for item in events {
+            self.push_event(item.event.as_ref(), out);
         }
-        let Some(event) = event else {
-            return out;
-        };
-        let Some(kind) = field(event, "type") else {
-            return out;
-        };
+    }
+
+    pub(crate) fn push_event(&mut self, event: &Event, out: &mut Vec<u8>) {
+        if matches!(self.phase, Phase::Failed | Phase::Closed) {
+            return;
+        }
         // An error ends the stream wherever it arrives; the agent's message is never read.
-        if kind == "RUN_ERROR" {
+        if matches!(event, Event::RunError(_)) {
             Chunk::Error {
                 error_text: RUN_FAILED,
             }
-            .write(&mut out);
+            .write(out);
             self.phase = Phase::Failed;
-            return out;
+            return;
         }
         if self.phase == Phase::Waiting {
-            if kind == "RUN_STARTED" && field(event, "runId") == Some(self.run_id.as_str()) {
-                Chunk::Start.write(&mut out);
-                self.phase = Phase::Running;
+            if let Event::RunStarted(started) = event {
+                if started.run_id.as_str() == self.run_id {
+                    Chunk::Start.write(out);
+                    self.phase = Phase::Running;
+                }
             }
-            return out;
+            return;
         }
-        let id = field(event, "messageId");
-        let delta = field(event, "delta");
-        let chunk = match (kind, id, delta) {
-            ("TEXT_MESSAGE_START", Some(id), _) => Chunk::TextStart { id },
-            ("TEXT_MESSAGE_CONTENT", Some(id), Some(delta)) => Chunk::TextDelta { id, delta },
-            ("TEXT_MESSAGE_END", Some(id), _) => Chunk::TextEnd { id },
-            ("REASONING_MESSAGE_START", Some(id), _) => Chunk::ReasoningStart { id },
-            ("REASONING_MESSAGE_CONTENT", Some(id), Some(delta)) => {
-                Chunk::ReasoningDelta { id, delta }
-            }
-            ("REASONING_MESSAGE_END", Some(id), _) => Chunk::ReasoningEnd { id },
-            ("RUN_FINISHED", ..) if field(event, "runId") == Some(self.run_id.as_str()) => {
-                Chunk::Finish.write(&mut out);
+        let chunk = match event {
+            Event::TextMessageStart(e) => Chunk::TextStart {
+                id: e.message_id.as_str(),
+            },
+            Event::TextMessageContent(e) => Chunk::TextDelta {
+                id: e.message_id.as_str(),
+                delta: &e.delta,
+            },
+            Event::TextMessageEnd(e) => Chunk::TextEnd {
+                id: e.message_id.as_str(),
+            },
+            Event::ReasoningMessageStart(e) => Chunk::ReasoningStart {
+                id: e.message_id.as_str(),
+            },
+            Event::ReasoningMessageContent(e) => Chunk::ReasoningDelta {
+                id: e.message_id.as_str(),
+                delta: &e.delta,
+            },
+            Event::ReasoningMessageEnd(e) => Chunk::ReasoningEnd {
+                id: e.message_id.as_str(),
+            },
+            Event::RunFinished(e) if e.run_id.as_str() == self.run_id => {
+                Chunk::Finish.write(out);
                 out.extend_from_slice(DONE);
                 self.phase = Phase::Closed;
-                return out;
+                return;
             }
-            _ => return out,
+            _ => return,
         };
-        chunk.write(&mut out);
-        out
+        chunk.write(out);
     }
 
     pub(crate) fn finish(&mut self) -> Vec<u8> {
@@ -217,8 +227,4 @@ impl Transcoder {
         self.phase = Phase::Closed;
         out
     }
-}
-
-fn field<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
-    event.get(key).and_then(Value::as_str)
 }

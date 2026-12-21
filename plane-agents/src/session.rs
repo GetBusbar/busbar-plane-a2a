@@ -6,13 +6,14 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::sync::Arc;
 
 use busbar_plugin_sdk::fail::{fact, refused, Fail};
 use busbar_plugin_sdk::host::{CryptoErr, HostExt};
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::typed::plane::{
-    Answer, Answers, Body, Out, Piece, Plane, Req, Res, Sink, Staged, Target, APPLIED, MX_ADD,
-    PRED_EQUALS, REC_CALLER,
+    Answer, Answers, Body, Held, Out, Piece, Plane, Req, Res, Sink, Staged, Target, APPLIED,
+    MX_ADD, PRED_EQUALS, REC_CALLER,
 };
 use busbar_plugin_sdk::typed::Ctx;
 use sonic_rs::{JsonValueTrait, Value};
@@ -81,6 +82,7 @@ pub struct Call {
     http_method: &'static str,
     tail: String,
     body: Vec<u8>,
+    held_body: Option<Held>,
     read: Option<Result<Value, Unread>>,
     upstream_body: Option<Vec<u8>>,
     #[cfg(test)]
@@ -138,7 +140,7 @@ pub struct Call {
     rpc03: bool,
     rest_v03_proto: bool,
     far: Option<Leg>,
-    interface: Option<Box<str>>,
+    interface: Option<Arc<str>>,
     answer: Option<leg::Answer>,
     mirror_of: Option<(String, String, String)>,
     run: Option<Run>,
@@ -165,6 +167,17 @@ impl std::fmt::Debug for Run {
 }
 
 impl Call {
+    fn body_bytes(&self) -> &[u8] {
+        self.held_body
+            .as_ref()
+            .map_or(self.body.as_slice(), Held::get)
+    }
+
+    fn set_body(&mut self, bytes: Vec<u8>) {
+        self.held_body = None;
+        self.body = bytes;
+    }
+
     // Requires an exact 1:1 ENTITLE_ANS per asked check; a missing check is never treated as "not granted".
     fn choose(&mut self, answered: &[(u32, bool)]) -> Result<(), RpcFail> {
         let asked = std::mem::take(&mut self.unnamed);
@@ -258,17 +271,17 @@ impl Call {
         match leg::reach(word, self.caller_leg(), relay) {
             Reach::Undeclared => Ok(()),
             Reach::Over(leg) if leg == relay => {
-                self.interface = paths.get(leg).map(Box::from);
+                self.interface = paths.get_shared(leg);
                 Ok(())
             }
             Reach::Over(leg) => {
-                self.interface = paths.get(leg).map(Box::from);
+                self.interface = paths.get_shared(leg);
                 if self.mirror.is_none() {
                     leg::request(
                         self.op,
                         relay,
                         leg,
-                        &self.body,
+                        self.body_bytes(),
                         &self.tail,
                         self.rpc_id.as_deref(),
                         None,
@@ -572,7 +585,7 @@ impl A2a {
         h: &impl HostExt,
         req: &impl ReqView<'a>,
         line: BrowserLine,
-        body: &[u8],
+        body: Body<'_>,
         out: &mut dyn OutSink,
     ) -> Result<Call, Fail> {
         let mut call = Call {
@@ -606,16 +619,17 @@ impl A2a {
         }
         call.agent = Some(name.clone());
         call.screen_output = req.flags() & plane::RQ_OUTPUT != 0;
-        call.body = match line {
-            BrowserLine::Run => body.to_vec(),
+        let bytes = body.get();
+        let run_body: Cow<'_, [u8]> = match line {
+            BrowserLine::Run => Cow::Borrowed(bytes),
             BrowserLine::Chat => {
                 let Ok(random) = h.random::<RUN_ID_BYTES>() else {
                     call.refuse(out, &RpcFail::refused(503, "the run could not be started"))?;
                     wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
                     return Ok(call);
                 };
-                match chat::to_run_input(body, &run_id(&random)) {
-                    Ok(input) => input,
+                match chat::to_run_input(bytes, &run_id(&random)) {
+                    Ok(input) => Cow::Owned(input),
                     Err(_) => {
                         call.refuse(out, &RpcFail::invalid_request(CHAT_INVALID))?;
                         wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
@@ -624,7 +638,7 @@ impl A2a {
                 }
             }
         };
-        if !observe_run(&call.body, req.flags(), out)? {
+        if !observe_run(&run_body, req.flags(), out)? {
             let why = match line {
                 BrowserLine::Run => RUN_INVALID,
                 BrowserLine::Chat => CHAT_INVALID,
@@ -632,6 +646,16 @@ impl A2a {
             call.refuse(out, &RpcFail::invalid_request(why))?;
             wire::audit(out, plane::AUDIT_REJECTED, CALL_ACTION, name)?;
             return Ok(call);
+        }
+        match run_body {
+            Cow::Borrowed(_) => {
+                if let Some(held) = body.hold() {
+                    call.held_body = Some(held);
+                } else {
+                    call.body = bytes.to_vec();
+                }
+            }
+            Cow::Owned(input) => call.body = input,
         }
         entitle_agent(&mut call, out)?;
         Ok(call)
@@ -655,7 +679,7 @@ struct Look {
     status: u16,
     card: Vec<u8>,
     legs: u64,
-    paths: leg::Paths,
+    paths: Option<Arc<leg::Paths>>,
     for_rewrite: Option<Value>,
     over: bool,
     step: Step,
@@ -669,7 +693,7 @@ impl Look {
             status: 0,
             card: Vec::new(),
             legs: 0,
-            paths: leg::Paths::default(),
+            paths: None,
             for_rewrite: None,
             over: false,
             step: Step::Fetching,
@@ -691,7 +715,7 @@ impl Look {
         self.status = 0;
         self.card.clear();
         self.legs = 0;
-        self.paths = leg::Paths::default();
+        self.paths = None;
         self.for_rewrite = None;
         self.over = false;
     }
@@ -841,7 +865,7 @@ impl A2a {
         &self,
         h: &impl HostExt,
         req: &impl ReqView<'a>,
-        body: &[u8],
+        body: Body<'_>,
         out: &mut dyn OutSink,
     ) -> Result<Call, Fail> {
         if req.route() == route::PUSH_IN {
@@ -850,19 +874,37 @@ impl A2a {
                 .find(|(name, _)| name.eq_ignore_ascii_case(push::TOKEN_FIELD))
                 .map(|(_, value)| value);
             let sha256 = |bytes: &[u8]| connect::sha256(h, bytes);
-            return self.push_in(h, token, req.flags(), body, out, &sha256);
+            return self.push_in(h, token, req.flags(), body.get(), out, &sha256);
         }
         if let Some(line) = BrowserLine::at(req.route()) {
             return self.browser_request(h, req, line, body, out);
         }
-        self.read_call(&HostSeeds(h), &ViewHead(req), body, out)
+        self.read_call_with(
+            &HostSeeds(h),
+            &ViewHead(req),
+            body.get(),
+            || body.hold(),
+            out,
+        )
     }
 
+    #[cfg(test)]
     fn read_call<'a>(
         &self,
         h: &impl Seeds,
         req: &impl Head<'a>,
         body: &[u8],
+        out: &mut dyn OutSink,
+    ) -> Result<Call, Fail> {
+        self.read_call_with(h, req, body, || None, out)
+    }
+
+    fn read_call_with<'a>(
+        &self,
+        h: &impl Seeds,
+        req: &impl Head<'a>,
+        body: &[u8],
+        hold: impl FnOnce() -> Option<Held>,
         out: &mut dyn OutSink,
     ) -> Result<Call, Fail> {
         let path = req.path();
@@ -1237,7 +1279,16 @@ impl A2a {
         }
         project(req.flags(), &call, text, read, out)?;
         if call.callback.is_none() {
-            call.body = composed.unwrap_or_else(|| body.to_vec());
+            match composed {
+                Some(bytes) => call.body = bytes,
+                None => {
+                    if let Some(held) = hold() {
+                        call.held_body = Some(held);
+                    } else {
+                        call.body = body.to_vec();
+                    }
+                }
+            }
             call.read = root.take();
         }
         Ok(call)
@@ -1311,10 +1362,10 @@ impl Plane for A2a {
 
     fn request(&self, cx: Ctx, req: &Req, body: Body, out: &mut Out) -> Res<Call> {
         if req.flags() & plane::RQ_OUTPUT == 0 {
-            return self.read_request(cx.services(), req, body.get(), out);
+            return self.read_request(cx.services(), req, body, out);
         }
         let mut records = Staged::new();
-        let call = self.read_request(cx.services(), req, body.get(), &mut records)?;
+        let call = self.read_request(cx.services(), req, body, &mut records)?;
         finish_output(out, &records, None)?;
         Ok(call)
     }
@@ -1496,7 +1547,7 @@ fn rewrite_submission(
         .with_error(ERR_REWRITE_UNREADABLE),
         Unfit::NoParams => not_applied("the rewrite's messages yield no params object"),
     })?;
-    if projection::bodyless(s.binding, &s.body) {
+    if projection::bodyless(s.binding, s.body_bytes()) {
         // Its params are its path and query, which a rewrite does not re-encode: unchanged is a no-op.
         let held = s
             .task
@@ -1511,7 +1562,7 @@ fn rewrite_submission(
             )),
         };
     }
-    let Some(body) = projection::with_params(s.binding, &s.body, &params) else {
+    let Some(body) = projection::with_params(s.binding, s.body_bytes(), &params) else {
         return Err(not_applied("this request carries no params to rewrite"));
     };
     // The rewritten request, read once for the three things it must not change.
@@ -1557,7 +1608,7 @@ fn rewrite_submission(
     // `rewrite_submission` only runs after `go()` (`Stage::Forwarded`) and has already prepared
     // `upstream_body`, so release the rewritten DOM rather than retaining it across upstream RTT.
     s.read = None;
-    s.body = body;
+    s.set_body(body);
     s.upstream_body = upstream_body;
     Ok(())
 }
@@ -1574,7 +1625,7 @@ fn rewrite_run(s: &mut Call, conversation: &[u8], out: &mut dyn OutSink) -> Resu
         return Err(unreadable());
     }
     let messages = sonic_rs::get(conversation, ["messages"]).map_err(|_| unreadable())?;
-    let Some(body) = with_messages(&s.body, messages.as_raw_str()) else {
+    let Some(body) = with_messages(s.body_bytes(), messages.as_raw_str()) else {
         return Err(not_applied("this run carries no messages to rewrite"));
     };
     let Ok(submission) = RunSubmission::parse(&body) else {
@@ -1591,7 +1642,7 @@ fn rewrite_run(s: &mut Call, conversation: &[u8], out: &mut dyn OutSink) -> Resu
     };
     run_facts(&rewritten, content, out)?;
     drop(submission);
-    s.body = body;
+    s.set_body(body);
     s.read = None;
     Ok(())
 }
@@ -1626,7 +1677,7 @@ fn run_attempt(
         };
         return wire::attempt(out, declined, "not the ag-ui agent this run names");
     }
-    let Ok(submission) = RunSubmission::parse(&s.body) else {
+    let Ok(submission) = RunSubmission::parse(s.body_bytes()) else {
         let hard = Verdict {
             verdict: plane::ATT_HARD,
             class: plane::FC_CLIENT,
@@ -1724,7 +1775,7 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
         let sent = leg::mirror_bound(to, far_task, s.held_tenant.as_deref(), at, token)?;
         return put_outbound(out, base, &sent, to, opening, "application/json", None);
     }
-    let body = s.upstream_body.as_deref().unwrap_or(s.body.as_slice());
+    let body = s.upstream_body.as_deref().unwrap_or_else(|| s.body_bytes());
     if let (Some(to), None) = (s.far, &s.mirror) {
         let tail = named.and_then(|(ours, far)| task::tail_to_agent(&s.tail, ours, far));
         let tail = tail.as_deref().unwrap_or(s.tail.as_str());
@@ -3740,24 +3791,25 @@ impl crate::Agent {
         self.cached(now).map(|(legs, _)| legs)
     }
 
-    fn cached(&self, now: u64) -> Option<(u64, leg::Paths)> {
+    fn cached(&self, now: u64) -> Option<(u64, Option<Arc<leg::Paths>>)> {
         let card = self
             .verified
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let age = now.checked_sub(card.at)?;
-        (card.at != 0 && age < self.reverify_ns).then(|| (card.legs, card.paths.clone()))
+        (card.at != 0 && age < self.reverify_ns)
+            .then(|| (card.legs, card.paths.as_ref().map(Arc::clone)))
     }
 
     #[cfg(test)]
     fn passed(&self, now: u64, legs: u64) {
-        self.passed_at(now, legs, leg::Paths::default());
+        self.passed_at(now, legs, None);
     }
 
-    fn passed_at(&self, now: u64, legs: u64, paths: leg::Paths) {
+    fn passed_at(&self, now: u64, legs: u64, paths: Option<Arc<leg::Paths>>) {
         let mut card = self
             .verified
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if now > card.at {
             *card = crate::VerifiedCard {
@@ -3782,7 +3834,7 @@ impl A2a {
         }
         // Release the cached request DOM before upstream RTT/streaming.
         let parsed = s.read.take();
-        s.upstream_body = match s.prepare_body(&s.body, parsed.as_ref()) {
+        s.upstream_body = match s.prepare_body(s.body_bytes(), parsed.as_ref()) {
             Ok(body) => body,
             Err(_) => {
                 s.refuse(out, &RpcFail::invalid_params(TASK_REWRITE_REFUSAL))?;
@@ -3796,7 +3848,7 @@ impl A2a {
             agent.cached(s.now_ns)
         };
         if let Some((legs, paths)) = cached {
-            if let Err(fail) = s.take_leg(legs, &paths) {
+            if let Err(fail) = s.take_leg(legs, paths.as_deref().unwrap_or(&leg::Paths::EMPTY)) {
                 return unreachable(s, out, &fail);
             }
         } else {
@@ -3886,7 +3938,7 @@ impl A2a {
             }
         };
         look.legs = leg::declared(&parsed);
-        look.paths = leg::Paths::of(&parsed);
+        look.paths = Some(Arc::new(leg::Paths::of(&parsed)));
         if s.op == Op::Card && !look.probe {
             look.for_rewrite = Some(parsed);
         }
@@ -3906,7 +3958,7 @@ impl A2a {
         if look.probe {
             look.step = Step::Done;
             if let Some(registered) = self.agents.get(agent) {
-                registered.passed_at(s.now_ns, look.legs, look.paths.clone());
+                registered.passed_at(s.now_ns, look.legs, look.paths.as_ref().map(Arc::clone));
             }
             return Ok(());
         }
@@ -3943,16 +3995,17 @@ impl A2a {
                 if verdict != plane::DISTRUST_NONE {
                     return not_serving(s, out, serving_state(verdict), None);
                 }
-                let (word, paths) = s.look.as_ref().map_or((0, leg::Paths::default()), |look| {
-                    (look.legs, look.paths.clone())
+                let (word, paths) = s.look.as_ref().map_or((0, None), |look| {
+                    (look.legs, look.paths.as_ref().map(Arc::clone))
                 });
                 if let Some(agent) = s.agent.as_deref().and_then(|name| self.agents.get(name)) {
-                    agent.passed_at(s.now_ns, word, paths.clone());
+                    agent.passed_at(s.now_ns, word, paths.as_ref().map(Arc::clone));
                 }
                 if s.op == Op::Card {
                     return self.serve_card(s, out);
                 }
-                if let Err(fail) = s.take_leg(word, &paths) {
+                if let Err(fail) = s.take_leg(word, paths.as_deref().unwrap_or(&leg::Paths::EMPTY))
+                {
                     return unreachable(s, out, &fail);
                 }
                 if let Some(look) = s.look.as_mut() {

@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
@@ -81,43 +82,86 @@ pub(crate) fn bodyless(binding: Binding, body: &[u8]) -> bool {
 
 // Builds JSON-RPC-equivalent params (`id` plus URL-ordered query params); rejects duplicate keys.
 pub(crate) fn path_params(task: &str, query: &str) -> Option<Params<'static>> {
-    let mut names = BTreeSet::from(["id".to_owned()]);
-    let mut text = String::from("{\"id\":");
-    text.push_str(&sonic_rs::to_string(task).ok()?);
+    let mut names = BTreeSet::from([Cow::Borrowed("id")]);
+    let mut text = String::with_capacity(task.len() + query.len() + 16);
+    text.push_str("{\"id\":");
+    quote_into(&mut text, task);
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = decoded(name)?;
         text.push(',');
-        text.push_str(&sonic_rs::to_string(name.as_str()).ok()?);
+        quote_into(&mut text, &name);
         if !names.insert(name) {
             return None;
         }
         let value = decoded(value)?;
         text.push(':');
         match value.parse::<i64>() {
-            Ok(number) => text.push_str(&number.to_string()),
-            Err(_) => text.push_str(&sonic_rs::to_string(value.as_str()).ok()?),
+            Ok(number) => {
+                let _ = write!(text, "{number}");
+            }
+            Err(_) => quote_into(&mut text, &value),
         }
     }
     text.push('}');
     Some(Params(Cow::Owned(text)))
 }
 
-fn decoded(text: &str) -> Option<String> {
+fn quote_into(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
     let bytes = text.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                out.push_str(&text[start..i]);
+                out.push_str("\\u00");
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 0x0f)]));
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&text[start..i]);
+        out.push_str(esc);
+        start = i + 1;
+    }
+    out.push_str(&text[start..]);
+    out.push('"');
+}
+
+fn decoded(text: &str) -> Option<Cow<'_, str>> {
+    let bytes = text.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'%') else {
+        return Some(Cow::Borrowed(text));
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
+    out.extend_from_slice(&bytes[..first]);
+    let mut at = first;
     while let Some(&b) = bytes.get(at) {
         if b == b'%' {
             let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             at += 3;
         } else {
-            out.push(b);
+            let start = at;
             at += 1;
+            while bytes.get(at).is_some_and(|&next| next != b'%') {
+                at += 1;
+            }
+            out.extend_from_slice(&bytes[start..at]);
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out).ok().map(Cow::Owned)
 }
 
 pub(crate) fn same_params(a: &Params<'_>, b: &Params<'_>) -> bool {
@@ -238,5 +282,42 @@ pub(crate) fn with_params(binding: Binding, body: &[u8], params: &Params<'_>) ->
             Some(out)
         }
         Binding::Rest => Some(params.text().as_bytes().to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_borrows_when_no_percent_escape_is_present() {
+        assert!(matches!(
+            decoded("historyLength"),
+            Some(Cow::Borrowed("historyLength"))
+        ));
+        assert!(matches!(decoded(""), Some(Cow::Borrowed(""))));
+        assert!(matches!(
+            decoded("a%20b%C3%A9"),
+            Some(Cow::Owned(ref s)) if s == "a bé"
+        ));
+        assert_eq!(decoded("bad%2"), None);
+        assert_eq!(decoded("bad%zz"), None);
+    }
+
+    #[test]
+    fn quote_into_matches_sonic_rs_for_ascii_controls_and_utf8() {
+        let mut samples: Vec<String> = vec![
+            String::new(),
+            "plain-id_123".to_owned(),
+            "say \"hi\" \\ path\t\r\n\u{08}\u{0c} ☃ cé".to_owned(),
+        ];
+        for b in 0u8..0x20 {
+            samples.push(format!("x{}y", char::from(b)));
+        }
+        for sample in samples {
+            let mut buf = String::new();
+            quote_into(&mut buf, &sample);
+            assert_eq!(buf, sonic_rs::to_string(&sample).unwrap());
+        }
     }
 }

@@ -9,32 +9,144 @@
 #![deny(missing_docs)]
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use busbar_plugin_sdk::fail::{refused, Fail};
 use busbar_plugin_sdk::plane::{self, REQUIRED};
 use busbar_plugin_sdk::typed::plane::{Items, MX_COUNTER};
 use busbar_plugin_sdk::typed::{Ctx, Describe, Endpoints, Full, Plugin, Settled};
 
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod attempt;
 mod card;
 mod card_verify;
 mod cold;
 mod connect;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod content;
 mod dialect;
 pub use dialect::{RunExchange, RunFrame, RunStream, RunSubmission, StreamError, RUN_PROTOCOL};
 mod fronted;
 mod grpc;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod grpc_model;
 mod health;
 mod ir;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod json;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod ledger;
 mod leg;
 mod list;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod wkt;
 
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod output;
 
 mod migrate;
@@ -44,6 +156,22 @@ mod push;
 mod route_record;
 mod session;
 mod task;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod wire;
 
 #[cfg(test)]
@@ -228,7 +356,7 @@ const REVERIFY_DEFAULT_NS: u64 = 5_000_000_000;
 struct VerifiedCard {
     at: u64,
     legs: u64,
-    paths: leg::Paths,
+    paths: Option<Arc<leg::Paths>>,
 }
 
 #[derive(Debug)]
@@ -238,7 +366,7 @@ pub(crate) struct Agent {
     pub(crate) protocol: migrate::Protocol,
     /// `reverify_ttl` in nanoseconds; 0 re-verifies before every call.
     pub(crate) reverify_ns: u64,
-    verified: Mutex<VerifiedCard>,
+    verified: RwLock<VerifiedCard>,
     pub(crate) pushes: push::Book,
 }
 
@@ -275,7 +403,7 @@ impl Agent {
             pin: cfg.pin,
             protocol,
             reverify_ns,
-            verified: Mutex::default(),
+            verified: RwLock::default(),
             pushes: push::Book::default(),
         })
     }

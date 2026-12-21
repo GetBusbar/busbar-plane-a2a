@@ -5,6 +5,7 @@
 //! Only verified agent cards supply declared interfaces and paths; core always dials the configured origin, never a card-supplied host.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
@@ -165,9 +166,11 @@ pub(crate) fn reach(word: u64, caller: Leg, relay: Leg) -> Reach {
 
 // Stores only interface paths per leg; core always dials the registration's configured origin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Paths([Option<Box<str>>; 6]);
+pub(crate) struct Paths([Option<Arc<str>>; 6]);
 
 impl Paths {
+    pub(crate) const EMPTY: Paths = Paths([None, None, None, None, None, None]);
+
     pub(crate) fn of(root: &Value) -> Paths {
         let mut paths = Paths::default();
         let mut add = |binding: Option<&str>, v1: Option<bool>, url: Option<&str>| {
@@ -176,7 +179,7 @@ impl Paths {
             };
             let slot = &mut paths.0[Leg::new(binding, v1).code() as usize - 1];
             if slot.is_none() {
-                *slot = url.and_then(interface_path).map(Box::from);
+                *slot = url.and_then(interface_path).map(Arc::from);
             }
         };
         let listed = root
@@ -212,8 +215,13 @@ impl Paths {
         paths
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, leg: Leg) -> Option<&str> {
         self.0[leg.code() as usize - 1].as_deref()
+    }
+
+    pub(crate) fn get_shared(&self, leg: Leg) -> Option<Arc<str>> {
+        self.0[leg.code() as usize - 1].as_ref().map(Arc::clone)
     }
 }
 

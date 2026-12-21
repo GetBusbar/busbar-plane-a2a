@@ -3,23 +3,6 @@
 
 //! Generated `lf.a2a.v1` protobuf messages and in-place ProtoJSON normalization.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use std::cell::{RefCell, RefMut};
 
 use busbar_plugin_sdk::secure::SecureVec;
@@ -322,11 +305,7 @@ impl Normal for pb::AgentCard {
     }
 }
 
-pub(crate) fn write_request_json(
-    op: Op,
-    bytes: &[u8],
-    out: &mut dyn std::io::Write,
-) -> Result<(), RpcFail> {
+fn write_request_json(op: Op, bytes: &[u8], out: &mut SecureVec) -> Result<(), RpcFail> {
     match op {
         Op::Send | Op::Stream => write_model::<pb::SendMessageRequest>(bytes, out),
         Op::GetTask => write_model::<pb::GetTaskRequest>(bytes, out),
@@ -354,7 +333,7 @@ pub(crate) fn read_request(op: Op, bytes: &[u8]) -> Result<sonic_rs::Value, RpcF
     })
 }
 
-fn write_model<M>(bytes: &[u8], out: &mut dyn std::io::Write) -> Result<(), RpcFail>
+fn write_model<M>(bytes: &[u8], out: &mut SecureVec) -> Result<(), RpcFail>
 where
     M: prost::Message + Default + Normal + serde::Serialize,
 {
@@ -383,7 +362,7 @@ impl Drop for WipeOnExit<'_> {
 fn with_scratch<T>(then: impl FnOnce(&mut SecureVec) -> Result<T, RpcFail>) -> Result<T, RpcFail> {
     JSON.with(|buffer| {
         let mut guard = WipeOnExit(buffer.borrow_mut());
-        guard.0.clear();
+        debug_assert!(guard.0.is_empty());
         then(&mut guard.0)
     })
 }
