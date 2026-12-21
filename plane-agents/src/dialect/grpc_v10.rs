@@ -26,6 +26,6 @@ fn answer(op: Op, event: Event<'_>, _: &str) -> Result<Vec<u8>, super::RpcFail> 
     Ok(super::frame(&message))
 }
 
-pub(crate) fn request_params(op: Op, body: &[u8]) -> Result<sonic_rs::Value, super::RpcFail> {
+pub(crate) fn request_params(op: Op, body: &[u8]) -> Result<crate::json::Value, super::RpcFail> {
     super::read_request(op, super::unframe_one(body)?)
 }

@@ -5,10 +5,9 @@
 use agui_sdk::pipeline::Processed;
 use agui_sdk::Event;
 use serde::Serialize;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use super::stream::{fits_id, StreamError};
-use crate::json;
+use crate::json::{self, Value};
 
 const DONE: &[u8] = b"data: [DONE]\n\n";
 const RUN_FAILED: &str = "agent run failed";
@@ -81,7 +80,7 @@ pub(crate) fn to_run_input(body: &[u8], run_id: &str) -> Result<Vec<u8>, StreamE
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    sonic_rs::to_vec(&RunInput {
+    busbar_plugin_sdk::json::to_vec(&RunInput {
         thread_id,
         run_id,
         messages,
@@ -127,7 +126,8 @@ enum Chunk<'a> {
 impl Chunk<'_> {
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(b"data: ");
-        sonic_rs::to_writer(&mut *out, self).expect("a chunk of strings serializes to JSON");
+        busbar_plugin_sdk::json::to_writer(&mut *out, self)
+            .expect("a chunk of strings serializes to JSON");
         out.extend_from_slice(b"\n\n");
     }
 }

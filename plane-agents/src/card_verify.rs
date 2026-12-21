@@ -5,9 +5,10 @@
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::spans::{resolve_pointer, Resolved};
 use busbar_plugin_sdk::typed::plane::{Sink, Staged};
-use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 
+use crate::json::{JsonType, JsonValueTrait, Value};
 use crate::wire::OutSink;
 
 const SIGNATURES: &str = "signatures";
@@ -42,7 +43,7 @@ pub(crate) fn payload(card: &Value) -> Result<Vec<u8>, &'static str> {
     Ok(out.into_bytes())
 }
 
-fn signatures<'a>(parsed: &Value, card: &'a [u8]) -> Result<sonic_rs::LazyValue<'a>, &'static str> {
+fn signatures<'a>(parsed: &Value, card: &'a [u8]) -> Result<&'a [u8], &'static str> {
     let member = parsed.get(SIGNATURES).ok_or(UNSIGNED)?;
     let Some(array) = member.as_array() else {
         return Err(NOT_ARRAY);
@@ -50,7 +51,10 @@ fn signatures<'a>(parsed: &Value, card: &'a [u8]) -> Result<sonic_rs::LazyValue<
     if array.is_empty() {
         return Err(UNSIGNED);
     }
-    sonic_rs::get_from_slice(card, [SIGNATURES]).map_err(|_| NOT_JSON)
+    match resolve_pointer(card, "/signatures") {
+        Resolved::Found(span) => Ok(span.of(card)),
+        _ => Err(NOT_JSON),
+    }
 }
 
 pub(crate) fn ask(
@@ -71,7 +75,7 @@ pub(crate) fn ask(
     let mut tail = Staged::new();
     tail.tr_party(agent)?;
     tail.tr_payload(&signed)?;
-    tail.tr_signatures(signatures.as_raw_str().as_bytes())?;
+    tail.tr_signatures(signatures)?;
     out.trust(check, plane::TRUST_VERIFY, &tail)?;
     Ok(Asked::Put)
 }

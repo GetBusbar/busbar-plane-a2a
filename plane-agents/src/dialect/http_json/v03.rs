@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::ir::{Event, Op, Request};
-use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+use crate::json::Value;
 
 pub(super) const CODEC: super::Codec = super::Codec {
     read,
@@ -74,7 +74,7 @@ pub(crate) fn send_body(body: &[u8]) -> Option<Vec<u8>> {
             _ => (name, P::Raw(value)),
         });
     }
-    sonic_rs::to_vec(&P::Obj(out)).ok()
+    busbar_plugin_sdk::json::to_vec(&P::Obj(out)).ok()
 }
 
 const PROTO_CONFIGURATION: [(&str, &str); 4] = [
@@ -91,7 +91,7 @@ const PROTO_MESSAGE: [(&str, &str); 4] = [
     ("reference_task_ids", "referenceTaskIds"),
 ];
 
-fn proto_message(message: &sonic_rs::Value) -> bool {
+fn proto_message(message: &Value) -> bool {
     message.get("content").is_some()
         || message
             .get("role")
@@ -102,14 +102,14 @@ fn proto_message(message: &sonic_rs::Value) -> bool {
             .any(|(name, _)| message.get(*name).is_some())
 }
 
-fn members(value: &sonic_rs::Value) -> impl Iterator<Item = (&str, &sonic_rs::Value)> {
+fn members(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
     value
         .as_object()
         .into_iter()
         .flat_map(|object| object.iter())
 }
 
-fn renamed<'a>(value: &'a sonic_rs::Value, names: &[(&str, &'static str)]) -> P<'a> {
+fn renamed<'a>(value: &'a Value, names: &[(&str, &'static str)]) -> P<'a> {
     if !value.is_object() {
         return P::Raw(value);
     }
@@ -126,7 +126,7 @@ fn renamed<'a>(value: &'a sonic_rs::Value, names: &[(&str, &'static str)]) -> P<
     )
 }
 
-fn respell_message(message: &sonic_rs::Value) -> P<'_> {
+fn respell_message(message: &Value) -> P<'_> {
     if !message.is_object() {
         return P::Raw(message);
     }
@@ -157,14 +157,14 @@ fn respell_message(message: &sonic_rs::Value) -> P<'_> {
     P::Obj(out)
 }
 
-fn respell_parts(parts: &sonic_rs::Value) -> P<'_> {
+fn respell_parts(parts: &Value) -> P<'_> {
     match parts.as_array() {
         Some(parts) => P::Arr(parts.iter().map(respell_part).collect()),
         None => P::Raw(parts),
     }
 }
 
-fn respell_part(part: &sonic_rs::Value) -> P<'_> {
+fn respell_part(part: &Value) -> P<'_> {
     if part.get("kind").is_some() {
         return P::Raw(part);
     }
@@ -185,11 +185,11 @@ fn respell_part(part: &sonic_rs::Value) -> P<'_> {
     P::Obj(out)
 }
 
-fn respell_file(file: &sonic_rs::Value) -> P<'_> {
+fn respell_file(file: &Value) -> P<'_> {
     if !file.is_object() {
         return P::Raw(file);
     }
-    let set = |v: &&sonic_rs::Value| v.as_str().is_some_and(|s| !s.is_empty());
+    let set = |v: &&Value| v.as_str().is_some_and(|s| !s.is_empty());
     let bytes = file
         .get("fileWithBytes")
         .or_else(|| file.get("file_with_bytes"))
@@ -222,7 +222,7 @@ pub(crate) fn send_body_proto(body: &[u8]) -> Option<Vec<u8>> {
             _ => (name, P::Raw(value)),
         });
     }
-    sonic_rs::to_vec(&P::Obj(out)).ok()
+    busbar_plugin_sdk::json::to_vec(&P::Obj(out)).ok()
 }
 
 const PROTO_CONFIGURATION_OUT: [(&str, &str); 3] = [
@@ -238,7 +238,7 @@ const PROTO_MESSAGE_OUT: [(&str, &str); 4] = [
     ("referenceTaskIds", "reference_task_ids"),
 ];
 
-fn proto_message_out(message: &sonic_rs::Value) -> P<'_> {
+fn proto_message_out(message: &Value) -> P<'_> {
     if !message.is_object() {
         return P::Raw(message);
     }
@@ -269,14 +269,14 @@ fn proto_message_out(message: &sonic_rs::Value) -> P<'_> {
     P::Obj(out)
 }
 
-fn proto_parts_out(parts: &sonic_rs::Value) -> P<'_> {
+fn proto_parts_out(parts: &Value) -> P<'_> {
     match parts.as_array() {
         Some(parts) => P::Arr(parts.iter().map(proto_part_out).collect()),
         None => P::Raw(parts),
     }
 }
 
-fn proto_part_out(part: &sonic_rs::Value) -> P<'_> {
+fn proto_part_out(part: &Value) -> P<'_> {
     if !part.is_object() {
         return P::Raw(part);
     }
@@ -305,7 +305,7 @@ fn proto_part_out(part: &sonic_rs::Value) -> P<'_> {
     P::Obj(out)
 }
 
-fn proto_file_out(file: &sonic_rs::Value) -> P<'_> {
+fn proto_file_out(file: &Value) -> P<'_> {
     if !file.is_object() {
         return P::Raw(file);
     }
@@ -328,7 +328,7 @@ fn proto_file_out(file: &sonic_rs::Value) -> P<'_> {
 }
 
 enum P<'a> {
-    Raw(&'a sonic_rs::Value),
+    Raw(&'a Value),
     Str(&'static str),
     Obj(Vec<(&'a str, P<'a>)>),
     Arr(Vec<P<'a>>),

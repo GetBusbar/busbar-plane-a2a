@@ -5,9 +5,9 @@ use crate::grpc_model::{read_request, write_answer, write_request};
 use crate::ir::RpcFail;
 use crate::ir::{wire::J, Event, Op, Request};
 use crate::json::parse;
+use crate::json::Value;
 use crate::leg::Leg;
 use crate::proto::Binding;
-use sonic_rs::{JsonValueTrait, Value};
 
 pub(crate) use busbar_plugin_sdk::jsonrpc::origin_admitted;
 
@@ -139,7 +139,7 @@ pub(crate) fn registration(
 }
 
 pub(crate) fn bytes_of(j: &J<'_>) -> Result<Vec<u8>, RpcFail> {
-    sonic_rs::to_vec(j).map_err(|e| RpcFail::invalid_params(&e.to_string()))
+    busbar_plugin_sdk::json::to_vec(j).map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
 
 #[derive(Debug)]

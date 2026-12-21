@@ -2,7 +2,7 @@
 //! Plane operations and the failures a binding can render.
 
 use crate::json;
-use sonic_rs::Value;
+use crate::json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Op {

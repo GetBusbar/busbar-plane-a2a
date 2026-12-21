@@ -12,7 +12,7 @@ mod write;
 pub(crate) use read::{read_message, read_part};
 pub(crate) use write::{write_message, write_part};
 
-use sonic_rs::Value;
+use crate::json::Value;
 
 /// A message's modelled fields in their original order.
 pub(crate) struct Message<'a>(pub(crate) Vec<MessageField<'a>>);

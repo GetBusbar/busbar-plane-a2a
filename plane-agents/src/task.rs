@@ -9,9 +9,8 @@ use std::io;
 
 use busbar_plugin_sdk::plane;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
-use sonic_rs::{Array, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Object, Value};
 
-use crate::json::members;
+use crate::json::{self, json, members, Array, Object, Value};
 use crate::proto::{self, Op};
 
 pub(crate) const TERMINAL_TTL_S: u64 = 300;
@@ -26,7 +25,7 @@ pub(crate) fn about(body: &[u8], ours: &str) -> Vec<u8> {
     let Ok(mut root) = crate::json::parse(body) else {
         return body.to_vec();
     };
-    let info = sonic_rs::json!({
+    let info = json!({
         "@type": "type.googleapis.com/google.rpc.ResourceInfo",
         "resourceType": RESOURCE_TYPE,
         "resourceName": ours,
@@ -40,14 +39,11 @@ pub(crate) fn about(body: &[u8], ours: &str) -> Vec<u8> {
     } else {
         "details"
     };
-    let Some(list) = error
-        .get_mut(member)
-        .and_then(JsonValueMutTrait::as_array_mut)
-    else {
+    let Some(list) = error.get_mut(member).and_then(Value::as_array_mut) else {
         return body.to_vec();
     };
     list.push(info);
-    sonic_rs::to_vec(&root).unwrap_or_else(|_| body.to_vec())
+    json::to_vec(&root).unwrap_or_else(|_| body.to_vec())
 }
 
 pub(crate) fn unreached(ours: &str, state: &str, v1: bool) -> Value {
@@ -56,9 +52,9 @@ pub(crate) fn unreached(ours: &str, state: &str, v1: bool) -> Value {
             "TASK_STATE_{}",
             state.replace('-', "_").to_ascii_uppercase()
         );
-        sonic_rs::json!({"id": ours, "contextId": ours, "status": {"state": token}})
+        json!({"id": ours, "contextId": ours, "status": {"state": token}})
     } else {
-        sonic_rs::json!({"kind": "task", "id": ours, "contextId": ours, "status": {"state": state}})
+        json!({"kind": "task", "id": ours, "contextId": ours, "status": {"state": state}})
     }
 }
 
@@ -367,7 +363,7 @@ impl Scope {
     }
 }
 
-// Immutable view because sonic's mutable objects collapse duplicate keys; we must validate and emit every occurrence.
+// Immutable view preserving duplicate keys in document order so we validate and emit every occurrence.
 enum RequestValue<'a> {
     Original(&'a Value),
     Object(&'a Object, Scope, Option<(&'a str, &'a str)>),
@@ -554,7 +550,7 @@ pub(crate) fn to_caller(json: &[u8], ids: &mut Ids, seen: Option<&mut Seen>) -> 
     } else {
         payload(&mut root, ids);
     }
-    sonic_rs::to_vec(&root).ok()
+    json::to_vec(&root).ok()
 }
 
 // WHATWG EventSource line splitting (`\r\n`, `\n`, or bare `\r`).
@@ -686,10 +682,7 @@ fn task_object(task: &mut Value, ids: &mut Ids) {
     if let Some(message) = task.get_mut("status").and_then(|s| s.get_mut("message")) {
         message_object(message, ids);
     }
-    if let Some(history) = task
-        .get_mut("history")
-        .and_then(JsonValueMutTrait::as_array_mut)
-    {
+    if let Some(history) = task.get_mut("history").and_then(Value::as_array_mut) {
         for message in history.iter_mut() {
             message_object(message, ids);
         }
@@ -723,8 +716,8 @@ fn message_object(message: &mut Value, ids: &Ids) {
     };
     // If the nested task used its own private id for its context, omit that reference as well.
     let private_task = fields
-        .get(&"taskId")
-        .or_else(|| fields.get(&"task_id"))
+        .get("taskId")
+        .or_else(|| fields.get("task_id"))
         .and_then(|value| value.as_str())
         .filter(|id| !id.is_empty() && !ids.far_is(id))
         .map(str::to_owned);

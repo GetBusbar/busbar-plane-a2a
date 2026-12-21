@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Borrowed output tree for the legacy mapper and IR writers.
+use crate::json::Value;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
-use sonic_rs::Value;
 
 /// A JSON document written in a fixed member order: what every map here builds, borrowing what it keeps.
 pub(crate) enum J<'a> {

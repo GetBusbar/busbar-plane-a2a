@@ -323,13 +323,10 @@ fn write_request_json(op: Op, bytes: &[u8], out: &mut SecureVec) -> Result<(), R
     }
 }
 
-pub(crate) fn read_request(op: Op, bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail> {
+pub(crate) fn read_request(op: Op, bytes: &[u8]) -> Result<crate::json::Value, RpcFail> {
     with_scratch(|json| {
         write_request_json(op, bytes, json)?;
-        if crate::json::exceeds_max_depth(json.as_slice(), crate::json::MAX_JSON_DEPTH) {
-            return Err(RpcFail::invalid_params("JSON nesting depth exceeded"));
-        }
-        sonic_rs::from_slice(json.as_slice()).map_err(RpcFail::invalid_params_detail)
+        crate::json::from_slice(json.as_slice()).map_err(RpcFail::invalid_params_detail)
     })
 }
 
@@ -378,19 +375,12 @@ pub(crate) fn with_json<T>(
     })
 }
 
-// Uses `sonic_rs::Deserializer` directly (without `arbitrary_precision` raw numbers) because
-// pbjson decodes numeric fields via an untagged enum that rejects serde-buffered raw-number maps.
-fn from_proto_json<M: serde::de::DeserializeOwned>(json: &[u8]) -> sonic_rs::Result<M> {
-    if crate::json::exceeds_max_depth(json, crate::json::MAX_JSON_DEPTH) {
-        return Err(<sonic_rs::Error as serde::de::Error>::custom(
-            "JSON nesting exceeds limit",
-        ));
-    }
-    let text = std::str::from_utf8(json).map_err(<sonic_rs::Error as serde::de::Error>::custom)?;
-    let mut de = sonic_rs::Deserializer::from_str(text);
-    let message = de.deserialize()?;
-    de.end()?;
-    Ok(message)
+// Uses `parse_foreign` (binary64 numbers) because pbjson decodes numeric fields via an untagged
+// enum that rejects serde-buffered `arbitrary_precision` raw-number maps.
+fn from_proto_json<M: serde::de::DeserializeOwned>(
+    json: &[u8],
+) -> Result<M, busbar_plugin_sdk::json::Error> {
+    busbar_plugin_sdk::json::parse_foreign(json)
 }
 
 fn encode_json<M>(bytes: &[u8]) -> Result<Vec<u8>, RpcFail>

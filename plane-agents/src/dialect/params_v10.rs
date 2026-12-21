@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Validates A2A 1.0 JSON-RPC/HTTP+JSON params against `lf.a2a.v1` proto REQUIRED fields.
 use crate::ir::{Op, RpcFail};
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use crate::json::Value;
 
 pub(crate) fn check(op: Op, params: Option<&Value>) -> Result<(), RpcFail> {
     match op {

@@ -48,11 +48,11 @@ pub(crate) const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-re
 pub(crate) fn protected_resource(public_url: &str) -> Option<Vec<u8>> {
     origin(public_url)?;
     let resource = format!("{}{MOUNT}", public_url.trim_end_matches('/'));
-    let document = sonic_rs::json!({
+    let document = busbar_plugin_sdk::json::json!({
         "resource": resource.as_str(),
         "bearer_methods_supported": ["header"],
     });
-    sonic_rs::to_vec(&document).ok()
+    busbar_plugin_sdk::json::to_vec(&document).ok()
 }
 
 pub(crate) fn agents_at(public_url: &str) -> Option<String> {
@@ -68,7 +68,7 @@ pub(crate) fn own(public_url: &str) -> Option<Vec<u8>> {
     let (scheme, authority) = origin(public_url)?;
     let http = format!("{}://{authority}{MOUNT}", scheme.to_ascii_lowercase());
     let grpc = grpc_address(scheme, authority);
-    let card = sonic_rs::json!({
+    let card = busbar_plugin_sdk::json::json!({
         "name": "busbar",
         "description": "An A2A gateway. Callers reach the agents busbar fronts through this endpoint; \
                         busbar authorises, meters and records every task. The agents are not listed on \
@@ -102,5 +102,5 @@ pub(crate) fn own(public_url: &str) -> Option<Vec<u8>> {
             "tags": ["gateway", "a2a"],
         }],
     });
-    sonic_rs::to_vec(&card).ok()
+    busbar_plugin_sdk::json::to_vec(&card).ok()
 }

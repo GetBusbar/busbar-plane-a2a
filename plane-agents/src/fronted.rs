@@ -7,11 +7,8 @@
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
 
-use sonic_rs::{
-    json, JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Object, Value,
-};
-
 use crate::card_verify;
+use crate::json::{json, JsonType, Object, Value};
 
 pub(crate) const SCHEME: &str = "busbarA2aInbound";
 const SCHEME_DESCRIPTION: &str = "A busbar credential of kind `a2a_inbound`, presented on the `authorization` \
@@ -59,28 +56,28 @@ pub(crate) fn rewrite(mut card: Value, at: &str) -> Result<Vec<u8>, &'static str
         return Err(NO_BINDING);
     }
     if let Some(members) = card.as_object_mut() {
-        if members.contains_key(&URL) {
+        if members.contains_key(URL) {
             members.insert(URL, at);
         }
-        if members.contains_key(&PREFERRED) {
+        if members.contains_key(PREFERRED) {
             members.insert(PREFERRED, JSONRPC);
         }
         for member in REPLACED {
-            members.remove(&member);
+            members.remove(member);
         }
-        if let Some(skills) = members.get_mut(&"skills").and_then(|v| v.as_array_mut()) {
+        if let Some(skills) = members.get_mut("skills").and_then(|v| v.as_array_mut()) {
             for skill in skills.iter_mut().filter_map(|skill| skill.as_object_mut()) {
                 // Skills inherit the gateway's card-level requirement.
                 skill.retain(|key, _| !matches!(key, "security" | "securityRequirements"));
             }
         }
         // Neither the 0.3 nor the 1.0 extended-card operation is served for a fronted agent.
-        members.remove(&"supportsAuthenticatedExtendedCard");
+        members.remove("supportsAuthenticatedExtendedCard");
         if let Some(capabilities) = members
-            .get_mut(&"capabilities")
+            .get_mut("capabilities")
             .and_then(|v| v.as_object_mut())
         {
-            capabilities.remove(&"extendedAgentCard");
+            capabilities.remove("extendedAgentCard");
         }
         install_security(members, modern.is_some());
     }
@@ -108,7 +105,7 @@ fn install_security(members: &mut Object, modern: bool) {
 }
 
 fn keep_jsonrpc(card: &mut Value, list: &str, binding: &str, at: &str) -> Option<bool> {
-    let entries = card.as_object_mut()?.get_mut(&list)?.as_array_mut()?;
+    let entries = card.as_object_mut()?.get_mut(list)?.as_array_mut()?;
     entries.retain(|entry| {
         entry
             .get(binding)

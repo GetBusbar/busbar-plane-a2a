@@ -2,7 +2,7 @@
 //! HTTP+JSON request paths and Status errors shared by the two route prefixes.
 use super::{bytes_of, never, Codec, Input, Outbound};
 use crate::ir::{wire::J, Op, Request, RpcFail};
-use sonic_rs::{JsonValueTrait, Value};
+use crate::json::Value;
 mod v03;
 mod v10;
 pub(crate) use v03::{

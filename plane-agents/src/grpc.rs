@@ -227,7 +227,7 @@ where
         method: &'a str,
         params: M,
     }
-    sonic_rs::to_vec(&Request {
+    busbar_plugin_sdk::json::to_vec(&Request {
         jsonrpc: "2.0",
         id: 1,
         method,
@@ -240,15 +240,15 @@ fn decode_message<M: prost::Message + Default>(bytes: &[u8]) -> Result<M, RpcFai
     M::decode(bytes).map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
 
-fn proto_json(message: &impl serde::Serialize) -> Result<sonic_rs::Value, RpcFail> {
+fn proto_json(message: &impl serde::Serialize) -> Result<crate::json::Value, RpcFail> {
     crate::grpc_model::with_json(message, |json| {
-        sonic_rs::from_slice(json).map_err(|e| RpcFail::invalid_params(&e.to_string()))
+        crate::json::from_slice(json).map_err(|e| RpcFail::invalid_params(&e.to_string()))
     })
 }
 pub(crate) fn answer_message(
     op: crate::proto::Op,
     bytes: &[u8],
-) -> Result<sonic_rs::Value, RpcFail> {
+) -> Result<crate::json::Value, RpcFail> {
     use crate::{grpc_model::pb, proto::Op};
     match op {
         Op::Send => from_proto(bytes, |m: &pb::SendMessageResponse| match &m.payload {
@@ -273,12 +273,12 @@ pub(crate) fn answer_message(
 fn from_proto<M>(
     bytes: &[u8],
     task_status: impl FnOnce(&M) -> Option<(&'static str, &Option<crate::grpc_model::pb::TaskStatus>)>,
-) -> Result<sonic_rs::Value, RpcFail>
+) -> Result<crate::json::Value, RpcFail>
 where
     M: prost::Message + Default + crate::grpc_model::Normal + serde::Serialize,
 {
     use crate::grpc_model::pb::TaskState;
-    use sonic_rs::{JsonValueMutTrait, Value};
+    use crate::json::Value;
 
     let mut message = M::decode(bytes).map_err(|_| {
         invalid_answer("the agent's gRPC answer is not the message its method answers with")
@@ -300,7 +300,7 @@ where
         .normal()
         .map_err(|_| invalid_answer("the agent's gRPC answer misses data its message requires"))?;
     let mut value: Value = crate::grpc_model::with_json(&message, |json| {
-        sonic_rs::from_slice(json)
+        crate::json::from_slice(json)
             .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))
     })
     .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))?;
@@ -471,7 +471,6 @@ pub(crate) fn unpercent(text: &[u8]) -> String {
 }
 
 pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcFail> {
-    use sonic_rs::JsonValueTrait;
     let root = crate::json::parse(bytes).map_err(|e| match e {
         crate::json::Unread::TooDeep => RpcFail::refused(
             500,

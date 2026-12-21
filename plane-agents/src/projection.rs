@@ -7,10 +7,10 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use busbar_plugin_sdk::spans::{resolve_pointer, Resolved};
 use serde::Serialize;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-use crate::json;
+use crate::json::{self, Value};
 use crate::proto::{Binding, Op};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +36,7 @@ struct Turn<'a> {
 }
 
 // Preserves raw JSON text rather than re-serializing from `Value` so key order stays as written
-// (sonic-rs `sort_keys` would otherwise sort keys).
+// (DOM serialization sorts object keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Params<'a>(Cow<'a, str>);
 
@@ -170,18 +170,17 @@ pub(crate) fn same_params(a: &Params<'_>, b: &Params<'_>) -> bool {
     };
     match (a.as_object(), b.as_object()) {
         (Some(a), Some(b)) => {
-            a.len() == b.len() && a.iter().all(|(name, value)| b.get(&name) == Some(value))
+            a.len() == b.len() && a.iter().all(|(name, value)| b.get(name) == Some(value))
         }
         _ => false,
     }
 }
 
 fn params_span(body: &[u8]) -> Option<std::ops::Range<usize>> {
-    let lazy = sonic_rs::get(body, ["params"]).ok()?;
-    let raw = lazy.as_raw_str();
-    let start = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
-    let end = start.checked_add(raw.len())?;
-    (body.get(start..end) == Some(raw.as_bytes())).then_some(start..end)
+    match resolve_pointer(body, "/params") {
+        Resolved::Found(span) => Some(span.start..span.end),
+        _ => None,
+    }
 }
 
 fn params_in<'a>(binding: Binding, body: &'a [u8], root: &Value) -> Option<Params<'a>> {
@@ -202,7 +201,7 @@ fn params_in<'a>(binding: Binding, body: &'a [u8], root: &Value) -> Option<Param
 }
 
 pub(crate) fn project(params: &Params<'_>, op: Op) -> Option<Projection> {
-    let conversation = sonic_rs::to_vec(&Conversation {
+    let conversation = busbar_plugin_sdk::json::to_vec(&Conversation {
         messages: [Turn {
             role: "user",
             content: params.text(),
@@ -230,23 +229,21 @@ pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
         .ok_or(Unfit::Unreadable)?;
     let index = messages.len().checked_sub(1).ok_or(Unfit::NoParams)?;
     let last = &messages[index];
-    let array_text = sonic_rs::get(conversation, ["messages"]).map_err(|_| Unfit::Unreadable)?;
-    let last_text =
-        sonic_rs::get(array_text.as_raw_str(), [index]).map_err(|_| Unfit::Unreadable)?;
-    let content;
-    let candidate = if last.get("content").is_some() {
-        content =
-            sonic_rs::get(last_text.as_raw_str(), ["content"]).map_err(|_| Unfit::Unreadable)?;
-        content.as_raw_str()
+    let pointer = if last.get("content").is_some() {
+        format!("/messages/{index}/content")
     } else if last.get("role").is_none() {
-        last_text.as_raw_str()
+        format!("/messages/{index}")
     } else {
         return Err(Unfit::NoParams);
     };
+    let Resolved::Found(span) = resolve_pointer(conversation, &pointer) else {
+        return Err(Unfit::Unreadable);
+    };
+    let candidate = std::str::from_utf8(span.of(conversation)).map_err(|_| Unfit::Unreadable)?;
     Params::from_text(candidate)
         .map(Params::owned)
         .or_else(|| {
-            sonic_rs::from_str::<String>(candidate)
+            busbar_plugin_sdk::json::parse_str::<String>(candidate)
                 .ok()
                 .and_then(|text| Params::from_text(&text).map(Params::owned))
         })
@@ -305,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn quote_into_matches_sonic_rs_for_ascii_controls_and_utf8() {
+    fn quote_into_matches_json_serializer_for_ascii_controls_and_utf8() {
         let mut samples: Vec<String> = vec![
             String::new(),
             "plain-id_123".to_owned(),
@@ -317,7 +314,7 @@ mod tests {
         for sample in samples {
             let mut buf = String::new();
             quote_into(&mut buf, &sample);
-            assert_eq!(buf, sonic_rs::to_string(&sample).unwrap());
+            assert_eq!(buf, busbar_plugin_sdk::json::to_string(&sample).unwrap());
         }
     }
 }

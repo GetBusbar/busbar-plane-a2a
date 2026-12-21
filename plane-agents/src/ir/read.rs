@@ -2,7 +2,7 @@
 //! Readers for the common Message/Part model carried by both A2A versions.
 
 use super::{File, FileField, Message, MessageField, Part, PartField, Role};
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use crate::json::Value;
 
 fn members(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
     value

@@ -7,7 +7,7 @@ use super::{
     ArtifactUpdate, Configuration, Message, MessageField, Op, PushConfig, RpcFail, StatusUpdate,
     Task,
 };
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use crate::json::{JsonValueTrait, Value};
 
 pub(crate) enum TenantValue<'a> {
     Raw(&'a Value),

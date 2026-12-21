@@ -8,15 +8,16 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::sync::Arc;
 
+use crate::json::{JsonValueTrait, Value};
 use busbar_plugin_sdk::fail::{fact, refused, Fail};
 use busbar_plugin_sdk::host::{CryptoErr, HostExt};
 use busbar_plugin_sdk::plane;
+use busbar_plugin_sdk::spans::{resolve_pointer, Resolved};
 use busbar_plugin_sdk::typed::plane::{
     Answer, Answers, Body, Held, Out, Piece, Plane, Req, Res, Sink, Staged, Target, APPLIED,
     MX_ADD, PRED_EQUALS, REC_CALLER,
 };
 use busbar_plugin_sdk::typed::Ctx;
-use sonic_rs::{JsonValueTrait, Value};
 
 use crate::attempt::{classify, Verdict};
 use crate::card_verify::{self, Asked};
@@ -207,9 +208,7 @@ impl Call {
     }
 
     fn rpc_id_value(&self) -> Option<Value> {
-        self.rpc_id
-            .as_deref()
-            .and_then(|s| sonic_rs::from_str(s).ok())
+        self.rpc_id.as_deref().and_then(|s| json::from_str(s).ok())
     }
 
     fn caller_leg(&self) -> Leg {
@@ -478,7 +477,7 @@ fn speaks_ag_ui(agent: &str) -> RpcFail {
 }
 
 fn no_card(agent: &str) -> Vec<u8> {
-    let body = sonic_rs::json!({
+    let body = busbar_plugin_sdk::json::json!({
         "error": {
             "code": "no_card",
             "message": format!(
@@ -488,7 +487,7 @@ fn no_card(agent: &str) -> Vec<u8> {
         },
         "agent": agent,
     });
-    sonic_rs::to_vec(&body).unwrap_or_default()
+    busbar_plugin_sdk::json::to_vec(&body).unwrap_or_default()
 }
 
 trait ReqView<'a> {
@@ -1099,7 +1098,7 @@ impl A2a {
         };
         call.op = parsed.op;
         call.task = parsed.task;
-        call.rpc_id = parsed.rpc_id.and_then(|v| sonic_rs::to_string(&v).ok());
+        call.rpc_id = parsed.rpc_id.and_then(|v| json::to_string(&v).ok());
         call.v1 = match call.binding {
             Binding::Grpc => true,
             Binding::JsonRpc => {
@@ -1624,8 +1623,11 @@ fn rewrite_run(s: &mut Call, conversation: &[u8], out: &mut dyn OutSink) -> Resu
     if !json::parse(conversation).is_ok_and(|root| root.get("messages").is_array()) {
         return Err(unreadable());
     }
-    let messages = sonic_rs::get(conversation, ["messages"]).map_err(|_| unreadable())?;
-    let Some(body) = with_messages(s.body_bytes(), messages.as_raw_str()) else {
+    let Resolved::Found(span) = resolve_pointer(conversation, "/messages") else {
+        return Err(unreadable());
+    };
+    let messages = std::str::from_utf8(span.of(conversation)).map_err(|_| unreadable())?;
+    let Some(body) = with_messages(s.body_bytes(), messages) else {
         return Err(not_applied("this run carries no messages to rewrite"));
     };
     let Ok(submission) = RunSubmission::parse(&body) else {
@@ -1648,17 +1650,13 @@ fn rewrite_run(s: &mut Call, conversation: &[u8], out: &mut dyn OutSink) -> Resu
 }
 
 fn with_messages(body: &[u8], messages: &str) -> Option<Vec<u8>> {
-    let held = sonic_rs::get(body, ["messages"]).ok()?;
-    let raw = held.as_raw_str();
-    let start = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
-    let end = start.checked_add(raw.len())?;
-    if body.get(start..end) != Some(raw.as_bytes()) {
+    let Resolved::Found(span) = resolve_pointer(body, "/messages") else {
         return None;
-    }
-    let mut out = Vec::with_capacity(body.len().saturating_sub(raw.len()) + messages.len());
-    out.extend_from_slice(&body[..start]);
+    };
+    let mut out = Vec::with_capacity(body.len().saturating_sub(span.len()) + messages.len());
+    out.extend_from_slice(&body[..span.start]);
     out.extend_from_slice(messages.as_bytes());
-    out.extend_from_slice(&body[end..]);
+    out.extend_from_slice(&body[span.end..]);
     Some(out)
 }
 
@@ -2075,14 +2073,14 @@ fn reject(h: &impl HostExt, s: &mut Call, bytes: &[u8], out: &mut dyn OutSink) -
 fn answer_unreached(s: &mut Call, state: &str, out: &mut dyn OutSink) -> Result<(), Fail> {
     let ours = s.task.clone().unwrap_or_default();
     let task =
-        sonic_rs::to_vec(&task::unreached(&ours, state, s.v1)).map_err(|_| Fail::unsupported())?;
+        json::to_vec(&task::unreached(&ours, state, s.v1)).map_err(|_| Fail::unsupported())?;
     let body = match s.binding {
         Binding::Rest => task,
         Binding::JsonRpc | Binding::Grpc => {
             let null = Value::default();
             let rpc_id = s.rpc_id_value();
-            let id = sonic_rs::to_vec(rpc_id.as_ref().unwrap_or(&null))
-                .map_err(|_| Fail::unsupported())?;
+            let id =
+                json::to_vec(rpc_id.as_ref().unwrap_or(&null)).map_err(|_| Fail::unsupported())?;
             let mut body = Vec::with_capacity(task.len() + id.len() + 32);
             body.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
             body.extend_from_slice(&id);
@@ -3112,9 +3110,10 @@ impl A2a {
                 s.stage = Stage::Answered;
                 s.responded = true;
                 wire::respond(out, 200, "application/json", &report)?;
-                let failed = sonic_rs::get_from_slice(&report, ["state"])
-                    .ok()
-                    .is_some_and(|state| state.as_str() == Some("error"));
+                let failed = matches!(
+                    resolve_pointer(&report, "/state"),
+                    Resolved::Found(span) if span.of(&report) == b"\"error\""
+                );
                 wire::audit(
                     out,
                     if failed {

@@ -8,7 +8,6 @@ use agui_sdk::pipeline::{enforce::Enforcer, Limits, Processed, Processor, Termin
 use agui_sdk::version::PeerVersion;
 use agui_sdk::{Event, Message, RunAgentInput};
 use busbar_plugin_sdk::protocol::{sse_lines, SseFrames};
-use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 use crate::ir::{ContentFacts, OutputAnswer, OutputMessage, OutputPart};
 
@@ -136,7 +135,7 @@ impl<'a> RunSubmission<'a> {
         struct Conversation<'a> {
             messages: &'a [Message],
         }
-        sonic_rs::to_vec(&Conversation {
+        busbar_plugin_sdk::json::to_vec(&Conversation {
             messages: &self.input.messages,
         })
         .map_err(|_| StreamError::InvalidRequest)
@@ -529,7 +528,7 @@ fn decode_json_key(raw: &[u8], escaped: bool) -> std::borrow::Cow<'_, str> {
         .flatten()
     {
         Some(s) => std::borrow::Cow::Borrowed(s),
-        None => sonic_rs::from_slice::<String>(raw)
+        None => busbar_plugin_sdk::json::parse::<String>(raw)
             .map(std::borrow::Cow::Owned)
             .unwrap_or(std::borrow::Cow::Borrowed("")),
     }
@@ -736,7 +735,7 @@ pub(super) fn top_level_keys_allowed(json: &[u8], allowed: &[&str]) -> bool {
             std::str::from_utf8(&json[key_start..key_end])
                 .is_ok_and(|k| matches!(k, "type" | "timestamp") || allowed.contains(&k))
         } else {
-            sonic_rs::from_slice::<String>(&json[quote_start..=key_end]).is_ok_and(|k| {
+            busbar_plugin_sdk::json::parse::<String>(&json[quote_start..=key_end]).is_ok_and(|k| {
                 matches!(k.as_str(), "type" | "timestamp") || allowed.contains(&k.as_str())
             })
         };

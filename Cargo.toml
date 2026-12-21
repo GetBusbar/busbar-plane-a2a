@@ -175,11 +175,6 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 [workspace.metadata.busbar]
 test-only-features = ["golden"]
 
-[profile.dev.package.sonic-rs]
-# Upstream sonic-rs inlines scalar helpers into recursive DOM parsing; optimize it in debug/test
-# builds so depth-128 documents stay well within default thread stack limits.
-opt-level = 2
-
 [profile.release]
 # Fleet release profile: fat LTO, single CGU, stripped symbols; panic stays unwind for FFI catch_unwind.
 opt-level = 3

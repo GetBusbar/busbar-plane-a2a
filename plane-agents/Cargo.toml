@@ -24,8 +24,6 @@ crate-type = ["rlib"]
 [dependencies]
 agui-sdk = { workspace = true }
 busbar-plugin-sdk = { workspace = true }
-# Shared exact-origin admission, the SSE frame reader, URL parsers, jsonrpc origin check and the crypto seam: not in the sdk yet.
-sonic-rs = { workspace = true, features = ["sort_keys"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

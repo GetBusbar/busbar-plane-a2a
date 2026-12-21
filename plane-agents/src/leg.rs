@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use crate::json::{JsonValueTrait, Value};
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::typed::plane::{Answer as Core, Answers};
@@ -1187,7 +1187,7 @@ impl Answer {
         if !self.to.v1 && self.to.binding == Binding::Rest && fail.code == -32002 {
             return proto::rest03_task_not_cancelable_body(fail);
         }
-        let id_value = sonic_rs::from_str::<Value>(&self.id).unwrap_or_default();
+        let id_value = crate::json::from_str(&self.id).unwrap_or_default();
         let binding = match self.to.binding {
             Binding::Rest => Binding::Rest,
             Binding::JsonRpc | Binding::Grpc => Binding::JsonRpc,
@@ -1237,8 +1237,8 @@ mod interface_path_tests;
 mod ir_mapping_tests {
     use crate::dialect::bytes_of;
     use crate::ir::wire::J;
+    use crate::json::Value;
     use crate::{ir, json};
-    use sonic_rs::Value;
 
     fn message(value: &Value, v1: bool) -> J<'_> {
         ir::write_message(ir::read_message(value), v1)

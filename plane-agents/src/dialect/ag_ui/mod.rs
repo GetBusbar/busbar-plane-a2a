@@ -13,8 +13,8 @@ mod exchange_tests;
 mod tests;
 
 use crate::ir::RpcFail;
+use crate::json::{JsonValueTrait, Value};
 use serde::Serialize;
-use sonic_rs::{JsonValueTrait, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum BrowserLine {
@@ -84,7 +84,7 @@ impl BrowserLine {
         struct Error<'a> {
             message: &'a str,
         }
-        sonic_rs::to_vec(&Error {
+        busbar_plugin_sdk::json::to_vec(&Error {
             message: &fail.message,
         })
         .expect("a string serializes to JSON")
