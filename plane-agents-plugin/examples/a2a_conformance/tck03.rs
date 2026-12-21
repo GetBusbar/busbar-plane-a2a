@@ -39,9 +39,6 @@ fn reports(dir: &Path) -> Res<Reports> {
 
 fn start_reference(i: &Instrument, dir: &Path) -> Res<Proc> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    // Upstream's 0.3 reference, as its own TCK job runs it (a2a-java run-tck.yml): the tck server on port 9999,
-    // its card naming http://localhost:9999 for JSON-RPC, gRPC and HTTP+JSON. Refuse a collision; never rewrite it
-    // or mistake an already running peer for this child. CI runs this suite in its own job.
     let available = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 9999))
         .map_err(|e| format!("the unmodified 0.3 reference requires port 9999: {e}"))?;
     let stated = std::fs::read_to_string(&i.java_ref).unwrap_or_default();
@@ -167,10 +164,7 @@ fn subject(
     work: &Path,
     counts: &mut serde_json::Map<String, Value>,
 ) -> Res<String> {
-    // The product's operator flow (register, connect, approve, the credential front) before upstream's 0.3 reference
-    // agent (a2a-java's tck server), unmodified: the agent upstream runs the kit's task-lifecycle cases against
-    // (a task that is still running when it is cancelled, continued or read; PM ruling 1 Dec).
-    // Port 9999 is free again: the control legs ended.
+    // Port 9999 is free again once the control legs exit.
     let Deployed {
         mut busbar,
         ports,

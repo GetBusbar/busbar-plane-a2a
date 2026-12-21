@@ -1,22 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The 0.3 TCK, ACTS and compliance reports use each judge's own counts.
-//! The gate reads them from `$CONFORMANCE_OUT/report.json` (busbar.conformance.report/1).
-//!
-//!   a2a-0.3         the nine per-category pytest summaries from the subject run.
-//!   a2a-acts        the runner's printed MUST tally and outcome breakdown for each
-//!                   binding (the same line `acts_reports` cross-checks against the report rows), summed.
-//!   a2a-compliance  the CLI's own check rows (`checks` of its `--json` report), graded as the CLI grades them under
-//!                   `--fail-on must`: a MUST `fail` or `warn` is failed; a SHOULD or INFO `fail` or `warn` leaves
-//!                   the CLI at exit 0 (its MANDATORY tier), so it is listed as the suite's own non-strict result,
-//!                   inside `total` and never a pass; skips are outside `total`. The CLI runs in upstream's local mode
-//!                   (`--skip-security`) plus a `--only sec.cors.wildcardWithCreds` run, so `sec.tls.https` and
-//!                   `sec.ssrf` (they need a public https card URL; the subject is booted on loopback over cleartext)
-//!                   are declared not run under the guards busbar-release's conformance/declared-not-run.tsv
-//!                   allow-lists, inside `total`, never passed. A declared probe that did run counts as it ran.
-//!
-//! These suites publish both controls and use a null baseline.
+//! Builds `busbar.conformance.report/1` reports for `a2a-0.3`, `a2a-acts`, and `a2a-compliance` from each judge's native output.
 
 use serde_json::{json, Value};
 
@@ -49,7 +34,6 @@ pub struct ActsMustScore {
     pub skipped: Option<usize>,
 }
 
-/// The runner omits zero counts from its breakdown of failures, errors and skips.
 fn reported_skips(suffix: &str, passed: usize, executed: usize) -> Option<usize> {
     if suffix.is_empty() {
         return Some(0);
@@ -78,8 +62,6 @@ fn reported_skips(suffix: &str, passed: usize, executed: usize) -> Option<usize>
     Some(skipped.unwrap_or(0))
 }
 
-/// The pinned runner prints the number of passed and executed MUST cases for each binding.
-/// The executed denominator excludes skips, which are reported in the suffix.
 pub fn acts_must_score(stdout: &str, binding: &str) -> Option<ActsMustScore> {
     let heading = format!("ACTS busbar / {binding} \u{2014} ");
     let score = stdout
@@ -106,8 +88,6 @@ pub fn acts_must_score(stdout: &str, binding: &str) -> Option<ActsMustScore> {
     })
 }
 
-/// The ACTS MUST counts over `bindings`, summed from the runner's own tally lines. `None` when a
-/// binding printed no readable tally: a count is never guessed.
 pub fn acts_counts(stdout: &str, bindings: &[&str]) -> Option<Counts> {
     let mut c = Counts {
         passed: 0,
@@ -123,7 +103,6 @@ pub fn acts_counts(stdout: &str, bindings: &[&str]) -> Option<Counts> {
     Some(c)
 }
 
-/// `Counts` as the subject's counts record carries it.
 pub fn counts_value(c: Counts) -> Value {
     json!({ "passed": c.passed, "failed": c.failed, "skipped": c.skipped })
 }
@@ -136,15 +115,12 @@ fn counts_of(v: &Value) -> Option<Counts> {
     })
 }
 
-/// The a2a-compliance probes the loopback subject cannot answer, each with the guard busbar-release's
-/// conformance/declared-not-run.tsv allow-lists for it: both need a public https card URL, and the subject is booted on
-/// loopback over cleartext (docs/a2a.md, Conformance). The CLI runs them only outside its local mode.
+// Loopback cleartext subjects cannot satisfy public-HTTPS/SSRF probes; guarded by declared-not-run allow-list.
 const COMPLIANCE_DECLARED_NOT_RUN: [(&str, &str); 2] = [
     ("sec.tls.https", "A2A-CONF-LOOPBACK-CLEARTEXT"),
     ("sec.ssrf", "A2A-CONF-LOOPBACK-PRIVATE"),
 ];
 
-/// a2a-compliance graded from its own check rows.
 struct Compliance {
     counts: Counts,
     total: u64,
@@ -152,8 +128,6 @@ struct Compliance {
     declared: Vec<(&'static str, &'static str)>,
 }
 
-/// The CLI's `checks` graded as its `--fail-on must` does (module doc). `None` when a row has no id or an unknown
-/// status: a count is never guessed.
 fn compliance_counts(checks: &Value) -> Option<Compliance> {
     let mut counts = Counts {
         passed: 0,
@@ -190,9 +164,6 @@ fn compliance_counts(checks: &Value) -> Option<Compliance> {
     })
 }
 
-/// The MUST cases that passed on the CLI's own reference (`control`) and failed behind the JSON-RPC 1.0 front
-/// (`negative`) with the CLI's evidence naming the corrupted member: a schema issue at `jsonrpc` expecting "2.0".
-/// Each argument is a run record carrying the CLI's `checks`.
 pub fn compliance_version_fault(control: &Value, negative: &Value) -> Vec<String> {
     let rows = |run: &Value| {
         run.get("checks")
@@ -251,7 +222,6 @@ fn tck03_counts(summary: &Value) -> Option<(Counts, u64)> {
     Some((counts, counts.passed.checked_add(counts.failed)?))
 }
 
-/// The two control states from the legs that ran: `("pass"|"fail"|"not-run", "graded-red"|"not-red"|"not-run")`.
 pub fn controls<S: AsRef<str>, E>(legs: &[(S, Result<String, E>)]) -> (&'static str, &'static str) {
     let leg = |name: &str| {
         legs.iter()
@@ -272,7 +242,6 @@ pub fn controls<S: AsRef<str>, E>(legs: &[(S, Result<String, E>)]) -> (&'static 
     )
 }
 
-/// The report. `counts` is `None` when the judge did not report (zeros, so the gate never passes it).
 pub fn build(
     pin: &Pin,
     counts: Option<(Counts, u64)>,
@@ -302,7 +271,6 @@ pub fn build(
     })
 }
 
-/// The row's report for `suite` from the legs and the counts record `judge` returned.
 pub fn for_suite<S: AsRef<str>, E>(
     suite: &str,
     pin: &Pin,

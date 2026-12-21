@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE gRPC LINE'S MESSAGES and the SDK's conversion rules over them.
+//! Generated `lf.a2a.v1` protobuf messages and in-place ProtoJSON normalization.
 
 // busbar:request-path
 #![cfg_attr(
@@ -27,17 +27,15 @@ use busbar_plugin_sdk::secure::SecureVec;
 use crate::ir::{Op, Request, RpcFail};
 use crate::wkt::{value::Kind, Struct, Timestamp, Value};
 
-/// The `lf.a2a.v1` package (generated; `proto` is crate-private, so its items are not exported and
-/// need no docs).
+/// Generated `lf.a2a.v1` protobuf types.
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/lf.a2a.v1.rs"));
     include!(concat!(env!("OUT_DIR"), "/lf.a2a.v1.serde.rs"));
 }
 
-/// The interface binding whose URL the model writes without an `http://` scheme.
 const GRPC_BINDING: &str = "GRPC";
 
-/// A message missing required data (the SDK's `MissingPayload`, named by the model type it was for).
+/// Error returned when a protobuf message lacks a required field during normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissingPayload(pub &'static str);
 
@@ -47,9 +45,9 @@ impl std::fmt::Display for MissingPayload {
     }
 }
 
-/// THE MODEL'S ROUND TRIP over one message, in place.
+/// Normalizes a protobuf message in place to match A2A ProtoJSON semantics.
 pub trait Normal {
-    /// Apply it.
+    /// Applies in-place normalization to `self`.
     fn normal(&mut self) -> Result<(), MissingPayload>;
 }
 
@@ -73,7 +71,6 @@ fn metadata(s: &mut Option<Struct>) {
     }
 }
 
-/// A timestamp the model cannot represent is dropped.
 fn timestamp(ts: &mut Option<Timestamp>) {
     let representable = ts
         .as_ref()
@@ -157,7 +154,6 @@ impl Normal for pb::Task {
     }
 }
 
-/// The messages the model carries field for field.
 macro_rules! identity {
     ($($t:ty),* $(,)?) => {
         $(impl Normal for $t {
@@ -326,7 +322,6 @@ impl Normal for pb::AgentCard {
     }
 }
 
-/// Decode the method-specific prost model once, normalize it, and append its ProtoJSON object to `out`.
 pub(crate) fn write_request_json(
     op: Op,
     bytes: &[u8],
@@ -349,7 +344,6 @@ pub(crate) fn write_request_json(
     }
 }
 
-/// Decode the method-specific prost model once and apply the SDK normalization before reading IR fields.
 pub(crate) fn read_request(op: Op, bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail> {
     with_scratch(|json| {
         write_request_json(op, bytes, json)?;
@@ -370,17 +364,13 @@ where
     sonic_rs::to_writer_io(out, &message).map_err(RpcFail::invalid_params_detail)
 }
 
-/// Peak capacity retained on the thread-local JSON conversion buffer; larger spikes are released on exit.
 const JSON_BUF_KEEP_CAP: usize = 16 * 1024;
 
 thread_local! {
-    /// The JSON text a model conversion passes through: one wiping buffer per thread, cleared and
-    /// bounded on exit (none runs inside another), so payload bytes never linger and peak spikes
-    /// are released back to the allocator.
+    // Reused thread-local wiping buffer; cleared and shrunk on exit so payload bytes never linger.
     static JSON: RefCell<SecureVec> = RefCell::new(SecureVec::new());
 }
 
-/// Wipes and bounds the thread-local JSON buffer on every exit path (normal return, error, or unwind).
 struct WipeOnExit<'a>(RefMut<'a, SecureVec>);
 
 impl Drop for WipeOnExit<'_> {
@@ -398,7 +388,6 @@ fn with_scratch<T>(then: impl FnOnce(&mut SecureVec) -> Result<T, RpcFail>) -> R
     })
 }
 
-/// Serialize `value` into the thread's reused wiping JSON buffer and hand the text to `then`.
 pub(crate) fn with_json<T>(
     value: &impl serde::Serialize,
     then: impl FnOnce(&[u8]) -> Result<T, RpcFail>,
@@ -409,13 +398,8 @@ pub(crate) fn with_json<T>(
     })
 }
 
-/// ProtoJSON read into a pbjson message. pbjson reads every number member through an untagged
-/// "string or number" enum, which serde buffers; under the fleet's `arbitrary_precision` feature
-/// `sonic_rs::from_slice` turns on raw numbers, and a buffered raw number is a one-entry map that
-/// neither arm matches ("data did not match any variant of untagged enum Content"), so every request
-/// or answer with a number member (`historyLength`, a timestamp's nanos) was refused. This reader is
-/// `from_slice` without raw numbers: integers still arrive exact (u64/i64), and the whole input must be
-/// one UTF-8 JSON document, as `from_slice` requires.
+// Uses `sonic_rs::Deserializer` directly (without `arbitrary_precision` raw numbers) because
+// pbjson decodes numeric fields via an untagged enum that rejects serde-buffered raw-number maps.
 fn from_proto_json<M: serde::de::DeserializeOwned>(json: &[u8]) -> sonic_rs::Result<M> {
     if crate::json::exceeds_max_depth(json, crate::json::MAX_JSON_DEPTH) {
         return Err(<sonic_rs::Error as serde::de::Error>::custom(
@@ -441,16 +425,11 @@ where
     Ok(message.encode_to_vec())
 }
 
-/// Write the typed request as the normalized protobuf message for its service method.
-///
-/// # Errors
-/// `INVALID_PARAMS` for params the message cannot hold, or an operation that is never relayed.
 pub(crate) fn write_request(request: Request<'_>) -> Result<(&'static str, Vec<u8>), RpcFail> {
     let op = request.op;
     with_json(&request.write(true), |json| request_json(op, json))
 }
 
-/// The call's A2A 1.0 ProtoJSON params as the normalized protobuf request its method takes, and the method's name.
 pub(crate) fn request_json(op: Op, json: &[u8]) -> Result<(&'static str, Vec<u8>), RpcFail> {
     Ok(match op {
         Op::Send => ("SendMessage", to_proto::<pb::SendMessageRequest>(json)?),
@@ -503,7 +482,6 @@ fn write_answer_json(op: Op, json: &[u8]) -> Result<Vec<u8>, RpcFail> {
     }
 }
 
-/// Render either typed event fields or the relay's strict ProtoJSON reply with the same prost model.
 pub(crate) fn write_answer(op: Op, value: &impl serde::Serialize) -> Result<Vec<u8>, RpcFail> {
     if op == Op::PushDelete {
         return Ok(Vec::new());

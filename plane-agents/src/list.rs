@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `ListTasks`, answered here from the caller's own task records (docs/a2a.md "ListTasks"). Pure: no host.
-//!
-//! An agent's own task list names every caller's tasks under the agent's own ids, and a task id is the whole
-//! capability to read or cancel a task (for an anonymous caller the only one), so the list is never relayed. Once
-//! core granted the caller the agent (the grant every verb asks), the plane LOOKUPs its task records in the
-//! caller's scope ([`ask`]), keeps those on the agent the request names ([`page`]) and answers with Busbar's ids
-//! and the last state it saw, nothing else ([`render`]). The plane keeps no list of its own.
+//! `ListTasks` answered locally from caller-scoped `LOOKUP` records.
+//! Never relayed upstream: an agent's task list exposes all callers' task IDs (which act as bearer capabilities).
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
@@ -21,40 +16,26 @@ use crate::proto::RpcFail;
 use crate::task;
 use crate::wkt::Timestamp;
 
-/// The audit action of a ListTasks: one rejected row per refusal, one applied row per answered list.
 pub(crate) const AUDIT_ACTION: &str = "a2a.list_tasks";
-/// The most tasks held for one caller, across all agents, that a list is answered over.
 pub(crate) const HELD_MAX: u32 = 256;
-/// `pageSize` when the request names none, and its bounds.
 pub(crate) const PAGE_DEFAULT: u32 = 50;
 pub(crate) const PAGE_MAX: u32 = 100;
-/// The first byte of every page token this build issues (its format's version).
 const TOKEN_VERSION: u8 = 2;
-/// The longest task id listed (the bound of a task id as a caller reference, `HANDLE`).
 const ID_MAX: usize = 128;
 const TOKEN_TIME_BYTES: usize = std::mem::size_of::<u64>();
-/// One version byte, the timestamp, and the longest ID, at six bits per unpadded base64url character.
 const TOKEN_MAX: usize = ((1 + TOKEN_TIME_BYTES + ID_MAX) * 8).div_ceil(6);
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// A task id a list names and a page token carries: 1 to [`ID_MAX`] printable ASCII characters, as every id
-/// Busbar mints is (22 characters of base64url).
 fn listable(id: &[u8]) -> bool {
     (1..=ID_MAX).contains(&id.len()) && id.iter().all(u8::is_ascii_graphic)
 }
 
-/// What a ListTasks asks for, judged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Query {
     pub page_size: u32,
-    /// The place after the last task of the page before (the page token, read): its status time and id; None from
-    /// the first task.
     pub after: Option<(u64, String)>,
-    /// Only tasks of this context.
     pub context: Option<String>,
-    /// Only tasks whose status moved after this instant (UNIX seconds, nanoseconds).
     pub changed_after: Option<(i64, i32)>,
-    /// Only tasks last seen in this state.
     pub status: Option<&'static str>,
 }
 
@@ -70,8 +51,6 @@ impl Default for Query {
     }
 }
 
-/// One of a ListTasks' parameters, as the request carried it: a JSON member (JSON-RPC, and a gRPC call composed to
-/// JSON-RPC) or a query value (HTTP+JSON).
 #[derive(Clone, Copy)]
 enum Param<'a> {
     Json(&'a Value),
@@ -79,7 +58,6 @@ enum Param<'a> {
 }
 
 impl<'a> Param<'a> {
-    /// Absent in effect: a JSON `null`, or an empty query value.
     fn unset(self) -> bool {
         match self {
             Param::Json(v) => v.is_null(),
@@ -87,7 +65,6 @@ impl<'a> Param<'a> {
         }
     }
 
-    /// The text of a string member or a query value; None for any other JSON.
     fn text(self) -> Option<&'a str> {
         match self {
             Param::Json(v) => v.as_str(),
@@ -95,7 +72,7 @@ impl<'a> Param<'a> {
         }
     }
 
-    /// An integer: a JSON integer, or its decimal text (ProtoJSON writes an int as either).
+    // ProtoJSON allows integer fields as either JSON numbers or decimal strings.
     fn int(self) -> Option<i64> {
         match self {
             Param::Json(v) if v.is_number() => v.as_i64(),
@@ -103,7 +80,6 @@ impl<'a> Param<'a> {
         }
     }
 
-    /// A boolean: a JSON boolean, or the query words `true`/`false`.
     fn boolean(self) -> Option<bool> {
         match self {
             Param::Json(v) => v.as_bool(),
@@ -114,7 +90,6 @@ impl<'a> Param<'a> {
     }
 }
 
-/// The parameters of a JSON-RPC (or composed gRPC) ListTasks: `params` an object, or absent.
 pub(crate) fn query_json(params: Option<&Value>) -> Result<Query, RpcFail> {
     let Some(params) = params.filter(|p| !p.is_null()) else {
         return judge(|_| None);
@@ -125,8 +100,6 @@ pub(crate) fn query_json(params: Option<&Value>) -> Result<Query, RpcFail> {
     judge(|name| params.get(name).map(Param::Json))
 }
 
-/// The parameters of an HTTP+JSON ListTasks: its query (`a=b&c=d`). A name the list does not read (the
-/// mount's `agent`, say) is no parameter of it.
 pub(crate) fn query_rest(query: &str) -> Result<Query, RpcFail> {
     let pairs: Vec<(String, String)> = query
         .split('&')
@@ -140,7 +113,6 @@ pub(crate) fn query_rest(query: &str) -> Result<Query, RpcFail> {
     })
 }
 
-/// A query component, percent-decoded (`+` is a space); a malformed escape stays as written.
 pub(crate) fn unquery(text: &str) -> String {
     let bytes = text.as_bytes();
     let hex = |at: usize| {
@@ -166,7 +138,6 @@ pub(crate) fn unquery(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Judge each parameter by name.
 fn judge<'a>(get: impl Fn(&str) -> Option<Param<'a>>) -> Result<Query, RpcFail> {
     let set = |name| get(name).filter(|p| !p.unset());
     let page_size = match set("pageSize") {
@@ -215,13 +186,12 @@ fn judge<'a>(get: impl Fn(&str) -> Option<Param<'a>>) -> Result<Query, RpcFail> 
             Some((at.seconds, at.nanos))
         }
     };
-    // Busbar keeps no artifacts, so a list carries none either way; the flag is judged, not ignored.
+    // Validated even though Busbar stores no artifacts or history.
     if set("includeArtifacts").is_some_and(|p| p.boolean().is_none()) {
         return Err(RpcFail::invalid_params(
             "includeArtifacts must be a boolean",
         ));
     }
-    // No history is answered, so any historyLength is met; one that is not a count is malformed.
     if set("historyLength").is_some_and(|p| p.int().is_none_or(|n| n < 0)) {
         return Err(RpcFail::invalid_params(
             "historyLength must be a non-negative integer",
@@ -236,8 +206,6 @@ fn judge<'a>(get: impl Fn(&str) -> Option<Param<'a>>) -> Result<Query, RpcFail> 
     })
 }
 
-/// The `status` filter: a state in either spelling (`TASK_STATE_WORKING`, `working`), or its ProtoJSON enum
-/// number. The unspecified state filters nothing.
 fn status_of(p: Param<'_>) -> Result<Option<&'static str>, RpcFail> {
     const NUMBERED: [Option<&str>; 9] = [
         None,
@@ -266,8 +234,7 @@ fn status_of(p: Param<'_>) -> Result<Option<&'static str>, RpcFail> {
     named.ok_or_else(|| RpcFail::invalid_params("status names no task state"))
 }
 
-/// LOOKUP the task records the caller holds, one more than [`HELD_MAX`] so the bound is judged in one read.
-/// Caller-scoped: core reads only this caller's records (and an anonymous caller, who names no task here, none).
+// Requests HELD_MAX + 1 caller-scoped records to detect overflow in a single lookup.
 pub(crate) fn ask(out: &mut dyn OutSink) -> Result<(), Fail> {
     out.lookup(
         plane::LK_PREFIX | plane::LK_CALLER,
@@ -277,22 +244,16 @@ pub(crate) fn ask(out: &mut dyn OutSink) -> Result<(), Fail> {
     Ok(())
 }
 
-/// One listed task: Busbar's id and the last state Busbar saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Listed {
     pub id: String,
     pub state: Option<&'static str>,
-    /// When the state last moved (UNIX seconds), when the record says.
     pub at: Option<u64>,
-    /// The task's context id, when the record says.
     pub context: Option<String>,
 }
 
-/// What core's LOOKUP answer holds for `agent`: every task the caller holds there, and how many task records the
-/// caller holds across all agents. A record that names no agent's id holds a task nothing may be done with
-/// (A2A-TASKIDS: `GetTask` on it is `TASK_NOT_FOUND`), so it is not listed; it still counts toward the bound.
-/// None when a record of the answer cannot be read: it may be a task record, and one dropped would let a list over
-/// the bound, or missing a task, be answered as whole ([`unreadable`]).
+// Fail closed (`None`) on any unreadable record so overflow or omissions cannot be masked.
+// Records lacking an upstream task ID still count toward HELD_MAX but are omitted from results.
 pub(crate) fn held(bytes: &[u8], agent: &str) -> Option<(usize, Vec<Listed>)> {
     let prefix = task::record_key("");
     let mut count = 0;
@@ -321,7 +282,6 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> Option<(usize, Vec<Listed>)> {
     Some((count, tasks))
 }
 
-/// Core's answer held a record the plane cannot read: refused, never answered over the records that could be read.
 pub(crate) fn unreadable() -> RpcFail {
     RpcFail::refused(
         500,
@@ -330,7 +290,6 @@ pub(crate) fn unreadable() -> RpcFail {
     )
 }
 
-/// The list over the bound: refused, never answered truncated.
 pub(crate) fn over_bound() -> RpcFail {
     RpcFail::unsupported_operation(400, format!(
         "more than {HELD_MAX} tasks are held for this caller across all agents: Busbar refuses rather than \
@@ -338,19 +297,14 @@ pub(crate) fn over_bound() -> RpcFail {
     ))
 }
 
-/// One page of the list: the tasks after the token, in id order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Page {
     pub tasks: Vec<Listed>,
-    /// Empty on the last page.
     pub next_page_token: String,
     pub page_size: u32,
-    /// The tasks matching the filter when this page was read.
     pub total_size: usize,
 }
 
-/// The page as the gRPC line's one `lf.a2a.v1.ListTasksResponse` message, built from the records directly: each task
-/// its id and state (A2A 1.0's `TaskState`, the 1.0 spelling being the gRPC line's), nothing else.
 pub(crate) fn message(page: &Page) -> Vec<u8> {
     use crate::grpc_model::pb;
     use prost::Message as _;
@@ -378,7 +332,6 @@ pub(crate) fn message(page: &Page) -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// The page `query` asks for of `tasks` (one caller's, on one agent).
 pub(crate) fn page(query: &Query, mut tasks: Vec<Listed>) -> Page {
     if let Some(status) = query.status {
         tasks.retain(|t| t.state == Some(status));
@@ -387,13 +340,12 @@ pub(crate) fn page(query: &Query, mut tasks: Vec<Listed>) -> Page {
         tasks.retain(|t| t.context.as_deref() == Some(context));
     }
     if let Some((secs, nanos)) = query.changed_after {
-        // A task whose record holds no status time cannot be shown to have moved after it.
         let after = i128::from(secs) * 1_000_000_000 + i128::from(nanos);
         tasks.retain(|t| {
             t.at.is_some_and(|at| i128::from(at) * 1_000_000_000 > after)
         });
     }
-    // Most recently moved first, as A2A 3.1.4 sorts; the id breaks a tie so the order is total.
+    // Sort most recently updated first per A2A §3.1.4; task ID breaks ties for a total order.
     tasks.sort_by(|a, b| order(a).cmp(&order(b)));
     tasks.dedup_by(|a, b| a.id == b.id);
     let total_size = tasks.len();
@@ -416,13 +368,11 @@ pub(crate) fn page(query: &Query, mut tasks: Vec<Listed>) -> Page {
     }
 }
 
-/// A task's place in the list: most recently moved first, then by id.
 fn order(t: &Listed) -> (std::cmp::Reverse<u64>, &str) {
     (std::cmp::Reverse(t.at.unwrap_or(0)), t.id.as_str())
 }
 
-/// A page token: the version byte, the last listed task's status time (8 bytes, big-endian) then its id, in
-/// unpadded base64url. It names a place in the caller's own list and grants nothing.
+// Encodes `[version, be64(at), id]` as unpadded base64url; opaque cursor only, grants no access.
 fn token(at: u64, id: &str) -> String {
     let mut raw = Vec::with_capacity(1 + TOKEN_TIME_BYTES + id.len());
     raw.push(TOKEN_VERSION);
@@ -440,8 +390,6 @@ fn token(at: u64, id: &str) -> String {
     out
 }
 
-/// The id a page token this build issued names; None for any other text (not canonical unpadded base64url, a
-/// version this build does not write, or no id a task can have).
 fn token_id(text: &str) -> Option<(u64, String)> {
     if text.len() > TOKEN_MAX {
         return None;
@@ -458,7 +406,7 @@ fn token_id(text: &str) -> Option<(u64, String)> {
             raw.push(u8::try_from((bits >> held) & 0xff).ok()?);
         }
     }
-    // Left-over bits are padding: fewer than a character's and all zero, or the text is not one this build wrote.
+    // Reject non-canonical base64url (extra bits or non-zero trailing padding bits).
     if held >= 6 || bits & ((1 << held) - 1) != 0 {
         return None;
     }
@@ -471,7 +419,6 @@ fn token_id(text: &str) -> Option<(u64, String)> {
     Some((at, String::from_utf8(id.to_vec()).ok()?))
 }
 
-/// A state as the request's protocol version spells it; the unknown state when none was seen.
 fn spelled(state: Option<&'static str>, v1: bool) -> &'static str {
     match (state, v1) {
         (None, true) => "TASK_STATE_UNSPECIFIED",
@@ -491,7 +438,6 @@ fn spelled(state: Option<&'static str>, v1: bool) -> &'static str {
     }
 }
 
-/// `ListTasksResponse` as JSON: typed, so its members leave in one order every time.
 #[derive(Serialize)]
 struct Answer<'a> {
     tasks: Vec<TaskOut<'a>>,
@@ -503,8 +449,6 @@ struct Answer<'a> {
     total_size: usize,
 }
 
-/// A listed task: `{id, contextId, status: {state, timestamp}}`, nothing else (Busbar keeps no history, status
-/// message or artifacts: `GetTask` relays them).
 #[derive(Serialize)]
 struct TaskOut<'a> {
     id: &'a str,
@@ -520,14 +464,12 @@ struct StatusOut {
     timestamp: Option<Timestamp>,
 }
 
-/// A status time (UNIX seconds) as a protobuf timestamp.
 fn stamp(at: Option<u64>) -> Option<Timestamp> {
     at.and_then(|s| i64::try_from(s).ok())
         .filter(|seconds| crate::wkt::representable(*seconds, 0))
         .map(|seconds| Timestamp { seconds, nanos: 0 })
 }
 
-/// A JSON-RPC 2.0 response carrying the answer.
 #[derive(Serialize)]
 struct RpcAnswer<'a> {
     jsonrpc: &'static str,
@@ -535,8 +477,6 @@ struct RpcAnswer<'a> {
     result: Answer<'a>,
 }
 
-/// The answer's JSON: the JSON-RPC response echoing `rpc_id` (Some), or the bare `ListTasksResponse` (None, the
-/// HTTP+JSON body).
 pub(crate) fn render(page: &Page, v1: bool, rpc_id: Option<&Value>) -> Result<Vec<u8>, Fail> {
     let answer = Answer {
         tasks: page

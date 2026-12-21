@@ -1,47 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE TWO FURTHER THIRD-PARTY A2A JUDGES (suite ids `a2a-acts` and `a2a-compliance`), each run once against the
-//! same booted deployment the TCK suite judges (a registered agent behind busbar, a caller key, the credential front).
-//!
-//!   a2a-acts        the A2A project's own ACTS corpus (`a2aproject/a2a-itk`, its `run_acts.py --sut-url`), over
-//!                   JSON-RPC, gRPC and REST. ACTS needs an agent that answers its `tck-*` behaviours, which a
-//!                   gateway cannot, so the registered agent is the a2a-python SDK's own itk agent. The behaviours
-//!                   file is that SDK's own `acts/sut-behaviors.yaml`, from the staged bundle, unchanged.
-//!   a2a-compliance  UltraSkye/a2a-compliance (MIT), its v0.4.0 release binary: `run <address>`, JSON-RPC 2.0 for
-//!                   A2A 0.2, 0.3 and 1.0, agent-card and security probes, in upstream's local mode
-//!                   (`--skip-security`, as its own e2e runs its reference) plus a `--only sec.cors.wildcardWithCreds`
-//!                   run; the two probes a loopback cleartext subject cannot answer are declared not run (report.rs).
-//!                   The registered agent is that release's own reference agent (an A2A 0.3 JSON-RPC agent).
-//!
-//! Neither tool documents a credential option (read from each tool's own `--help` at its pin: ACTS has
-//! `--sut-url`, `--behaviors`, `--reduced-sut-url`, `--auth-sut-url` and a fixed `Bearer itk-valid-token` of its own;
-//! the CLI has no auth option), so the credential front puts busbar's key on every request (replacing the tool's own
-//! HTTP/1.1 token). The raw row (no front, straight at the data port) is kept beside it. Keys are never printed.
-//!
-//!   CONTROL           the same tool against the known-good agent directly (no busbar).
-//!   NEGATIVE CONTROL  the same tool against that agent behind a front that answers JSON-RPC 1.0.
-//!                     A case that passed on the reference must fail with evidence of the changed version.
-//!   SUBJECT           the tool against busbar. `pass` only when its own exit status is 0.
-//! A tool that cannot judge busbar unmodified is written `not-run` with the reason, never a count.
+//! Third-party conformance judges (`a2a-acts` and `a2a-compliance`): control, negative control, and subject legs.
+//! Both run behind the credential front because neither CLI accepts a custom bearer token; keys are never printed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use report::{acts_must_score, ActsMustScore};
 
-/// `a2aproject/a2a-itk`, by commit: the ACTS corpus and runner.
 const ITK_REF: &str = "604239c697f03f9b1c012c918caf3bb543c8e4ed";
-/// `a2aproject/a2a-python` v1.3.1, by commit: the SDK whose `itk/` agent implements the ACTS behaviours.
 const A2A_PYTHON_REF: &str = "a01d990fba5053e475b2689b2960389051b585f7";
-/// The UltraSkye/a2a-compliance release whose binary the bundle carries (published only as release binaries).
 const COMPLIANCE_VERSION: &str = "0.4.0";
-/// UltraSkye/a2a-compliance v0.4.0, including the unmodified reference peer for that CLI.
 const COMPLIANCE_REFERENCE_REF: &str = "bef75e08efd24d1522a07b87eabe811f69d8a6db";
 
 const ACTS_HOME: &str = "/opt/busbar-conformance/a2a-acts";
 const COMPLIANCE_HOME: &str = "/opt/busbar-conformance/a2a-compliance";
-/// The behaviours file a2a-python ships beside its itk agent (ACTS section 11), staged in the bundle at the pin.
 const BEHAVIORS: &str = "a2a-python/acts/sut-behaviors.yaml";
 const JUDGE_BUDGET: Duration = Duration::from_secs(40 * 60);
 const ACTS_BINDINGS: &[&str] = &["jsonrpc", "grpc", "rest"];
@@ -69,7 +43,6 @@ fn stated(home: &Path, file: &str, want: &str, what: &str) -> Res<()> {
     }
 }
 
-/// One tool run: stdout and stderr to their own files, killed at `budget`. `(exit code, stdout)`.
 fn run_tool(mut cmd: Command, dir: &Path, name: &str, budget: Duration) -> Res<(i32, String)> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let (out, err) = (
@@ -104,17 +77,12 @@ fn run_tool(mut cmd: Command, dir: &Path, name: &str, budget: Duration) -> Res<(
     Ok((code, text))
 }
 
-// ------------------------------------------------------------------------------------------------
-// ACTS
-// ------------------------------------------------------------------------------------------------
-
 struct Acts {
     runner: PathBuf,
     python: PathBuf,
     agent_python: PathBuf,
     agent_dir: PathBuf,
     behaviors: PathBuf,
-    /// The bundle root: its pinned uv (uv/bin), the ACTS venv (itk-venv) and the interpreter both run on.
     home: PathBuf,
 }
 
@@ -150,7 +118,6 @@ impl Acts {
         Ok(a)
     }
 
-    /// The itk agent (a2a-python), serving its card; `env` puts it in a deviation mode.
     fn agent(&self, dir: &Path, tag: &str, env: &[(&str, &str)]) -> Res<(Proc, u16)> {
         let port = port_pair()?;
         let mut cmd = Command::new(&self.agent_python);
@@ -176,7 +143,6 @@ impl Acts {
         Ok((agent, port))
     }
 
-    /// One ACTS run: `run_acts.py --sut-url <base> --transport <t>... --behaviors <file>`, its own report files read back.
     fn run(
         &self,
         dir: &Path,
@@ -185,7 +151,7 @@ impl Acts {
         deviation: Option<(u16, u16)>,
     ) -> Res<Value> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        // The runner uses its own working directory. Give it absolute artifact paths.
+        // Canonicalize because `run_acts.py` executes with `current_dir` set to `self.runner`.
         let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
         let reports = dir.join("reports");
         let mut cmd = Command::new(&self.python);
@@ -205,9 +171,7 @@ impl Acts {
             .arg("--out")
             .arg(&reports)
             .current_dir(&self.runner);
-        // ACTS starts its own webhook receiver through uv (a prerequisite its README names): the bundle's pinned uv,
-        // first on PATH, running the receiver from the ACTS venv and interpreter staged beside it, frozen, offline and
-        // without re-syncing, so nothing outside the bundle is resolved or fetched.
+        // Pin uv offline to the staged bundle venv so ACTS's webhook receiver never fetches from the network.
         let path = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::join_paths(
             std::iter::once(self.home.join("uv/bin")).chain(std::env::split_paths(&path)),
@@ -553,10 +517,6 @@ fn acts(work: &Path, sel: control::Bindings) -> (Legs, Counts) {
     (legs, counts)
 }
 
-// ------------------------------------------------------------------------------------------------
-// a2a-compliance
-// ------------------------------------------------------------------------------------------------
-
 struct Compliance {
     cli: PathBuf,
     reference: PathBuf,
@@ -592,7 +552,6 @@ impl Compliance {
         Ok(c)
     }
 
-    /// Launch the pinned CLI's own peer, with the same public address on every leg.
     fn agent(&self, dir: &Path) -> Res<(Proc, u16)> {
         let port = port_pair()?;
         let mut cmd = Command::new("node");
@@ -610,7 +569,6 @@ impl Compliance {
         Ok((agent, port))
     }
 
-    /// One CLI run, `run <base> --json --fail-on must <extra>`, in `dir`: `(exit, its JSON report)`.
     fn once(&self, dir: &Path, base: &str, extra: &[&str]) -> Res<(i32, Value)> {
         let mut cmd = Command::new(&self.cli);
         cmd.args(["run", base, "--json", "--fail-on", "must"])
@@ -625,9 +583,7 @@ impl Compliance {
         Ok((code, report))
     }
 
-    /// The CLI in upstream's local mode (`--skip-security`, with `--junit <file>`), then `--only
-    /// sec.cors.wildcardWithCreds` in `<dir>/cors`: the one security probe a loopback subject can answer stays judged.
-    /// `sec.tls.https` and `sec.ssrf` are not run (report.rs declares them). Exit: the first nonzero of the two.
+    // Runs local mode (`--skip-security`) plus `--only sec.cors.wildcardWithCreds`; `sec.tls.https` and `sec.ssrf` stay declared not-run on loopback.
     fn run(&self, dir: &Path, base: &str) -> Res<Value> {
         let junit = dir.join("report.xml");
         let junit_arg = junit.to_string_lossy();
@@ -796,7 +752,6 @@ fn compliance(work: &Path) -> (Legs, Counts) {
     (legs, counts)
 }
 
-/// The legs and counts of the third-party judge `suite` names, or `None` for the TCK suite.
 pub(crate) fn judge(
     suite: &str,
     work: &Path,

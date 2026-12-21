@@ -1,22 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The A2A protocol layer, pure: which operation a request is (v0.3 and v1.0 spellings, over JSON-RPC and
-//! HTTP+JSON), which agent and task it names, and what an A2A error looks like on the wire. No host, no records.
+//! Pure A2A request classification (v0.3/v1.0 over JSON-RPC and HTTP+JSON), path routing, and wire error formatting.
 
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Object, Value};
 
 use crate::json;
 
-/// The `@type` of the detail entry an A2A error carries: `google.rpc.ErrorInfo`.
 pub(crate) const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
-/// The `ErrorInfo.domain` every A2A error is reported under.
 pub(crate) const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
 
 pub(crate) use crate::ir::{Op, RpcFail, CODE_REFUSED};
 
-/// The complete major component of a dotted numeric A2A version.
 pub(crate) fn version_major(version: &[u8]) -> Option<&[u8]> {
     let mut parts = version.trim_ascii().split(|&b| b == b'.');
     let major = parts.next()?;
@@ -24,7 +20,6 @@ pub(crate) fn version_major(version: &[u8]) -> Option<&[u8]> {
     (numeric(major) && parts.all(numeric)).then_some(major)
 }
 
-/// Which wire the request came in on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Binding {
     #[default]
@@ -33,26 +28,21 @@ pub(crate) enum Binding {
     Grpc,
 }
 
-/// A request, understood.
 #[derive(Debug, Clone)]
 pub(crate) struct Parsed {
     pub op: Op,
-    /// The task the request names (by id, resource name, or a message continuing one).
     pub task: Option<String>,
-    /// The JSON-RPC `id` to echo (None on HTTP+JSON).
     pub rpc_id: Option<Value>,
 }
 
 pub(crate) use crate::dialect::operation as op_of;
 
-/// The task a resource name (`tasks/<id>` or `tasks/<id>/pushNotificationConfigs/<c>`) names.
 pub(crate) fn task_of_name(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("tasks/")?;
     let id = rest.split('/').next().unwrap_or("");
     (!id.is_empty()).then_some(id)
 }
 
-/// A task reference in request params. A string `id` takes precedence over a resource `name`.
 pub(crate) fn task_reference(params: &Value) -> Option<&str> {
     params.get("id").and_then(|v| v.as_str()).or_else(|| {
         params
@@ -62,8 +52,7 @@ pub(crate) fn task_reference(params: &Value) -> Option<&str> {
     })
 }
 
-/// The task a send or stream continues. All protocol containers must agree on the task or its
-/// absence. Only the canonical direct `message.taskId` names a task.
+// All duplicate containers must agree on the selected task (or absence); only `message.taskId` is valid.
 pub(crate) fn message_task(root: &Value, rpc: bool) -> Result<Option<&str>, &'static str> {
     if rpc {
         agreed_message_task(json::members(root, "params").map(message_params_task))
@@ -101,16 +90,10 @@ fn agreed_message_task<'a>(
     Ok(task)
 }
 
-/// Understand one JSON-RPC request, `root` being its body as read ([`crate::json::parse`]).
-///
-/// # Errors
-/// -32600 for a body that is not a JSON-RPC 2.0 request, -32601 for an unknown method, -32602 for a task verb
-/// with no task or an ambiguous message task selector. Errors echo a valid request `id`.
 pub(crate) fn parse_rpc(root: &Value) -> Result<Parsed, RpcFail> {
     parse_rpc_with(root, |_| None)
 }
 
-/// Check the capability of a recognized operation after validating its envelope and before reading its params.
 pub(crate) fn parse_rpc_with(
     root: &Value,
     unsupported: impl FnOnce(Op) -> Option<RpcFail>,
@@ -178,11 +161,6 @@ pub(crate) fn parse_rpc_with(
 
 pub(crate) use crate::dialect::{rest_v03, REST_V03_PREFIX};
 
-/// Parse one HTTP+JSON request: `rest` is the path after the mount (and agent), without its query. A2A 0.3.0's
-/// spelling of each route (under [`REST_V03_PREFIX`], its authenticated card at `/v1/card`) is the same operation.
-///
-/// # Errors
-/// 404 `METHOD_NOT_FOUND` for a route the binding does not have.
 pub(crate) fn parse_rest(method: &str, rest: &str) -> Result<Parsed, RpcFail> {
     let no_route = || RpcFail::method_not_found(&format!("{method} {rest}"));
     let rest = if rest_v03(rest) {
@@ -257,16 +235,12 @@ fn nonempty(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Where a request path points: the agent it names and what follows the mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Located<'a> {
     pub agent: Option<&'a str>,
-    /// Starts with `/` or is empty.
     pub rest: &'a str,
 }
 
-/// Locate `path` under the plane's mount: `/a2a/agents/{agent}[/...]` names one agent, any other `/a2a[/...]`
-/// none; a path outside the mount is neither.
 pub(crate) fn locate(path: &str) -> Located<'_> {
     let rest = path
         .strip_prefix("/a2a")
@@ -282,15 +256,7 @@ pub(crate) fn locate(path: &str) -> Located<'_> {
     named.unwrap_or(Located { agent: None, rest })
 }
 
-/// The body of an error in the binding's own shape.
-///
-/// Rendered from typed structs, never from a `sonic_rs::json!` object: an owned `sonic_rs::Value` object is
-/// a hash map, so its member order changes from one render to the next, and two refusals that must read the
-/// same (a foreign task and an absent one, `AUTH-SCOPE-003`) would differ on the wire in member order alone.
-/// A struct serializes its fields in declaration order, every time.
-/// A2A 0.3 HTTP+JSON error payload for `TaskNotCancelableError` (`-32002`): names the A2A 0.3
-/// error type string so 0.3 REST clients (which do not map bare HTTP 409 by status code) decode
-/// `-32002`, while A2A 1.0 HTTP+JSON keeps `google.rpc.Status`.
+// A2A 0.3 REST clients decode `-32002` from the error type string rather than HTTP 409 alone.
 pub(crate) fn rest03_task_not_cancelable_body(fail: &RpcFail) -> Vec<u8> {
     #[derive(Serialize)]
     struct Rest03Error<'a> {
@@ -304,6 +270,8 @@ pub(crate) fn rest03_task_not_cancelable_body(fail: &RpcFail) -> Vec<u8> {
     .unwrap_or_default()
 }
 
+// Rendered via typed structs (never `sonic_rs::json!` maps) so wire field order is deterministic
+// and indistinguishable between foreign-task and absent-task refusals.
 pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -> Vec<u8> {
     let detail = [ErrorInfo {
         kind: ERROR_INFO_TYPE,
@@ -330,8 +298,6 @@ pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -
     rendered.unwrap_or_default()
 }
 
-/// [`error_body`] of a refusal that ended busbar's task `ours`: the body names the task as a
-/// `google.rpc.ResourceInfo` in the error's details (JSON-RPC's `data`, HTTP+JSON's `details`).
 pub(crate) fn error_body_about(
     binding: Binding,
     id: Option<&Value>,
@@ -346,9 +312,7 @@ pub(crate) fn error_body_about(
     }
 }
 
-/// An HTTP+JSON error body (AIP-193, A2A 1.0 section 11.6): the status, the code word and the text. Its
-/// details are decided here, once: a `google.rpc.ErrorInfo` only for an A2A-specific error, -32001..-32009
-/// (never for the gateway's own refusal nor a JSON-RPC parse/request/params/internal error), then the `google.rpc.ResourceInfo` of the task `ours` when a refusal ended one.
+// AIP-193 / A2A 1.0 §11.6: include `ErrorInfo` only for A2A-specific errors (-32001..-32009).
 fn rest_body(fail: &RpcFail, ours: Option<&str>) -> Vec<u8> {
     let mut details = Vec::new();
     if fail.is_a2a_error() {
@@ -370,7 +334,7 @@ fn rest_body(fail: &RpcFail, ours: Option<&str>) -> Vec<u8> {
         error: RestError {
             code: fail.http,
             status: match fail.code {
-                // A2A 1.0 section 5.4 gives these errors distinct RPC words even when they share HTTP 400.
+                // A2A 1.0 §5.4 assigns distinct RPC statuses even when HTTP status is 400.
                 -32002 | -32007 | -32008 => "FAILED_PRECONDITION",
                 -32003 | -32004 | -32009 => "UNIMPLEMENTED",
                 _ => status_word(fail.http),
@@ -382,10 +346,8 @@ fn rest_body(fail: &RpcFail, ours: Option<&str>) -> Vec<u8> {
     .unwrap_or_default()
 }
 
-/// The `@type` of the detail entry that names the task a refusal ended: `google.rpc.ResourceInfo`.
 const RESOURCE_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ResourceInfo";
 
-/// One entry of an HTTP+JSON error's `details`.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Detail<'a> {
@@ -393,7 +355,6 @@ enum Detail<'a> {
     Task(ResourceInfo<'a>),
 }
 
-/// The `google.rpc.ResourceInfo` detail entry naming busbar's task.
 #[derive(Serialize)]
 struct ResourceInfo<'a> {
     #[serde(rename = "@type")]
@@ -405,7 +366,6 @@ struct ResourceInfo<'a> {
     description: &'static str,
 }
 
-/// The `google.rpc.ErrorInfo` detail entry an A2A error carries.
 #[derive(Serialize)]
 struct ErrorInfo {
     #[serde(rename = "@type")]
@@ -414,7 +374,6 @@ struct ErrorInfo {
     domain: &'static str,
 }
 
-/// A JSON-RPC 2.0 error response.
 #[derive(Serialize)]
 struct RpcErrorBody<'a> {
     jsonrpc: &'static str,
@@ -422,7 +381,6 @@ struct RpcErrorBody<'a> {
     error: RpcError<'a>,
 }
 
-/// The `error` member of a JSON-RPC 2.0 error response.
 #[derive(Serialize)]
 struct RpcError<'a> {
     code: i64,
@@ -430,13 +388,11 @@ struct RpcError<'a> {
     data: [ErrorInfo; 1],
 }
 
-/// An HTTP+JSON error body (`google.rpc.Status` in its JSON form).
 #[derive(Serialize)]
 struct RestErrorBody<'a> {
     error: RestError<'a>,
 }
 
-/// The `error` member of an HTTP+JSON error body.
 #[derive(Serialize)]
 struct RestError<'a> {
     code: u16,
@@ -446,14 +402,13 @@ struct RestError<'a> {
     details: Vec<Detail<'a>>,
 }
 
-/// The `google.rpc.Code` word for an HTTP status.
 const fn status_word(http: u16) -> &'static str {
     match http {
         400 => "INVALID_ARGUMENT",
         401 => "UNAUTHENTICATED",
         403 => "PERMISSION_DENIED",
         404 => "NOT_FOUND",
-        // ContentTypeNotSupported's gRPC status (A2A v1.0 section 5.4).
+        // ContentTypeNotSupported maps to INVALID_ARGUMENT per A2A 1.0 §5.4.
         415 => "INVALID_ARGUMENT",
         429 => "RESOURCE_EXHAUSTED",
         503 => "UNAVAILABLE",
@@ -461,7 +416,6 @@ const fn status_word(http: u16) -> &'static str {
     }
 }
 
-/// Check explicit part media on the gateway's own send routes. Named agent routes publish the agent's modes.
 pub(crate) fn check_part_media(params: &Value, v1: bool) -> Result<(), RpcFail> {
     let parts = params
         .get("message")
@@ -486,8 +440,6 @@ pub(crate) fn check_part_media(params: &Value, v1: bool) -> Result<(), RpcFail> 
     Ok(())
 }
 
-/// A `content-type` value names a JSON body: `application/json` or `application/a2a+json`, any parameters
-/// (`; charset=utf-8`) aside, in any case.
 pub(crate) fn json_media(value: &[u8]) -> bool {
     let media = value
         .split(|&b| b == b';')
@@ -498,12 +450,8 @@ pub(crate) fn json_media(value: &[u8]) -> bool {
         || media.eq_ignore_ascii_case(b"application/a2a+json")
 }
 
-/// The HTTP status busbar answers `fail` with to a caller on `binding`. On JSON-RPC an A2A or JSON-RPC error is a
-/// served JSON-RPC response: `200`, the error object as the body. A2A 1.0 section 9.5 binds the error to the JSON-RPC
-/// 2.0 error object, not to an HTTP status, and the A2A SDKs answer it `200` (their JSON-RPC clients raise on any
-/// other status before they read the error, so `TaskNotFound` would reach them as a bare HTTP failure; a2aproject
-/// ACTS JSONRPC-ERR-001..003, CORE-ERR-008). Busbar's own refusals ([`CODE_REFUSED`]) keep their status, so a client
-/// still tells a refusal from a served call by it. HTTP+JSON and gRPC answer the error's own status.
+// A2A 1.0 §9.5: JSON-RPC protocol errors return HTTP 200 (SDK clients raise on non-200 before parsing the error object);
+// Busbar gateway refusals (`CODE_REFUSED`) preserve their HTTP status.
 pub(crate) fn answer_status(binding: Binding, fail: &RpcFail) -> u16 {
     if binding == Binding::JsonRpc && fail.code != CODE_REFUSED {
         200

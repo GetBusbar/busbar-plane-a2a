@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The **a2a plane as a droppable busbar plugin**: the `cdylib` a signed tarball carries (`kind: plane`, alias
-//! `a2a`). The logic crate holds the plugin (`busbar_plane_agents::PLUGIN`); this crate exports it as the image's one
-//! symbol, `busbar_plugin` (`export!`). A build that links the logic crate registers `PLUGIN` and carries no symbol.
+//! `cdylib` plugin wrapper exporting `busbar_plane_agents::PLUGIN` under the `dropped-in` feature.
 
 #![forbid(unsafe_code)]
 
 pub use busbar_plane_agents::{A2a, ERRORS, PLUGIN};
 
-// The exported entry, behind `dropped-in` (the cdylib build only): a build that links this crate as a row, alone
-// or beside others, must carry no `busbar_plugin` symbol.
+// Gate symbol export to cdylib builds so statically linking this crate never collides on `busbar_plugin`.
 #[cfg(feature = "dropped-in")]
 busbar_plugin_sdk::export!(busbar_plane_agents::PLUGIN);

@@ -1,24 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE CLIENT LEGS (docs/a2a.md "Reaching an agent over the binding its card declares"; PM ruling XD-5). Busbar
-//! reaches each registered agent at its configured `url` over the binding its verified card declares: JSON-RPC,
-//! HTTP+JSON or gRPC, at A2A 0.3 or 1.0. A caller's call is spelled the way the agent's interface takes it, and the
-//! agent's answer the way the caller asked, both ways through the one A2A data model the two versions share.
-//!
-//! * [`declared`] reads the interfaces a card declares into one word an agent keeps beside its verification
-//!   (`crate::Agent::legs`): only a card the trust book just served is ever read for it, so the leg a call goes out on
-//!   is always one a verified card named. Core dials the registration's configured origin, as for every call; a card
-//!   can only name the path under it ([`Paths`]: an `http`/`https` interface URL's path, taken only when it lies
-//!   under the registration's base path), never another host.
-//! * [`reach`] picks the leg: the caller's own when the card declares it, else the plane's relay form, else the
-//!   card's first, in the card's order.
-//! * [`request`] spells a call (the relay form's body, or an HTTP+JSON tail) on a leg; [`mirror`] spells busbar's own
-//!   push-callback registration on it.
-//! * [`Answer`] reads the agent's answer on its leg (whole, or event by event) and states it in the relay form, which
-//!   the session then relays under busbar's task id exactly as it relays an agent on the caller's own leg.
-//!
-//! Every map is pure and writes its members in a fixed order ([`ir::wire::J`]), so one call is always spelled the same bytes.
+//! Upstream client leg selection and cross-binding/cross-version translation (JSON-RPC, HTTP+JSON, gRPC across A2A 0.3/1.0).
+//! Only verified agent cards supply declared interfaces and paths; core always dials the configured origin, never a card-supplied host.
 
 use std::borrow::Cow;
 
@@ -33,7 +17,6 @@ use crate::ir::{self, payload_of, Payload, PAYLOAD_ARMS};
 use crate::json;
 use crate::proto::{self, Binding, Op, RpcFail};
 
-/// One interface busbar can speak: a binding at an A2A version (`v1`: 1.0; else 0.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Leg {
     pub(crate) binding: Binding,
@@ -45,8 +28,7 @@ impl Leg {
         Leg { binding, v1 }
     }
 
-    /// Busbar has a client for it: every binding at either version, but gRPC at 1.0 only. A2A 0.3.0's own gRPC
-    /// binding (package `a2a.v1`) is another service with other messages, which busbar does not speak.
+    // A2A 0.3 gRPC (`a2a.v1`) uses a distinct proto package and is not supported.
     const fn speakable(self) -> bool {
         !matches!(self.binding, Binding::Grpc) || self.v1
     }
@@ -73,7 +55,7 @@ impl Leg {
         })
     }
 
-    /// The `A2A-Version` the agent is sent on this leg (A2A 1.0 section 3.6: `Major.Minor`).
+    // A2A 1.0 §3.6: `Major.Minor`.
     pub(crate) const fn version(self) -> &'static [u8] {
         if self.v1 {
             b"1.0"
@@ -83,22 +65,16 @@ impl Leg {
     }
 }
 
-/// [`declared`]'s word: set once a card was read.
+// Packed declared-legs bitfield: bit 63 = card read, bit 62 = any interface declared, bits 0..60 = up to 15 4-bit leg codes.
 const READ: u64 = 1 << 63;
-/// [`declared`]'s word: the card declared at least one interface (busbar may have a client for none of them).
 const ANY: u64 = 1 << 62;
-/// How many legs one word holds (four bits each, in the card's order).
 const SLOTS: u64 = 15;
 
-/// The legs a [`declared`] word names, in the card's order.
 fn legs(word: u64) -> impl Iterator<Item = Leg> {
     (0..SLOTS).map_while(move |slot| Leg::of_code((word >> (4 * slot)) & 0xF))
 }
 
-/// The interfaces a verified card declares, as one word (0 is "no card read yet"): A2A 1.0's
-/// `supportedInterfaces[]` (`protocolBinding`, `protocolVersion`), else A2A 0.3.0's `preferredTransport` (JSON-RPC
-/// when it names none, as 0.3.0 section 5.6 says) and `additionalInterfaces[].transport` at the card's
-/// `protocolVersion`. An interface busbar has no client for is counted as declared, never kept.
+// Encodes declared interfaces from A2A 1.0 `supportedInterfaces` or A2A 0.3 `preferredTransport`/`additionalInterfaces` (defaults to JSON-RPC per 0.3 §5.6).
 pub(crate) fn declared(root: &Value) -> u64 {
     let mut word = READ;
     let mut add = |binding: Option<&str>, v1: Option<bool>| {
@@ -142,7 +118,6 @@ pub(crate) fn declared(root: &Value) -> u64 {
     word
 }
 
-/// An interface's binding word (A2A: `JSONRPC`, `HTTP+JSON`, `GRPC`, case-insensitively).
 fn binding_of(word: &str) -> Option<Binding> {
     let word = word.trim();
     if word.eq_ignore_ascii_case("JSONRPC") {
@@ -156,7 +131,6 @@ fn binding_of(word: &str) -> Option<Binding> {
     }
 }
 
-/// The card's version is 1.x (`true`) or 0.x (`false`), defaulting only when the field is absent.
 fn version_v1(version: Option<&Value>, default: bool) -> Option<bool> {
     let Some(version) = version else {
         return Some(default);
@@ -168,21 +142,14 @@ fn version_v1(version: Option<&Value>, default: bool) -> Option<bool> {
     }
 }
 
-/// Which leg a call goes out on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reach {
-    /// The card declares no interface at all (a card from before interfaces were declared): the call goes out as
-    /// it came, on the caller's own leg.
     Undeclared,
-    /// This leg.
     Over(Leg),
-    /// The card declares interfaces, none of them one busbar has a client for: nothing is dialled.
     Unreachable,
 }
 
-/// The leg a call from `caller` (whose body the plane holds in its `relay` form) goes out on to the agent whose
-/// card declared `word`: the caller's own when declared (nothing to map), else the relay form, else the card's
-/// first.
+// Prefers caller's leg, then relay form, then the card's first speakable interface.
 pub(crate) fn reach(word: u64, caller: Leg, relay: Leg) -> Reach {
     if word & READ == 0 || word & ANY == 0 {
         return Reach::Undeclared;
@@ -196,15 +163,11 @@ pub(crate) fn reach(word: u64, caller: Leg, relay: Leg) -> Reach {
     legs(word).next().map_or(Reach::Unreachable, Reach::Over)
 }
 
-/// The path each leg a verified card declares is served at, read from the first interface of that leg whose URL is an
-/// absolute `http`/`https` URL ([`interface_path`]). Only the path is kept: core dials the registration's
-/// configured origin, always, so a card can name where under that origin its interface listens, never another
-/// host. A leg whose interface names no path (a bare gRPC authority) keeps the registration's own base.
+// Stores only interface paths per leg; core always dials the registration's configured origin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Paths([Option<Box<str>>; 6]);
 
 impl Paths {
-    /// The paths `root`'s interfaces declare, by the same reading as [`declared`].
     pub(crate) fn of(root: &Value) -> Paths {
         let mut paths = Paths::default();
         let mut add = |binding: Option<&str>, v1: Option<bool>, url: Option<&str>| {
@@ -249,14 +212,12 @@ impl Paths {
         paths
     }
 
-    /// The path the card declared for `leg`, if any.
     pub(crate) fn get(&self, leg: Leg) -> Option<&str> {
         self.0[leg.code() as usize - 1].as_deref()
     }
 }
 
-/// The path of an absolute `http`/`https` interface URL (its query and fragment dropped). A URL with no
-/// authority, no path, a `..` segment or a byte outside printable ASCII names none.
+// Extracts an absolute `http`/`https` URL path, rejecting `..` traversal segments and non-printable ASCII.
 pub(crate) fn interface_path(url: &str) -> Option<&str> {
     let (scheme, rest) = url.split_once("://")?;
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
@@ -275,8 +236,7 @@ pub(crate) fn interface_path(url: &str) -> Option<&str> {
     Some(path)
 }
 
-/// The base a call is dialled at: the declared interface path when it lies under the registration's base path
-/// (`base`), else `base` itself.
+// Accepts the card's declared path only when confined under the registration's configured `base` path.
 pub(crate) fn dial_base<'a>(declared: Option<&'a str>, base: &'a str) -> &'a str {
     let root = base.trim_end_matches('/');
     match declared {
@@ -291,9 +251,6 @@ pub(crate) fn dial_base<'a>(declared: Option<&'a str>, base: &'a str) -> &'a str
     }
 }
 
-/// What one answer or event carries. A2A 1.0 and A2A 0.3 REST use oneof wrappers for sends and streams.
-/// A2A 0.3 JSON-RPC uses bare `kind`-tagged objects, which the legacy REST reader also accepts. The answer is
-/// checked against its operation and version before the dialect writes it.
 fn legacy_payload_kind(tag: &Value) -> Option<Payload> {
     match tag.as_str()? {
         "task" => Some(Payload::Task),
@@ -380,13 +337,6 @@ fn checked_payload(op: Op, from: Leg, value: &Value) -> Result<(Payload, &Value)
 
 pub(crate) use crate::dialect::TaskBinding;
 
-/// The call `op` the caller made, held in its `relay` form (`body`, and for HTTP+JSON its `tail`: the path after
-/// the agent, the agent's own task id in it), as the agent's leg `to` takes it. `rpc_id` is the caller's JSON-RPC
-/// id as JSON text (a call that had none is sent id `1`). `resolved_task` is the agent's opaque id from the
-/// caller's task record, if the caller named the task by resource name.
-///
-/// # Errors
-/// The caller's call cannot be stated on the leg (a member the leg's message cannot hold): `INVALID_PARAMS`.
 pub(crate) fn request(
     op: Op,
     relay: Leg,
@@ -407,8 +357,6 @@ pub(crate) fn request(
     )
 }
 
-/// Like [`request`], enforcing `resolved`'s bound tenant when translating a request for an existing task so a
-/// caller cannot swap A2A 1.0 tenants on a resolved task id.
 pub(crate) fn request_bound(
     op: Op,
     relay: Leg,
@@ -421,17 +369,12 @@ pub(crate) fn request_bound(
     crate::dialect::translate_bound(op, relay, to, body, tail, rpc_id.unwrap_or("1"), resolved)
 }
 
-/// Busbar's own push-callback registration for the agent's task `far`, on the agent's leg. The per-task token
-/// travels in the config's own `token` member (the agent presents it back in `X-A2A-Notification-Token`), never as
-/// an `authentication` credential the agent would put in `Authorization`.
-///
-/// # Errors
-/// The registration could not be written.
 #[cfg(test)]
 pub(crate) fn mirror(to: Leg, far: &str, callback: &str, token: &str) -> Result<Outbound, Fail> {
     mirror_bound(to, far, None, callback, token)
 }
 
+// Registers Busbar's callback with the per-task token in `token` (for `X-A2A-Notification-Token`), never `authentication`.
 pub(crate) fn mirror_bound(
     to: Leg,
     far: &str,
@@ -452,11 +395,8 @@ pub(crate) fn mirror_bound(
     crate::dialect::registration(to, config).map_err(|_| Fail::unsupported())
 }
 
-/// The most of one answer (or one gRPC message) the translation holds: past it the answer is no answer busbar reads.
 pub(crate) const HELD_MAX: usize = 16 * 1024 * 1024;
 
-/// Fill the staging buffer up to one wire unit. The caller drains complete units before
-/// taking more input. A full buffer with input left and no completed unit is over the limit.
 pub(crate) fn stage_prefix<'a>(
     held: &mut Vec<u8>,
     bytes: &'a [u8],
@@ -471,7 +411,7 @@ pub(crate) fn stage_prefix<'a>(
     Some(rest)
 }
 
-/// The A2A error a JSON-RPC error code names (A2A 1.0 section 5.4), with the agent's message.
+// A2A 1.0 §5.4 JSON-RPC error code mapping.
 pub(crate) fn fail_of(code: i64, message: &str) -> RpcFail {
     let (reason, http) = match code {
         -32001 => ("TASK_NOT_FOUND", 404),
@@ -498,7 +438,6 @@ pub(crate) fn fail_of(code: i64, message: &str) -> RpcFail {
     }
 }
 
-/// The JSON-RPC code an A2A `ErrorInfo.reason` names.
 pub(crate) fn code_of_reason(reason: &str) -> Option<i64> {
     Some(match reason {
         "TASK_NOT_FOUND" => -32001,
@@ -518,7 +457,6 @@ pub(crate) fn code_of_reason(reason: &str) -> Option<i64> {
     })
 }
 
-/// A JSON-RPC `error` member, as the A2A error it names.
 fn rpc_error(error: &Value, status: u16) -> RpcFail {
     let code = error.get("code").as_i64().unwrap_or(-32603);
     let message = error
@@ -532,9 +470,6 @@ fn rpc_error(error: &Value, status: u16) -> RpcFail {
     }
 }
 
-/// An HTTP+JSON error (`google.rpc.Status` as JSON, A2A 1.0 section 11.6, or A2A 0.3's legacy
-/// string-typed `TaskNotCancelableError`) at `status`, as the A2A error its `ErrorInfo.reason` names;
-/// one that names none is a refusal at the agent's status.
 fn rest_error(root: &Value, status: u16, source_v1: bool) -> RpcFail {
     if !source_v1 && root.get("error").and_then(|e| e.as_str()) == Some("TaskNotCancelableError") {
         let message = root
@@ -575,7 +510,7 @@ enum GrpcStatus {
     Present(Option<RpcFail>),
 }
 
-/// The fixed sentence the caller is told for a far-end gRPC status (never the far end's own words).
+// Fixed caller-facing messages per gRPC status; upstream `grpc-message`/`grpc-status-details-bin` are never surfaced.
 fn far_status_text(code: u32) -> &'static str {
     match code {
         0 => "",
@@ -598,7 +533,6 @@ fn far_status_text(code: u32) -> &'static str {
     }
 }
 
-/// The gRPC status and message in a head or trailers piece (`grpc-status`, `grpc-message` percent-decoded).
 fn grpc_status(bytes: &[u8]) -> GrpcStatus {
     let mut code = None;
     let mut message = String::new();
@@ -623,15 +557,11 @@ fn grpc_status(bytes: &[u8]) -> GrpcStatus {
         }
     }
     code.map_or(GrpcStatus::Missing, |code| {
-        // The agent's `grpc-message` and `grpc-status-details-bin` are never read: the caller is
-        // told a fixed sentence per status.
         message.push_str(far_status_text(code));
         GrpcStatus::Present(grpc::status_fail(code, &message, None))
     })
 }
 
-/// How a translated answer ends: a stream's last events, or a whole answer (its status, content type and body), each
-/// in the relay form.
 #[derive(Debug)]
 pub(crate) enum End {
     GrpcFailure(RpcFail),
@@ -647,14 +577,11 @@ pub(crate) enum End {
     },
 }
 
-/// The agent's answer on its leg `from`, read as it arrives and stated in the relay form `to` (a JSON-RPC response
-/// under the caller's id, or an HTTP+JSON body; a stream's events framed `data: <json>` and a blank line).
 #[derive(Debug)]
 pub(crate) struct Answer {
     op: Op,
     from: Leg,
     to: Leg,
-    /// The caller's JSON-RPC id as JSON text (`null` when it had none).
     id: String,
     status: u16,
     relay_media: Option<String>,
@@ -741,18 +668,14 @@ impl Output {
     }
 }
 
-/// Why the translated reader refuses a screened answer on the caller's own leg (PLUG-A2A-SAME-LEG-SCREEN).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SameLeg {
-    /// The reader refuses it: answered as the translated path answers it.
     Refused,
-    /// A member name repeats: answered as an invalid answer (the reader would take one of the readings).
     Repeated,
 }
 
 const REPEATED: &str = "the agent's answer repeats a member name";
 
-/// A failure can carry readable error facts or leave the answer's content unread.
 #[derive(Clone)]
 enum ReadFailure {
     Error(RpcFail),
@@ -798,8 +721,6 @@ impl Answer {
         self.output.as_mut().map(std::mem::take)
     }
 
-    /// The agent's head, served or relayed by the attempt rule: whether its answer is a stream of events (a stream
-    /// verb answered 2xx with server-sent events, or by gRPC with no status in its head).
     pub(crate) fn head(&mut self, status: u16, content_type: Option<&str>, head: &[u8]) -> bool {
         self.status = status;
         if self.from.binding == Binding::Grpc {
@@ -825,7 +746,6 @@ impl Answer {
         (200..300).contains(&self.status)
     }
 
-    /// The agent's trailers: a gRPC agent's status.
     pub(crate) fn trailers(&mut self, bytes: &[u8]) {
         if self.from.binding == Binding::Grpc {
             let status = grpc_status(bytes);
@@ -835,14 +755,13 @@ impl Answer {
         }
     }
 
-    /// One piece of the agent's answer; a stream's events it completes are pushed to `events`, each in the relay form.
     pub(crate) fn body(&mut self, bytes: &[u8], events: &mut Vec<Vec<u8>>) {
         self.body_limited(bytes, events, HELD_MAX);
     }
 
     fn body_limited(&mut self, bytes: &[u8], events: &mut Vec<Vec<u8>>, payload_limit: usize) {
         let limit = if self.from.binding == Binding::Grpc {
-            payload_limit + 5 // The bound is on the protobuf payload.
+            payload_limit + 5 // +5 bytes for the uncompressed gRPC frame prefix.
         } else {
             payload_limit
         };
@@ -910,7 +829,6 @@ impl Answer {
         self.searched = self.held.len();
     }
 
-    /// The answer ended.
     pub(crate) fn end(&mut self) -> End {
         let held = std::mem::take(&mut self.held);
         if self.stream {
@@ -953,11 +871,8 @@ impl Answer {
                 }
             }
         }
-        // PLUG-A2A-SAME-LEG-SCREEN (2A-sec ruling a): a screened answer on the caller's own leg is read by the
-        // translated path's reader first. One it refuses (an ambiguous wrapper, an error beside a result, repeated
-        // keys, a malformed error, not one JSON document) is a parser differential: the hook would judge one reading
-        // and the caller read another. It is answered as the translated path answers it (normalized, 502 -32006 for
-        // an unreadable shape) and its output is unread. One it accepts is relayed byte for byte (003f2ac).
+        // Validate screened same-leg answers through the translated reader first to prevent hook/caller
+        // parser differentials (ambiguous wrappers, duplicate keys, malformed errors); accepted bodies pass through verbatim.
         let rejected = if same_dialect && self.output.is_some() {
             self.same_leg_rejected(&held, self.status)
         } else {
@@ -967,8 +882,6 @@ impl Answer {
             self.mark_unread();
         }
         if rejected == Some(SameLeg::Repeated) {
-            // The translated reader would read one of the repeated members and answer it; the caller might
-            // read the other. Neither reading is relayed.
             let fail = ReadFailure::invalid(REPEATED);
             self.project(Err(&fail));
             let fail = fail.into_rpc();
@@ -1026,7 +939,6 @@ impl Answer {
         .map(ReadFailure::Error)
     }
 
-    /// A whole answer, in the relay form.
     fn whole(&mut self, held: Vec<u8>) -> Result<End, RpcFail> {
         let body = if self.from.binding == Binding::Grpc {
             let read = if let Some(fail) = self.grpc_fail() {
@@ -1120,17 +1032,12 @@ impl Answer {
         true
     }
 
-    /// Whether the translated path's reader refuses `bytes` (a whole answer at `status`, or one event's data at 200)
-    /// from the caller's own leg (PLUG-A2A-SAME-LEG-SCREEN, ruling a). Accepted: one JSON document with no repeated
-    /// member name at any depth, whose payload the operation takes ([`checked_payload`]) or which states one
-    /// well-formed error ([`readable_error`]). Unknown members are not a refusal: they travel unread.
     fn same_leg_rejected(&self, bytes: &[u8], status: u16) -> Option<SameLeg> {
         let Ok(root) = json::parse(bytes) else {
             return Some(SameLeg::Refused);
         };
         if repeated_keys(&root) {
-            // An error the translated reader reads is answered as its normalized error (one reading, re-encoded);
-            // anything else it would re-encode as a payload, so it is the invalid answer.
+            // Errors are re-encoded cleanly; repeated keys in a payload would create a parser differential.
             let error = root.get("error");
             let errs = match self.from.binding {
                 Binding::JsonRpc => error.is_some_and(|e| !e.is_null()),
@@ -1150,8 +1057,6 @@ impl Answer {
         refused.then_some(SameLeg::Refused)
     }
 
-    /// One whole event of a screened stream on the caller's own leg: relayed unchanged when the translated reader
-    /// accepts its data (or it has none), else the translated path's event and the output unread.
     fn screened_event(&mut self, frame: Vec<u8>) -> Vec<u8> {
         let rejected = sse_data(&frame)
             .and_then(|data| self.same_leg_rejected(&data, 200).map(|why| (data, why)));
@@ -1174,7 +1079,6 @@ impl Answer {
         }
     }
 
-    /// One event's data from a JSON agent, as the relay form's event.
     fn read_event(&mut self, data: &[u8]) -> Vec<u8> {
         match json::parse(data) {
             Ok(root) if self.project_rpc_error(&root, 200) => {
@@ -1194,7 +1098,6 @@ impl Answer {
         }
     }
 
-    /// What one JSON document from the agent carries: its payload, or the error it states.
     fn payload<'v>(&self, root: &'v Value, status: u16) -> Result<&'v Value, ReadFailure> {
         match self.from.binding {
             Binding::JsonRpc => {
@@ -1246,7 +1149,6 @@ impl Answer {
         }
     }
 
-    /// One answer in the relay form, preserving its classified failure until the caller binding renders it.
     fn render(&mut self, read: Result<&Value, ReadFailure>) -> Result<Vec<u8>, RpcFail> {
         let read = read.and_then(|value| {
             checked_payload(self.op, self.from, value)
@@ -1255,11 +1157,7 @@ impl Answer {
         });
         self.project(read.as_ref().map(|&(kind, inner, _)| (kind, inner)));
         let (_, _, value) = read.map_err(ReadFailure::into_rpc)?;
-        // A gRPC caller's relay form is the A2A 1.0 JSON-RPC answer it composed to (`session::Call::relay`), as
-        // its error body is ([`Self::error_body`]): the session renames the task there and renders the protobuf
-        // message once (`session::grpc_unary`, `session::grpc_events`). Rendering it here as well left framed
-        // protobuf where that JSON is read (loop 40638: every translated answer to a gRPC caller ended
-        // grpc-status 13).
+        // gRPC callers relay via A2A 1.0 JSON-RPC; session renames the task ID and encodes protobuf once at egress.
         let relay = match self.to.binding {
             Binding::Grpc => Leg::new(Binding::JsonRpc, true),
             Binding::JsonRpc | Binding::Rest => self.to,
@@ -1269,9 +1167,6 @@ impl Answer {
             .map_err(|fail| grpc::invalid_answer(&fail.message))
     }
 
-    /// The HTTP status of a translated error answered whole to the caller: on an A2A 1.0 JSON-RPC caller's verb that
-    /// answers whole, [`proto::answer_status`] (`200` unless busbar's own refusal); otherwise the error's own status.
-    /// A stream verb's keeps its own: a `2xx` whole answer to a stream verb is relayed as the stream's one event.
     fn fail_status(&self, fail: &RpcFail) -> u16 {
         if self.to.v1 && !self.op.streams() {
             proto::answer_status(self.to.binding, fail)
@@ -1292,7 +1187,6 @@ impl Answer {
         proto::error_body(binding, Some(&id_value), fail)
     }
 
-    /// One event in the relay form: `data: <json>` and a blank line.
     fn event(&mut self, read: Result<&Value, ReadFailure>) -> Vec<u8> {
         let body = self
             .render(read)
@@ -1305,7 +1199,6 @@ impl Answer {
     }
 }
 
-/// A server-sent event's data: its `data:` lines joined by line breaks; `None` when it has none.
 fn sse_data(event: &[u8]) -> Option<Vec<u8>> {
     let mut data: Option<Vec<u8>> = None;
     for line in event.split(|b| matches!(*b, b'\r' | b'\n')) {
@@ -1469,9 +1362,6 @@ fn output_artifact(value: &Value) -> crate::output::Artifact<'_> {
     }
 }
 
-/// Protocol control fields have no content projection. Everything outside the fields
-/// understood at this level (including extension metadata) must be declared unread.
-/// An object's members in their order; nothing for any other value.
 fn members(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
     value
         .as_object()
@@ -1479,8 +1369,7 @@ fn members(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
         .flat_map(|object| object.iter())
 }
 
-/// Whether a member name repeats in any object of `value`: the parsed object keeps every occurrence, and a caller's
-/// parser may read another one than ours (the bound depth of [`json::parse`] bounds the recursion).
+// Recursion is bounded by `json::parse`'s max depth.
 fn repeated_keys(value: &Value) -> bool {
     if let Some(object) = value.as_object() {
         let mut names: Vec<&str> = object.iter().map(|(name, _)| name).collect();
@@ -1493,8 +1382,6 @@ fn repeated_keys(value: &Value) -> bool {
         .is_some_and(|items| items.iter().any(repeated_keys))
 }
 
-/// An error answer the screen reads one way only: an `error` object with an integer `code` and a string `message`,
-/// and no payload beside it (JSON-RPC: no `result` member; HTTP+JSON: `error` is the document's only member).
 fn readable_error(binding: Binding, root: &Value) -> bool {
     let Some(error) = root.get("error").filter(|error| error.is_object()) else {
         return false;

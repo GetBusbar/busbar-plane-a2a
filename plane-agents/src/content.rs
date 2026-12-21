@@ -11,10 +11,7 @@ use crate::wire::OutSink;
 
 const MESSAGES: u32 = plane::FACT_KEY_FIRST;
 const PARTS: u32 = plane::FACT_KEY_FIRST + 1;
-/// The task id a session states once the agent holds its task (FACT_TEXT, declared under `task_id`, no label):
-/// the plane's own fact, which core copies nowhere.
 pub(crate) const TASK_ID: u32 = plane::FACT_KEY_FIRST + 2;
-/// The projection key under which this plane states how many tools a request names (`D_PROJECT_KEY`).
 pub(crate) const TOOL_COUNT_KEY: &str = "tool_count";
 
 pub(crate) fn describe(d: &mut Describe<'_>) {
@@ -33,11 +30,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             "Content parts in incoming agent submissions",
         ),
     ] {
-        // Numeric fact, no label.
         d.fact_key(key, 0, name);
         d.metric(key, MX_COUNTER, counter, help, &[]);
     }
-    // Text fact, no label.
     d.fact_key(TASK_ID, plane::FK_TEXT, "task_id");
 }
 

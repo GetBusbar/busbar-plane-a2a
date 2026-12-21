@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `health` admin verb: does every task's event chain hold up (IF 8.6 / 12.5, WBS P r12 (d), C-PLANE-CHAIN).
-//!
-//! A MIN-3 plane has no records at open, so reading the task chains for a break or a chain cut short at its end
-//! (BUSBAR-2030) is an operator verb. It lists the tasks the request's subject holds (`LOOKUP` `LK_PREFIX`) and
-//! asks for indexed `CHAIN_STATE` in batches of `LK_CHAIN` lookups. Core verifies each chain up to its observed
-//! head or first break even with a zero hit limit. A nonzero `broken_at` gives the first missing or invalid
-//! entry. When it equals `len` the break is at the tail, with the cause unavailable through the ABI.
+//! Admin `health` verb: lists caller-scoped tasks and verifies each task's event chain in batches via `LK_CHAIN` lookups.
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
@@ -17,14 +11,10 @@ use crate::wire::OutSink;
 
 use crate::task;
 
-/// The most tasks one health read lists.
 pub(crate) const TASKS_MAX: u32 = 256;
-/// The most chain lookups in one answer (at most 17 rounds including the listing).
 const CHAIN_BATCH: usize = 16;
-/// The audit action of the verb.
 pub(crate) const AUDIT_ACTION: &str = "a2a.health";
 
-/// The key prefix of the task records.
 const TASK_PREFIX: &str = "task/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,7 +31,6 @@ enum Slot {
     Invalid,
 }
 
-/// One chain core could not vouch for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Break {
     pub task: String,
@@ -50,13 +39,11 @@ pub(crate) struct Break {
 }
 
 impl Break {
-    /// The chain's first unverified entry is the last one at the observed head.
     fn break_at_tail(&self) -> bool {
         self.broken_at == self.len
     }
 }
 
-/// A health read in progress (one per admin request).
 #[derive(Debug, Default)]
 pub(crate) struct Health {
     phase: Phase,
@@ -69,7 +56,7 @@ pub(crate) struct Health {
 }
 
 impl Health {
-    /// Begin: ask core for the tasks the caller holds and one extra hit to detect truncation.
+    // Requests `TASKS_MAX + 1` keys to detect truncation in one lookup.
     pub(crate) fn start(out: &mut dyn OutSink) -> Result<Health, Fail> {
         out.lookup(
             plane::LK_PREFIX | plane::LK_CALLER,
@@ -79,7 +66,6 @@ impl Health {
         Ok(Health::default())
     }
 
-    /// Take core's lookup answer and ask for the next batch or return the finished report.
     pub(crate) fn step(
         &mut self,
         bytes: &[u8],
@@ -123,7 +109,6 @@ impl Health {
         (self.cursor + CHAIN_BATCH).min(self.tasks.len())
     }
 
-    /// Match each state to its slot in the outstanding batch, then report in task order.
     fn fold_batch(&mut self, bytes: &[u8]) {
         let end = self.batch_end();
         let tasks = &self.tasks[self.cursor..end];
@@ -167,7 +152,6 @@ impl Health {
         self.cursor = end;
     }
 
-    /// The answer: counts, then every chain core could not vouch for.
     fn report(&self) -> Vec<u8> {
         let quote = |s: &str| sonic_rs::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
         let breaks: Vec<String> = self

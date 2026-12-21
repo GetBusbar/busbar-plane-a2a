@@ -16,7 +16,6 @@ fn blank(body: &[u8]) -> bool {
     body.iter().all(u8::is_ascii_whitespace)
 }
 
-/// `name`'s percent-decoded value in an `a=b&c=d` query.
 fn query_param(query: &str, name: &str) -> Option<String> {
     query
         .split('&')
@@ -28,8 +27,6 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         })
 }
 
-/// An HTTP+JSON call's params, read from its path, query and body: the task its path names (`/tasks/<id>...`,
-/// `/v1/tasks/<id>...`), a `GetTask`'s `historyLength`, a `CancelTask`'s `metadata`; a send's body as it is.
 fn rest_params(op: Op, body: &[u8], tail: &str) -> Result<Value, RpcFail> {
     let read = |bytes: &[u8]| super::parse(bytes).map_err(|e| RpcFail::unread(&e));
     match op {
@@ -63,7 +60,6 @@ fn rest_params(op: Op, body: &[u8], tail: &str) -> Result<Value, RpcFail> {
     }
 }
 
-/// One path segment, percent-encoded (RFC 3986 unreserved characters as they are).
 fn push_segment(out: &mut String, segment: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in segment.bytes() {
@@ -77,8 +73,7 @@ fn push_segment(out: &mut String, segment: &str) {
     }
 }
 
-/// The HTTP+JSON route of `op` (A2A 1.0 section 11.3; A2A 0.3.0 section 3.2, under `/v1`): its method, path and
-/// body. The task is named by the path; a body is sent only where the route takes one.
+// A2A 1.0 §11.3 / A2A 0.3.0 §3.2 HTTP+JSON route encoding.
 fn rest_outbound(request: Request<'_>, prefix: &str, v1: bool) -> Result<Outbound, RpcFail> {
     let mut path = String::from(prefix);
     if let Some(tenant) = request.route_tenant().filter(|_| v1) {

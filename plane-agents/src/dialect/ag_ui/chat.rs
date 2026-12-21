@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Sans-I/O translation between the Vercel AI SDK useChat line (UI message stream v1) and an AG-UI run.
-//!
-//! The request carries text parts only: any other part is refused, never dropped. The response carries
-//! the requested run's text and reasoning. Every other event is left out of the client body, and an
-//! agent's error text never crosses.
+//! Sans-I/O translation between Vercel AI SDK useChat (UI message stream v1) and AG-UI runs.
+//! Refuses non-text request parts (never drops them) and sanitizes upstream error text.
 
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
@@ -36,7 +33,6 @@ struct RunMessage<'a> {
 #[derive(Serialize)]
 struct Empty {}
 
-/// The one member named `key`. An absent or repeated member is refused.
 fn one<'a>(value: &'a Value, key: &'a str) -> Result<&'a Value, StreamError> {
     let mut found = json::members(value, key);
     match (found.next(), found.next()) {
@@ -49,18 +45,11 @@ fn text<'a>(value: &'a Value, key: &'a str) -> Result<&'a str, StreamError> {
     one(value, key)?.as_str().ok_or(StreamError::InvalidRequest)
 }
 
-/// A caller-chosen id under the id rule ([`fits_id`]).
 fn id(value: &Value) -> Result<&str, StreamError> {
     let id = text(value, "id")?;
     fits_id(id).then_some(id).ok_or(StreamError::InvalidRequest)
 }
 
-/// Render a useChat submission `{id, messages: [{id, role, parts}]}` as the RunAgentInput for run
-/// `run_id`. Only `text` parts of `user`, `assistant` and `system` messages are read.
-///
-/// # Errors
-/// [`StreamError::InvalidRequest`] for a body that is not one JSON object, a missing or repeated `id`
-/// or `messages`, an id outside the id rule, another role, or a part other than text.
 pub(crate) fn to_run_input(body: &[u8], run_id: &str) -> Result<Vec<u8>, StreamError> {
     let root = json::parse(body).map_err(|_| StreamError::InvalidRequest)?;
     let thread_id = id(&root)?;
@@ -102,7 +91,6 @@ pub(crate) fn to_run_input(body: &[u8], run_id: &str) -> Result<Vec<u8>, StreamE
     .map_err(|_| StreamError::InvalidRequest)
 }
 
-/// One UI message stream v1 chunk.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum Chunk<'a> {
@@ -146,22 +134,18 @@ impl Chunk<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Before the requested run's RUN_STARTED: replayed runs are not this chat turn.
     Waiting,
     Running,
-    /// The run ended with an error chunk; only `[DONE]` remains.
     Failed,
     Closed,
 }
 
-/// Turns the verified AG-UI frames of one run into UI message stream SSE.
 pub(crate) struct Transcoder {
     run_id: String,
     phase: Phase,
 }
 
 impl Transcoder {
-    /// A transcoder for the run the plane submitted as `run_id`.
     pub(crate) fn new(run_id: &str) -> Self {
         Self {
             run_id: run_id.to_owned(),
@@ -169,8 +153,6 @@ impl Transcoder {
         }
     }
 
-    /// Chunks for one verified frame, from the event `RunStream` already parsed (`RunFrame::event`). A
-    /// comment, another run's frame or an event the chat line does not carry gives nothing.
     pub(crate) fn frame(&mut self, event: Option<&Value>) -> Vec<u8> {
         let mut out = Vec::new();
         if matches!(self.phase, Phase::Failed | Phase::Closed) {
@@ -221,8 +203,6 @@ impl Transcoder {
         out
     }
 
-    /// The stream's close. A run that did not finish ends with the fixed error; every stream ends with
-    /// `[DONE]` exactly once.
     pub(crate) fn finish(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         match self.phase {
