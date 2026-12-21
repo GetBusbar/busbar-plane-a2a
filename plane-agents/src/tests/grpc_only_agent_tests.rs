@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! rc1 promise suite (CHANGELOG 1.6.0 "gRPC-only A2A agents are dialled"): an A2A agent whose verified card declares
-//! only the gRPC binding is reached over gRPC, whichever binding the caller used, and the call is spelled as a
-//! gRPC message of the A2A service.
+//! Tests that agents declaring only gRPC are dialled over gRPC from every caller binding.
 
 use super::*;
 
-/// Every caller binding reaches a gRPC-only agent on its one declared leg and its `message/send` goes out as one
-/// gRPC-framed `lf.a2a.v1.A2AService/SendMessage` request.
 #[test]
 fn an_a2a_agent_that_declares_only_grpc_is_dialled_over_grpc_from_every_caller_binding() {
     let card = br#"{"supportedInterfaces":[{"url":"agent.internal:50051","protocolBinding":"GRPC","protocolVersion":"1.0"}]}"#;

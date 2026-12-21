@@ -152,8 +152,6 @@ fn the_card_is_a_v1_agent_card_naming_no_agent_and_no_scheme() {
     }
 }
 
-/// docs/a2a.md "The audience": the RFC 8707 resource is `<public_url>/a2a`, derived and never configured, and the
-/// RFC 9728 document at `<public_url>/.well-known/oauth-protected-resource/a2a` names exactly it.
 #[test]
 fn the_protected_resource_is_public_url_a2a() {
     for (public_url, resource) in [
@@ -172,11 +170,7 @@ fn the_protected_resource_is_public_url_a2a() {
     assert!(crate::card::protected_resource("gw.example").is_none());
 }
 
-/// No route states a challenge (D_ROUTE_CHALLENGE is retired): core answers a credential route's 401 itself, for
-/// the resource the plane's mount names, `Bearer resource_metadata="<public_url>/.well-known/oauth-protected-
-/// resource<mount>"` (RFC 9728 §5.1). That is the text this plane stated before, so the mount and the document's
-/// path must keep naming one resource: the document path is the well-known segment followed by exactly the mount.
-/// The document itself is anyone's, a GET, and moves no money.
+// Core emits RFC 9728 §5.1 401 challenges from the plane's mount; metadata path must match the mount.
 #[test]
 fn core_challenges_for_the_mount_and_the_metadata_is_public() {
     use crate::route::{HOLDER, PUBLIC};

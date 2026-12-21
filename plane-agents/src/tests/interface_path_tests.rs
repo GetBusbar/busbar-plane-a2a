@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The path a declared interface is dialled at (docs/a2a.md "Reaching an agent over the binding its card
-//! declares"): an interface URL's path is taken, under the registration's origin, only from an absolute `http`/`https`
-//! interface URL whose path lies under the registration's base path. A bare gRPC authority names no path.
+//! Tests for deriving outbound dial paths from declared card interface URLs.
 
 use super::*;
 

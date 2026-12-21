@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The wire golden recorder for a plane image (test code; the engine's busbar-plugin-test `golden`, which this
-//! repository does not link). It drives this plugin's linked image through its real entries, the crossings core
-//! makes (describe, check, open, then each session's `request` or `probe`, `upstream`, `piece`, `rewrite`, `channel`
-//! and `end`, and each sessionless `render`), and records every answer byte for byte, one line per crossing:
-//! `<label> <status> <hex>`. Equal transcripts are identical wire bytes.
-//!
-//! The host is deterministic: both clocks read fixed values, `random` answers a counter's mix, and the crypto
-//! bodies answer a mix of their inputs (the engine's own test crypto), so a transcript depends only on the image.
+//! Deterministic wire-golden recorder driving the linked plugin image across all ABI crossings.
+//! Uses fixed clocks, counter-mixed randomness, and deterministic test crypto so transcripts depend only on the image.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -28,12 +22,10 @@ use busbar_plugin_sdk::plane::{self as wire, PlaneReq, RefusalRec, Target};
 use busbar_plugin_sdk::records::{tag, Reply, U32Rec, Writer};
 use busbar_plugin_sdk::types::{Bytes, Pair, Slice, Status, Str};
 
-/// The fixed wall clock: 2026-01-01T00:00:00Z in nanoseconds.
+// 2026-01-01T00:00:00Z in nanoseconds
 const WALL_NS: u64 = 1_767_225_600_000_000_000;
-/// The fixed monotonic clock, and the `mono_ns` every call carries.
 const MONO_NS: u64 = 1_000_000_000_000;
 
-/// FNV-1a 64 over `parts`, seeded by `lane`.
 fn lane(seed: u64, parts: &[&[u8]], lane: usize) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ seed ^ lane as u64;
     for byte in parts.iter().copied().flatten() {
@@ -42,7 +34,6 @@ fn lane(seed: u64, parts: &[&[u8]], lane: usize) -> u64 {
     hash
 }
 
-/// `len` bytes of the mix of `parts`.
 fn mix(seed: u64, parts: &[&[u8]], len: usize) -> Vec<u8> {
     let mut out = vec![0_u8; len];
     for (n, chunk) in out.chunks_mut(8).enumerate() {
@@ -51,7 +42,6 @@ fn mix(seed: u64, parts: &[&[u8]], len: usize) -> Vec<u8> {
     out
 }
 
-/// The length of an algorithm's real output (SHA-1 20, SHA-384 48, SHA-512 64, everything else 32 bytes).
 fn out_len(n: u32) -> usize {
     use busbar_plugin_sdk::host::alg;
     match n {
@@ -63,14 +53,11 @@ fn out_len(n: u32) -> usize {
     }
 }
 
-/// The length of a push token's secret: the 256 bits a push-config set draws from the host's randomness.
 const NONCE_LEN: usize = 32;
 
-/// The `random` call that last drew a [`NONCE_LEN`]-byte secret (0: none yet).
 static NONCE_CALL: AtomicU64 = AtomicU64::new(0);
 
-/// The push token the plane minted last for the agent's task `far`: `<far>.<64 lower-case hex>` of the secret the
-/// last [`NONCE_LEN`]-byte `random` answered (the golden host's randomness is a counter's mix, so it is recomputed).
+// Recomputes `<far>.<hex>` from the last 32-byte deterministic `random` call for callback verification.
 fn minted_token(far: &str) -> String {
     let call = NONCE_CALL.load(Relaxed);
     let mut token = format!("{far}.");
@@ -80,10 +67,8 @@ fn minted_token(far: &str) -> String {
     token
 }
 
-/// Deterministic crypto bodies: a mix of the inputs, as long as the real output.
 struct GoldenCrypto;
 
-/// A streaming digest that keeps its input and mixes it at the end.
 struct GoldenStream {
     alg: u32,
     bytes: Vec<u8>,
@@ -145,7 +130,6 @@ extern "C" fn fixed_mono(_: Ctx<'_>) -> u64 {
     MONO_NS
 }
 
-/// Core's host table over the golden crypto, with both clocks fixed.
 const BASE: Host = host::<GoldenCrypto>();
 static HOST: Host = Host::new(
     0,
@@ -156,21 +140,15 @@ static HOST: Host = Host::new(
     },
 );
 
-/// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
-/// The instance slot every crossing runs as. Core runs each entry under the SDK's entry guard
-/// (`entry::guard_fixed`, IF §10.7): the slot is the thread's entry owner for the call, so host `random` and
-/// `crypto` serve it (outside an entry they answer RNG) and their arena is reclaimed at the entry's exit.
+// Thread-local entry owner required by host `random`/`crypto` calls and arena reclamation on exit.
 const SLOT: u32 = 1;
 
-/// A method's entry index (its slot), as core's guard records it.
 fn method(slot: usize) -> u8 {
     u8::try_from(slot).expect("a method slot below 56")
 }
 
-/// One crossing, recorded as a line: `f` runs as entry
-/// `entry_index` of [`SLOT`] inside the entry guard.
 fn cross(log: &mut String, label: &str, entry_index: u8, f: impl FnOnce(&mut OutLease) -> Status) {
     let mut block = vec![0; MAX_OUT];
     let (status, bytes) = entry::guard_fixed(SLOT, entry_index, &mut block, |lease| {
@@ -185,8 +163,7 @@ fn cross(log: &mut String, label: &str, entry_index: u8, f: impl FnOnce(&mut Out
     log.push('\n');
 }
 
-/// The answer as recorded. An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run
-/// handle), so it is written as a fixed zero placeholder; the records are parsed and every other byte is kept.
+// Zeroes the per-run heap handle inside `open`'s INSTANCE record so transcripts stay deterministic.
 fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     let mut bytes = answer.to_vec();
     if label != "open" && !label.starts_with("open.") {
@@ -205,14 +182,12 @@ fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// The record head at `at` (tag u16, reserved u16, body length u32; native-endian): its tag and body length.
 fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
     let rec_tag = u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
     let len = u32::from_ne_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?);
     Some((rec_tag, usize::try_from(len).ok()?))
 }
 
-/// One client request as core hands it to `request` or `render`.
 #[derive(Clone, Copy)]
 pub struct Req<'a> {
     pub route: u32,
@@ -251,7 +226,6 @@ impl Default for Req<'_> {
 }
 
 impl Req<'_> {
-    /// The call view over this request, its header pairs in `pairs`.
     fn with<R>(&self, f: impl FnOnce(&PlaneReq<'_>) -> R) -> R {
         let pairs: Vec<Pair<'_>> = self
             .headers
@@ -280,7 +254,6 @@ impl Req<'_> {
     }
 }
 
-/// One upstream attempt (or probe target) as core hands it to `upstream`, `probe` or `channel`.
 #[derive(Clone, Copy)]
 pub struct Tgt<'a> {
     pub attempt: u32,
@@ -335,19 +308,16 @@ impl Tgt<'_> {
     }
 }
 
-/// How a session opens.
 pub enum Open<'a> {
     Request(Req<'a>),
     Probe(Tgt<'a>),
-    /// A push to the plane's callback endpoint presenting, in `x-a2a-notification-token`, the token the plane
-    /// minted last for the agent's task `far` (after the request's own headers).
+    /// Callback push presenting the last minted token for `far`.
     Minted {
         req: Req<'a>,
         far: &'a str,
     },
 }
 
-/// One call on an open session.
 pub enum Step<'a> {
     Upstream(Tgt<'a>),
     Piece {
@@ -360,15 +330,13 @@ pub enum Step<'a> {
     End,
 }
 
-/// One session: how it opens and the calls core makes on it. A session that does not end with `Step::End` is
-/// cancelled (dropped) after its last step, as core cancels it.
+// Omitting a trailing `Step::End` drops/cancels the session after its last step.
 pub struct Script<'a> {
     pub label: &'a str,
     pub open: Open<'a>,
     pub steps: Vec<Step<'a>>,
 }
 
-/// One sessionless `render`.
 pub struct Render<'a> {
     pub label: &'a str,
     pub req: Req<'a>,
@@ -376,7 +344,6 @@ pub struct Render<'a> {
     pub arg: Vec<u8>,
 }
 
-/// An upstream piece from exchange 0.
 pub fn up(flags: u32, bytes: Vec<u8>) -> Step<'static> {
     Step::Piece {
         from: wire::FROM_UPSTREAM,
@@ -386,7 +353,6 @@ pub fn up(flags: u32, bytes: Vec<u8>) -> Step<'static> {
     }
 }
 
-/// A core piece on exchange 0.
 pub fn core(flags: u32, bytes: Vec<u8>) -> Step<'static> {
     Step::Piece {
         from: wire::FROM_CORE,
@@ -396,7 +362,6 @@ pub fn core(flags: u32, bytes: Vec<u8>) -> Step<'static> {
     }
 }
 
-/// P_HEAD bytes: H_STATUS then one PAIR per header.
 pub fn head(status: u32, headers: &[(&str, &str)]) -> Vec<u8> {
     let mut r = Reply::new();
     r.put_pod(
@@ -413,7 +378,6 @@ pub fn head(status: u32, headers: &[(&str, &str)]) -> Vec<u8> {
     r.as_bytes().to_vec()
 }
 
-/// One REFUSAL record (`render` RENDER_REFUSAL, P_EXHAUSTED, P_ERROR).
 pub fn refusal(status: u32, code: u32, text: &str) -> Vec<u8> {
     let mut r = Reply::new();
     r.put_pod_tail(
@@ -425,7 +389,6 @@ pub fn refusal(status: u32, code: u32, text: &str) -> Vec<u8> {
     r.as_bytes().to_vec()
 }
 
-/// One TEXT record per catalog member (`render` RENDER_CATALOG).
 pub fn catalog(members: &[&str]) -> Vec<u8> {
     let mut r = Reply::new();
     for m in members {
@@ -434,7 +397,6 @@ pub fn catalog(members: &[&str]) -> Vec<u8> {
     r.as_bytes().to_vec()
 }
 
-/// A plane image's transcript: describe; check, then open, with `settings`; every script; every render.
 pub fn plane(
     plugin: &'static LinkedPlugin,
     settings: &[u8],
@@ -474,7 +436,6 @@ pub fn plane(
         let label = script.label;
         let token;
         let mut headers = Vec::new();
-        // How the session opens: a request (a minted push being one, its token presented), or a probe.
         let opening: Result<Req<'_>, Tgt<'_>> = match &script.open {
             Open::Minted { req, far } => {
                 token = minted_token(far);

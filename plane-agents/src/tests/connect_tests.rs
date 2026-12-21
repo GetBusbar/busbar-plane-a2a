@@ -7,14 +7,11 @@ use crate::sunk::Sunk as Reply;
 use busbar_plugin_sdk::plane::{tag, TrustAns, TrustItemState, TrustRec};
 use busbar_plugin_sdk::records::{Records, Writer};
 
-/// The reference SHA-256 the unit tests hash with in place of the host's (pure-std test
-/// helper, zero crypto crates): the known answer below pins the bytes the plane hashes.
 fn reference(card: &[u8]) -> Result<[u8; 32], Fail> {
     let digest = ring::digest::digest(&ring::digest::SHA256, card);
     <[u8; 32]>::try_from(digest.as_ref()).map_err(|_| Fail::from(CryptoErr::Rng))
 }
 
-/// A card that is not sighted is never hashed.
 fn not_hashed(_: &[u8]) -> Result<[u8; 32], Fail> {
     panic!("a card that is not sighted is hashed")
 }
@@ -98,7 +95,6 @@ fn a_card_that_was_not_served_is_reported_and_not_sighted() {
     assert!(out.as_bytes().is_empty());
 }
 
-/// A connect for `billing` pinned by `pin` that has fetched `card` whole.
 fn fetched(pin: Option<Mechanism>, card: &[u8]) -> Connect {
     let mut connect = Connect {
         agent: "billing".into(),
@@ -110,7 +106,6 @@ fn fetched(pin: Option<Mechanism>, card: &[u8]) -> Connect {
     connect
 }
 
-/// A signed-shaped card: what the plane hands core is the card without `signatures`.
 const SIGNED: &[u8] =
     br#"{"version":"1.0","name":"Billing","signatures":[{"protected":"e30","signature":"c2ln"}]}"#;
 const SIGNED_PAYLOAD: &[u8] = br#"{"name":"Billing","version":"1.0"}"#;
@@ -119,7 +114,6 @@ fn tags(bytes: &[u8]) -> Vec<u16> {
     Records::new(bytes).flatten().map(|rec| rec.tag).collect()
 }
 
-/// The one TRUST intent in `bytes`: its op and its tail.
 fn trust_intent(bytes: &[u8]) -> (u32, Vec<(u16, Vec<u8>)>) {
     let rec = Records::new(bytes)
         .flatten()
@@ -133,7 +127,6 @@ fn trust_intent(bytes: &[u8]) -> (u32, Vec<(u16, Vec<u8>)>) {
     (head.op, pieces)
 }
 
-/// Core's TRUST_ANS under `check` with `verdict` and `tail`.
 fn answer_of(check: u32, verdict: u32, tail: &[u8]) -> Vec<u8> {
     let mut out = Reply::new();
     out.put_pod_tail(tag::TRUST_ANS, &TrustAns { check, verdict }, tail)
@@ -141,7 +134,6 @@ fn answer_of(check: u32, verdict: u32, tail: &[u8]) -> Vec<u8> {
     out.as_bytes().to_vec()
 }
 
-/// The TRUST_STATE answer for the card: `verdict`, approved at `approved` when given.
 fn state_answer(verdict: u32, approved: Option<[u8; 32]>) -> Vec<u8> {
     let mut item_tail = ITEM.as_bytes().to_vec();
     let mut flags = 0;

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A request's JSON body is read once: `request` parses it, and the `go` that prepares the upstream body
-//! from it does not parse the same bytes again. The upstream body and the refusals stay what a fresh read
-//! of the body gives.
+//! Verifies each request JSON body is parsed once and reused when preparing the upstream body.
 
 use busbar_plugin_sdk::host::CryptoErr;
 
@@ -21,7 +19,6 @@ pub(super) fn plane() -> A2a {
     super::trust_gate_tests::a2a("cert_spki", "0s")
 }
 
-/// A `POST` to `path` on `route`, with no query and no head.
 pub(super) struct Post<'a> {
     route: u32,
     path: &'a str,
@@ -48,7 +45,6 @@ impl<'a> Head<'a> for Post<'a> {
     }
 }
 
-/// A host whose clock is fixed and whose randomness always answers, so a fresh task's id is minted.
 pub(super) struct Seeded;
 
 impl Seeds for Seeded {
@@ -67,7 +63,6 @@ pub(super) fn req(route: u32, path: &str) -> Post<'_> {
 const RPC: &str = "/a2a/agents/vendor";
 const SEND: &[u8] = br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"messageId":"m-1","role":"user","parts":[{"kind":"text","text":"hello there"}]}}}"#;
 
-/// (route, path, body, the caller names task `t1`).
 fn corpus() -> Vec<(u32, &'static str, &'static [u8], bool)> {
     let rest = "/a2a/agents/vendor/message:send";
     let stream = "/a2a/agents/vendor/message:stream";
@@ -89,7 +84,6 @@ fn corpus() -> Vec<(u32, &'static str, &'static [u8], bool)> {
     ]
 }
 
-/// Read the request, then `go`; `go` must give what a fresh read of the held body prepares.
 fn drive(a2a: &A2a, route: u32, path: &str, body: &[u8], named: bool, limit: Option<usize>) {
     let mut out = Reply::new();
     let mut call = a2a
@@ -164,9 +158,7 @@ fn a_read_handed_in_prepares_what_no_read_prepares() {
 #[test]
 fn a_send_reads_its_body_once_from_request_to_go() {
     let a2a = plane();
-    // The call is read through the plane's request seam ([`Head`]).
     assert_eq!(Head::method(&req(route::AGENT_RPC, RPC)), "POST");
-    // Warm anything built once.
     drive(&a2a, route::AGENT_RPC, RPC, SEND, false, None);
 
     let mut out = Reply::new();

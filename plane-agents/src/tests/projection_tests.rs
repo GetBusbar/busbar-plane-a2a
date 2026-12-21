@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The hook projection of an A2A request: one `user` turn whose text is the params as JSON, the size facts a
-//! hook screens on, and a hook's rewrite read back as the params (core #460; the boundary is
-//! `plane-agents-plugin/tests/native_hooks.rs`).
+//! Hook request projection and rewrite tests.
 
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
@@ -12,7 +10,6 @@ use crate::projection::{
 };
 use crate::proto::{Binding, Op};
 
-/// The params of a request with `body`, read as `request` reads it.
 fn params<'a>(
     binding: Binding,
     body: &'a [u8],
@@ -30,7 +27,6 @@ fn rpc(params: &str) -> Vec<u8> {
     format!(r#"{{"jsonrpc":"2.0","id":7,"method":"SendMessage","params":{params}}}"#).into_bytes()
 }
 
-/// The projection of a request with `body` that names no task and has no query.
 fn projected(binding: Binding, op: Op, body: &[u8]) -> Option<Projection> {
     params(binding, body, None, "").and_then(|p| project(&p, op))
 }
@@ -137,7 +133,7 @@ fn a_rewrite_replaces_the_params_and_keeps_every_other_member() {
 
 #[test]
 fn a_bodyless_request_projects_its_jsonrpc_equivalent_params() {
-    // DES-a2a-rq C3: the same params a JSON-RPC `tasks/get` carries, `id` first, then the query in URL order (no sort, BLD-9).
+    // Projects `id` first, followed by query params in URL order.
     let held = params(Binding::Rest, b"", Some("t1"), "historyLength=3").expect("params");
     assert_eq!(held.text(), r#"{"id":"t1","historyLength":3}"#);
     let body = rpc(r#"{"id":"t1","historyLength":3}"#);

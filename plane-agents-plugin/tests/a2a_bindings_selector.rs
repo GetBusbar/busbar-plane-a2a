@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `BINDINGS=grpc` (busbar-transport-grpc's suite runs the a2a and a2a-acts rows this way): the driver must read the
-//! selector before any instrument starts, refuse an unknown value with exit 2, and hand the selection to every leg
-//! that names a transport, never a fixed "every binding" argument. Without it a gRPC-only run silently judges every
-//! binding and its verdict cannot say which binding carried it.
-//!
-//! The driver is an example (`test = false`), so this reads its source as written, the way a2a_harness_companions.rs
-//! reads main.rs. The selector's behaviour itself is pinned in a2a_control_baseline.rs.
+//! Verifies the conformance driver reads `BINDINGS` before starting any instrument and threads it to every leg.
+//! Reads example source directly because the driver has `test = false`.
 
 use syn::spanned::Spanned;
 
@@ -15,7 +10,6 @@ const MAIN: &str = include_str!("../examples/a2a_conformance/main.rs");
 const JUDGES: &str = include_str!("../examples/a2a_conformance/judges.rs");
 const SUITES: &str = include_str!("../../testing/conformance/suites.tsv");
 
-/// The source text of `node`, whitespace removed, so rustfmt's line breaks never decide the test.
 fn text(source: &str, node: &impl Spanned) -> String {
     let (start, end) = (node.span().start().line, node.span().end().line);
     source
@@ -27,7 +21,6 @@ fn text(source: &str, node: &impl Spanned) -> String {
         .collect()
 }
 
-/// Each statement of `fn main`, whitespace removed, in order.
 fn main_statements() -> Vec<String> {
     let file = syn::parse_file(MAIN).expect("the driver parses");
     let main = file

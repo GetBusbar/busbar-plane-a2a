@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A2A 0.3 as a2a-tck 0.3.0.beta4 judges it. These are Busbar's own unit tests of the behaviours the kit's cases
-//! name (the kit itself runs, unmodified, in the a2a-0.3 conformance row): a JSON-RPC error is answered `200` with
-//! the error in the body (`mandatory/jsonrpc/test_json_rpc_compliance.py`), a stream verb's as the stream's one
-//! event (`test_tasks_resubscribe_nonexistent`), and an HTTP+JSON send spelled in the ProtoJSON of 0.3's `a2a.v1`
-//! is read (`mandatory/protocol/test_message_send_method.py` over `rest`).
+//! Unit tests for A2A 0.3 wire behavior: JSON-RPC 200 error envelopes, SSE stream errors, and ProtoJSON REST sends.
 
 use busbar_plugin_sdk::plane::{tag, Respond};
 use busbar_plugin_sdk::records::Records;
@@ -18,7 +14,6 @@ use crate::route;
 use crate::sunk::Sunk as Reply;
 use crate::task::Ids;
 
-/// The status and the body a read call answered, if it answered.
 fn answered(out: &Reply) -> (Option<u32>, Option<Value>) {
     let status = Records::new(out.as_bytes())
         .flatten()
@@ -37,10 +32,6 @@ fn code(body: Option<&Value>) -> Option<i64> {
         .and_then(|c| c.as_i64())
 }
 
-/// The kit's malformed JSON-RPC requests (`test_rejects_invalid_json_rpc_requests`, `test_invalid_jsonrpc_version`,
-/// `test_missing_method_field`, `test_rejects_unknown_method`) are answered `200` with their JSON-RPC error. A
-/// 1.0-spelled method's error is answered `200` too (A2A 1.0 section 9.5), and so is a body that is not one
-/// object (testing/conformance/cases.toml holds the same answer for `[]`).
 #[test]
 fn an_a2a_0_3_json_rpc_envelope_error_is_answered_200() {
     let a2a = plane();
@@ -85,8 +76,6 @@ fn an_a2a_0_3_json_rpc_envelope_error_is_answered_200() {
     }
 }
 
-/// An A2A 0.3 JSON-RPC call's A2A error is `200` with the error as its body; a stream verb's is the one event of a
-/// `text/event-stream`, so a client reading the stream reads the error. Busbar's own refusal keeps its status.
 #[test]
 fn an_a2a_0_3_json_rpc_refusal_is_answered_200() {
     let call = |op: Op| Call {
@@ -134,8 +123,6 @@ fn an_a2a_0_3_json_rpc_refusal_is_answered_200() {
     assert_eq!(answered(&out).0, Some(403));
 }
 
-/// The kit's HTTP+JSON client sends 0.3's ProtoJSON (`message_id`, `ROLE_USER`, `content` parts, a `DataPart`'s
-/// `{"data":{..}}`, a `FilePart`'s `file_with_uri`/`file_with_bytes`): it is read as the 0.3 JSON data model.
 #[test]
 fn an_a2a_0_3_http_json_send_in_protojson_is_read() {
     let proto = br#"{"message":{"message_id":"m-1","role":"ROLE_USER","content":[{"text":"hi"},{"file":{"mime_type":"text/plain","file_with_uri":"https://example.com/a.txt"}},{"file":{"mime_type":"text/plain","file_with_uri":"","file_with_bytes":"aGk="}},{"data":{"data":{"k":1}}}]},"configuration":{"accepted_output_modes":["text/plain"],"history_length":2,"blocking":true}}"#;
@@ -162,9 +149,6 @@ fn an_a2a_0_3_http_json_send_in_protojson_is_read() {
     }
 }
 
-/// An A2A 0.3 HTTP+JSON send that arrived in ProtoJSON (`content`, `ROLE_USER`, no `kind`) is forwarded in
-/// ProtoJSON to a same-dialect agent, including after task-id rewriting on a continued task; a send that arrived
-/// in the 0.3 JSON data model stays in that model.
 #[test]
 fn an_a2a_0_3_http_json_protojson_send_is_forwarded_as_protojson() {
     let a2a = plane();
@@ -287,9 +271,7 @@ fn an_a2a_0_3_http_json_protojson_send_is_forwarded_as_protojson() {
     );
 }
 
-/// An A2A 0.3 HTTP+JSON TaskNotCancelable refusal (`-32002`) carries `"error": "TaskNotCancelableError"`
-/// so a2a-tck 0.3's REST client maps HTTP 409 back to `-32002` in cross-transport equivalence tests;
-/// A2A 1.0 HTTP+JSON keeps google.rpc.Status (`{"error":{"code":409,"status":"FAILED_PRECONDITION",...}}`).
+// A2A 0.3 REST clients map HTTP 409 back to -32002 via `"error": "TaskNotCancelableError"`.
 #[test]
 fn an_a2a_0_3_http_json_task_not_cancelable_refusal_names_error_type() {
     let mut call03 = Call {

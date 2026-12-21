@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! What the plane never relays (#19, #20): a push callback a client sets (IF 8.6 `dest.judge` row, 12.9,
-//! C-A2A-PUSH-URL plugin arm) and a fronted agent's own card (IF 12.14 round 21, 12.10 round 14). A callback is
-//! read by the plane, judged by core (JUDGE OPEN_WEB, RESOLVE | REFUSE_PRIVATE) and refused in the verdict's own
-//! words; no request carrying one is FORWARDed, so the caller's URL and credential never reach the agent.
+//! Tests that client-set push callbacks and backend agent cards are never relayed to agents.
 
 use crate::sunk::Sunk as Reply;
 use busbar_plugin_sdk::host::CryptoErr;
@@ -56,13 +53,11 @@ fn named_config_checks_both_the_parent_and_the_child() {
     }
 }
 
-/// One JSON-RPC request body, read and understood as `request` does.
 fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
     let root = crate::json::parse(body).map_err(|e| RpcFail::unread(&e))?;
     crate::proto::parse_rpc(&root)
 }
 
-/// The push callback `body` sets, read as `request` reads it.
 fn callback(op: Op, binding: Binding, body: &[u8]) -> Option<Result<String, RpcFail>> {
     let read = crate::json::parse(body);
     push::callback(op, binding, || &read)
@@ -72,8 +67,7 @@ const CANONICAL: &[u8] =
     br#"{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}"#;
 const PUBLISHED: &[u8] = br#"{"format": 2, "public_url": "https://gw.example.com", "agents": {"vendor": {"pin": "cert_spki"}}}"#;
 const CALLBACK: &str = "https://hooks.example.com/a2a/cb";
-/// The retired host-signing intent's number (INTERFACE-MOVE row 8: SIGN left the plane ABI; the tag is on the
-/// retired list and never reused). The plane must state no record of it.
+// Retired SIGN intent tag; plane responses must never emit it.
 const SIGN_RETIRED: u16 = 0x011F;
 
 fn a2a() -> A2a {
@@ -119,7 +113,6 @@ fn response_json(out: &Reply) -> serde_json::Value {
     serde_json::from_slice(json).expect("the body is JSON")
 }
 
-/// The error the client was answered with (HTTP+JSON shape).
 fn client_error(out: &Reply) -> serde_json::Value {
     response_json(out)["error"].clone()
 }
@@ -173,13 +166,6 @@ fn with_callback(op: Op, stage: Stage) -> Call {
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// #20: a card is never relayed.
-// ------------------------------------------------------------------------------------------------
-
-/// Where core bound no `public_url`, both card routes are refused 404 by the plane itself: it never FORWARDs, so the
-/// agent's own card, its URLs and security schemes, never reaches a client (with one, the card is served rewritten:
-/// `fronted_tests`).
 #[test]
 fn a_card_fetch_is_refused_and_never_relayed() {
     let f = answered_here(Op::Card, false).expect("a card fetch is answered here");
@@ -187,7 +173,6 @@ fn a_card_fetch_is_refused_and_never_relayed() {
     assert!(!f.message.contains("vendor"));
 }
 
-/// The 1.0 card disables this capability, while 0.3 retains its existing refusal.
 #[test]
 fn the_extended_card_is_refused_in_every_spelling() {
     for (op, v1) in [
@@ -220,14 +205,6 @@ fn the_extended_card_is_refused_in_every_spelling() {
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// #19: a push callback is judged and never relayed.
-// ------------------------------------------------------------------------------------------------
-
-/// Push configs are answered by busbar and never relayed: get, list and delete find the caller's own task record
-/// first, then answer from busbar's registration for it (none here: a get and a delete are refused in A2A's
-/// shape, a list is empty), with no FORWARD, no JUDGE and nothing stored; a set goes through the judge; no verb
-/// is refused before its lookup.
 #[test]
 fn push_config_reads_answer_from_busbar_and_never_relay() {
     for op in [
@@ -278,8 +255,6 @@ fn push_config_reads_answer_from_busbar_and_never_relay() {
     }
 }
 
-/// Every spelling of a client-set callback is found: the set verb (v0.3 nested, v1.0 flat or `config`, both
-/// bindings) and an inline `configuration.pushNotificationConfig` on a message, a duplicate member included.
 #[test]
 fn every_spelling_of_a_client_set_callback_is_found() {
     let cred = r#""authentication":{"schemes":["Bearer"],"credentials":"caller-secret"}"#;
@@ -347,7 +322,6 @@ fn every_spelling_of_a_client_set_callback_is_found() {
     assert!(callback(Op::Send, Binding::Rest, dup.as_bytes()).is_some());
 }
 
-/// No config, a null one, or a verb that cannot carry one: nothing to judge, the request goes on.
 #[test]
 fn a_request_without_a_callback_is_left_alone() {
     let plain = br#"{"message":{"messageId":"m1","role":"user","parts":[]}}"#;
@@ -362,8 +336,6 @@ fn a_request_without_a_callback_is_left_alone() {
     .is_none());
 }
 
-/// A config that names no usable url, or a body the plane cannot read, is refused (never relayed for the agent
-/// to read differently).
 #[test]
 fn a_config_without_a_url_or_an_unreadable_body_is_refused() {
     let no_url = callback(
@@ -384,8 +356,8 @@ fn a_config_without_a_url_or_an_unreadable_body_is_refused() {
     assert_eq!(garbage.and_then(Result::err).map(|f| f.code), Some(-32700));
 }
 
-/// The plane's own scheme/userinfo read before core judges (IF 8.6): a userinfo, no scheme, no host, a
-/// backslash or an over-long URL is refused here, and a refusal never repeats a userinfo.
+/// Callback URLs are pre-validated before core's judge; rejections
+/// must never echo credentials from URL userinfo.
 #[test]
 fn a_callback_is_read_before_core_judges_it() {
     assert!(Callback::read(CALLBACK).is_ok());
@@ -414,7 +386,6 @@ fn a_callback_is_read_before_core_judges_it() {
     }
 }
 
-/// Each verdict core answers is refused in its own words (today's texts); DEST_ALLOWED is not a refusal.
 #[test]
 fn each_verdict_is_refused_in_its_own_words() {
     let cb = |url: &str| Callback::read(url).expect("well formed");
@@ -443,9 +414,6 @@ fn each_verdict_is_refused_in_its_own_words() {
     assert!(text(CALLBACK, 99).contains("unrecognized verdict"));
 }
 
-/// After the grant, a message carrying a callback states one JUDGE (OPEN_WEB, RESOLVE | REFUSE_PRIVATE, the URL)
-/// instead of FORWARD; a refused verdict answers the client in its words, an allowed one with -32003; neither
-/// FORWARDs nor STOREs.
 #[test]
 fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
     let a2a = a2a();
@@ -523,7 +491,6 @@ fn a_granted_message_with_a_callback_is_judged_and_never_forwarded() {
     );
 }
 
-/// The set verb: the caller's own task record is found first, then the callback is judged, never forwarded.
 #[test]
 fn a_push_config_set_on_the_callers_task_is_judged_and_never_forwarded() {
     let a2a = a2a();
@@ -599,9 +566,6 @@ fn assert_missing_push_delete(a2a: &A2a, task: &str, record: &str) {
     );
 }
 
-/// The set is past its lookup and awaits core's verdict on its callback: its task is reserved and nothing is installed.
-/// This is the one window a set has before its config is held (the token is minted on the verdict itself, with no
-/// signature to wait for); a test installs with `push_minted`, as the verdict does.
 fn awaiting_verdict(s: &Call) {
     assert_eq!(s.stage, Stage::Judging);
     assert!(s.push_reservation.is_some());
@@ -631,13 +595,11 @@ fn response_status(out: &Reply) -> u32 {
         .status
 }
 
-/// The reference SHA-256 a test hashes with in place of the host's crypto.
 fn reference_sha256(bytes: &[u8]) -> Result<[u8; 32], busbar_plugin_sdk::fail::Fail> {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
     Ok(digest.as_ref().try_into().expect("a SHA-256 is 32 bytes"))
 }
 
-/// The agent pushes a `working` event for its task `far-1` under `token`.
 fn pushed_under(a2a: &A2a, token: &str) -> push::Inbound {
     let auth = format!("Bearer {token}");
     push::inbound(
@@ -651,10 +613,6 @@ fn pushed_under(a2a: &A2a, token: &str) -> push::Inbound {
     )
 }
 
-/// B4-A2A-PUSH-SIGN (pm/designs/PLANE-SIGN.md): a push-config set mints its token from the host's random bytes
-/// alone. Core is asked to sign nothing (a DATA unit's answer may not state SIGN), the registration is held on the
-/// judge verdict without waiting for any P_SIGNED reply, the plane keeps only the SHA-256 of the secret, and the
-/// callback endpoint takes the minted token and refuses any other of the same shape.
 #[test]
 fn a_push_set_mints_a_random_token_unsigned_and_holds_only_its_hash() {
     let a2a = configured(PUBLISHED);
@@ -671,13 +629,11 @@ fn a_push_set_mints_a_random_token_unsigned_and_holds_only_its_hash() {
     )
     .expect("verdict processed");
 
-    // (a) No SIGN record: core never signs for a DATA unit.
     let emitted = tags(&out);
     assert!(
         !emitted.contains(&SIGN_RETIRED),
         "a push-config set must not ask core to sign: {emitted:?}"
     );
-    // (b) Registered on the verdict itself: no P_SIGNED reply is awaited.
     assert_eq!(
         s.stage,
         Stage::Trusting,
@@ -695,12 +651,10 @@ fn a_push_set_mints_a_random_token_unsigned_and_holds_only_its_hash() {
         .expect("the token busbar registers with the agent");
     assert_eq!(token, push::token("far-1", &secret));
 
-    // (c) The held value is the secret's SHA-256, never the secret.
     let held = book.held_mac("far-1").expect("a token is held");
     assert_ne!(held, secret, "the token secret itself must not be stored");
     assert_eq!(held, reference_sha256(&secret).expect("hashed"));
 
-    // (d) A wrong token of the right length, or the stored hash presented as a token, is refused.
     let mut wrong = secret;
     wrong[31] ^= 1;
     for presented in [push::token("far-1", &wrong), push::token("far-1", &held)] {
@@ -718,9 +672,6 @@ fn a_push_set_mints_a_random_token_unsigned_and_holds_only_its_hash() {
     ));
 }
 
-/// Binding test 2 of the B4-A2A-PUSH-SIGN review (the property `repeated_push_sets_sign_distinct_registration_inputs`
-/// held, re-expressed): a second set on the same task draws a new secret from the host's randomness, and that
-/// rotation retires the first: the first token is 401 from then on, the second is taken.
 #[test]
 fn repeated_push_sets_mint_distinct_tokens_from_the_host_randomness() {
     let a2a = configured(PUBLISHED);
@@ -1193,8 +1144,6 @@ fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_s
             &reference_sha256,
         )
         .expect("replacement config held");
-        // The replacement's delivery settings are its held PUSH target's (INTERFACE-MOVE row 9): its URL and the
-        // new credential go to core in the SET, and the delivery names the reference core answered.
         let targets = stated_targets(&stated);
         assert_eq!(targets.len(), 1, "{:?}", tags(&stated));
         assert!(targets[0]
@@ -1234,7 +1183,6 @@ fn rotating_a_push_config_keeps_observations_and_uses_the_replacement_delivery_s
             .expect("PUSH")
             .pod_tail::<PushRec>()
             .expect("push records");
-        // The held push names the replacement's target and the task; the credential rides no push.
         assert_eq!(
             nested_records(nested)[0],
             (tag::PUSH_REF, format!("{TARGET_REF}.t1"))
@@ -1376,8 +1324,6 @@ fn a_terminal_observation_retires_a_pending_first_registration() {
     assert!(!tags(&out).contains(&tag::TRUST));
 }
 
-/// The control: the same granted message without a callback is FORWARDed once the trust book serves the agent's
-/// card (the harness sees a forward); the grant alone asks the book and forwards nothing.
 #[test]
 fn a_granted_message_without_a_callback_is_forwarded() {
     let a2a = a2a();
@@ -1427,8 +1373,6 @@ fn a_granted_message_without_a_callback_is_forwarded() {
     assert!(!t.contains(&tag::JUDGE), "{t:?}");
 }
 
-/// A card that says `pushNotifications: false` (an `http` `public_url`) makes every push-config verb answer
-/// PushNotificationNotSupported (-32003, A2A 3.3.4), not TaskNotFound; an `https` card serves them.
 #[test]
 fn every_push_config_verb_is_not_supported_when_the_card_says_false() {
     let bag = br#"{"format": 2, "public_url": "http://gw.example.com", "agents": {"vendor": {"pin": "cert_spki"}}}"#;
@@ -1444,14 +1388,10 @@ fn every_push_config_verb_is_not_supported_when_the_card_says_false() {
     assert!(a2a().push_unsupported(Op::PushGet).is_none());
 }
 
-/// The same card makes a message carrying an inline push config answer PushNotificationNotSupported (-32003) on
-/// every spelling and binding (a2a TCK CORE-CAP-001, JSONRPC-SSE-002), never the callback's scheme refusal
-/// (InvalidParams): the gateway serves no push notification at all.
 #[test]
 fn an_inline_push_config_is_not_supported_when_the_card_says_false() {
     use super::parse_once_tests::{req, Seeded};
     use crate::route;
-    // Every case is read through the plane's request seam ([`super::Head`]).
     assert_eq!(
         super::Head::method(&req(route::AGENT_RPC, "/a2a/agents/vendor")),
         "POST"
@@ -1520,7 +1460,6 @@ fn an_inline_push_config_is_not_supported_when_the_card_says_false() {
     );
 }
 
-/// The agent pushes `body` for its task under `token` (in `X-A2A-Notification-Token`) at monotonic `now_ns`.
 fn pushed_at(a2a: &A2a, token: &str, body: &[u8], now_ns: u64) -> push::Inbound {
     push::inbound(
         a2a.agents.values().map(|agent| &agent.pushes),
@@ -1533,8 +1472,6 @@ fn pushed_at(a2a: &A2a, token: &str, body: &[u8], now_ns: u64) -> push::Inbound 
     )
 }
 
-/// A set on busbar's task `ours` (the agent's `far`) held under `secret` at monotonic `now_ns`, finished, its held PUSH
-/// target answered by core.
 fn held_set(a2a: &A2a, ours: &str, far: &str, secret: u8, now_ns: u64) {
     let mut s = looking_push_set_for(a2a, ours, CALLBACK);
     let out = push_lookup_answer(a2a, &mut s, &format!("vendor\nworking\n{far}"));
@@ -1553,7 +1490,6 @@ fn held_set(a2a: &A2a, ours: &str, far: &str, secret: u8, now_ns: u64) {
     super::finish_set(&mut s, &mut Reply::new()).expect("set finished");
 }
 
-/// Busbar's task id an onward delivery names: the `id` of the notification it queues.
 fn onward_task(onward: &push::Onward) -> String {
     let mut out = Reply::new();
     onward.put(&mut out).expect("onward notification");
@@ -1571,10 +1507,6 @@ fn onward_task(onward: &push::Onward) -> String {
     note["id"].as_str().expect("an id").to_owned()
 }
 
-/// Binding test 3 of the B4-A2A-PUSH-SIGN review: a registration whose task never reaches a terminal state still
-/// expires. docs/a2a.md states the bound: 24 hours after its set, on the instance's monotonic clock, the held hash
-/// is forgotten and the token is 401, whether the agent pushed in the meantime or never did; an expired registration
-/// no longer holds a slot.
 #[test]
 fn a_registration_whose_task_never_ends_expires_a_day_after_its_set() {
     const DAY_NS: u64 = 86_400 * 1_000_000_000;
@@ -1628,9 +1560,6 @@ fn a_registration_whose_task_never_ends_expires_a_day_after_its_set() {
     ));
 }
 
-/// Binding test 4 of the B4-A2A-PUSH-SIGN review: a valid token for task A presented with a body about task B is
-/// taken (202, so the agent does not retry-loop) and moves nothing: neither A nor B changes state, and nothing is
-/// delivered for either. Each task then moves under its own token, as a delivery for itself alone.
 #[test]
 fn a_valid_token_for_one_task_with_a_body_about_another_moves_nothing() {
     let a2a = configured(PUBLISHED);
@@ -1660,9 +1589,6 @@ fn a_valid_token_for_one_task_with_a_body_about_another_moves_nothing() {
     }
 }
 
-/// Binding change 4 of the B4-A2A-PUSH-SIGN review: a refused callback (401) is operator-visible, one count on the
-/// plane's own counter per refusal with no label, and neither the presented token, its secret, its SHA-256 nor the
-/// held hash appears in the answer (status, headers, error text, metric labels) or in any log line.
 mod refused_callbacks {
     use std::sync::Mutex;
 
@@ -1692,7 +1618,6 @@ mod refused_callbacks {
         1_000_000_000
     }
 
-    /// A host that keeps every log line the plane writes.
     static LOGGING: Host = Host::new(
         0,
         HostFns {
@@ -1716,7 +1641,6 @@ mod refused_callbacks {
         !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
     }
 
-    /// The agent's `POST /a2a/push` presenting `value` in `X-A2A-Notification-Token`, answered into a reply.
     fn pushed(a2a: &crate::A2a, value: &str) -> Reply {
         let mut out = Reply::new();
         a2a.push_in(
@@ -1731,7 +1655,6 @@ mod refused_callbacks {
         out
     }
 
-    /// The counter observations an answer carries: (op, value, whether it carries no label).
     fn counted(out: &Reply) -> Vec<(u32, f64, bool)> {
         Records::new(out.as_bytes())
             .flatten()
@@ -1805,20 +1728,10 @@ mod refused_callbacks {
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// INTERFACE-MOVE row 9 (DATA-PUSH-HELD-TARGET): the caller's set is stated to core as a held PUSH target; the
-// agent's callback (a DATA unit, the anonymous caller) pushes by naming that target's reference only.
-// ------------------------------------------------------------------------------------------------
-
-/// The caller's credential in the set: a canary that must reach core's custody once (the SET) and no push.
 const CANARY: &str = "red-canary-9c1d";
-/// The reference core answers a SET with (32 lower-case hex digits).
 const TARGET_REF: &str = "0123456789abcdef0123456789abcdef";
-/// A refused PUSH_TARGET (any non-zero generic REFUSED code).
 const TARGET_REFUSED: u32 = 1;
 
-/// One nested record as these tests read it: a header pair as `name: value`, a body or text as text, a CA
-/// handle as its number.
 fn nested_records(tail: &[u8]) -> Vec<(u16, String)> {
     Records::new(tail)
         .flatten()
@@ -1839,7 +1752,6 @@ fn nested_records(tail: &[u8]) -> Vec<(u16, String)> {
         .collect()
 }
 
-/// The PUSH_TARGET records `out` states: each one's head and its nested records.
 fn stated_targets(out: &Reply) -> Vec<(plane::PushTargetRec, Vec<(u16, String)>)> {
     Records::new(out.as_bytes())
         .flatten()
@@ -1853,10 +1765,8 @@ fn stated_targets(out: &Reply) -> Vec<(plane::PushTargetRec, Vec<(u16, String)>)
         .collect()
 }
 
-/// One stated PUSH record: its nested records (tag, text), and the whole record's bytes.
 type Stated = (Vec<(u16, String)>, Vec<u8>);
 
-/// The PUSH records `out` states: each one's nested records, and the whole record's bytes.
 fn stated_pushes(out: &Reply) -> Vec<Stated> {
     Records::new(out.as_bytes())
         .flatten()
@@ -1868,7 +1778,6 @@ fn stated_pushes(out: &Reply) -> Vec<Stated> {
         .collect()
 }
 
-/// Core's P_PUSH answer to the PUSH_TARGET stated under `check`: `status`, and (done) the target's reference.
 fn target_answered(check: u32, status: u32, reference: &str) -> Reply {
     let mut r = Reply::new();
     r.put_pod_tail(
@@ -1880,8 +1789,6 @@ fn target_answered(check: u32, status: u32, reference: &str) -> Reply {
     r
 }
 
-/// A set on `t1` (the agent's `far-1`) naming the caller's credential [`CANARY`], judged allowed, its token
-/// minted from `secret`: the call and what the plane stated on the verdict.
 fn judged_set(a2a: &A2a, secret: u8) -> (Call, Reply) {
     let mut s = admit_push_set(a2a, CALLBACK);
     let body = format!(
@@ -1903,8 +1810,6 @@ fn judged_set(a2a: &A2a, secret: u8) -> (Call, Reply) {
     (s, out)
 }
 
-/// Core answers the set's PUSH_TARGET (stated in `stated`) with `status` and [`TARGET_REF`]: what the plane
-/// stated then.
 fn answer_target(a2a: &A2a, s: &mut Call, stated: &Reply, status: u32) -> Reply {
     let targets = stated_targets(stated);
     assert_eq!(
@@ -1927,17 +1832,12 @@ fn answer_target(a2a: &A2a, s: &mut Call, stated: &Reply, status: u32) -> Reply 
     out
 }
 
-/// What the plane states for one delivery the agent's push moves on.
 fn held_push_of(onward: &push::Onward) -> Reply {
     let mut out = Reply::new();
     onward.put(&mut out).expect("the delivery is stated");
     out
 }
 
-/// Red (3): the caller's set is stated to core as one held PUSH target, a SET: POST to the caller's URL, the task
-/// as its PUSH_REF, the headers every delivery presents (the caller's credential among them, handed to core's
-/// custody here and nowhere else). Core answers one reference; the push the agent's callback then moves on names
-/// that reference and the task, and nothing else.
 #[test]
 fn a_set_states_a_held_push_target_and_the_push_names_its_reference() {
     let a2a = configured(PUBLISHED);
@@ -1985,8 +1885,6 @@ fn a_set_states_a_held_push_target_and_the_push_names_its_reference() {
     assert_eq!(recs[0].1, format!("{TARGET_REF}.t1"));
 }
 
-/// Red (1): a push stated for the agent's callback (a DATA unit) carries no address and no header: no PUSH_URL,
-/// no H_METHOD, no PAIR. Core refuses an addressed push there (BUSBAR-7120) and drops the session.
 #[test]
 fn a_data_units_push_carries_no_url_and_no_header() {
     let a2a = configured(PUBLISHED);
@@ -2013,8 +1911,6 @@ fn a_data_units_push_carries_no_url_and_no_header() {
     }
 }
 
-/// Red (2): the caller's Authorization never rides a push. It is handed to core once, in the SET, and appears in
-/// no push record, before or after core answered the target.
 #[test]
 fn the_callers_authorization_appears_in_no_push_record() {
     let a2a = configured(PUBLISHED);
@@ -2061,8 +1957,6 @@ fn the_callers_authorization_appears_in_no_push_record() {
     }
 }
 
-/// Before core answered the target there is nothing to name: the agent's push is taken and moves its task, and
-/// no push is stated at all (never one with the caller's address).
 #[test]
 fn a_push_before_the_target_is_answered_states_nothing() {
     let a2a = configured(PUBLISHED);
@@ -2076,7 +1970,6 @@ fn a_push_before_the_target_is_answered_states_nothing() {
     );
 }
 
-/// A target core refuses refuses the set (503) and holds nothing: no registration, nothing sent to the agent.
 #[test]
 fn a_refused_target_refuses_the_set_and_holds_nothing() {
     let a2a = configured(PUBLISHED);
@@ -2093,8 +1986,6 @@ fn a_refused_target_refuses_the_set_and_holds_nothing() {
     ));
 }
 
-/// The delete verb removes the held target where A2A deletes the config: one PUSH_TARGET PT_DELETE naming the
-/// task alone, beside the caller's answer.
 #[test]
 fn deleting_a_config_deletes_its_held_target() {
     let a2a = configured(PUBLISHED);
@@ -2121,8 +2012,6 @@ fn deleting_a_config_deletes_its_held_target() {
     assert_eq!(recs, &[(tag::PUSH_REF, "t1".to_owned())]);
 }
 
-/// INTERFACE-MOVE row 9 ruling (b): the callback URL stays whole in the caller's own get/list answer, and reaches
-/// no error text and no debug text beyond its origin (scheme and authority): a path or a query may carry a secret.
 #[test]
 fn the_callback_url_reaches_no_error_or_debug_text_beyond_its_origin() {
     const SECRET: &str = "sig=SECRET-Q-77";
@@ -2166,9 +2055,6 @@ fn the_callback_url_reaches_no_error_or_debug_text_beyond_its_origin() {
     assert!(!shown.contains(SECRET), "Debug repeats the query: {shown}");
 }
 
-/// Ruling (g): a set whose target answer (P_PUSH) never came before the trust book's word is refused (503), with
-/// nothing forwarded to the agent and nothing held: it must not answer the caller success while nothing can be
-/// delivered.
 #[test]
 fn a_set_whose_target_answer_never_came_is_refused_when_the_trust_word_arrives() {
     let a2a = configured(PUBLISHED);

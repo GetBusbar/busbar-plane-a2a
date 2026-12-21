@@ -15,8 +15,6 @@ pub(crate) fn row(body: &[u8]) -> Option<(&str, u64)> {
     (valid_thing(thing) && total % MICROS == 0).then_some((thing, total / MICROS))
 }
 
-/// The engine's number and layout (mr/sdk-ledger), as this plane reads them back: a row is its whole count in
-/// millionths, stated as it is, zero included (a lower total is a correction).
 #[test]
 fn a_row_is_the_total_in_millionths() {
     assert_eq!(LEDGER, 0x0061);

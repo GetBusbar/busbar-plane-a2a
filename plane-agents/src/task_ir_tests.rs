@@ -23,7 +23,7 @@ fn status_updates_preserve_explicit_final_and_infer_terminal_states() {
     for (state, ends) in [
         ("working", false),
         ("completed", true),
-        // f2c8c7b: a task that needs more input ends the legacy stream.
+        // `input-required` terminates the legacy stream.
         ("input-required", true),
         ("auth-required", false),
         ("future", false),

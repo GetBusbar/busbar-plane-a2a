@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The lifetime of the callback token busbar registers with a backend agent (rc1 promise suite: CHANGELOG 1.6.0
-//! "The A2A push-notification callback token was replayable; it is not any more" and "the same token lifetime now
-//! holds on the A2A plane that serves the binary"). Each test states the clause of the promise it asserts:
-//! the token is live while its task is non-terminal and carries every callback of a running task; the update that
-//! ends the task revokes it, and a replay of it is refused from that moment on; re-reporting a state busbar already
-//! holds is not a transition (no webhook is re-notified); a token naming no held registration is refused (fail
-//! closed); a refused callback meters and audits nothing.
+//! Push-notification callback token lifetime, revocation on terminal state, replay refusal, and deduplication tests.
 
 use std::sync::Mutex;
 
@@ -43,8 +37,6 @@ fn is_401(inbound: &push::Inbound) -> bool {
     matches!(inbound, push::Inbound::Refused { status: 401, .. })
 }
 
-/// Live while the task is non-terminal: the same token carries every callback of a task that is still running, and
-/// each real transition is relayed to the caller's webhook once.
 #[test]
 fn the_callback_token_carries_every_callback_of_a_task_that_is_still_running() {
     let a2a = configured(PUBLISHED);
@@ -65,8 +57,6 @@ fn the_callback_token_carries_every_callback_of_a_task_that_is_still_running() {
     );
 }
 
-/// Revoked by the update that ends the task, refused from that moment on: the terminal push is itself taken and
-/// relayed once, and every replay of the token afterwards is 401, whichever state the replay reports.
 #[test]
 fn the_update_that_ends_the_task_revokes_the_token_and_every_replay_is_refused() {
     for ending in ["completed", "failed", "canceled", "rejected"] {
@@ -96,8 +86,6 @@ fn the_update_that_ends_the_task_revokes_the_token_and_every_replay_is_refused()
     }
 }
 
-/// Re-reporting a state busbar already holds is not a transition: the push is taken (202, so the agent does not
-/// retry-loop) and relays nothing, so the caller's webhook is not notified again and no provenance link is added.
 #[test]
 fn re_reporting_a_state_busbar_already_holds_notifies_nobody() {
     let a2a = configured(PUBLISHED);
@@ -115,8 +103,6 @@ fn re_reporting_a_state_busbar_already_holds_notifies_nobody() {
     assert!(is_401(&pushed_at(&a2a, &token(), COMPLETED, at + 11)));
 }
 
-/// Fail closed: a token that names no held registration (never set, forgotten, or minted under another secret) is
-/// refused, never accepted for want of an answer.
 #[test]
 fn a_token_that_names_no_held_registration_is_refused() {
     let a2a = configured(PUBLISHED);
@@ -166,8 +152,6 @@ static HOST: Host = Host::new(
     },
 );
 
-/// A refused callback meters nothing and audits nothing: the answer to a replayed token carries no ledger row, no
-/// audit row and no delivery, only the endpoint's unchanged 401 and its one label-free refusal count.
 #[test]
 fn a_refused_callback_meters_nothing_and_audits_nothing() {
     let a2a = configured(PUBLISHED);

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! WBS P r12 (d): a task's record lives until the plane sees it end, then for the terminal TTL; each state the
-//! plane sees the task in is one entry of its event chain. A task's id is busbar's own, never the agent's (docs/a2a.md
-//! "Task ids"). Pure functions, no host.
+//! Unit tests for task record encoding, event chain entries, and Busbar-minted task ID translation.
 
 use sonic_rs::JsonValueTrait;
 
@@ -14,7 +12,6 @@ use crate::task::{
     ttl_for, Ids, RequestRewriteError, Seen, MINT_BYTES, TERMINAL_TTL_S,
 };
 
-/// What one answer says about its task.
 fn seen_in(body: &[u8]) -> Seen {
     heard(body, &[]).0
 }
@@ -141,8 +138,6 @@ fn a_stream_is_folded_in_order_and_its_last_state_wins() {
     );
 }
 
-/// The head of a long answer ends where the capture bound falls, which can be inside a character: the events
-/// before the cut are still read.
 #[test]
 fn a_stream_cut_inside_a_character_still_yields_the_events_before_the_cut() {
     let mut head = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"t1\",\"contextId\":\"c1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n".to_vec();
@@ -154,7 +149,6 @@ fn a_stream_cut_inside_a_character_still_yields_the_events_before_the_cut() {
     assert_eq!(seen.state, Some("working"));
 }
 
-/// What one JSON text says at `pointer` (a path of object keys and array indexes), as text.
 fn text_at(json: &[u8], pointer: &[&str]) -> Option<String> {
     let mut at = &crate::json::parse(json).expect("json");
     for step in pointer {
@@ -166,8 +160,6 @@ fn text_at(json: &[u8], pointer: &[&str]) -> Option<String> {
     at.as_str().map(str::to_owned)
 }
 
-/// docs/a2a.md "Task ids": an agent that answers task id "1" yields busbar's 22-character id to the caller; a get
-/// naming "1" finds no record (TASK_NOT_FOUND); a get naming the minted id reaches the agent as "1".
 #[test]
 fn an_agent_task_id_never_reaches_the_caller_and_the_minted_id_reaches_the_agent_as_its_own() {
     let ours = mint(&[0x5a; MINT_BYTES]);
@@ -374,8 +366,6 @@ fn a_stream_event_and_a_continued_task_leave_under_busbars_id() {
     assert!(to_caller(b"upstream exploded", &mut ids, None).is_none());
 }
 
-/// The status time and context a record keeps round-trip whatever the context holds, and a record from before
-/// they were kept still reads.
 #[test]
 fn record_keeps_status_time_and_context_and_reads_the_old_form() {
     for context in ["ctx-1", "a\nb", "100%0A", "x\u{1f}y", ""] {

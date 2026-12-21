@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A fronted agent's card, rewritten on the way out (docs/a2a.md "What Busbar publishes", "The scheme Busbar
-//! advertises", "What Busbar signs"; website docs/a2a.mdx "What Busbar serves at /a2a/agents/planner").
+//! Tests for rewriting a fronted agent's card on egress.
 
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
@@ -10,8 +9,6 @@ use crate::fronted;
 
 const AT: &str = "https://gateway.acme.example/a2a/agents/planner";
 
-/// The website's backend card: two interfaces, two vendor schemes, a vendor signature and an extension member
-/// naming the backend.
 const PLANNER: &[u8] = br#"{
   "protocolVersion": "0.3.0",
   "name": "planner",
