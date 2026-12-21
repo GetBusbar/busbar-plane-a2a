@@ -2511,10 +2511,21 @@ fn record_task(
         return Ok(());
     }
     handle(out, id)?;
-    let context = s.held_context.as_deref().or(seen_context);
+    let context = s
+        .held_context
+        .as_deref()
+        .or_else(|| {
+            s.pending_records
+                .values()
+                .find_map(|pending| pending.context.as_deref())
+        })
+        .or(s.pending_context.as_deref())
+        .or(seen_context)
+        .map(str::to_owned);
     let at_s = h.now_s();
     let at = Some(at_s);
-    let (key_len, record) = task::record_bound(id, agent, state, far, at, context, tenant);
+    let (key_len, record) =
+        task::record_bound(id, agent, state, far, at, context.as_deref(), tenant);
     let terminal = state.is_some_and(task::is_terminal);
     if fresh {
         store(
@@ -2539,7 +2550,7 @@ fn record_task(
         crate::ledger::put(out, CLASS_TASKS, 1)?;
         if let Some(moved) = moved {
             let context = if s.op.streams() {
-                context
+                context.as_deref()
             } else {
                 seen_context
             }
@@ -2551,7 +2562,11 @@ fn record_task(
             s.held_context = seen_context.map(str::to_owned);
         }
         s.recorded = true;
-    } else if let Some(previous) = s.held_record.as_deref() {
+    } else if let Some(previous) = s
+        .pending_context_record
+        .as_deref()
+        .or(s.held_record.as_deref())
+    {
         // CAS against the last observed active row so stale concurrent requests cannot overwrite terminal state.
         let check = next_record_check(s.record_check);
         commit_record(out, check, task::ttl_for(state), key_len, previous, &record)?;
@@ -2566,7 +2581,7 @@ fn record_task(
         s.pending_context = None;
         s.pending_context_record = None;
         let chain_context = if s.op.streams() {
-            context
+            context.as_deref()
         } else {
             seen_context
         }
@@ -2581,7 +2596,7 @@ fn record_task(
                 from_state: base_state,
                 state,
                 moved,
-                context: seen_context.map(str::to_owned),
+                context,
                 chain_context,
                 at: at_s,
             },
