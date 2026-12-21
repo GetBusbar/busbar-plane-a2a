@@ -208,3 +208,12 @@ fn go_releases_parsed_request_dom_before_upstream_rtt() {
         "go() must release the parsed request DOM before upstream RTT or streaming"
     );
 }
+
+#[test]
+fn request_path_modules_carry_busbar_request_path_marker_in_lib_rs() {
+    let src = include_str!("../lib.rs");
+    assert!(
+        src.contains("// busbar:request-path"),
+        "plane-agents/src/lib.rs must enable the busbar:request-path deny block on request-path modules"
+    );
+}

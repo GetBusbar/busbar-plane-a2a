@@ -148,3 +148,18 @@ fn run_input_preserves_extension_bytes_and_projects_typed_messages() {
     )
     .is_err());
 }
+
+#[test]
+fn stream_events_are_decoded_once_without_secondary_dom_parse() {
+    let input = RunSubmission::parse(INPUT).expect("run input");
+    let mut stream = input.into_stream();
+    let before = crate::json::PARSES.with(std::cell::Cell::get);
+    stream.push(EVENTS, |_| Ok(())).expect("valid stream");
+    stream.finish(|_| Ok(())).expect("complete stream");
+    let after = crate::json::PARSES.with(std::cell::Cell::get);
+    assert_eq!(
+        after - before,
+        0,
+        "RunStream must share the validated AG-UI event instead of re-parsing each SSE frame with json::parse"
+    );
+}
