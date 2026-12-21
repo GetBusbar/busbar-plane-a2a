@@ -47,9 +47,36 @@ pub(super) fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
 fn verified(a2a: &A2a) -> u64 {
     a2a.agents["vendor"]
         .verified
-        .lock()
+        .read()
         .expect("verified card")
         .at
+}
+
+#[test]
+fn cached_verified_paths_are_shared_without_cloning_under_read_lock() {
+    let a2a = a2a("cert_spki", "5s");
+    let agent = &a2a.agents["vendor"];
+    let parsed = crate::json::parse(
+        br#"{"supportedInterfaces":[{"protocolBinding":"JSONRPC","protocolVersion":"1.0","url":"https://agent.example/rpc"}]}"#,
+    )
+    .expect("card");
+    let paths = std::sync::Arc::new(crate::leg::Paths::of(&parsed));
+    agent.passed_at(
+        NOW,
+        crate::leg::declared(&parsed),
+        Some(std::sync::Arc::clone(&paths)),
+    );
+    let _concurrent_reader = agent.verified.read().expect("shared read lock");
+    let (_, first) = agent.cached(NOW + SECOND).expect("cached hit");
+    let (_, second) = agent.cached(NOW + 2 * SECOND).expect("cached hit");
+    assert!(std::sync::Arc::ptr_eq(
+        first.as_ref().expect("paths"),
+        &paths
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        second.as_ref().expect("paths"),
+        &paths
+    ));
 }
 
 #[test]
