@@ -195,3 +195,24 @@ fn a_send_reads_its_body_once_from_request_to_go() {
     );
     assert_eq!(p2 - p0, 1, "the body is read once, not again by go");
 }
+
+#[test]
+fn go_releases_parsed_request_dom_before_upstream_rtt() {
+    let a2a = plane();
+    let mut out = Reply::new();
+    let mut call = a2a
+        .read_call(&Seeded, &req(route::AGENT_RPC, RPC), SEND, &mut out)
+        .expect("read");
+    assert!(
+        call.read.is_some(),
+        "request should cache the parsed DOM until go() prepares the upstream body"
+    );
+    call.stage = Stage::Trusting;
+    let mut go_out = Reply::new();
+    a2a.go(&mut call, &mut go_out).expect("go");
+    assert!(!call.responded, "the valid send is forwarded");
+    assert!(
+        call.read.is_none(),
+        "go() must release the parsed request DOM before upstream RTT or streaming"
+    );
+}

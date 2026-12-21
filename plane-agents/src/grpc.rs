@@ -259,8 +259,9 @@ fn decode_message<M: prost::Message + Default>(bytes: &[u8]) -> Result<M, RpcFai
 }
 
 fn proto_json(message: &impl serde::Serialize) -> Result<sonic_rs::Value, RpcFail> {
-    let json = sonic_rs::to_vec(message).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
-    sonic_rs::from_slice(&json).map_err(|e| RpcFail::invalid_params(&e.to_string()))
+    crate::grpc_model::with_json(message, |json| {
+        sonic_rs::from_slice(json).map_err(|e| RpcFail::invalid_params(&e.to_string()))
+    })
 }
 /// The client leg's answer: one `lf.a2a.v1` message an agent answered `op` with, as its A2A 1.0 ProtoJSON.
 ///
@@ -320,10 +321,11 @@ where
     message
         .normal()
         .map_err(|_| invalid_answer("the agent's gRPC answer misses data its message requires"))?;
-    let json = sonic_rs::to_vec(&message)
-        .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))?;
-    let mut value: Value = sonic_rs::from_slice(&json)
-        .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))?;
+    let mut value: Value = crate::grpc_model::with_json(&message, |json| {
+        sonic_rs::from_slice(json)
+            .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))
+    })
+    .map_err(|_| invalid_answer("the agent's gRPC answer cannot be read as ProtoJSON"))?;
     // ProtoJSON omits the zero enum. A present TaskStatus with that state is indeterminate.
     if let Some(arm) = unspecified {
         let payload = if arm.is_empty() {

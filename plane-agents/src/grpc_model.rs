@@ -399,7 +399,7 @@ fn with_scratch<T>(then: impl FnOnce(&mut SecureVec) -> Result<T, RpcFail>) -> R
 }
 
 /// Serialize `value` into the thread's reused wiping JSON buffer and hand the text to `then`.
-fn with_json<T>(
+pub(crate) fn with_json<T>(
     value: &impl serde::Serialize,
     then: impl FnOnce(&[u8]) -> Result<T, RpcFail>,
 ) -> Result<T, RpcFail> {
