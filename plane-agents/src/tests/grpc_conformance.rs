@@ -807,6 +807,121 @@ fn non_terminal_update_uses_cas_and_never_overwrites_terminal_state() {
 }
 
 #[test]
+fn batched_state_transitions_preserve_pending_context() {
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+    let key = "task/public";
+    let (_, initial) = task::record_bound(
+        "public",
+        "vendor",
+        Some("submitted"),
+        "far",
+        Some(41),
+        None,
+        None,
+    );
+    let mut call = Call {
+        op: Op::Subscribe,
+        stage: Stage::Looking,
+        task: Some("public".into()),
+        ..Call::default()
+    };
+    let mut lookup = Reply::new();
+    lookup
+        .put_pod_tail(
+            tag::LOOKUP_HIT,
+            &LookupHit {
+                lookup: 0,
+                key_len: key.len() as u32,
+            },
+            &initial,
+        )
+        .expect("lookup");
+    a2a.core_answer(
+        &mut call,
+        plane::P_LOOKUP,
+        lookup.as_bytes(),
+        &mut Reply::new(),
+        &unhashed,
+        unexpected_push_nonce,
+    )
+    .expect("lookup answer");
+    assert!(call.held_context.is_none());
+
+    let mut out = Reply::new();
+    record_task(
+        &HOST,
+        &mut call,
+        &mut out,
+        task::Seen {
+            id: Some("far".into()),
+            context: Some("ctx-1".into()),
+            state: Some("working"),
+        },
+        None,
+    )
+    .expect("first transition introduces context");
+    record_task(
+        &HOST,
+        &mut call,
+        &mut out,
+        task::Seen {
+            id: Some("far".into()),
+            context: None,
+            state: Some("completed"),
+        },
+        None,
+    )
+    .expect("second transition omits context");
+
+    let commits: Vec<_> = Records::new(out.as_bytes())
+        .flatten()
+        .filter(|r| r.tag == tag::COMMIT)
+        .map(|commit| {
+            let (_, ops) = commit
+                .pod_tail::<plane::CommitRec>()
+                .expect("commit header");
+            let mut ops = Records::new(ops).map(|op| op.expect("op"));
+            let pred = ops.next().expect("predicate");
+            assert_eq!(pred.tag, generic::REC_PRED);
+            let (_, expected) = pred.pod_tail::<RecPredRec>().expect("pred");
+            let put = ops.next().expect("put");
+            assert_eq!(put.tag, generic::REC_PUT);
+            let (_, replacement) = put.pod_tail::<RecPutRec>().expect("put");
+            assert!(ops.next().is_none());
+            (expected.to_vec(), replacement.to_vec())
+        })
+        .collect();
+    assert_eq!(
+        commits.len(),
+        2,
+        "both transitions emit chained CAS commits"
+    );
+
+    let (pred1, put1) = &commits[0];
+    let (pred2, put2) = &commits[1];
+    assert_eq!(pred1, &initial);
+    assert_eq!(pred2, put1, "second CAS chains directly off first put");
+
+    let held1 = task::held(&put1[key.len()..]).expect("first persisted row");
+    assert_eq!(held1.state, Some("working"));
+    assert_eq!(held1.context.as_deref(), Some("ctx-1"));
+
+    let held2 = task::held(&put2[key.len()..]).expect("second persisted row");
+    assert_eq!(held2.state, Some("completed"));
+    assert_eq!(
+        held2.context.as_deref(),
+        Some("ctx-1"),
+        "batched transition omitting context must preserve pending context"
+    );
+    assert!(
+        call.pending_records
+            .values()
+            .all(|pending| pending.chain_context == "ctx-1"),
+        "stream chain transitions must retain pending context"
+    );
+}
+
+#[test]
 fn task_lookup_rejects_mismatched_tenant() {
     let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
     let (key_len, record) = task::record_bound(
