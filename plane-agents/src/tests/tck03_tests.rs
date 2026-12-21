@@ -3,9 +3,9 @@
 
 //! Unit tests for A2A 0.3 wire behavior: JSON-RPC 200 error envelopes, SSE stream errors, and ProtoJSON REST sends.
 
+use crate::json::{self, Value};
 use busbar_plugin_sdk::plane::{tag, Respond};
 use busbar_plugin_sdk::records::Records;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use super::parse_once_tests::{plane, req, Seeded};
 use super::{encode_call, Call};
@@ -22,7 +22,7 @@ fn answered(out: &Reply) -> (Option<u32>, Option<Value>) {
     let body = Records::new(out.as_bytes())
         .flatten()
         .find(|r| r.tag == tag::BODY)
-        .and_then(|r| sonic_rs::from_slice(r.body).ok());
+        .and_then(|r| json::from_slice(r.body).ok());
     (status, body)
 }
 
@@ -113,7 +113,7 @@ fn an_a2a_0_3_json_rpc_refusal_is_answered_200() {
         .strip_prefix(b"data: ")
         .and_then(|e| e.strip_suffix(b"\n\n"))
         .expect(&shown);
-    let error: Value = sonic_rs::from_slice(data).expect("the event is the JSON-RPC error");
+    let error: Value = json::from_slice(data).expect("the event is the JSON-RPC error");
     assert_eq!(code(Some(&error)), Some(-32001), "{shown}");
 
     let mut out = Reply::new();
@@ -173,7 +173,7 @@ fn an_a2a_0_3_http_json_protojson_send_is_forwarded_as_protojson() {
         .find(|r| r.tag == tag::UP_BODY)
         .expect("UP_BODY")
         .body;
-    let sent: Value = sonic_rs::from_slice(wire).expect("JSON");
+    let sent: Value = json::from_slice(wire).expect("JSON");
     let msg = sent.get("message").expect("message");
     assert!(
         msg.get("kind").is_none(),
@@ -238,7 +238,7 @@ fn an_a2a_0_3_http_json_protojson_send_is_forwarded_as_protojson() {
         .find(|r| r.tag == tag::UP_BODY)
         .expect("UP_BODY")
         .body;
-    let sent: Value = sonic_rs::from_slice(wire).expect("JSON");
+    let sent: Value = json::from_slice(wire).expect("JSON");
     let msg = sent.get("message").expect("message");
     assert!(msg.get("kind").is_none());
     assert_eq!(msg.get("task_id").and_then(|v| v.as_str()), Some("far-1"));
@@ -262,7 +262,7 @@ fn an_a2a_0_3_http_json_protojson_send_is_forwarded_as_protojson() {
         .find(|r| r.tag == tag::UP_BODY)
         .expect("UP_BODY")
         .body;
-    let sent: Value = sonic_rs::from_slice(wire).expect("JSON");
+    let sent: Value = json::from_slice(wire).expect("JSON");
     assert_eq!(
         sent.get("message")
             .and_then(|m| m.get("kind"))

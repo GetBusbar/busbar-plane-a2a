@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
+use crate::json::{self, Value};
 use crate::sunk::Sunk as Reply;
 use busbar_plugin_sdk::plane::{self, tag, EntitleAns, Respond, TrustAns};
 use busbar_plugin_sdk::records::{Records, Writer};
-use sonic_rs::{JsonValueTrait, Value};
 
 use super::{grant, unexpected_push_nonce, unhashed, Call, Stage, CHECK_GATE};
 use crate::json::Unread;
@@ -79,7 +79,7 @@ fn body(out: &Reply) -> Value {
         .flatten()
         .find(|r| r.tag == tag::BODY)
         .expect("the caller is answered");
-    sonic_rs::from_slice(body.body).expect("the body is JSON")
+    json::from_slice(body.body).expect("the body is JSON")
 }
 
 fn count(out: &Reply, wanted: u16) -> usize {

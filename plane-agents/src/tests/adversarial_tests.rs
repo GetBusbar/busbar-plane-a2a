@@ -3,8 +3,6 @@
 
 //! Adversarial and malformed client-input tests for the plane's protocol parser.
 
-use sonic_rs::JsonValueTrait;
-
 use crate::proto::{error_body, message_task, parse_rest, Binding, Op, Parsed, RpcFail};
 use crate::task::{heard, Seen};
 
@@ -34,7 +32,7 @@ fn rpc(method: &str, params: &str) -> Vec<u8> {
 }
 
 fn id_text(f: &RpcFail) -> Option<String> {
-    f.id.as_ref().map(|v| sonic_rs::to_string(v).unwrap())
+    f.id.as_ref().map(|v| crate::json::to_string(v).unwrap())
 }
 
 fn json(body: &[u8]) -> serde_json::Value {
@@ -150,7 +148,7 @@ fn conformance_rpc_valid_ids_are_preserved_on_success() {
             parsed
                 .rpc_id
                 .as_ref()
-                .map(|v| sonic_rs::to_string(v).unwrap())
+                .map(|v| crate::json::to_string(v).unwrap())
                 .as_deref(),
             Some(id)
         );
@@ -158,7 +156,7 @@ fn conformance_rpc_valid_ids_are_preserved_on_success() {
     let parsed = parse_rpc(br#"{"jsonrpc":"2.0","method":"tasks/get","params":{"id":"t1"}}"#)
         .expect("notification");
     assert_eq!(
-        parsed.rpc_id.map(|v| sonic_rs::to_string(&v).unwrap()),
+        parsed.rpc_id.map(|v| crate::json::to_string(&v).unwrap()),
         None
     );
 }
@@ -505,6 +503,6 @@ fn a_task_reference_that_is_not_a_string_is_not_a_task() {
     let p = parse_rpc(&rpc("SendMessage", r#"{"message":{"taskId":{"a":1}}}"#)).expect("parsed");
     assert_eq!(p.task, None);
     assert!(rest_message_task(br#"{"message":{"taskId":7}}"#).is_none());
-    let v: sonic_rs::Value = sonic_rs::from_str(r#"{"id":5}"#).unwrap();
+    let v = crate::json::from_str(r#"{"id":5}"#).unwrap();
     assert!(v.get("id").and_then(|x| x.as_str()).is_none());
 }

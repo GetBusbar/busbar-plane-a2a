@@ -3,8 +3,6 @@
 
 //! Unit tests for task record encoding, event chain entries, and Busbar-minted task ID translation.
 
-use sonic_rs::JsonValueTrait;
-
 use crate::proto::Op;
 use crate::task::{
     chain_key, event_entry, event_kind, event_to_caller, heard, held, is_terminal, mint, record,

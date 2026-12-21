@@ -167,7 +167,6 @@ fn stream_events_are_decoded_once_without_secondary_dom_parse() {
 #[test]
 fn top_level_keys_and_compact_json_match_dom_oracle() {
     use super::stream::{compact_json_into, top_level_keys_allowed};
-    use sonic_rs::JsonContainerTrait;
 
     let keys: &[&str] = &["messageId", "delta"];
     let cases = [
@@ -194,7 +193,7 @@ fn top_level_keys_and_compact_json_match_dom_oracle() {
         let mut compacted = Vec::new();
         compact_json_into(raw, &mut compacted);
         assert!(!compacted.contains(&b'\n') && !compacted.contains(&b'\r'));
-        assert_eq!(compacted, sonic_rs::to_vec(&dom).unwrap());
+        assert_eq!(compacted, crate::json::to_vec(&dom).unwrap());
         assert_eq!(crate::json::parse(&compacted).unwrap(), dom);
     }
 }

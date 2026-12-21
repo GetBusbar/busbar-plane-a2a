@@ -157,11 +157,11 @@ fn state_answer(verdict: u32, approved: Option<[u8; 32]>) -> Vec<u8> {
     answer_of(CHECK, verdict, items.as_bytes())
 }
 
-fn json(report: &[u8]) -> sonic_rs::Value {
-    sonic_rs::from_slice(report).unwrap()
+fn json(report: &[u8]) -> crate::json::Value {
+    crate::json::from_slice(report).unwrap()
 }
 
-fn text<'a>(report: &'a sonic_rs::Value, name: &str) -> Option<&'a str> {
+fn text<'a>(report: &'a crate::json::Value, name: &str) -> Option<&'a str> {
     report.get(name).and_then(|value| value.as_str())
 }
 
@@ -297,7 +297,6 @@ fn a_verdict_other_than_verified_is_an_error_and_nothing_is_sighted() {
             "verdict {verdict}: the failure is named"
         );
         assert_eq!(text(&report, "fingerprint"), None, "verdict {verdict}");
-        use sonic_rs::JsonValueTrait;
         assert_eq!(
             report.get("approvable").and_then(|v| v.as_bool()),
             Some(false)
@@ -346,7 +345,6 @@ fn a_verified_card_is_then_sighted_and_its_state_asked() {
     let report = json(&report);
     assert_eq!(text(&report, "state"), Some("pending"));
     assert_eq!(text(&report, "fingerprint"), Some(hex(&digest).as_str()));
-    use sonic_rs::JsonValueTrait;
     assert_eq!(
         report.get("approvable").and_then(|v| v.as_bool()),
         Some(true)
@@ -376,7 +374,6 @@ fn an_unpinned_agent_is_never_sighted_and_reported_pending_not_approvable() {
     assert!(out.as_bytes().is_empty());
     let report = json(&body);
     assert_eq!(text(&report, "state"), Some("pending"));
-    use sonic_rs::JsonValueTrait;
     assert_eq!(
         report.get("approvable").and_then(|v| v.as_bool()),
         Some(false)

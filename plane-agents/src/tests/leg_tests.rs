@@ -611,11 +611,11 @@ fn non_object_data_is_unrepresentable_on_a_legacy_leg() {
         assert_eq!(reply["error"]["code"], -32006);
         assert!(reply.get("result").is_none());
 
-        let tagged: Value = sonic_rs::from_str(&format!(r#"{{"kind":"data","data":{value}}}"#))
+        let tagged: Value = crate::json::from_str(&format!(r#"{{"kind":"data","data":{value}}}"#))
             .expect("legacy part");
         assert!(matches!(output_part(&tagged), crate::output::Part::Unread));
         let untagged: Value =
-            sonic_rs::from_str(&format!(r#"{{"data":{value}}}"#)).expect("v1 part");
+            crate::json::from_str(&format!(r#"{{"data":{value}}}"#)).expect("v1 part");
         assert!(matches!(
             output_part(&untagged),
             crate::output::Part::Data { .. }
@@ -1352,7 +1352,7 @@ fn output_parts_never_silently_drop_unknown_or_ambiguous_content() {
         r#"{"text":"safe","raw":"c2VjcmV0"}"#,
         r#"{"file":{"uri":"https://secret","bytes":"c2VjcmV0"}}"#,
     ] {
-        let read: Value = sonic_rs::from_str(part).unwrap();
+        let read: Value = crate::json::from_str(part).unwrap();
         assert!(matches!(output_part(&read), crate::output::Part::Unread));
     }
 }

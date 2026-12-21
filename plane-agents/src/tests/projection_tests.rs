@@ -3,7 +3,7 @@
 
 //! Hook request projection and rewrite tests.
 
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use crate::json::{self, Value};
 
 use crate::projection::{
     self, project, rewritten, same_params, with_params, Params, Projection, Unfit,
@@ -32,7 +32,7 @@ fn projected(binding: Binding, op: Op, body: &[u8]) -> Option<Projection> {
 }
 
 fn content(conversation: &[u8]) -> String {
-    let value: Value = sonic_rs::from_slice(conversation).expect("the conversation is JSON");
+    let value: Value = json::from_slice(conversation).expect("the conversation is JSON");
     let messages = value["messages"].as_array().expect("a messages list");
     assert_eq!(messages.len(), 1, "one turn");
     assert_eq!(messages[0]["role"].as_str(), Some("user"));

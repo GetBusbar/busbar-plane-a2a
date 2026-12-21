@@ -636,7 +636,7 @@ fn sse_line_endings_preserve_event_order_and_caller_ids_across_chunks() {
                 .expect("SSE data");
             assert_eq!(lines.next(), Some(""));
             assert_eq!(lines.next(), None);
-            let data: Value = sonic_rs::from_str(data).expect("JSON-RPC answer");
+            let data: Value = crate::json::from_str(data).expect("JSON-RPC answer");
             assert_eq!(data["id"].as_u64(), Some(7));
             assert_eq!(data["result"]["task"]["id"].as_str(), Some("caller-task"));
             assert_eq!(
@@ -1058,14 +1058,14 @@ fn rest_v1_create_then_get_finds_tenanted_task() {
         }),
     )
     .expect("cross-binding REST v1 GetTask must not fail held-tenant mismatch");
-    let rpc: Value = sonic_rs::from_slice(&sent.body).expect("jsonrpc outbound body");
+    let rpc: Value = crate::json::from_slice(&sent.body).expect("jsonrpc outbound body");
     assert_eq!(
         rpc["params"]["tenant"].as_str(),
         Some("acme"),
         "JSON-RPC v1 outbound must carry the bound tenant"
     );
 
-    let card: Value = sonic_rs::from_slice(
+    let card: Value = crate::json::from_slice(
         br#"{"supportedInterfaces":[{"url":"https://agent.example/a2a","protocolBinding":"HTTP+JSON","protocolVersion":"1.0"}]}"#,
     )
     .expect("REST 1.0 card");
