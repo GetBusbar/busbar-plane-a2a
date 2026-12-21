@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! An agent card's signatures, put to core's verification (docs/a2a.md "What Busbar verifies"; A2A v1.0
-//! `AgentCardSignature`: a detached JWS over the card's RFC 8785 canonical JSON without its `signatures`
-//! member). What is signed is the plane's to say; whether it is signed by the operator's out-of-band root is
-//! core's: the plane states TRUST(TRUST_VERIFY) with the payload and the signatures and never sees the root,
-//! never picks the algorithm and never decides authenticity.
+//! RFC 8785 (JCS) canonicalization for A2A `AgentCardSignature` verification via core's `TRUST(TRUST_VERIFY)`.
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
@@ -14,36 +10,24 @@ use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 
 use crate::wire::OutSink;
 
-/// The card member that holds its signatures, and is not itself signed.
 const SIGNATURES: &str = "signatures";
 
-/// The card is not one JSON document within the plane's nesting bound.
 pub(crate) const NOT_JSON: &str = "the agent's card is not JSON";
-/// The card is JSON but not an object.
 pub(crate) const NOT_OBJECT: &str = "the agent's card is not a JSON object";
-/// One object names a member twice: which of the two was signed is not knowable.
 pub(crate) const DUPLICATE: &str =
     "the agent's card names one member twice, so what was signed is ambiguous";
-/// A number that has no canonical form (RFC 8785 3.2.2.3: finite IEEE 754 doubles only).
 pub(crate) const NUMBER: &str = "the agent's card holds a number that has no canonical form";
-/// No `signatures` member, or an empty one.
 pub(crate) const UNSIGNED: &str =
     "the agent's card carries no signatures; an agent pinned by jws_issuer_key must sign its card";
-/// `signatures` is not an array.
 pub(crate) const NOT_ARRAY: &str = "the agent's card `signatures` member is not an array";
 
-/// What [`ask`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
-    /// TRUST(TRUST_VERIFY) is stated; core's answer follows.
     Put,
-    /// Nothing was stated: the card cannot be verified, for this reason. It is a failed sighting.
     Refused(&'static str),
 }
 
-/// The bytes the card's signatures sign: its RFC 8785 canonical JSON without its top-level `signatures`
-/// member. A 1.0 card first applies §8.4.1 field presence to its declared fields. Legacy cards use JCS
-/// over the members as received.
+// RFC 8785 canonical JSON without top-level `signatures` (applying A2A v1.0 §8.4.1 default omission on 1.0 cards).
 pub(crate) fn payload(card: &Value) -> Result<Vec<u8>, &'static str> {
     if !card.is_object() {
         return Err(NOT_OBJECT);
@@ -58,7 +42,6 @@ pub(crate) fn payload(card: &Value) -> Result<Vec<u8>, &'static str> {
     Ok(out.into_bytes())
 }
 
-/// Core receives the original candidate array, including every unprotected header.
 fn signatures<'a>(parsed: &Value, card: &'a [u8]) -> Result<sonic_rs::LazyValue<'a>, &'static str> {
     let member = parsed.get(SIGNATURES).ok_or(UNSIGNED)?;
     let Some(array) = member.as_array() else {
@@ -70,9 +53,6 @@ fn signatures<'a>(parsed: &Value, card: &'a [u8]) -> Result<sonic_rs::LazyValue<
     sonic_rs::get_from_slice(card, [SIGNATURES]).map_err(|_| NOT_JSON)
 }
 
-/// State TRUST(TRUST_VERIFY) for `agent`'s `card` under `check`: TR_PARTY the agent, TR_PAYLOAD
-/// [`payload`], TR_SIGNATURES [`signatures`]. Nothing is stated for a card that cannot be verified
-/// ([`Asked::Refused`]): a card with no signatures is a failed sighting without asking.
 pub(crate) fn ask(
     out: &mut dyn OutSink,
     agent: &str,
@@ -268,8 +248,7 @@ fn canonical(out: &mut String, value: &Value, field: Field) -> Result<(), &'stat
     Ok(())
 }
 
-/// A JSON string as RFC 8785 3.2.2.2 writes it: `"` and `\` escaped, the five short control escapes, every
-/// other control character as a lowercase `\u00xx`, everything else as itself.
+// RFC 8785 §3.2.2.2 string escaping.
 fn string(out: &mut String, text: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
@@ -295,8 +274,7 @@ fn string(out: &mut String, text: &str) {
     out.push('"');
 }
 
-/// A number as RFC 8785 3.2.2.3 writes it: the ECMAScript `Number.prototype.toString` of the IEEE 754 double
-/// (shortest round-trip digits; plain notation for exponents from -6 to 20, else `d.ddde±n`; `-0` as `0`).
+// RFC 8785 §3.2.2.3 (ECMAScript `Number.prototype.toString` formatting for finite IEEE 754 doubles).
 fn number(out: &mut String, value: f64) -> Result<(), &'static str> {
     if !value.is_finite() {
         return Err(NUMBER);

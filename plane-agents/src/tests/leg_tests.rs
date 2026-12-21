@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The client legs' pure maps (docs/a2a.md "Reaching an agent over the binding its card declares"): which leg a
-//! card declares, which one a call goes out on, every relayed call spelled on every leg byte for byte as the XD-5
-//! cases' far ends take it (`vendor_spec/xdialect/cases`, whose request units these lengths are), and the agents'
-//! answers read back into each relay form.
+//! Pure tests for cross-binding/version leg selection, request encoding, and response decoding.
 
 use super::*;
 use busbar_plugin_sdk::records::{tag as generic, Records};
@@ -134,7 +131,7 @@ fn a_send_is_spelled_on_every_leg_as_the_case_far_ends_take_it() {
         let sent = on(GRPC_V10);
         assert_eq!(sent.path, "/lf.a2a.v1.A2AService/SendMessage");
         assert_eq!(sent.content_type, Some("application/grpc"));
-        // The XD-5 case's own message: SendMessageRequest{message{m-1, ctx-1, ROLE_USER, [text hello]}}, framed.
+        // SendMessageRequest{message{m-1, ctx-1, ROLE_USER, [text hello]}}, framed.
         let mut message = vec![0x12, 0x17, 0x0a, 3];
         message.extend_from_slice(b"m-1");
         message.extend_from_slice(&[0x12, 5]);
@@ -518,9 +515,6 @@ fn a_send_s_configuration_maps_blocking_to_return_immediately() {
     );
 }
 
-/// An A2A 0.3 part names its kind (A2A 0.3.0 section 6.5): one that names none, or another word, is refused
-/// InvalidParams, never read by the members it carries into another version's part (a2a-tck 0.3
-/// `test_unsupported_part_kind`).
 #[test]
 fn an_a2a_0_3_part_that_names_no_kind_is_invalid_params() {
     for part in [
@@ -808,8 +802,7 @@ fn translated_grpc_failures_retain_the_transport_refusal() {
 
 #[test]
 fn grpc_error_info_is_dropped_and_the_status_alone_decides_the_error() {
-    // 5105574: the agent's grpc-message and grpc-status-details-bin never reach the caller, so an ErrorInfo
-    // reason does not refine the status: the caller reads the status's own A2A error and its fixed sentence.
+    // Upstream grpc-message and grpc-status-details-bin never reach the caller; status alone picks the A2A error.
     for (code, head, (expected, http, message)) in [
         (
             -32008,
@@ -1518,7 +1511,7 @@ fn each_answer_writer_renders_ir_with_the_source_bytes_withheld() {
         answer.head(200, None, &[]);
         answer.body(&bytes, &mut Vec::new());
         if target == GRPC_V10 {
-            // A gRPC answer completes only with an explicit grpc-status (5459644).
+            // A gRPC answer completes only with an explicit grpc-status trailer.
             let mut trailers = busbar_plugin_sdk::records::Reply::new();
             busbar_plugin_sdk::records::Writer::put_pair(
                 &mut trailers,
@@ -1572,8 +1565,7 @@ fn same_leg_gate_preserves_event_fields_and_projects_all_data_lines() {
 
 #[test]
 fn same_leg_unknown_fields_and_malformed_json_are_explicitly_unread() {
-    // PLUG-A2A-SAME-LEG-SCREEN (2A-sec ruling a): a shape the translated reader accepts travels unchanged, its
-    // unknown members unread; each payload is one its operation takes (GetTask: a bare task; Send: one arm).
+    // Accepted shapes pass through unchanged with unknown fields marked unread.
     for (op, bytes) in [
         (
             Op::Send,
@@ -1663,8 +1655,8 @@ fn same_leg_screen_refuses_repeated_keys_and_ambiguous_events() {
 
 #[test]
 fn unread_siblings_leave_recognized_text_in_the_same_window() {
-    // One payload arm: a task beside a message is an ambiguous wrapper the same-leg screen refuses
-    // (PLUG-A2A-SAME-LEG-SCREEN); the unread siblings here are the task's `history` and a part's `raw`.
+    // A task beside a message is refused as ambiguous; the unread siblings
+    // exercised here are `history` and a part's `raw` field.
     let payload = br#"{"result":{"task":{"id":"t","status":{"state":"working","message":{"parts":[{"text":"message text"}]}},"history":false,"artifacts":[{"parts":[{"text":"artifact text","raw":"AAAA"}]}]}}}"#;
     let mut answer = Answer::new(Op::Send, JSONRPC_V10, JSONRPC_V10, Some("1"));
     answer.screen_output();

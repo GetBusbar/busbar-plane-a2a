@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The A2A suite's control leg (2A H2 at PM-INBOX 20955): the pinned a2a-tck against its own
-//! reference SUT must fail EXACTLY the cases of testing/conformance/baselines/a2a-tck-control.json,
-//! with their messages, and nothing else. The baseline applies to the control leg only; the subject
-//! is judged on every MUST with zero failures. The driver's control logic lives in
-//! examples/a2a_conformance/control.rs and is included here as it is.
+//! Unit tests for `examples/a2a_conformance/control.rs`: baseline matching, report parsing, and `BINDINGS` selection.
 
 #[path = "../examples/a2a_conformance/control.rs"]
 mod control;
@@ -15,7 +11,6 @@ mod tally;
 use control::{baseline, counts, failures, held, keyed, report, BASELINE_TEXT, TCK_REF};
 use tally::Counts;
 
-/// The push case the 38ab89eb pin failed on the reference (FAILED_PRECONDITION is an accepted status from 5e6f37c on).
 const PUSH: &str = "tests/compatibility/grpc/test_status_codes.py::TestGrpcStatusCodes::test_push_not_supported_returns_unimplemented";
 const PUSH_RENAMED: &str = "tests/compatibility/grpc/test_status_codes.py::TestGrpcStatusCodes::test_push_not_supported_returns_expected_error";
 const CORE_SEND_GRPC: &str = "tests/compatibility/core_operations/test_requirements.py::test_must_requirement[CORE-SEND-003-grpc]";
@@ -28,7 +23,7 @@ const VERSION: &str = "tests/compatibility/grpc/test_status_codes.py::TestGrpcSt
 const CT_HTTP: &str = "tests/compatibility/http_json/test_http_status.py::TestHttpJsonStatusCodes::test_content_type_not_supported_returns_expected_error";
 const OLD_PIN: &str = "38ab89eb41e9b309c1ac0a75c8de4962d08bf546";
 
-/// Captured pytest `-q` output of the direct, no-Busbar run at 5e6f37c against reference a2a-sdk 1.1.2.
+// Captured pytest `-q` output at 5e6f37c against reference a2a-sdk 1.1.2.
 const REFERENCE_RUN: &str = "\
 FAILED REQUIREMENTS:
   x CORE-SEND-003
@@ -147,8 +142,6 @@ fn the_control_goes_red_when_a_baseline_case_stops_failing() {
 
 #[test]
 fn the_push_case_the_old_pin_failed_is_no_longer_a_baseline_failure() {
-    // 5e6f37c accepts FAILED_PRECONDITION for PushNotificationNotSupportedError (tck/requirements/base.py), which is
-    // what the reference SDK answers, so it must pass; a failure of it now is a new failure and goes red.
     let b = baseline(BASELINE_TEXT).expect("baseline");
     let mut run = failures(REFERENCE_RUN);
     run.push((
@@ -210,10 +203,7 @@ fn the_report_carries_the_suites_counts_and_both_controls() {
     assert!(none["controls"]["baseline"].is_null());
 }
 
-/// The kit adds every registry requirement it cannot automate as `MANUAL` (tck/reporting/aggregator.py
-/// `_add_untested_requirements`; at 5e6f37c2 seven MUST rows, CARD-SIGN-001..004 among them). That is the kit's
-/// own neutral word, as SKIPPED and NOT TESTED are: a strict run over such a report is read, never refused as
-/// malformed. A word the kit never writes is still refused, and a report with nothing executed still is.
+// `MANUAL` is emitted by upstream `tck/reporting/aggregator.py` for non-automated requirements.
 #[test]
 fn a_manual_must_row_is_the_kits_own_neutral_verdict() {
     let per = |rows: serde_json::Value| rows.as_object().expect("an object").clone();
@@ -243,9 +233,6 @@ fn a_manual_must_row_is_the_kits_own_neutral_verdict() {
         .contains("no executed requirement"));
 }
 
-/// Ruling #39.2: the control leg (the kit against its own reference) is control health, published in the report
-/// as `controls.control`, and never fails the subject's verdict. The a2a row's verdict and exit are the negative
-/// control's and the 1.0 subject's alone; the 0.3 kit is the a2a-0.3 row's, never folded into this one.
 #[test]
 fn a_red_control_leg_is_control_health_and_never_decides_the_a2a_verdict() {
     assert!(!control::decides("a2a", "control"));
@@ -254,9 +241,6 @@ fn a_red_control_leg_is_control_health_and_never_decides_the_a2a_verdict() {
     assert!(control::decides("a2a", "instrument"));
 }
 
-/// Ruling #39.2 holds for the a2a-0.3 row too: its control (the 0.3 kit against its own unmodified reference, which
-/// declares no HTTP+JSON interface, so every rest category errs "No supported transports") is control health,
-/// published and never the row's verdict; the negative control and the subject decide.
 #[test]
 fn a_red_control_leg_is_control_health_and_never_decides_the_a2a_0_3_verdict() {
     assert!(!control::decides("a2a-0.3", "control"));
@@ -264,9 +248,6 @@ fn a_red_control_leg_is_control_health_and_never_decides_the_a2a_0_3_verdict() {
     assert!(control::decides("a2a-0.3", "subject"));
 }
 
-/// `BINDINGS` unset (or empty) is every binding, exactly as before the selector: the 1.0 kit over
-/// `jsonrpc,http_json,grpc`, ACTS over `all` (subject and control) with its raw row on JSON-RPC, and no selector
-/// line, verdict field or baseline change.
 #[test]
 fn bindings_unset_judges_every_binding_as_before() {
     for suite in ["a2a", "a2a-0.3", "a2a-acts", "a2a-compliance"] {
@@ -288,10 +269,6 @@ fn bindings_unset_judges_every_binding_as_before() {
     assert_eq!(b.cases.len(), 8);
 }
 
-/// `BINDINGS=grpc` drives only the gRPC binding of the subject: the 1.0 kit with `--transport grpc`, ACTS with
-/// `--transport grpc`. The TCK control runs that same subset (control health, ruling #39.2). ACTS's control adds
-/// JSON-RPC only because its negative control needs a reference pass of JSON-RPC's envelope case. The driver
-/// prints one line naming the selection and every transport argument, and the verdict records it.
 #[test]
 fn bindings_grpc_drives_only_the_grpc_legs_and_says_so() {
     for suite in ["a2a", "a2a-acts"] {
@@ -340,8 +317,6 @@ fn bindings_grpc_drives_only_the_grpc_legs_and_says_so() {
     );
 }
 
-/// The control under `BINDINGS=grpc` is judged against the baseline's gRPC cases only (`--transport grpc`
-/// emits only those failures), so the grpc-only subset holds against a `--transport grpc` reference run.
 #[test]
 fn bindings_grpc_keeps_the_control_baseline_consistent() {
     let b = control::Bindings::Grpc.subset(baseline(BASELINE_TEXT).unwrap());
@@ -354,8 +329,6 @@ fn bindings_grpc_keeps_the_control_baseline_consistent() {
     assert!(held(&b, &grpc_failures).is_ok());
 }
 
-/// An unknown selector, or one naming a binding the suite does not run (A2A 0.3 over gRPC is not spoken;
-/// a2a-compliance is JSON-RPC only), fails the driver loudly and never runs everything.
 #[test]
 fn bindings_unknown_or_unspoken_fail_loudly() {
     for raw in ["rest", "GRPC", "grpc,jsonrpc", "all", "jsonrpc", " grpc"] {

@@ -49,8 +49,6 @@ pub(crate) use params_v10::{
     check as check_params_v10, check_history_query as check_history_query_v10,
 };
 
-/// The refusal of a gRPC call that names an A2A version other than 1.x in `a2a-version` (docs/a2a.md "The three
-/// bindings"): the line serves `lf.a2a.v1`, A2A 1.0, only. A call that names none is a 1.0 call.
 pub(crate) fn grpc_version(version: Option<&[u8]>) -> Option<RpcFail> {
     let version = version?.trim_ascii();
     (!version.is_empty()
@@ -72,7 +70,6 @@ impl Input {
     }
 }
 
-/// The upstream task id and bound A2A 1.0 tenant resolved from a caller's task record.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TaskBinding<'a> {
     pub(crate) far: &'a str,
@@ -145,8 +142,6 @@ pub(crate) fn bytes_of(j: &J<'_>) -> Result<Vec<u8>, RpcFail> {
     sonic_rs::to_vec(j).map_err(|e| RpcFail::invalid_params(&e.to_string()))
 }
 
-/// One call as the agent's leg takes it: method, the path after the agent's base (empty: the base itself), the
-/// body's content type (none: no body) and the body.
 #[derive(Debug)]
 pub(crate) struct Outbound {
     pub(crate) method: &'static str,

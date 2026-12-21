@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin-CI subject boots core's test-harness build, which links no store, no secret source, no
-//! admin-token provider and no outbound HTTP carrier. Every module the subject's settings name
-//! (`store: { module: memory }`, `signing_key: { file: ... }`, the `admin-tokens` identity provider) and
-//! the HTTP carrier the agent is dialled over must be a companion pack the job hands over and the subject
-//! drops in; a missing one is a subject that boots under no registration form (pipeline 70779:
-//! "store.module has no admitted bootstrap image for module `memory`").
+//! Verifies every companion plugin required by the test-harness subject config is listed in `testing/conformance/plugins`.
 
-/// The list the conformance job reads (busbar-release gate.rs `companions`).
 const LISTED: &str = include_str!("../../testing/conformance/plugins");
 
-/// What the subject's settings (examples/a2a_conformance/main.rs `config`) need from a companion.
 const NEEDED: [(&str, &str); 5] = [
     ("busbar-store-memory", "store: { module: memory }"),
     ("busbar-secret-file", "auth.signing_key: { file: ... }"),
@@ -29,7 +22,6 @@ const NEEDED: [(&str, &str); 5] = [
     ),
 ];
 
-/// One repository per line; whole-line `#` comments.
 fn listed() -> Vec<&'static str> {
     LISTED
         .lines()

@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The suite's signature and its one secret, each made by the party it stands in for.
-//!
-//! THE ISSUER'S. busbar refuses to approve a registration with no authenticity root, and the TLS
-//! roots need a certificate the platform trusts; a JWS-signed card (A2A 8.4) is the root a vendor
-//! with no PKI relationship offers. The vendor front signs the backend's card with an Ed25519 key it
-//! generates (detached JWS over the RFC 8785 canonical card, `signatures` removed), and the operator
-//! pins that key (`pin.mechanism: jws_issuer_key`). busbar verifies the whole thing itself.
-//!
-//! THE OPERATOR'S. The admin API is reached with the deployment's operator token (the
-//! `admin-tokens` provider holds only its SHA-256), generated here per run and never written out.
-//! The caller's audience-bound key is minted by busbar itself over that API (`audience` on
-//! `POST /api/v1/admin/keys`): this suite signs no key.
+//! Conformance-fixture JWS card signing (A2A 8.4, Ed25519 over RFC 8785 JCS) and operator token generation.
 
 use std::io::Read as _;
 
@@ -452,14 +441,12 @@ impl Issuer {
         })
     }
 
-    /// The issuer key as the operator pins it: base64 DER SubjectPublicKeyInfo.
     pub(crate) fn key_info(&self) -> String {
         let mut der = ED25519_KEY_INFO_PREFIX.to_vec();
         der.extend_from_slice(self.pair.public_key());
         STANDARD.encode(der)
     }
 
-    /// Replace `card`'s `signatures` with this issuer's one detached JWS over the rest of it.
     pub(crate) fn sign_card(&self, card: &mut Value) -> Result<(), String> {
         let Some(map) = card.as_object_mut() else {
             return Err("the backend's card is not a JSON object".to_owned());
@@ -481,9 +468,7 @@ impl Issuer {
     }
 }
 
-/// RFC 8785 canonical JSON of `v`, appended to `out`: members sorted by their UTF-16 code units,
-/// no whitespace, strings in JSON's shortest escaping. A card carries integers only; any other
-/// number is refused rather than guessed at.
+// RFC 8785 canonical JSON; refuses non-integer numbers rather than guessing serialization.
 fn jcs(v: &Value, out: &mut String) -> Result<(), String> {
     match v {
         Value::Null => out.push_str("null"),
@@ -530,7 +515,6 @@ fn jcs(v: &Value, out: &mut String) -> Result<(), String> {
     Ok(())
 }
 
-/// `bytes` random bytes from the system's generator, as lowercase hex: the operator token.
 pub(crate) fn random_hex(bytes: usize) -> Result<String, String> {
     let mut buf = vec![0_u8; bytes];
     fill_random(&mut buf)?;

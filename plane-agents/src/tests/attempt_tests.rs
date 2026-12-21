@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The one thing a plane says about an upstream attempt: a fact for core to decide on (IF 8.6 ATTEMPT).
+//! Upstream attempt fact reporting tests.
 
 use busbar_plugin_sdk::plane::{
     ATT_HARD, ATT_OK, ATT_RELAY, ATT_RETRY, FC_AUTH, FC_CLIENT, FC_NONE,

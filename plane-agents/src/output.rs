@@ -7,8 +7,7 @@
 use serde::Serialize;
 use sonic_rs::Value;
 
-/// A content part after its binding has read it. File content remains unread: stating a URL or
-/// base64 does not mean a policy has screened the resource's contents.
+// File parts stay marked unread because naming a URI or base64 payload does not screen its content.
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Part<'a> {
@@ -40,13 +39,11 @@ impl Part<'_> {
     }
 }
 
-/// A message's content, with no binding or version spelling.
 #[derive(Debug, Serialize)]
 pub(crate) struct Message<'a> {
     pub(crate) parts: Vec<Part<'a>>,
 }
 
-/// An artifact's content. Names and descriptions are content too.
 #[derive(Debug, Serialize)]
 pub(crate) struct Artifact<'a> {
     pub(crate) name: Option<&'a str>,
@@ -54,7 +51,6 @@ pub(crate) struct Artifact<'a> {
     pub(crate) parts: Vec<Part<'a>>,
 }
 
-/// One semantic answer/event, independent of its envelope or transport.
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Answer<'a> {
@@ -85,7 +81,6 @@ pub(crate) enum Answer<'a> {
 }
 
 impl Answer<'_> {
-    /// Whether any client content is outside what a text/data gate can screen.
     pub(crate) fn unread(&self) -> bool {
         fn parts(parts: &[Part<'_>]) -> bool {
             parts.iter().any(Part::unread)
@@ -112,8 +107,6 @@ impl Answer<'_> {
         }
     }
 
-    /// Serialize a complete semantic answer; callers combine these into exactly one OUTPUT per
-    /// piece invocation, beside its client records. The destination belongs to that operation.
     pub(crate) fn write(&self, destination: &mut Vec<u8>) -> Result<(), sonic_rs::Error> {
         sonic_rs::to_writer(&mut *destination, self)?;
         destination.push(b'\n');

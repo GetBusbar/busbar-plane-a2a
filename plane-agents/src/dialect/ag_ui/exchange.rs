@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A selected AG-UI attempt on MIN-3. Routing, entitlement and destination selection precede open.
+//! Single AG-UI upstream exchange after routing, entitlement, and destination selection.
 use busbar_plugin_sdk::fail::{failed, Fail};
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::typed::plane::Sink;
@@ -14,23 +14,18 @@ use crate::wire::OutSink;
 use crate::{json, wire, CLASS_REQUEST_BYTES, CLASS_RESPONSE_BYTES};
 
 const SSE: &str = "text/event-stream";
-const MAX_OUTPUT: usize = 4 * 1024 * 1024; // MIN-3 OUTPUT record limit.
-/// The response head pair a useChat client reads to know the body is a UI message stream v1.
+const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 const UI_MESSAGE_STREAM: (&str, &[u8]) = ("x-vercel-ai-ui-message-stream", b"v1");
 
-/// Exchange zero for an already selected AG-UI registration. Each instance owns one attempt.
+/// Exchange state for one AG-UI upstream attempt.
 pub struct RunExchange {
     stream: Option<RunStream>,
     head: Option<(u16, String)>,
     committed: bool,
     screen: bool,
-    /// The useChat line's translator; None on the AG-UI run line, which relays the frames as they came.
     chat: Option<Transcoder>,
     sent: u64,
-    /// Upstream body bytes: what the agent sent, on either line.
     received: u64,
-    /// The (request, response) bytes last stated as LEDGER totals, so they are restated only when they moved;
-    /// None until the first statement.
     stated: Option<(u64, u64)>,
 }
 
@@ -39,7 +34,7 @@ struct Piece {
     body: Vec<u8>,
     output: Vec<u8>,
     unread: bool,
-    /// A verified frame was accepted in this piece (the commit point, even when the chat line drops it).
+    // Marks the commit point once a verified frame is accepted, even if chat transcoding drops it.
     seen: bool,
 }
 
@@ -56,8 +51,6 @@ impl Piece {
         self.unread |= unread;
     }
 
-    /// The client bytes are the frame itself on the run line and its UI message stream chunks on the
-    /// chat line. The projection is always the AG-UI frame's.
     fn frame(&mut self, frame: RunFrame<'_>, screen: bool, chat: Option<&mut Transcoder>) {
         self.seen = true;
         match chat {
@@ -71,8 +64,6 @@ impl Piece {
 }
 
 impl RunExchange {
-    /// Write the POST records for a resolved target. Core supplies the connector and credential.
-    /// `line` is the caller's wire: the AG-UI run line or the useChat line.
     pub(crate) fn open(
         input: RunSubmission<'_>,
         line: BrowserLine,
@@ -170,8 +161,7 @@ impl RunExchange {
         if !window.body.is_empty() {
             out.body(&window.body)?;
         }
-        // Once the client has bytes, every piece states the running totals: a session core drops without `end`
-        // (abort, timeout, shutdown) is billed from the USAGE it already holds.
+        // Emit running usage on every committed piece so abrupt drops still bill transferred bytes.
         if self.committed {
             self.usage(out)?;
         }
@@ -198,9 +188,7 @@ impl RunExchange {
         Ok(())
     }
 
-    /// State the running request and response bytes, for a client that went away before the run ended.
-    /// Totals already stated are not repeated, and an attempt that failed before the client saw anything
-    /// (core retries it or refuses the call) states nothing, as at its failure.
+    /// Emits final cumulative request/response byte totals if the client disconnected early.
     pub fn settle(&mut self, out: &mut impl Sink) -> Result<(), Fail> {
         self.settle_dyn(out)
     }
@@ -212,7 +200,6 @@ impl RunExchange {
         self.usage(out)
     }
 
-    /// RESPOND and the content type at the first client byte; the chat line names its stream.
     fn commit(&mut self, out: &mut dyn OutSink) -> Result<(), Fail> {
         let committed = self.committed;
         wire::commit(&mut self.head, &mut self.committed, out)?;
@@ -273,7 +260,6 @@ impl RunExchange {
         )
     }
 
-    /// The running totals as LEDGER rows, unless they are the ones last stated.
     fn usage(&mut self, out: &mut dyn OutSink) -> Result<(), Fail> {
         let totals = (self.sent, self.received);
         if self.stated == Some(totals) {
@@ -286,7 +272,6 @@ impl RunExchange {
     }
 }
 
-/// The run id the plane submitted. A parsed RunAgentInput always has one; its absence fails closed.
 fn run_id(input: &[u8]) -> Result<String, Fail> {
     json::parse(input)
         .ok()

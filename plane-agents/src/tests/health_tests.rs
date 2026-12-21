@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `health` admin verb reports chain integrity from core's indexed CHAIN_STATE (C-PLANE-CHAIN, IF 8.6 / 12.5).
+//! Tests for the admin `health` verb reporting task event-chain integrity from `CHAIN_STATE`.
 
 use std::collections::BTreeMap;
 
@@ -33,20 +33,16 @@ fn a2a() -> A2a {
     }
 }
 
-/// How one chain stands in the fake core's store.
 #[derive(Clone, Copy)]
 struct Chain {
     len: u64,
     broken_at: u64,
 }
 
-/// A fake core: the tasks one subject holds and their chains, answering LOOKUPs as the ABI says.
 #[derive(Default)]
 struct Core {
     chains: BTreeMap<String, Chain>,
-    /// The number of lookups in each round, starting with the task listing.
     rounds: Vec<usize>,
-    /// Chains for which core states no CHAIN_STATE.
     silent: Vec<String>,
 }
 
@@ -57,7 +53,6 @@ impl Core {
         self
     }
 
-    /// Answer every LOOKUP in `out` (the plane's last answer) the way core does.
     fn answer(&mut self, out: &Reply) -> Reply {
         let mut ans = Reply::new();
         let mut states = Vec::new();
@@ -115,7 +110,6 @@ impl Core {
     }
 }
 
-/// Run a health read to its end against `core`; the report JSON.
 fn run(core: &mut Core) -> serde_json::Value {
     run_with(core, |_| {})
 }
@@ -256,8 +250,6 @@ fn indexed_states_are_matched_in_task_order_and_faults_are_unread() {
     );
 }
 
-/// A malformed CHAIN_STATE names its LOOKUP slot (the SDK's `AnswerErr::lookup`): that chain is unread, whether
-/// a valid state for the slot came before it or after it.
 #[test]
 fn a_malformed_chain_state_leaves_its_slot_unread_around_a_valid_one() {
     let mut out = Reply::new();
@@ -340,7 +332,6 @@ fn missing_and_invalid_tail_entries_have_the_same_positional_result() {
     );
 }
 
-/// Every task is read and only the broken one is named.
 #[test]
 fn only_the_broken_chain_among_several_is_named() {
     let mut core = Core::default()
@@ -358,7 +349,6 @@ fn only_the_broken_chain_among_several_is_named() {
     assert_eq!(breaks[0]["broken_at"], 120);
 }
 
-/// A chain core states no CHAIN_STATE for is reported unread, never as intact.
 #[test]
 fn a_chain_with_no_state_is_unread_not_intact() {
     let mut core = Core::default().with("a", 5, 0);
@@ -369,7 +359,6 @@ fn a_chain_with_no_state_is_unread_not_intact() {
     assert_eq!(report["unread"], serde_json::json!(["a"]));
 }
 
-/// No task held: healthy, nothing read.
 #[test]
 fn no_tasks_is_healthy() {
     let mut core = Core::default();
@@ -407,7 +396,6 @@ fn health_batches_every_sampled_task_and_reports_truncation() {
     }
 }
 
-/// A task id with quotes cannot break the report's JSON.
 #[test]
 fn a_task_id_is_quoted_in_the_report() {
     let id = r#"a"b\c"#;
@@ -415,7 +403,6 @@ fn a_task_id_is_quoted_in_the_report() {
     assert_eq!(report["chain_breaks"][0]["task"], id);
 }
 
-/// Through the plane: the verb's answer is a 200 JSON body and an audit row, and the read writes nothing.
 #[test]
 fn the_plane_answers_the_verb_with_the_report_and_an_audit_row() {
     let a2a = a2a();
@@ -464,8 +451,6 @@ fn the_plane_answers_the_verb_with_the_report_and_an_audit_row() {
     panic!("the verb never answered");
 }
 
-/// The verb is an operator route on the admin router: ROUTE_ADMIN of class HOLDER and no mask, a GET, a path
-/// relative to the instance's ops mount, and an id apart from the data routes'; its OpenAPI fragment names it.
 #[test]
 fn the_verb_is_a_route_admin_operator_route_with_its_openapi_entry() {
     let (id, methods, pattern) = route::ADMIN
@@ -477,9 +462,7 @@ fn the_verb_is_a_route_admin_operator_route_with_its_openapi_entry() {
     assert_eq!(pattern, "/health");
     assert!(route::TABLE.iter().all(|(other, ..)| *other != id));
     assert_eq!(ROUTE_ADMIN, 2);
-    // The plane states the class only; HOLDER on a ROUTE_ADMIN route is the operator's (core's admin chain, derived
-    // by the loader from the class and the flag), never the data chain. The admitted form is proven at the plugin
-    // boundary (`plane-agents-plugin/tests/native_health.rs`).
+    // On ROUTE_ADMIN, HOLDER resolves to the operator admin auth chain in core.
     assert_eq!(route::HOLDER, CALLER_HOLDER);
     let fragment: serde_json::Value =
         serde_json::from_str(crate::ADMIN_OPENAPI).expect("the fragment is JSON");

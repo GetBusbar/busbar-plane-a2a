@@ -414,11 +414,6 @@ fn an_unrenderable_unary_grpc_task_does_not_establish_a_remote_mapping() {
     assert_eq!(call.ids.and_then(|ids| ids.far), None);
 }
 
-/// XD-A2A-GRPC (loop 40638): a gRPC caller's unary answer, whichever leg the agent answered on, leaves as
-/// one length-prefixed protobuf message in the response BODY under busbar's task id, then `grpc-status: 0`.
-/// The agent's answer is read back into the relay form (A2A 1.0 JSON-RPC) and rendered as protobuf once;
-/// the message is BODY bytes, as the request's was (core drives MSG only on an upgraded session's
-/// message exchange, never on an HTTP response).
 #[test]
 fn a_grpc_callers_unary_answer_is_one_framed_message_in_its_body() {
     const V03_TASK: &str = r#"{"kind":"task","id":"far-task-1","contextId":"ctx-1","status":{"state":"completed"},"artifacts":[{"artifactId":"a-1","parts":[{"kind":"text","text":"hi back"}]}]}"#;

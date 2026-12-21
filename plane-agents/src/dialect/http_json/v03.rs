@@ -25,23 +25,15 @@ fn answer(op: Op, event: Event<'_>, _: &str) -> Result<Vec<u8>, super::RpcFail> 
     super::bytes_of(&event.write(op, false))
 }
 
-/// The prefix A2A 0.3.0's HTTP+JSON binding puts before every route (A2A 0.3.0 section 3.2: `/v1/message:send`,
-/// `/v1/tasks/{id}`, `/v1/card`); A2A 1.0's routes have none.
+// A2A 0.3.0 §3.2 prefixes HTTP+JSON routes with `/v1`.
 pub(crate) const REST_V03_PREFIX: &str = "/v1";
 
-/// `rest` (the path after the mount and agent) is spelled on A2A 0.3.0's HTTP+JSON routes: under `/v1/`.
 pub(crate) fn rest_v03(rest: &str) -> bool {
     rest.strip_prefix(REST_V03_PREFIX)
         .is_some_and(|after| after.starts_with('/'))
 }
 
-/// A2A 0.3.0's HTTP+JSON binding carries the ProtoJSON of its `a2a.v1` messages (A2A 0.3.0 section 3.2.3 and its
-/// `a2a.proto`): a send's body is a `SendMessageRequest` whose message holds `content` parts (`{"text"}`,
-/// `{"file":{"fileWithUri"|"fileWithBytes","mimeType"}}`, `{"data":{"data":{..}}}`) and a `ROLE_*` role, each member
-/// under its JSON name or its proto name (a2a-python 0.3's REST handler reads it with `json_format.Parse`; a2a-tck
-/// 0.3 sends it so). The plane reads the 0.3 JSON data model (`kind`-tagged `parts`, `user`/`agent`), so such a body
-/// is respelled in that model once, when the call is read. A body already in it, or one that is not JSON, is left as
-/// it came: `None`.
+// Normalizes A2A 0.3.0 HTTP+JSON `a2a.v1` ProtoJSON send bodies (§3.2.3) into the 0.3 JSON model.
 pub(crate) fn send_body(body: &[u8]) -> Option<Vec<u8>> {
     const SIGNS: [&[u8]; 7] = [
         b"\"content\"",
@@ -85,7 +77,6 @@ pub(crate) fn send_body(body: &[u8]) -> Option<Vec<u8>> {
     sonic_rs::to_vec(&P::Obj(out)).ok()
 }
 
-/// A `SendMessageConfiguration` member's proto name and its JSON-model name.
 const PROTO_CONFIGURATION: [(&str, &str); 4] = [
     ("accepted_output_modes", "acceptedOutputModes"),
     ("history_length", "historyLength"),
@@ -93,7 +84,6 @@ const PROTO_CONFIGURATION: [(&str, &str); 4] = [
     ("pushNotification", "pushNotificationConfig"),
 ];
 
-/// A `Message` member's proto name and its JSON-model name (the parts are respelled by [`respell_parts`]).
 const PROTO_MESSAGE: [(&str, &str); 4] = [
     ("message_id", "messageId"),
     ("context_id", "contextId"),
@@ -101,7 +91,6 @@ const PROTO_MESSAGE: [(&str, &str); 4] = [
     ("reference_task_ids", "referenceTaskIds"),
 ];
 
-/// A message spelled in ProtoJSON: `content` parts, a `ROLE_*` role, or a member under its proto name.
 fn proto_message(message: &sonic_rs::Value) -> bool {
     message.get("content").is_some()
         || message
@@ -120,7 +109,6 @@ fn members(value: &sonic_rs::Value) -> impl Iterator<Item = (&str, &sonic_rs::Va
         .flat_map(|object| object.iter())
 }
 
-/// `value`'s members, those named in `names` under their JSON-model name; anything not an object as it is.
 fn renamed<'a>(value: &'a sonic_rs::Value, names: &[(&str, &'static str)]) -> P<'a> {
     if !value.is_object() {
         return P::Raw(value);
@@ -176,8 +164,6 @@ fn respell_parts(parts: &sonic_rs::Value) -> P<'_> {
     }
 }
 
-/// One `Part` (a oneof of `text`, `file`, `data`) as the 0.3 model tags it. A part that already names its `kind`,
-/// or names none of the three, is left as it came (the latter is refused as untagged when it is read).
 fn respell_part(part: &sonic_rs::Value) -> P<'_> {
     if part.get("kind").is_some() {
         return P::Raw(part);
@@ -199,8 +185,6 @@ fn respell_part(part: &sonic_rs::Value) -> P<'_> {
     P::Obj(out)
 }
 
-/// A `FilePart` (`fileWithUri` or `fileWithBytes`, then `mimeType`) as the 0.3 model's file: `uri` or `bytes`,
-/// `mimeType`, `name`. An empty one of the two is not the one set; other members are kept as they came.
 fn respell_file(file: &sonic_rs::Value) -> P<'_> {
     if !file.is_object() {
         return P::Raw(file);
@@ -224,10 +208,7 @@ fn respell_file(file: &sonic_rs::Value) -> P<'_> {
     P::Obj(out)
 }
 
-/// The inverse of [`send_body`]: spell a 0.3 JSON data model `SendMessageRequest` (`parts`, `user`/`agent`,
-/// `kind`-tagged message and parts) back into the ProtoJSON of A2A 0.3.0's `a2a.v1.SendMessageRequest`
-/// (`content`, `ROLE_USER`/`ROLE_AGENT`, no `kind` field) so same-dialect HTTP+JSON 0.3 agents reading it with
-/// ProtoJSON parsers accept it after internal validation, task-id rewriting, and hook rewrites.
+// Inverse of `send_body`: re-encodes 0.3 JSON model into `a2a.v1` ProtoJSON for same-dialect 0.3 REST upstreams.
 pub(crate) fn send_body_proto(body: &[u8]) -> Option<Vec<u8>> {
     let root = crate::json::parse(body).ok()?;
     if !root.is_object() {
@@ -244,14 +225,12 @@ pub(crate) fn send_body_proto(body: &[u8]) -> Option<Vec<u8>> {
     sonic_rs::to_vec(&P::Obj(out)).ok()
 }
 
-/// A `SendMessageConfiguration` member's JSON-model name and its proto name.
 const PROTO_CONFIGURATION_OUT: [(&str, &str); 3] = [
     ("acceptedOutputModes", "accepted_output_modes"),
     ("historyLength", "history_length"),
     ("pushNotificationConfig", "push_notification"),
 ];
 
-/// A `Message` member's JSON-model name and its proto name.
 const PROTO_MESSAGE_OUT: [(&str, &str); 4] = [
     ("messageId", "message_id"),
     ("contextId", "context_id"),
@@ -348,7 +327,6 @@ fn proto_file_out(file: &sonic_rs::Value) -> P<'_> {
     P::Obj(out)
 }
 
-/// The respelled body, borrowing every value it keeps.
 enum P<'a> {
     Raw(&'a sonic_rs::Value),
     Str(&'static str),

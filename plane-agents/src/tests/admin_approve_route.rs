@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! BA-A2, the plane's half (ARCH-PLAN X03). Approving a fronted agent's card is the operator's act on core's trust
-//! book, and approval is never a plane verb (busbar-plugin-abi plane, ROUTE_ADMIN, round 7: "approving an item
-//! digest ... [is] core admin API only"), so the plane cannot approve what it sights itself. The route an operator
-//! calls is core's generic `POST /api/v1/admin/<term>/{name}/approve` under this plane's root term, which for this
-//! plane is `/agents/{name}/approve`; core re-sights, compares the fingerprint the operator reviewed, and approves.
-//! What the plane owes that verb, and what these tests hold:
-//! - its root term is `agents`, so the generic verb's path is the one the docs and the Console name;
-//! - it declares no route of its own at that path (or any `/approve`), so core's verb is the path's one owner;
-//! - the trust item it sights is the agent's `card`, under the agent's registered name, at the digest its `connect`
-//!   verb reports, so the fingerprint the operator reviews is the one core compares;
-//! - its admin OpenAPI fragment states no `security` anywhere: core injects the admin scheme into every operation.
+//! Verifies the plane owns no `/approve` route (core owns approval), exposes root term `agents`,
+//! sights the same `card` digest that `connect` reports, and omits `security` in its admin OpenAPI fragment.
 
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 
@@ -40,7 +31,6 @@ fn the_item_core_approves_is_the_card_connect_sights() {
     assert_eq!(crate::connect::ITEM, "card");
 }
 
-/// Whether `value` names a `security` member at any depth.
 fn states_security(value: &Value) -> bool {
     match value.get_type() {
         JsonType::Object => value.as_object().is_some_and(|members| {
@@ -72,8 +62,6 @@ fn the_admin_openapi_fragment_states_no_security() {
         .collect();
     let mut declared: Vec<&str> = route::ADMIN.iter().map(|(_, _, p)| *p).collect();
     let mut found = paths;
-    // Stable, total order (`sort` on `&str` is refused by stable_sort_primitive, and an unstable
-    // sort by the crate-wide rows).
     declared.sort_by(Ord::cmp);
     found.sort_by(Ord::cmp);
     assert_eq!(found, declared);

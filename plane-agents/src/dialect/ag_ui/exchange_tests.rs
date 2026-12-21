@@ -121,7 +121,6 @@ fn a_malformed_event_after_commit_ends_with_a_projected_fixed_error() {
     }
 }
 
-/// Each LEDGER row as (thing, whole count): `LedgerRec { total_micros: u64 }` + thing tail.
 fn usages(out: &Reply) -> Vec<(String, u64)> {
     Records::new(out.as_bytes())
         .map(Result::unwrap)
@@ -228,7 +227,6 @@ fn settle_after_end_states_nothing() {
     assert!(usages(&settled).is_empty());
 }
 
-/// The last amount stated for `class` (a LEDGER row is the total so far: a later one replaces an earlier one).
 fn last(stated: &[(String, u64)], class: &str) -> Option<u64> {
     stated
         .iter()
@@ -237,8 +235,6 @@ fn last(stated: &[(String, u64)], class: &str) -> Option<u64> {
         .map(|(_, amount)| *amount)
 }
 
-/// Money: once the client has bytes, every piece states the running totals, so a session core drops
-/// without `end` (abort, timeout, shutdown) is still billed what the agent sent so far.
 #[test]
 fn every_committed_piece_states_the_running_usage() {
     let mut exchange = opened();
@@ -277,8 +273,6 @@ fn every_committed_piece_states_the_running_usage() {
     assert!(usages(&settled).is_empty());
 }
 
-/// An attempt that failed before the client saw a byte states nothing: core retries it or refuses the call,
-/// and a later attempt's totals are the session's.
 #[test]
 fn an_attempt_failed_before_commit_states_no_usage() {
     let mut exchange = opened();
@@ -299,7 +293,6 @@ fn an_attempt_failed_before_commit_states_no_usage() {
     assert!(usages(&settled).is_empty());
 }
 
-/// Every `{"kind":"end"}` line the OUTPUT records in `out` state.
 fn ends(out: &Reply) -> usize {
     Records::new(out.as_bytes())
         .map(Result::unwrap)
@@ -313,9 +306,6 @@ fn ends(out: &Reply) -> usize {
         .sum()
 }
 
-/// The OUTPUT a hook screens states the response's end once, at its end: a RUN_FINISHED (of an earlier run in the
-/// same stream, or of the requested run in a piece before the upstream's end) is the run's completed state, never a
-/// second end.
 #[test]
 fn the_projection_states_end_once_at_the_end_of_the_response() {
     let mut exchange = opened();

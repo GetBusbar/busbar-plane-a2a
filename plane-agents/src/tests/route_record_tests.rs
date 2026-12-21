@@ -78,10 +78,7 @@ fn a_call_walks_agent_with_a_unit_and_a_card_is_free() {
             assert_eq!(admission.money, Money::None, "{pattern}");
             assert_eq!(admission.callers, Callers::Shared, "{pattern}");
         } else if route::is_card(*id) {
-            // A fronted agent's card: judged under `agent` as a call to it is, for a key holder only. Serving it
-            // fetches the card from the agent (a FORWARD), so it opens a unit: core serves a route that moves no
-            // money with no unit and no upstream, and the FORWARD ends the session unanswered (an empty 502). It
-            // creates nothing a caller owns, so its callers share it (docs/a2a.md "The three bindings": chain).
+            // Fetching a fronted card requires a FORWARD, so it must open a unit (core rejects FORWARD on free routes).
             assert_eq!(*admission, route::FRONTED_CARD_READ, "{pattern}");
             assert_eq!(*class, route::HOLDER, "{pattern}");
             assert_eq!(admission.scope, Scope::Walk(KIND_AGENT), "{pattern}");
@@ -120,8 +117,6 @@ fn the_admin_verbs_are_health_and_connect() {
     }
 }
 
-/// Every route states one of the two classes this plane uses, and nothing else of who may call: no mask is in
-/// the table any more (D_ROUTE states 0 for every route; the plugin test `library_reference` reads the describe).
 #[test]
 fn every_route_is_a_holder_or_public_and_states_no_mask() {
     for (id, _, class, pattern) in route::TABLE {

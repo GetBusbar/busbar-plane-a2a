@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! IF round 14 (D_PUBLIC_URL_PATH): core writes its top-level `public_url` (a string, or null when unset) at
-//! `/public_url` in every bag before `check` and `open`. That member is core's, never an agent, and the canonical
-//! settings never carry it back.
+//! Verifies `/public_url` injected by core is parsed and stripped from normalized `CONFIG`.
 
 use crate::migrate::settle;
 

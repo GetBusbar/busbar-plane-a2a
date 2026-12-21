@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The trust gate on the delegation path (docs/a2a.md "Re-verification is on the call, on Busbar's clock";
-//! docs/tool-and-agent-trust.md "Verify-on-call", "Fail-closed"): before any FORWARD of a caller's call the plane
-//! asks core's trust book TRUST(TRUST_SERVES) for the agent's `card` at its last sighting, and only
-//! `DISTRUST_NONE` states the FORWARD. Once the agent's last verification is older than its `reverify_ttl` (0 =
-//! every call), exchange 0 is the card fetch: verified by the pin, sighted, the book asked again, and only then is
-//! the call sent. The plane is driven here with canned core answers.
+//! Fail-closed trust gate and verify-on-call tests driven with canned core answers.
 
 use crate::sunk::Sunk as Reply;
 use busbar_plugin_sdk::fail::Fail;
@@ -25,18 +20,13 @@ use crate::proto::{Binding, Op};
 use crate::A2a;
 
 const SECOND: u64 = 1_000_000_000;
-/// The call's one monotonic reading in these tests.
 const NOW: u64 = 1_000 * SECOND;
-/// What the caller's call sends the agent.
 const BODY: &[u8] =
     br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"role":"user"}}}"#;
-/// A card the agent serves over a pinned connection.
 const CARD: &[u8] = br#"{"name":"Vendor","version":"1.0"}"#;
-/// A signed-shaped card (core judges the signature; the plane only states it).
 const SIGNED: &[u8] =
     br#"{"name":"Vendor","version":"1.0","signatures":[{"protected":"e30","signature":"c2ln"}]}"#;
 
-/// The plane with one registration, `vendor`, pinned by `pin` and re-verified every `reverify_ttl`.
 pub(super) fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
     let bag = format!(
         r#"{{"format": 2, "public_url": null, "agents": {{"vendor": {{"pin": "{pin}", "reverify_ttl": "{reverify_ttl}"}}}}}}"#
@@ -54,7 +44,6 @@ pub(super) fn a2a(pin: &str, reverify_ttl: &str) -> A2a {
     }
 }
 
-/// When the plane last verified `vendor`'s card (0 = never).
 fn verified(a2a: &A2a) -> u64 {
     a2a.agents["vendor"]
         .verified
@@ -77,7 +66,6 @@ fn delayed_equal_or_failed_readings_preserve_the_newest_verified_interfaces() {
     assert_eq!(agent.cached_legs(NOW + 6 * SECOND), None);
 }
 
-/// A JSON-RPC `message/send` to `vendor`, taken at the reading `now`, waiting on core's ENTITLE answer.
 fn entitling(now: u64) -> Call {
     Call {
         binding: Binding::JsonRpc,
@@ -104,7 +92,6 @@ fn granted() -> Vec<u8> {
     r.as_bytes().to_vec()
 }
 
-/// Core's TRUST_ANS under `check` with `verdict`.
 fn trust(check: u32, verdict: u32) -> Vec<u8> {
     let mut r = Reply::new();
     r.put_pod_tail(tag::TRUST_ANS, &TrustAns { check, verdict }, &[])
@@ -123,7 +110,6 @@ fn count(out: &Reply, wanted: u16) -> usize {
     tags(out).into_iter().filter(|t| *t == wanted).count()
 }
 
-/// The one TRUST intent in `out`: its check, its op, the party it names and the item pairs it carries.
 fn trust_intent(out: &Reply) -> (u32, u32, String, Vec<(String, Vec<u8>)>) {
     let rec = Records::new(out.as_bytes())
         .flatten()
@@ -145,7 +131,6 @@ fn trust_intent(out: &Reply) -> (u32, u32, String, Vec<(String, Vec<u8>)>) {
     (head.check, head.op, party, items)
 }
 
-/// The client body the plane answered with, as text.
 fn answered(out: &Reply) -> String {
     Records::new(out.as_bytes())
         .flatten()
@@ -270,7 +255,6 @@ fn cancel_answers_locally_for_a_terminal_task_in_the_callers_scope() {
     assert_eq!(tags(&live), vec![tag::TRUST]);
 }
 
-/// The verdicts of the AUDIT rows in `out`.
 fn audits(out: &Reply) -> Vec<u32> {
     Records::new(out.as_bytes())
         .flatten()
@@ -279,18 +263,15 @@ fn audits(out: &Reply) -> Vec<u32> {
         .collect()
 }
 
-/// A step that must hash nothing.
 fn not_hashed(_: &[u8]) -> Result<[u8; 32], Fail> {
     panic!("nothing is hashed here")
 }
 
-/// The reference SHA-256 in place of the host's (pure-std test helper, zero crypto crates).
 fn reference(card: &[u8]) -> Result<[u8; 32], Fail> {
     let digest = ring::digest::digest(&ring::digest::SHA256, card);
     <[u8; 32]>::try_from(digest.as_ref()).map_err(|_| Fail::unsupported())
 }
 
-/// The call granted and the trust book asked: returns what the grant's answer wrote.
 fn gate(a2a: &A2a, s: &mut Call) -> Reply {
     let mut out = Reply::new();
     a2a.core_answer(
@@ -305,7 +286,6 @@ fn gate(a2a: &A2a, s: &mut Call) -> Reply {
     out
 }
 
-/// The book's word on the gate: returns what the plane wrote.
 fn gate_answer(a2a: &A2a, s: &mut Call, verdict: u32) -> Reply {
     let mut out = Reply::new();
     a2a.core_answer(
@@ -320,7 +300,6 @@ fn gate_answer(a2a: &A2a, s: &mut Call, verdict: u32) -> Reply {
     out
 }
 
-/// Exchange 0 encoded for the agent at base `/a2a`.
 fn encode(s: &mut Call) -> Reply {
     let mut out = Reply::new();
     exchange_zero(s, "/a2a", &mut out).expect("encoded");
@@ -334,7 +313,6 @@ fn text_of(out: &Reply, wanted: u16) -> Option<String> {
         .map(|r| String::from_utf8_lossy(r.body).into_owned())
 }
 
-/// The agent's card arrives whole (status `status`): returns what the plane wrote at its end.
 fn card_arrives(
     a2a: &A2a,
     s: &mut Call,
@@ -349,7 +327,6 @@ fn card_arrives(
     out
 }
 
-/// A call whose look at a cert_spki agent's card runs to the book's word on the sighting.
 fn looked(a2a: &A2a, now: u64, resighted: u32) -> (Call, Reply) {
     let mut s = entitling(now);
     gate(a2a, &mut s);
@@ -382,7 +359,6 @@ fn looked(a2a: &A2a, now: u64, resighted: u32) -> (Call, Reply) {
     (s, out)
 }
 
-/// The call that goes out after a look: UP_NEW on the call's exchange, then the call as exchange 0 would carry it.
 fn assert_call_sent(out: &Reply) {
     let up = Records::new(out.as_bytes())
         .flatten()
@@ -408,8 +384,6 @@ fn assert_call_sent(out: &Reply) {
     );
 }
 
-/// The gate: after the grant the book is asked about the agent's card at its last sighting, and nothing is
-/// forwarded yet.
 #[test]
 fn a_granted_call_asks_the_trust_book_before_any_forward() {
     let a2a = a2a("cert_spki", "5s");
@@ -433,8 +407,6 @@ fn a_granted_call_asks_the_trust_book_before_any_forward() {
     assert_eq!(s.stage, Stage::Trusting);
 }
 
-/// Any verdict but DISTRUST_NONE: the caller is refused naming the agent's state, with no FORWARD and nothing
-/// dialled.
 #[test]
 fn every_verdict_but_none_refuses_the_call_and_forwards_nothing() {
     for (verdict, state) in [
@@ -482,7 +454,6 @@ fn every_verdict_but_none_refuses_the_call_and_forwards_nothing() {
     }
 }
 
-/// DISTRUST_NONE on a fresh verification states the FORWARD, pinned to the agent, and exchange 0 is the call.
 #[test]
 fn none_on_a_fresh_verification_states_the_forward() {
     let a2a = a2a("cert_spki", "5s");
@@ -700,8 +671,6 @@ fn a_bodyless_rest_call_preserves_its_suffix_and_query_when_the_task_is_encoded(
     );
 }
 
-/// `reverify_ttl: 0s` fetches the card before every call: the look runs again on the next call even though the
-/// last one verified it.
 #[test]
 fn a_zero_reverify_ttl_fetches_the_card_before_every_call() {
     let a2a = a2a("cert_spki", "0s");
@@ -714,8 +683,6 @@ fn a_zero_reverify_ttl_fetches_the_card_before_every_call() {
     }
 }
 
-/// A verification is reused while it is younger than `reverify_ttl`, and looked at again once it is not; a clock
-/// that failed (0) or moved backwards reads as due.
 #[test]
 fn a_verification_is_reused_within_its_ttl_and_looked_at_once_it_ages() {
     let a2a = a2a("cert_spki", "5s");
@@ -740,7 +707,6 @@ fn a_verification_is_reused_within_its_ttl_and_looked_at_once_it_ages() {
     );
 }
 
-/// The sighting just made is judged before the call: a moved card is refused and nothing is sent.
 #[test]
 fn a_card_the_book_no_longer_serves_after_the_look_is_refused() {
     let a2a = a2a("cert_spki", "0s");
@@ -753,8 +719,6 @@ fn a_card_the_book_no_longer_serves_after_the_look_is_refused() {
     assert_eq!(verified(&a2a), 0);
 }
 
-/// A jws_issuer_key agent's card is put to core's verification first; a verdict other than SIGNED_VERIFIED is a
-/// failed look: nothing is sighted and the call is refused with no hop.
 #[test]
 fn a_re_verification_that_does_not_verify_refuses_the_call() {
     for verdict in [
@@ -804,7 +768,6 @@ fn a_re_verification_that_does_not_verify_refuses_the_call() {
     }
 }
 
-/// A verified signature goes on to the sighting and the book's word, and then the call.
 #[test]
 fn a_verified_card_is_sighted_and_judged_before_the_call() {
     let a2a = a2a("jws_issuer_key", "0s");
@@ -839,8 +802,6 @@ fn a_verified_card_is_sighted_and_judged_before_the_call() {
     assert_eq!(verified(&a2a), NOW);
 }
 
-/// A card that could not be fetched, is not JSON, carries no signature for a jws agent, or belongs to an unpinned
-/// agent is a failed look: refused, nothing sighted, no hop.
 #[test]
 fn a_failed_fetch_or_an_unverifiable_card_refuses_the_call() {
     for (pin, status, card) in [
@@ -866,8 +827,6 @@ fn a_failed_fetch_or_an_unverifiable_card_refuses_the_call() {
     }
 }
 
-/// Core's TGT_SIGHT probe runs the same fetch, verification and SIGHT, asks no TRUST_SERVES and sends nothing;
-/// a sighted card counts as this instance's verification.
 #[test]
 fn a_sighting_probe_verifies_and_sights_the_card() {
     let probing = || Call {
@@ -924,8 +883,6 @@ fn a_sighting_probe_verifies_and_sights_the_card() {
     assert_eq!(verified(&plane), 0);
 }
 
-/// NEEDS 452: `connect` knows the agent's pin, and a SIGNED_VERIFIED verdict goes on to SIGHT and TRUST_STATE
-/// instead of ending the verb; a failed verification ends it with an `error` report, audited as rejected.
 #[test]
 fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
     let a2a = a2a("jws_issuer_key", "5s");
@@ -1020,8 +977,6 @@ fn connect_goes_on_from_a_verified_card_and_audits_a_failed_one_as_rejected() {
     assert_eq!(audits(&out), vec![plane::AUDIT_REJECTED]);
 }
 
-/// `reverify_ttl` reads `<n><s|m|h|d>` (a bare number is seconds); one that is not a duration, or does not fit,
-/// refuses the config; absent is the documented 5s.
 #[test]
 fn reverify_ttl_is_read_as_a_duration() {
     for (ttl, ns) in [

@@ -1,22 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A FRONTED AGENT'S CARD, served to a caller holding the agent's grant at `/a2a/agents/{agent_id}` and at the
-//! well-known path under it (docs/a2a.md "What Busbar publishes", "The scheme Busbar advertises", "What Busbar
-//! signs, and what it does not"). It is the backend's card as the call's look fetched it and the agent's pin
-//! verified it, rewritten on the way out and never relayed as the agent sent it:
-//! - every string at every depth that is a URL on a backend host (members busbar does not model included) becomes
-//!   the agent's busbar address, and a card that still names a backend host or authority anywhere afterwards is
-//!   refused;
-//! - only the JSON-RPC interfaces are kept, the one binding busbar serves at a fronted agent's address; a card that
-//!   offers none is refused;
-//! - the backend's security schemes and requirements are replaced, never merged, by exactly one scheme,
-//!   [`SCHEME`], a `Bearer` on the `authorization` header;
-//! - the vendor's `signatures` are dropped and none replaces them: the card is served unsigned (SIGN is not in
-//!   the plane ABI: the plane asks core to sign nothing). A client authenticates it by the TLS of Busbar's address.
-//!
-//! The served bytes are the rewritten card's RFC 8785 canonical JSON ([`card_verify::payload`]): exactly what
-//! busbar serves, the same bytes for every read of the same card.
+//! Rewrites a verified fronted agent's card for `/a2a/agents/{agent_id}` as unsigned RFC 8785 canonical JSON.
+//! Restricts interfaces to JSON-RPC, replaces security schemes with `busbarA2aInbound`, strips signatures, and fails closed if any backend host survives.
 
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
@@ -27,24 +13,17 @@ use sonic_rs::{
 
 use crate::card_verify;
 
-/// The one security scheme every card busbar serves advertises.
 pub(crate) const SCHEME: &str = "busbarA2aInbound";
-/// What the scheme says a caller presents (website docs/a2a.mdx "What Busbar serves at /a2a/agents/planner").
 const SCHEME_DESCRIPTION: &str = "A busbar credential of kind `a2a_inbound`, presented on the `authorization` \
      header. busbar authorises it against this fronted agent and meters the task against the presenting key's \
      budget.";
-/// The one binding busbar serves at a fronted agent's address.
 const JSONRPC: &str = "JSONRPC";
-/// v1.0's ordered interface list and the member naming each entry's binding.
 const SUPPORTED: &str = "supportedInterfaces";
 const SUPPORTED_BINDING: &str = "protocolBinding";
-/// v0.3's further interfaces and the member naming each entry's transport.
 const ADDITIONAL: &str = "additionalInterfaces";
 const ADDITIONAL_BINDING: &str = "transport";
-/// v0.3's main endpoint and its transport.
 const URL: &str = "url";
 const PREFERRED: &str = "preferredTransport";
-/// The members that describe how to reach and trust the backend: replaced, never carried over.
 const REPLACED: [&str; 4] = [
     "securitySchemes",
     "security",
@@ -52,22 +31,15 @@ const REPLACED: [&str; 4] = [
     "signatures",
 ];
 
-/// The card names no endpoint of its own, so there is no backend address to sweep it of.
 pub(crate) const NO_ENDPOINT: &str = "the agent's card names no endpoint of its own";
-/// A declared gRPC address cannot be identified for redaction.
 pub(crate) const INVALID_GRPC_ENDPOINT: &str =
     "the agent's card names a gRPC endpoint with no identifiable authority";
-/// The host of an absolute endpoint cannot be identified for redaction.
 const INVALID_ENDPOINT: &str = "the agent's card names an endpoint with no identifiable host";
-/// No interface the card offers is JSON-RPC, the one binding served at a fronted agent's address.
 pub(crate) const NO_BINDING: &str =
     "the agent's card offers no JSON-RPC interface, the one binding busbar serves at a fronted agent's address";
-/// A backend host or authority is still in the card after the rewrite.
 pub(crate) const BACKEND_SURVIVES: &str =
     "the agent's backend address still appears in its card after the rewrite";
 
-/// The rewritten card, its canonical JSON with `at`, the agent's busbar address, in every
-/// endpoint member. `Err` names why the card is not served at all.
 pub(crate) fn rewrite(mut card: Value, at: &str) -> Result<Vec<u8>, &'static str> {
     if card.get_type() != JsonType::Object {
         return Err(card_verify::NOT_OBJECT);
@@ -116,7 +88,6 @@ pub(crate) fn rewrite(mut card: Value, at: &str) -> Result<Vec<u8>, &'static str
     card_verify::payload(&card)
 }
 
-/// Install the gateway scheme in the same dialect that determined interface eligibility.
 fn install_security(members: &mut Object, modern: bool) {
     let mut http = Object::new();
     http.insert("scheme", "Bearer");
@@ -136,8 +107,6 @@ fn install_security(members: &mut Object, modern: bool) {
     members.insert("securitySchemes", schemes);
 }
 
-/// Keep only the JSON-RPC entries of the interface list `list` (each entry's binding named by `binding`) and give
-/// each the address `at`. `None`: the card has no such list; `Some(offered)`: whether a JSON-RPC entry is left.
 fn keep_jsonrpc(card: &mut Value, list: &str, binding: &str, at: &str) -> Option<bool> {
     let entries = card.as_object_mut()?.get_mut(&list)?.as_array_mut()?;
     entries.retain(|entry| {
@@ -154,7 +123,6 @@ fn keep_jsonrpc(card: &mut Value, list: &str, binding: &str, at: &str) -> Option
     Some(!entries.is_empty())
 }
 
-/// Rewrite whole backend URLs and check both string values and member names.
 fn redact(
     value: &mut Value,
     hosts: &BackendHosts,

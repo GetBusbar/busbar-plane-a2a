@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE WELL-KNOWN TYPES the gRPC line's messages name (`google.protobuf.Struct`, `Value`, `ListValue`, `NullValue`, `Timestamp`), with their protobuf JSON mapping.
+//! Protobuf well-known types (`Struct`, `Value`, `ListValue`, `NullValue`, `Timestamp`) with protobuf JSON mapping.
 
 // busbar:request-path
 #![cfg_attr(
@@ -298,11 +298,10 @@ impl<'de> Visitor<'de> for KindVisitor {
 
 const SECS_PER_DAY: i64 = 86_400;
 const NANOS_PER_SEC: u32 = 1_000_000_000;
-/// The calendar's first and last representable years (`chrono`'s `NaiveDate::MIN`/`MAX`).
 const MIN_YEAR: i64 = -262_144;
 const MAX_YEAR: i64 = 262_143;
 
-/// Days from 1970-01-01 to the civil date (proleptic Gregorian).
+// Proleptic Gregorian civil date <-> Unix day count (Howard Hinnant's algorithm).
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -313,7 +312,6 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// The civil date of a day count from 1970-01-01.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -340,7 +338,6 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
-/// The date, when the calendar holds it (`NaiveDate::from_ymd_opt`).
 fn date(year: i64, month: u32, day: u32) -> Option<i64> {
     ((MIN_YEAR..=MAX_YEAR).contains(&year)
         && (1..=12).contains(&month)
@@ -348,15 +345,14 @@ fn date(year: i64, month: u32, day: u32) -> Option<i64> {
     .then(|| days_from_civil(year, month, day))
 }
 
-/// Whether `(seconds, nanos)` is within the protobuf Timestamp range (years 0001–9999).
+/// Whether `(seconds, nanos)` is within the protobuf Timestamp range (years 0001-9999).
 #[must_use]
 pub fn representable(seconds: i64, nanos: i32) -> bool {
     (-62_135_596_800..=253_402_300_799).contains(&seconds) && (0..1_000_000_000).contains(&nanos)
 }
 
 impl Timestamp {
-    /// Its protobuf JSON form: a four-digit year in 0001–9999, the fraction in 0, 3, 6 or 9 digits, and UTC's `Z` suffix.
-    /// Written where it is displayed (a serializer's own buffer), never into a String of its own.
+    // Streams RFC 3339 directly into the serializer's buffer (years 0001-9999, 0/3/6/9-digit fraction, `Z`).
     fn rfc3339(self) -> Result<Rfc3339, &'static str> {
         if !representable(self.seconds, self.nanos) {
             return Err("timestamp is outside the protobuf seconds or nanoseconds range");
@@ -365,7 +361,6 @@ impl Timestamp {
     }
 }
 
-/// A representable [`Timestamp`]'s protobuf JSON form ([`Timestamp::rfc3339`]).
 struct Rfc3339(Timestamp);
 
 impl std::fmt::Display for Rfc3339 {
@@ -425,7 +420,7 @@ fn digit(bytes: &[u8], i: usize) -> Result<u32, ParseError> {
     }
 }
 
-/// The fraction after a `.`: one to nine digits read, more skipped (`chrono`'s `nanosecond`).
+// Reads 1-9 fractional digits into nanoseconds and skips any extra trailing digits.
 fn fraction(s: &str) -> Result<(&str, u32), ParseError> {
     const SCALE: [u32; 10] = [
         0,
@@ -459,7 +454,7 @@ fn fraction(s: &str) -> Result<(&str, u32), ParseError> {
     Ok((rest, n * SCALE[taken]))
 }
 
-/// The offset (`Z`, or `±HH:MM`; `chrono`'s `timezone_offset` with zulu and the minus sign allowed and minutes required), in seconds east, and what follows it.
+// Parses `Z`/`z` or `±HH:MM` (including Unicode minus U+2212) into seconds east of UTC.
 fn offset(mut s: &str) -> Result<(&str, i32), ParseError> {
     if let Some(b'Z' | b'z') = s.as_bytes().first() {
         return Ok((&s[1..], 0));

@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! An A2A 1.0 call's params are checked against the A2A 1.0 `lf.a2a.v1` proto by the plane itself, before anything
-//! is asked of core or relayed to the agent (docs/a2a.md "The error vocabulary"), as the 0.3 ones are against the 0.3
-//! schema (params03_tests): a `SendMessage` or `SendStreamingMessage` whose `message` lacks a REQUIRED member (a
-//! non-empty `messageId`, a `ROLE_USER`/`ROLE_AGENT` `role`, a non-empty `parts` array of parts), and a `GetTask`
-//! whose `historyLength` is not a non-negative int32, are InvalidParams (-32602) on JSON-RPC, INVALID_ARGUMENT
-//! (`400`) on HTTP+JSON and gRPC status 3 on gRPC.
+//! A2A 1.0 request parameter validation tests across JSON-RPC, HTTP+JSON, and gRPC.
 
 use busbar_plugin_sdk::plane::{tag, Respond};
 use busbar_plugin_sdk::records::Records;
@@ -25,7 +20,6 @@ const GRPC_SEND: &str = "/lf.a2a.v1.A2AService/SendMessage";
 const GRPC_STREAM: &str = "/lf.a2a.v1.A2AService/SendStreamingMessage";
 const GRPC_GET: &str = "/lf.a2a.v1.A2AService/GetTask";
 
-/// A valid 1.0 message's members; each case below breaks one.
 const MESSAGE_ID: &str = r#""messageId":"m-1""#;
 const ROLE: &str = r#""role":"ROLE_USER""#;
 const PARTS: &str = r#""parts":[{"text":"hi"}]"#;
@@ -33,7 +27,6 @@ const PARTS: &str = r#""parts":[{"text":"hi"}]"#;
 const V1: &[(&str, &[u8])] = &[("a2a-version", b"1.0")];
 const GRPC: &[(&str, &[u8])] = &[("content-type", b"application/grpc")];
 
-/// A request on `route` with `method`, `path`, `query` and `headers`.
 struct At<'a> {
     route: u32,
     method: &'a str,
@@ -77,12 +70,10 @@ fn rpc(method: &str, params: &str) -> Vec<u8> {
     format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{params}}}"#).into_bytes()
 }
 
-/// A message's params with `members` as its members.
 fn message(members: &[&str]) -> String {
     format!(r#"{{"message":{{{}}}}}"#, members.join(","))
 }
 
-/// Every `SendMessageRequest` the 1.0 proto refuses: no Message, or a Message missing a REQUIRED member.
 fn invalid_params() -> Vec<String> {
     vec![
         r#""not an object""#.to_owned(),
@@ -115,8 +106,6 @@ fn invalid_params() -> Vec<String> {
     ]
 }
 
-/// Messages the proto admits (ProtoJSON's proto field names, an enum by number, null optional members, members it
-/// does not name, every part kind): still relayed.
 fn valid_params() -> Vec<String> {
     vec![
         message(&[MESSAGE_ID, ROLE, PARTS]),
@@ -143,7 +132,6 @@ fn valid_params() -> Vec<String> {
     ]
 }
 
-/// The status the call answered and the body it answered, if it answered.
 fn answered(out: &Reply) -> (Option<u32>, Option<Value>) {
     let status = Records::new(out.as_bytes())
         .flatten()
@@ -156,8 +144,6 @@ fn answered(out: &Reply) -> (Option<u32>, Option<Value>) {
     (status, body)
 }
 
-/// Read `body` sent to `at`: the call must be answered here, nothing asked of core or relayed. The output is
-/// returned for the binding's own assertion.
 fn answered_here(at: &At<'_>, body: &[u8]) -> Reply {
     let a2a = plane();
     let mut out = Reply::new();
@@ -180,7 +166,6 @@ fn answered_here(at: &At<'_>, body: &[u8]) -> Reply {
     out
 }
 
-/// A JSON-RPC 1.0 call answered InvalidParams (-32602).
 fn refused_rpc(at: &At<'_>, body: &[u8]) {
     let out = answered_here(at, body);
     let (_, answer) = answered(&out);
@@ -193,7 +178,6 @@ fn refused_rpc(at: &At<'_>, body: &[u8]) {
     assert_eq!(code, Some(-32602), "{shown}: {answer:?}");
 }
 
-/// An HTTP+JSON 1.0 call answered INVALID_ARGUMENT, `400`.
 fn refused_rest(at: &At<'_>, body: &[u8]) {
     let out = answered_here(at, body);
     let (status, answer) = answered(&out);
@@ -203,7 +187,6 @@ fn refused_rest(at: &At<'_>, body: &[u8]) {
     assert!(text.contains("INVALID_ARGUMENT"), "{shown}: {text}");
 }
 
-/// A gRPC call answered gRPC status 3, INVALID_ARGUMENT.
 fn refused_grpc(at: &At<'_>, body: &[u8]) {
     let out = answered_here(at, body);
     assert!(
@@ -215,7 +198,6 @@ fn refused_grpc(at: &At<'_>, body: &[u8]) {
     );
 }
 
-/// Read `body` sent to `at`; the call must go on (not answered here).
 fn admitted(at: &At<'_>, body: &[u8]) {
     let a2a = plane();
     let mut out = Reply::new();
@@ -229,10 +211,8 @@ fn admitted(at: &At<'_>, body: &[u8]) {
     );
 }
 
-/// On JSON-RPC every 1.0 send whose params the proto refuses is InvalidParams, and a valid one still goes on.
 #[test]
 fn an_a2a_1_0_json_rpc_message_with_invalid_params_is_invalid_params() {
-    // Each call is read through the plane's request seam ([`Head`]).
     assert_eq!(Head::method(&post(route::AGENT_RPC, RPC, &[])), "POST");
     for method in ["SendMessage", "SendStreamingMessage"] {
         for params in invalid_params() {
@@ -248,11 +228,8 @@ fn an_a2a_1_0_json_rpc_message_with_invalid_params_is_invalid_params() {
     }
 }
 
-/// The same params on A2A 1.0's HTTP+JSON send routes (the body is the `SendMessageRequest`, a call naming
-/// `A2A-Version: 1.0`) are INVALID_ARGUMENT, `400`; valid ones go on.
 #[test]
 fn an_a2a_1_0_http_json_message_with_invalid_params_is_invalid_argument() {
-    // Each call is read through the plane's request seam ([`Head`]).
     assert_eq!(
         Head::path(&post(route::AGENT_REST, REST_SEND, V1)),
         REST_SEND
@@ -290,11 +267,8 @@ fn text(t: &str) -> pb::Part {
     }
 }
 
-/// On gRPC the decoded `SendMessageRequest` is judged the same way: an empty `message_id`, a `ROLE_UNSPECIFIED`
-/// role or no parts is status 3; a full message goes on.
 #[test]
 fn an_a2a_1_0_grpc_message_missing_a_required_member_is_invalid_argument() {
-    // Each call is read through the plane's request seam ([`Head`]).
     assert_eq!(Head::path(&post(route::GRPC, GRPC_SEND, GRPC)), GRPC_SEND);
     for path in [GRPC_SEND, GRPC_STREAM] {
         for bad in [
@@ -313,11 +287,8 @@ fn an_a2a_1_0_grpc_message_missing_a_required_member_is_invalid_argument() {
     }
 }
 
-/// A 1.0 `GetTask` whose `historyLength` is negative or not an int32 is InvalidParams on JSON-RPC, on HTTP+JSON
-/// (`GET /tasks/{id}?historyLength=`) and on gRPC; `0`, the int32 maximum and none are accepted.
 #[test]
 fn an_a2a_1_0_get_task_with_a_negative_history_length_is_invalid_params() {
-    // Each call is read through the plane's request seam ([`Head`]).
     assert_eq!(Head::method(&post(route::AGENT_RPC, RPC, &[])), "POST");
     for bad in ["-1", r#""two""#, "1.5", "2147483648", r#""-3""#] {
         let params = format!(r#"{{"id":"t1","historyLength":{bad}}}"#);

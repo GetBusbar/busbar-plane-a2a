@@ -39,9 +39,6 @@ fn no_source_makes_a_trust_approval_call() {
     }
 }
 
-/// APPROVE-RATE: `connect` is a trust verb (it reaches an operator-named agent and replaces the recorded
-/// sighting), so the plane declares it on the config budget (10/min) through its admin fragment, the one
-/// mutating admin verb it adds; core applies the declared class and names no plane.
 #[test]
 fn the_connect_verb_declares_the_config_budget() {
     use sonic_rs::JsonValueTrait;

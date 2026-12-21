@@ -44,8 +44,6 @@ fn rpc_input(_: Op, body: &[u8], _: &str) -> Result<Input, RpcFail> {
         .map_err(|e| RpcFail::unread(&e))
 }
 
-/// `{"jsonrpc":"2.0","id":<id>,<member>:...}`: a request (`member` "method", then `params`) or a response (`member`
-/// "result", `method` None).
 fn envelope(
     id: &str,
     member: &str,

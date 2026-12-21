@@ -26,7 +26,6 @@ impl TenantValue<'_> {
 pub(crate) struct Request<'a> {
     pub(crate) op: Op,
     params: Params<'a>,
-    /// The tenant an HTTP+JSON route names in its path rather than its body.
     route_tenant: Option<TenantValue<'a>>,
 }
 
@@ -39,19 +38,14 @@ enum Field<'a> {
     Message(Message<'a>),
     Configuration(Configuration<'a>),
     Id(&'a Value),
-    /// The agent's opaque task id, from the caller's task record or its resource name.
     ResolvedId(String),
     HistoryLength(&'a Value),
     Metadata(&'a Value),
     Tenant(&'a Value),
-    /// The bound tenant recovered from a caller's task record when a REST v1 path omitted it.
     ResolvedTenant(String),
 }
 
 impl<'a> Request<'a> {
-    /// `source_v1` is the caller's version and `target_v1` the agent's: a unary send that changes version states
-    /// its execution mode explicitly, since the two versions default it differently. An A2A 0.3 message whose part
-    /// names no 0.3 kind is refused InvalidParams ([`v03_parts_tagged`]).
     pub(crate) fn read(
         op: Op,
         params: Option<&'a Value>,
@@ -138,8 +132,6 @@ impl<'a> Request<'a> {
         })
     }
 
-    /// Name the task by `id` when the call's params carry no bare id (a resource name, or a path the caller's
-    /// task record resolved). Every target binding takes a bare id.
     pub(crate) fn resolve_id(&mut self, id: String) {
         if !matches!(self.op, Op::GetTask | Op::CancelTask | Op::Subscribe) || self.id().is_some() {
             return;
@@ -150,7 +142,6 @@ impl<'a> Request<'a> {
         }
     }
 
-    /// The tenant named in the request's fields or route, if any.
     pub(crate) fn tenant(&self) -> Option<&'a Value> {
         match &self.route_tenant {
             Some(TenantValue::Raw(v)) => Some(*v),
@@ -161,7 +152,6 @@ impl<'a> Request<'a> {
         }
     }
 
-    /// Carry the bound tenant recovered from a caller's task record onto outbound translations.
     pub(crate) fn resolve_tenant(&mut self, tenant: String) {
         if let Params::Fields(fields) = &mut self.params {
             fields.retain(|f| !matches!(f, Field::Tenant(_) | Field::ResolvedTenant(_)));
@@ -169,7 +159,6 @@ impl<'a> Request<'a> {
         }
     }
 
-    /// Move the body's tenant to the route (`keep`), or drop it: an HTTP+JSON agent takes it in its path only.
     pub(crate) fn tenant_to_route(&mut self, keep: bool) {
         match &mut self.params {
             Params::Fields(fields) => {
@@ -194,7 +183,6 @@ impl<'a> Request<'a> {
         }
     }
 
-    /// The tenant the route names, if any.
     pub(crate) fn route_tenant(&self) -> Option<&TenantValue<'a>> {
         self.route_tenant.as_ref()
     }
@@ -305,9 +293,7 @@ pub(crate) const PAYLOAD_ARMS: [(&str, Payload); 4] = [
     ("artifactUpdate", Payload::ArtifactUpdate),
 ];
 
-/// Every part of an A2A 0.3 message names its kind, `text`, `file` or `data` (A2A 0.3.0 section 6.5: `Part` is the
-/// union of the three, each tagged by its `kind`). A part with no kind, or another word, is no part of the version
-/// the caller spoke: it is refused, never read by whichever members it happens to carry.
+// A2A 0.3.0 §6.5 requires every part to carry a `kind` discriminator (`text`, `file`, or `data`).
 fn v03_parts_tagged(message: &Message<'_>) -> bool {
     message.0.iter().all(|field| match field {
         MessageField::Parts(parts) => parts

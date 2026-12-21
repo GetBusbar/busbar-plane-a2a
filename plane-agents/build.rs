@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE gRPC LINE'S MESSAGES, generated from the a2aproject's own `a2a.proto` (vendored verbatim in `proto/`, with the minimal `google.api` option stubs it imports, from the `a2a-pb` 0.2.0 crate, Apache-2.0), as `a2a-pb` generated them: the prost messages with the well-known types mapped to the plane's own (`crate::wkt`, `pbjson-types`' mapping without its calendar crate), and pbjson's ProtoJSON serde for the `lf.a2a.v1` package, patched as `a2a-pb` patched it so a JSON `null` for a repeated or map member reads as empty (ARCHITECT ruling Q1 (C), 2026-10-04: the plane generates its messages; no gRPC server stack in a plane's closure).
+//! Generates `lf.a2a.v1` prost messages and pbjson ProtoJSON serde from vendored `proto/a2a.proto`,
+//! patched for `crate::wkt`, `BTreeMap`, null-as-empty repeated/map fields, and zero-`#[allow]` request-path lints.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -11,7 +12,6 @@ const PROTO_FILES: &[&str] = &["proto/a2a.proto"];
 const PROTO_INCLUDES: &[&str] = &["proto"];
 const PROTOJSON_PACKAGES: &[&str] = &[".lf.a2a.v1"];
 
-/// The repeated members a `null` reads as empty for (`a2a-pb`'s own patch list).
 const NULL_REPEATED: &[&str] = &[
     "extensions",
     "supported_interfaces",
@@ -39,32 +39,22 @@ const NULL_MAP: (&str, &str) = (
     "map_.next_value::<Option<std::collections::BTreeMap<_, _>>>()?.unwrap_or_default()",
 );
 
-/// A null google.protobuf.Value is a selected oneof arm. Read it with Value's
-/// deserializer before the surrounding Option can interpret it as an absent field.
+// A null `google.protobuf.Value` is a valid selected oneof arm, not an absent field.
 const PART_DATA: (&str, &str) = (
     "map_.next_value::<::std::option::Option<_>>()?.map(part::Content::Data)",
     "Some(part::Content::Data(map_.next_value()?))",
 );
 
-/// Every proto `map` field becomes a `BTreeMap`, in prost's messages and in pbjson's serde alike:
-/// the request-path module that includes them bans `std::collections::HashMap` (SipHash), and
-/// neither generator can name another hasher. A map's members are the same; only the order they
-/// are walked in (and written out in) is now the key order instead of a per-process random one.
+// Request-path lints ban `HashMap` (SipHash) and `format!`; force `BTreeMap` and `format_args!`.
 const BTREE_MAP_PATHS: &[&str] = &["."];
 
-/// pbjson writes an enum member it cannot name as
-/// `serde::ser::Error::custom(format!("Invalid variant {}", v))`: `format!` allocates a String the
-/// request path bans. `Error::custom` takes any `Display`, so the same text goes through
-/// `format_args!` (no String).
 const INVALID_VARIANT: (&str, &str) = (
     "serde::ser::Error::custom(format!(",
     "serde::ser::Error::custom(format_args!(",
 );
 
-/// How many map fields the vendored proto has: the null-map patch must match each.
 const NULL_MAP_FIELDS: usize = 7;
 
-/// Preserve the OS error along with the stage and file that produced it.
 fn file_error(stage: &str, path: &Path, error: std::io::Error) -> std::io::Error {
     std::io::Error::new(error.kind(), format!("{stage} {}: {error}", path.display()))
 }
@@ -111,12 +101,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     generated = generated.replace(NULL_MAP.0, NULL_MAP.1);
     generated = patch_null_repeated(&generated, &proto)?;
-    // pbjson writes its visitors' expectation as `write!(.., "{:?}", &FIELDS)`: the borrow is
-    // redundant (`FIELDS` is already a reference), and clippy says so over the included file.
+    // Remove redundant `&` on `&FIELDS` and replace deprecated `base64::encode` for clippy cleanliness.
     generated = generated.replace("&FIELDS)", "FIELDS)");
-    // pbjson writes a bytes field through base64's deprecated `encode`, which is the standard engine's
-    // `encode`; the generated text calls that directly (same output), so nothing names the deprecated item.
-    // Its borrow of a value that is already a reference (`&v`, which the generator allowed) goes with it.
     generated = generated.replace(
         "pbjson::private::base64::encode(&v)",
         "pbjson::private::base64::Engine::encode(&pbjson::private::base64::engine::general_purpose::STANDARD, v)",
@@ -137,18 +123,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     if generated.contains("HashMap") {
         return Err("pbjson wrote a HashMap although every map path is a BTreeMap".into());
     }
-    // The generators write lint allowances; the crate bans every `#[allow]` (lint rule LR-110),
-    // so the generated text is made not to need one. Each allowance the generators are known to
-    // write is dropped, and the code it covered is made right here instead.
+    // Request-path lints forbid `#[allow(...)]`; strip generator allowances and fix their root causes.
     let (generated, _) = without_allows(&generated, "pbjson-build")?;
     let prost_path = out_dir.join("lf.a2a.v1.rs");
     let messages = std::fs::read_to_string(&prost_path)
         .map_err(|e| file_error("read generated messages", &prost_path, e))?;
-    // `#[allow(deprecated)]` covered pbjson's reading and writing of the proto's two
-    // `[deprecated = true]` fields (OAuthFlows `implicit` and `password`), which prost marks
-    // `#[deprecated]`. The plane must still carry them on the wire (the deprecation is the
-    // protocol's, not a reason to drop the member), so the Rust marker goes, each one matched
-    // to a field the proto declares deprecated.
+    // Strip `#[deprecated]` from proto-deprecated OAuthFlows fields so pbjson needs no `#[allow(deprecated)]`.
     let (messages, marked) = replace_lines(&messages, "#[deprecated]");
     let declared = proto.matches("deprecated = true").count();
     if marked != declared {
@@ -166,10 +146,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The `SecurityScheme.scheme` oneof's Rust variants (prost's `security_scheme::Scheme` and pbjson's field enum),
-/// each named after its message (`ApiKeySecurityScheme`, ..): every one ends with the enum's name and all share the
-/// `SecurityScheme` postfix (clippy `enum_variant_names`, which the generators allowed). The Rust names go short;
-/// the wire is untouched (prost encodes by tag, pbjson by the JSON names it writes as strings).
+// Shorten `SecurityScheme.scheme` Rust variant names to satisfy `clippy::enum_variant_names` without changing wire format.
 const SCHEME_VARIANTS: [(&str, &str); 5] = [
     ("ApiKeySecurityScheme", "ApiKey"),
     ("HttpAuthSecurityScheme", "HttpAuth"),
@@ -178,8 +155,6 @@ const SCHEME_VARIANTS: [(&str, &str); 5] = [
     ("MtlsSecurityScheme", "Mtls"),
 ];
 
-/// `messages` (prost) and `serde` (pbjson) with each `SCHEME_VARIANTS` variant renamed at its definition and every
-/// path naming it; errors when a definition is not found exactly once (the generators' output changed shape).
 fn rename_scheme_variants(messages: &str, serde: &str) -> Result<(String, String), Box<dyn Error>> {
     let mut messages = messages.to_owned();
     let mut serde = serde.to_owned();
@@ -218,7 +193,6 @@ fn rename_scheme_variants(messages: &str, serde: &str) -> Result<(String, String
     Ok((messages, serde))
 }
 
-/// `text` without its lines that are exactly `needle` (once trimmed), and how many were.
 fn replace_lines(text: &str, needle: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut hits = 0;
@@ -232,7 +206,6 @@ fn replace_lines(text: &str, needle: &str) -> (String, usize) {
     (out, hits)
 }
 
-/// Treat null as empty for the listed repeated fields, matching each occurrence to a proto declaration.
 fn patch_null_repeated(text: &str, proto: &str) -> Result<String, Box<dyn Error>> {
     const ASSIGNMENT: &str = "__ = Some(map_.next_value()?);";
     const NULL_ASSIGNMENT: &str = "__ = Some(map_.next_value::<Option<_>>()?.unwrap_or_default());";
@@ -285,11 +258,6 @@ fn patch_null_repeated(text: &str, proto: &str) -> Result<String, Box<dyn Error>
     Ok(out)
 }
 
-/// The lints the generators are known to allow, one `#[allow(..)]` line each. Dropping one of
-/// these is safe: `deprecated` is answered by `replace_lines` above; the others only silence
-/// style or unused-name lints over code the generator writes (`needless_borrow*` over a borrow
-/// that generic argument position needs, `unused_variables` over a visitor argument,
-/// `enum_variant_names` over the field-name enum).
 const KNOWN_ALLOWS: &[&str] = &[
     "deprecated",
     "unused_variables",
@@ -298,9 +266,7 @@ const KNOWN_ALLOWS: &[&str] = &[
     "clippy::needless_borrows_for_generic_args",
 ];
 
-/// `text` without every `#[allow(..)]` line the generator `tool` wrote, and how many were.
-/// Errors on an allowance that is not one line naming only `KNOWN_ALLOWS`: the generator's
-/// output changed shape and the pass must be read again, never guessed through.
+// Fails closed if codegen emits an unrecognized `#[allow(...)]`.
 fn without_allows(text: &str, tool: &str) -> Result<(String, usize), Box<dyn Error>> {
     let mut out = String::with_capacity(text.len());
     let mut hits = 0;

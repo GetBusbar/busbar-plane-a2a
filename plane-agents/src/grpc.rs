@@ -12,9 +12,6 @@ use base64::{
 use busbar_plugin_sdk::fail::Fail;
 use prost::Message as _;
 
-/// The gRPC status of `fail`. A refusal ([`crate::proto::CODE_REFUSED`]) is keyed on its HTTP status (DES-a2a-rq C4):
-/// 401 UNAUTHENTICATED, 403 and any other policy 4xx PERMISSION_DENIED, 429 RESOURCE_EXHAUSTED, 503 UNAVAILABLE;
-/// 400 stays INVALID_ARGUMENT and 404 UNIMPLEMENTED, as before.
 fn code(fail: &RpcFail) -> u32 {
     match fail.code {
         crate::proto::CODE_REFUSED => match fail.http {
@@ -26,7 +23,7 @@ fn code(fail: &RpcFail) -> u32 {
             503 => 14,
             _ => 13,
         },
-        // A2A v1.0 section 5.4: NOT_FOUND, FAILED_PRECONDITION, UNIMPLEMENTED, INVALID_ARGUMENT.
+        // A2A v1.0 §5.4: NOT_FOUND, FAILED_PRECONDITION, UNIMPLEMENTED, INVALID_ARGUMENT.
         -32001 => 5,
         -32002 | -32007 | -32008 => 9,
         -32003 | -32004 | -32009 | -32601 => 12,
@@ -64,7 +61,6 @@ fn field(out: &mut Vec<u8>, number: u8, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-/// The historical google.rpc.Status / Any / ErrorInfo bytes, without a body message.
 pub(crate) fn refuse(out: &mut dyn OutSink, fail: &RpcFail) -> Result<(), Fail> {
     out.respond(200, 0)?;
     out.pair("content-type", b"application/grpc")?;
@@ -72,8 +68,6 @@ pub(crate) fn refuse(out: &mut dyn OutSink, fail: &RpcFail) -> Result<(), Fail> 
     out.end().map_err(Fail::from)
 }
 
-/// [`refuse`], the status details naming busbar's task `task` as a `google.rpc.ResourceInfo` after the
-/// `ErrorInfo` (docs/a2a.md "What a tripped agent returns": a submission ended `rejected` names its task).
 pub(crate) fn refuse_about(out: &mut dyn OutSink, fail: &RpcFail, task: &str) -> Result<(), Fail> {
     let mut info = Vec::new();
     field(&mut info, 1, crate::task::RESOURCE_TYPE.as_bytes());
@@ -92,7 +86,6 @@ pub(crate) fn trailers(out: &mut dyn OutSink, fail: &RpcFail) -> Result<(), Fail
     status_trailers(out, fail, &[])
 }
 
-/// The status trailers of `fail`: its `ErrorInfo`, then `more` (one encoded `Any`) when it is not empty.
 fn status_trailers(out: &mut dyn OutSink, fail: &RpcFail, more: &[u8]) -> Result<(), Fail> {
     let code = code(fail);
     let mut info = Vec::new();
@@ -123,10 +116,7 @@ pub(crate) fn method(path: &str) -> Option<&str> {
     path.rsplit_once(SERVICE).map(|(_, name)| name)
 }
 
-/// The one message a gRPC request body carries (gRPC over HTTP/2, `Length-Prefixed-Message`): the compression
-/// flag, the message's length as four big-endian bytes, then the message. A unary or server-streaming A2A call
-/// sends exactly one; a body that is anything else, or a compressed message (no `grpc-encoding` is accepted), is
-/// INVALID_ARGUMENT and nothing is decoded.
+// Extracts exactly one uncompressed gRPC Length-Prefixed-Message from a unary/server-streaming request.
 pub(crate) fn unframe_one(body: &[u8]) -> Result<&[u8], RpcFail> {
     let Some((head, message)) = body.split_first_chunk::<5>() else {
         return Err(RpcFail::invalid_request(
@@ -147,14 +137,12 @@ pub(crate) fn unframe_one(body: &[u8]) -> Result<&[u8], RpcFail> {
     Ok(message)
 }
 
-/// Decode the inbound ListTasks message without changing the filters it supplied.
 pub(crate) fn list_request(
     body: &[u8],
 ) -> Result<crate::grpc_model::pb::ListTasksRequest, RpcFail> {
     decode_message(unframe_one(body)?)
 }
 
-/// Interpret the filters through the same validator as JSON-RPC, including ProtoJSON conversion errors.
 pub(crate) fn list_query(
     request: &crate::grpc_model::pb::ListTasksRequest,
 ) -> Result<crate::list::Query, RpcFail> {
@@ -162,11 +150,6 @@ pub(crate) fn list_query(
     crate::list::query_json(Some(&params))
 }
 
-/// The client leg's request: `json`, the call's A2A 1.0 ProtoJSON params, as the framed `lf.a2a.v1` request its
-/// method takes, and the method's name.
-///
-/// # Errors
-/// `INVALID_PARAMS` for params the message cannot hold, or an operation that is never relayed.
 #[cfg(test)]
 pub(crate) fn request_frame(
     op: crate::proto::Op,
@@ -182,8 +165,7 @@ pub(crate) fn compose(path: &str, body: &[u8]) -> Result<Vec<u8>, RpcFail> {
     let op = crate::proto::op_of(method).ok_or_else(|| RpcFail::method_not_found(method))?;
     let bytes = unframe_one(body)?;
     match op {
-        // A send's and a task read's REQUIRED members are judged on the decoded message, before its defaults are
-        // normalised (docs/a2a.md "The error vocabulary"): a refusal is InvalidParams, INVALID_ARGUMENT here.
+        // Check proto REQUIRED fields before `normal()` fills defaults.
         crate::proto::Op::Send | crate::proto::Op::Stream => {
             compose_checked(method, bytes, check_send)
         }
@@ -263,10 +245,6 @@ fn proto_json(message: &impl serde::Serialize) -> Result<sonic_rs::Value, RpcFai
         sonic_rs::from_slice(json).map_err(|e| RpcFail::invalid_params(&e.to_string()))
     })
 }
-/// The client leg's answer: one `lf.a2a.v1` message an agent answered `op` with, as its A2A 1.0 ProtoJSON.
-///
-/// # Errors
-/// `INVALID_AGENT_RESPONSE` (-32006, 502) for bytes that are not the message the method answers with.
 pub(crate) fn answer_message(
     op: crate::proto::Op,
     bytes: &[u8],
@@ -342,7 +320,6 @@ where
     Ok(value)
 }
 
-/// A2A's `InvalidAgentResponseError` (A2A 1.0 section 5.4: -32006, INTERNAL, 502).
 pub(crate) fn invalid_answer(text: &str) -> RpcFail {
     RpcFail {
         code: -32006,
@@ -353,7 +330,6 @@ pub(crate) fn invalid_answer(text: &str) -> RpcFail {
     }
 }
 
-/// One gRPC length-prefixed message (uncompressed): flag 0, the length big-endian, the message.
 pub(crate) fn frame(message: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(message.len() + 5);
     out.push(0);
@@ -366,11 +342,6 @@ pub(crate) fn frame(message: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The first whole length-prefixed message `held` starts with: `Ok(Some((message start, message end)))`, `Ok(None)`
-/// while it is not all there yet.
-///
-/// # Errors
-/// A compressed message (busbar asks for none) or one longer than `max`.
 pub(crate) fn unframe(held: &[u8], max: usize) -> Result<Option<(usize, usize)>, RpcFail> {
     let Some(prefix) = held.get(..5) else {
         return Ok(None);
@@ -415,9 +386,8 @@ struct ErrorInfo {
     domain: String,
 }
 
-/// A recognized A2A reason consistent with both the rich status and the transport status.
 fn detailed_fail(status: u32, message: &str, encoded: &[u8]) -> Option<RpcFail> {
-    // Bound the allocation for an optional metadata field independently of the agent's message size.
+    // Cap metadata decoding independently of message size limits.
     if encoded.len() > 64 * 1024 {
         return None;
     }
@@ -444,8 +414,7 @@ fn detailed_fail(status: u32, message: &str, encoded: &[u8]) -> Option<RpcFail> 
         })
 }
 
-/// The A2A error a gRPC status names (A2A 1.0 section 5.4, read the other way), `message` the agent's
-/// `grpc-message` (percent-decoded). `None` for OK.
+// Inverse of `code()` per A2A 1.0 §5.4; returns `None` for status 0 (OK).
 pub(crate) fn status_fail(status: u32, message: &str, details: Option<&[u8]>) -> Option<RpcFail> {
     if status == 0 {
         return None;
@@ -474,7 +443,6 @@ pub(crate) fn status_fail(status: u32, message: &str, details: Option<&[u8]>) ->
     })
 }
 
-/// A `grpc-message` value, percent-decoded (gRPC's own encoding of it).
 pub(crate) fn unpercent(text: &[u8]) -> String {
     let hex = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -534,10 +502,7 @@ pub(crate) fn answer(op: crate::proto::Op, bytes: &[u8]) -> Result<Vec<u8>, RpcF
 #[path = "tests/grpc_tests.rs"]
 mod tests;
 
-/// A gRPC `SendMessageRequest`, as decoded: the members the `lf.a2a.v1` proto marks REQUIRED, the rule the JSON
-/// bindings' 1.0 params are judged by (docs/a2a.md "The error vocabulary"). Proto3 reads an absent string as empty
-/// and an absent enum as `ROLE_UNSPECIFIED`. A request with no message at all keeps the refusal normalising it
-/// answers (`MissingPayload`, the same InvalidParams).
+// Validate proto3 REQUIRED fields on `SendMessageRequest` (absent message stays for `normal()`'s `MissingPayload`).
 fn check_send(request: &crate::grpc_model::pb::SendMessageRequest) -> Result<(), RpcFail> {
     use crate::grpc_model::pb::Role;
     let Some(message) = request.message.as_ref() else {
@@ -555,7 +520,6 @@ fn check_send(request: &crate::grpc_model::pb::SendMessageRequest) -> Result<(),
     Err(RpcFail::invalid_params(refusal))
 }
 
-/// A gRPC `GetTaskRequest`, as decoded: its `history_length`, when set, is non-negative.
 fn check_get_task(request: &crate::grpc_model::pb::GetTaskRequest) -> Result<(), RpcFail> {
     if request.history_length.is_some_and(|n| n < 0) {
         Err(RpcFail::invalid_params(

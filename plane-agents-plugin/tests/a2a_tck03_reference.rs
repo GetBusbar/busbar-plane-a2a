@@ -1,20 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The a2a-0.3 row's reference agent and kit are the pair upstream runs: a2aproject/a2a-java's tck server (v0.3.4,
-//! `tck/`, port 9999, its card naming JSON-RPC, gRPC and HTTP+JSON) against a2aproject/a2a-tck tag 0.3.0.beta4
-//! (a2a-java's run-tck.yml `TCK_VERSION`). The kit's own python-sut, which the driver used to start, is a 0.2 agent on
-//! every SDK (a2a-sdk 0.2.16 serves a 0.2.6 card and no HTTP+JSON; 0.3.x fails on its camelCase executor), so the
-//! control failed its own reference and the row had no verdict (plane job 386088).
-//!
-//! The driver is an example (`test = false`), so this reads its source as written, the way a2a_bindings_selector.rs
-//! does; the staged bundle (busbar-release conformance/instruments/a2a-java-stage.sh) is the instrument's.
+//! Verifies the `a2a-0.3` driver pins `a2a-java` v0.3.4 (`tck/`) against `a2a-tck` 0.3.0.beta4.
+//! Reads example source directly because the conformance driver has `test = false`.
 
 const MAIN: &str = include_str!("../examples/a2a_conformance/main.rs");
 const TCK03: &str = include_str!("../examples/a2a_conformance/tck03.rs");
 const JUDGES: &str = include_str!("../examples/a2a_conformance/judges.rs");
 
-/// `const <name>: &str = "<value>";` in `source`, whitespace removed.
 fn constant(source: &str, name: &str) -> Option<String> {
     let flat: String = source.split_whitespace().collect();
     let pattern = format!("const{name}:&str=\"");
@@ -22,7 +15,6 @@ fn constant(source: &str, name: &str) -> Option<String> {
     flat[at..].split('"').next().map(str::to_owned)
 }
 
-/// The item `fn <name>` (to its closing brace in column 0) in `source`, whitespace removed.
 fn function(source: &str, name: &str) -> String {
     let start = source
         .find(&format!("fn {name}("))

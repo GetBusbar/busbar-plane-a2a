@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! An A2A 0.3 call's params are checked against the A2A 0.3 schema by the plane itself, before anything is asked
-//! of core or relayed to the agent (docs/a2a.md "The error vocabulary"): a `message/send` or `message/stream` whose
-//! params are not a `MessageSendParams` holding a `Message` (a string `messageId`, a `user`/`agent` `role`, a
-//! non-empty `parts` array of `text`/`file`/`data` parts), and a `tasks/get` whose `historyLength` is not a
-//! non-negative integer, are InvalidParams (-32602). These are the cases a2a-tck 0.3 sends
-//! (`mandatory/jsonrpc/test_json_rpc_compliance.py::test_rejects_invalid_params`,
-//! `test_rejects_invalid_json_rpc_requests`, `mandatory/protocol/test_message_send_method.py::
-//! test_message_send_invalid_params`, `optional/features/test_invalid_business_logic.py`,
-//! `optional/quality/test_edge_cases.py`).
+//! A2A 0.3 request parameter validation tests across JSON-RPC and HTTP+JSON.
 
 use busbar_plugin_sdk::plane::{tag, Respond};
 use busbar_plugin_sdk::records::Records;
@@ -24,12 +16,10 @@ const RPC: &str = "/a2a/agents/vendor";
 const REST_SEND: &str = "/a2a/agents/vendor/v1/message:send";
 const REST_STREAM: &str = "/a2a/agents/vendor/v1/message:stream";
 
-/// A valid 0.3 message's members; each case below breaks one.
 const MESSAGE_ID: &str = r#""messageId":"m-1""#;
 const ROLE: &str = r#""role":"user""#;
 const PARTS: &str = r#""parts":[{"kind":"text","text":"hi"}]"#;
 
-/// A request on `route` with `method`, `path` and `query`.
 struct At<'a> {
     route: u32,
     method: &'a str,
@@ -58,7 +48,6 @@ impl<'a> Head<'a> for At<'a> {
     }
 }
 
-/// The status the call answered and the body it answered (a stream's one `data: ` event's JSON), if it answered.
 fn answered(out: &Reply) -> (Option<u32>, Option<Value>) {
     let status = Records::new(out.as_bytes())
         .flatten()
@@ -88,7 +77,6 @@ fn rpc(method: &str, params: &str) -> Vec<u8> {
     format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{params}}}"#).into_bytes()
 }
 
-/// A message's params with `members` as its members.
 fn message(members: &[&str]) -> String {
     format!(
         r#"{{"message":{{"kind":"message",{}}}}}"#,
@@ -96,7 +84,6 @@ fn message(members: &[&str]) -> String {
     )
 }
 
-/// Every malformed `MessageSendParams` the kit sends, and the schema's other required members.
 fn invalid_params() -> Vec<String> {
     let mut cases = vec![
         // params not an object, or no Message object in it
@@ -135,7 +122,6 @@ fn invalid_params() -> Vec<String> {
     cases
 }
 
-/// Messages the schema admits, the kit's null optional members and extra members among them: still relayed.
 fn valid_params() -> Vec<String> {
     vec![
         message(&[MESSAGE_ID, ROLE, PARTS]),
@@ -162,7 +148,6 @@ fn valid_params() -> Vec<String> {
     ]
 }
 
-/// Read `body` sent to `at`; the call must answer InvalidParams in the binding's spelling of it, asking nothing.
 fn refused(at: &At<'_>, body: &[u8], status: u32) {
     let a2a = plane();
     let mut out = Reply::new();
@@ -193,7 +178,6 @@ fn refused(at: &At<'_>, body: &[u8], status: u32) {
     }
 }
 
-/// Read `body` sent to `at`; the call must go on (not answered here).
 fn admitted(at: &At<'_>, body: &[u8]) {
     let a2a = plane();
     let mut out = Reply::new();
@@ -216,13 +200,8 @@ fn post(route: u32, path: &str) -> At<'_> {
     }
 }
 
-/// a2a-tck 0.3 `test_rejects_invalid_params`, `test_rejects_invalid_json_rpc_requests` (params `{"":"not_a_dict"}`),
-/// `test_message_send_invalid_params`, `test_missing_required_message_fields`, `test_empty_message_parts`,
-/// `test_empty_arrays`, `test_unsupported_part_kind`: on JSON-RPC every one is InvalidParams, answered `200` (a
-/// stream verb's as its one event), and a valid message still goes on.
 #[test]
 fn an_a2a_0_3_json_rpc_message_with_invalid_params_is_invalid_params() {
-    // Each call is read through the plane's request seam ([`Head`]).
     assert_eq!(Head::method(&post(route::AGENT_RPC, RPC)), "POST");
     for method in ["message/send", "message/stream"] {
         for params in invalid_params() {
@@ -240,11 +219,8 @@ fn an_a2a_0_3_json_rpc_message_with_invalid_params_is_invalid_params() {
     }
 }
 
-/// The same params on A2A 0.3's HTTP+JSON send routes (the body is the `MessageSendParams`, in the 0.3 JSON data
-/// model or the ProtoJSON busbar respells into it) are InvalidParams, as HTTP+JSON states it (`400`).
 #[test]
 fn an_a2a_0_3_http_json_message_with_invalid_params_is_invalid_params() {
-    // Each call is read through the plane's request seam ([`Head`]).
     assert_eq!(Head::path(&post(route::AGENT_REST, REST_SEND)), REST_SEND);
     for path in [REST_SEND, REST_STREAM] {
         for params in invalid_params().into_iter().filter(|p| p.starts_with('{')) {
@@ -267,11 +243,8 @@ fn an_a2a_0_3_http_json_message_with_invalid_params_is_invalid_params() {
     }
 }
 
-/// a2a-tck 0.3 `test_boundary_values`: a negative `historyLength` on `tasks/get` is InvalidParams; `0` and a large
-/// one are accepted. On JSON-RPC and on 0.3's HTTP+JSON `GET /v1/tasks/{id}?historyLength=`.
 #[test]
 fn an_a2a_0_3_get_task_with_a_negative_history_length_is_invalid_params() {
-    // Each call is read through the plane's request seam ([`Head`]).
     assert_eq!(Head::method(&post(route::AGENT_RPC, RPC)), "POST");
     for bad in ["-1", r#""two""#, "1.5"] {
         let params = format!(r#"{{"id":"t1","historyLength":{bad}}}"#);

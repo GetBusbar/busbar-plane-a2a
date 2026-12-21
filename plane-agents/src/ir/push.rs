@@ -18,19 +18,14 @@ pub(crate) struct PushConfig<'a> {
     pub(crate) task_id: Option<&'a str>,
     pub(crate) id: Option<&'a str>,
     pub(crate) url: &'a str,
-    /// The config's own `token` (A2A: "a token unique for this task or session"), which the receiver of a
-    /// notification expects back in `X-A2A-Notification-Token`. Busbar's registration with an agent carries its
-    /// per-task push token here; a caller's set naming one is refused by [`crate::push::set_fields`].
+    // Set by Busbar's own agent registration; rejected if supplied by a caller.
     pub(crate) token: Option<&'a str>,
     pub(crate) authentication: Option<Authentication<'a>>,
 }
-/// The longest config id taken: the key-text bound of the IF's handles (HANDLE, SIGNAL, CHANNEL keys).
 const ID_MAX: usize = 128;
-/// Why a caller's config `token` is refused (busbar takes none from a caller; only its own registration states one).
 const TOKEN_NOT_TAKEN: &str =
     "a push notification config `token` is not taken: no header or body member of a delivery \
      would carry it; name the webhook's credential in `authentication`";
-/// UnsupportedOperation (-32004).
 fn unsupported(detail: &str) -> RpcFail {
     RpcFail {
         code: -32004,
@@ -41,7 +36,6 @@ fn unsupported(detail: &str) -> RpcFail {
     }
 }
 
-/// Where a set verb's config sits under its params (or body): flat (v1.0), or nested (v0.3, and v1.0's `config`).
 const CONFIG_PATHS: [&[&str]; 4] = [
     &[],
     &["pushNotificationConfig"],
@@ -49,7 +43,7 @@ const CONFIG_PATHS: [&[&str]; 4] = [
     &["config", "pushNotificationConfig"],
 ];
 
-/// An HTTP token (RFC 9110 `tchar`): what an authentication scheme is spelled in.
+// RFC 9110 `tchar` token.
 fn is_token(text: &str) -> bool {
     !text.is_empty()
         && text
@@ -57,13 +51,11 @@ fn is_token(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-/// Bytes an HTTP field value can carry: no control byte but HTAB, no DEL.
 fn is_field_value(text: &str) -> bool {
     text.bytes()
         .all(|b| b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80)
 }
 
-/// A config id busbar holds and repeats in paths: 1..=[`ID_MAX`] bytes of URL-unreserved characters.
 fn is_config_id(text: &str) -> bool {
     (1..=ID_MAX).contains(&text.len())
         && text
@@ -143,13 +135,11 @@ impl<'a> PushConfig<'a> {
         })
     }
 
-    /// UnsupportedOperation for a caller's set that names a `token`: busbar does not take one from a caller.
     pub(crate) fn caller_token_refused(&self) -> Option<RpcFail> {
         self.token.map(|_| unsupported(TOKEN_NOT_TAKEN))
     }
 }
 
-/// Versioned wire view. Public set/get/list answers have no authentication field.
 pub(crate) struct WirePush<'a> {
     config: PushConfig<'a>,
     v1: bool,

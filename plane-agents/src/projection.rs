@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE HOOK PROJECTION OF AN A2A REQUEST (IF 8.6 `RQ_PROJECT`; docs/a2a.md "Hooks"): a request is one
-//! conversation turn, the method its target and `params` (a message's `parts` included) its arguments. The turn's
-//! author is `user` and its text the params as JSON, with the size facts a hook screens on. A hook's REWRITE of
-//! that conversation is read back by [`rewritten`] as the request's params.
-//!
-//! The params are where the binding carries them: a JSON-RPC (and a gRPC call, composed to JSON-RPC) request's
-//! `params` member, absent read as `{}`; an HTTP+JSON request's body or, without one, the JSON-RPC-equivalent params
-//! of its path and query.
+//! Hook projection of A2A requests into a single-turn conversation and reverse mapping of hook rewrites back to params.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -19,19 +12,14 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 use crate::json;
 use crate::proto::{Binding, Op};
 
-/// What a `request` (or `rewrite`) answer carries for a hook: the facts and the conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Projection {
-    /// `PJ_TOTAL_CHARS`: the characters of the params as JSON text.
     pub total_chars: u64,
-    /// `PJ_STREAM`: the method answers a stream of events.
     pub stream: bool,
-    /// The `CONVERSATION` JSON: `{"messages": [{"role": "user", "content": <params as JSON text>}]}`.
     pub conversation: Vec<u8>,
 }
 
 impl Projection {
-    /// `tool_count` (a PROJECT_FIELD this plane declares): the one method the request names.
     pub(crate) const TOOLS: u64 = 1;
 }
 
@@ -46,46 +34,34 @@ struct Turn<'a> {
     content: &'a str,
 }
 
-/// A request's params as the JSON text of one object, member order as written (or, for a bodyless request, as
-/// built: `id` first, then the query in URL order). The text is kept, never rebuilt from a `Value`: the platform's
-/// JSON writes every built object's members in key order (sonic-rs `sort_keys`, busbar dd39de9dbd), and a hook sees,
-/// and a rewrite sends, the params in the order the caller (or the hook) wrote them.
+// Preserves raw JSON text rather than re-serializing from `Value` so key order stays as written
+// (sonic-rs `sort_keys` would otherwise sort keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Params<'a>(Cow<'a, str>);
 
 impl<'a> Params<'a> {
-    /// `text` when it is one JSON object (depth-bounded read); `None` otherwise.
     pub(crate) fn from_text(text: &'a str) -> Option<Self> {
         let value = json::parse(text.as_bytes()).ok()?;
         value.is_object().then_some(Self(Cow::Borrowed(text)))
     }
 
-    /// The params as JSON text.
     pub(crate) fn text(&self) -> &str {
         &self.0
     }
 
-    /// `PJ_TOTAL_CHARS`: the characters of the params as JSON text.
     pub(crate) fn chars(&self) -> u64 {
         u64::try_from(self.0.chars().count()).unwrap_or(u64::MAX)
     }
 
-    /// The params as a tree, to compare them member by member.
     pub(crate) fn value(&self) -> Option<Value> {
         json::parse(self.0.as_bytes()).ok()
     }
 
-    /// The params kept past the bytes they were read from.
     fn owned(self) -> Params<'static> {
         Params(Cow::Owned(self.0.into_owned()))
     }
 }
 
-/// The params of a request: what `body` carries in `binding` (lent from it, `read` giving `body` as read) or, for
-/// an HTTP+JSON request without a body, the JSON-RPC-equivalent params from its path and query (DES-a2a-rq C3):
-/// `id` the task the path names, beside each query parameter in URL order (an integer value as a number, any
-/// other as text). `None` when the body is not one readable request, or a bodyless request names no task or an
-/// undecodable query.
 pub(crate) fn params<'a, 'r>(
     binding: Binding,
     body: &'a [u8],
@@ -99,15 +75,11 @@ pub(crate) fn params<'a, 'r>(
     params_in(binding, body, read().as_ref().ok()?)
 }
 
-/// An HTTP+JSON request without a body: its params are its path and query, and a rewrite cannot re-encode them.
 pub(crate) fn bodyless(binding: Binding, body: &[u8]) -> bool {
     binding == Binding::Rest && body.is_empty()
 }
 
-/// The JSON-RPC-equivalent params of a bodyless request for `task` with `query`: `id` first, then each query
-/// parameter in the order the URL gives it (no sort on the request path, BLD-9), written member by member.
-/// `None` when a name repeats (`id` included): the params would be ambiguous, so the request is not projected
-/// and a rewrite of it is REFUSED R_INVALID.
+// Builds JSON-RPC-equivalent params (`id` plus URL-ordered query params); rejects duplicate keys.
 pub(crate) fn path_params(task: &str, query: &str) -> Option<Params<'static>> {
     let mut names = BTreeSet::from(["id".to_owned()]);
     let mut text = String::from("{\"id\":");
@@ -131,7 +103,6 @@ pub(crate) fn path_params(task: &str, query: &str) -> Option<Params<'static>> {
     Some(Params(Cow::Owned(text)))
 }
 
-/// `text` with its `%XX` escapes decoded; `None` when an escape is malformed or the result is not UTF-8.
 fn decoded(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -149,7 +120,6 @@ fn decoded(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The same params: the same members with equal values, in any order.
 pub(crate) fn same_params(a: &Params<'_>, b: &Params<'_>) -> bool {
     let (Some(a), Some(b)) = (a.value(), b.value()) else {
         return false;
@@ -162,7 +132,6 @@ pub(crate) fn same_params(a: &Params<'_>, b: &Params<'_>) -> bool {
     }
 }
 
-/// Where the `params` member's value lies in `body`: its byte range, `None` when the request names none.
 fn params_span(body: &[u8]) -> Option<std::ops::Range<usize>> {
     let lazy = sonic_rs::get(body, ["params"]).ok()?;
     let raw = lazy.as_raw_str();
@@ -171,8 +140,6 @@ fn params_span(body: &[u8]) -> Option<std::ops::Range<usize>> {
     (body.get(start..end) == Some(raw.as_bytes())).then_some(start..end)
 }
 
-/// The params `body` carries in `binding`, as written and lent from it, `root` being `body` as read; `None` when
-/// the body is not one request.
 fn params_in<'a>(binding: Binding, body: &'a [u8], root: &Value) -> Option<Params<'a>> {
     if !root.is_object() {
         return None;
@@ -190,7 +157,6 @@ fn params_in<'a>(binding: Binding, body: &'a [u8], root: &Value) -> Option<Param
     Some(Params(Cow::Borrowed(text)))
 }
 
-/// The projection of `op`'s request whose params are `params` (see [`params`]).
 pub(crate) fn project(params: &Params<'_>, op: Op) -> Option<Projection> {
     let conversation = sonic_rs::to_vec(&Conversation {
         messages: [Turn {
@@ -206,18 +172,12 @@ pub(crate) fn project(params: &Params<'_>, op: Op) -> Option<Projection> {
     })
 }
 
-/// Why a hook's rewrite was not applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unfit {
-    /// The bytes are not JSON, or not a `messages` list (`a2a-hook-rewrite-unreadable`).
     Unreadable,
-    /// The messages yield no params object (`a2a-hook-rewrite-not-applied`).
     NoParams,
 }
 
-/// The params a hook's rewrite of the projected conversation names: the last turn's content, an object (kept as
-/// the hook wrote it) or a JSON string that parses to one. A turn with no content and no role is read as the
-/// content itself.
 pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
     let reply = json::parse(conversation).map_err(|_| Unfit::Unreadable)?;
     let messages = reply
@@ -249,8 +209,6 @@ pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
         .ok_or(Unfit::NoParams)
 }
 
-/// `body` with its params replaced by `params`, every other member (and its order) as the caller wrote it; `None`
-/// when `body` carries no params object to replace.
 pub(crate) fn with_params(binding: Binding, body: &[u8], params: &Params<'_>) -> Option<Vec<u8>> {
     params_in(binding, body, &json::parse(body).ok()?)?;
     match binding {

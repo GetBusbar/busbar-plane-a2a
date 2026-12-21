@@ -1,23 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The hostile-client half of the former Python battery (#17), ported to the plane's own protocol layer: what
-//! a malformed, oversized, mis-spelled or mis-addressed request is answered with. Each test names the battery
-//! check it carries (`testing/a2a-harness/a2aht/tests_adversarial.py`, `tests_core.py`,
-//! `testing/a2a-supplement/a2asup/checks_*.py`, deleted in 457b298). Pure functions, no host.
+//! Adversarial and malformed client-input tests for the plane's protocol parser.
 
 use sonic_rs::JsonValueTrait;
 
 use crate::proto::{error_body, message_task, parse_rest, Binding, Op, Parsed, RpcFail};
 use crate::task::{heard, Seen};
 
-/// One JSON-RPC request body, read and understood as `request` does.
 fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
     let root = crate::json::parse(body).map_err(|e| RpcFail::unread(&e))?;
     crate::proto::parse_rpc(&root)
 }
 
-/// The task an HTTP+JSON message body continues.
 fn rest_message_task(body: &[u8]) -> Option<String> {
     let root = crate::json::parse(body).ok()?;
     message_task(&root, false)
@@ -25,12 +20,10 @@ fn rest_message_task(body: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// What one answer says about its task.
 fn seen_in(body: &[u8]) -> Seen {
     heard(body, &[]).0
 }
 
-/// The id a create's answer is recorded under.
 fn task_id_of(body: &[u8]) -> Option<String> {
     let (seen, loose) = heard(body, &[]);
     seen.id.or(loose)
@@ -48,7 +41,6 @@ fn json(body: &[u8]) -> serde_json::Value {
     serde_json::from_slice(body).expect("an error body is JSON")
 }
 
-/// `adv.empty_body`: an empty POST is a parse error with a null id, never a server error.
 #[test]
 fn an_empty_body_is_a_parse_error() {
     let f = parse_rpc(b"").expect_err("empty");
@@ -57,7 +49,6 @@ fn an_empty_body_is_a_parse_error() {
     assert!(f.id.is_none());
 }
 
-/// `adv.malformed_json`: a body cut off mid-document is -32700, never -32603.
 #[test]
 fn a_truncated_body_is_a_parse_error() {
     let f = parse_rpc(
@@ -68,7 +59,6 @@ fn a_truncated_body_is_a_parse_error() {
     assert!(f.http < 500);
 }
 
-/// A JSON-RPC request is one object: a batch, a scalar or null is -32600 INVALID_REQUEST.
 #[test]
 fn a_body_that_is_not_one_object_is_an_invalid_request() {
     for body in [
@@ -86,7 +76,6 @@ fn a_body_that_is_not_one_object_is_an_invalid_request() {
     }
 }
 
-/// `adv.wrong_jsonrpc_envelope`: no method, or a method that is not a string, is -32600 and still echoes the id.
 #[test]
 fn a_request_without_a_string_method_is_invalid_and_echoes_its_id() {
     for body in [
@@ -101,8 +90,6 @@ fn a_request_without_a_string_method_is_invalid_and_echoes_its_id() {
     }
 }
 
-/// `adv.wrong_jsonrpc_envelope` (b): a request lacking the `jsonrpc` member is understood as an invalid
-/// request locally, retaining its valid correlation id without forwarding it to an agent.
 #[test]
 fn a_request_without_the_jsonrpc_member_is_still_understood() {
     let f = parse_rpc(br#"{"id":1,"method":"GetTask","params":{"id":"t1"}}"#)
@@ -176,8 +163,6 @@ fn conformance_rpc_valid_ids_are_preserved_on_success() {
     );
 }
 
-/// `adv.wrong_jsonrpc_envelope` (a) and the error envelope: whatever JSON value the id was, the error body
-/// echoes it unchanged under `jsonrpc: "2.0"`; a request with no id gets a null one.
 #[test]
 fn every_id_shape_is_echoed_in_the_error_body() {
     for id in [r#""s-1""#, "0", "-5", "1.5", "null", r#""""#] {
@@ -195,8 +180,6 @@ fn every_id_shape_is_echoed_in_the_error_body() {
     assert!(v["id"].is_null());
 }
 
-/// `adv.method_case_sensitivity`: method names are case-sensitive. Only the two spec spellings are methods;
-/// any other casing is -32601 with the id echoed, never a crash or a silent alias.
 #[test]
 fn method_names_are_case_sensitive() {
     for method in [
@@ -224,8 +207,6 @@ fn method_names_are_case_sensitive() {
     );
 }
 
-/// `adv.deep_nesting`: 2000 levels of nesting are refused as a parse error (the JSON parser's depth bound), not a
-/// stack overflow, on every path that reads a body: JSON-RPC, a REST message, and the response scan.
 #[test]
 fn deep_nesting_is_refused_without_overflowing() {
     let depth = 2000;
@@ -246,10 +227,6 @@ fn deep_nesting_is_refused_without_overflowing() {
     );
 }
 
-/// `adv.deep_nesting`, the plane's other readers of an untrusted body (#23): 2000 levels of nesting are
-/// refused, never parsed into a stack overflow, by the push-callback scan of a request, the task scan of an
-/// agent's answer (the whole body and each SSE event) and the rendering of an agent's answer for a gRPC
-/// caller. A document nested within the bound is still read.
 #[test]
 fn deep_nesting_is_refused_on_every_other_body_the_plane_reads() {
     let depth = 2000;
@@ -289,8 +266,6 @@ fn deep_nesting_is_refused_on_every_other_body_the_plane_reads() {
     assert_eq!(task_id_of(event.as_bytes()).as_deref(), Some("t1"));
 }
 
-/// `adv.unknown_fields_ignored`: unknown members at every level are ignored by the plane (the body is forwarded
-/// as sent); the operation and task are still found.
 #[test]
 fn unknown_fields_are_ignored() {
     let p = parse_rpc(
@@ -301,8 +276,6 @@ fn unknown_fields_are_ignored() {
     assert_eq!((p.op, p.task.as_deref()), (Op::GetTask, Some("t1")));
 }
 
-/// `core.client_supplied_task_id_rejected`: a message that continues a task names that task on both bindings,
-/// so the plane asks core for the caller's record of it (a miss is TASK_NOT_FOUND) instead of creating one.
 #[test]
 fn a_message_continuing_a_task_names_it_on_both_bindings() {
     let p = parse_rpc(&rpc(
@@ -331,8 +304,6 @@ fn a_message_continuing_a_task_names_it_on_both_bindings() {
     assert_eq!(p.task, None);
 }
 
-/// `adv.response_to_nothing`, `BIND-EQUIV-003`: an absent task is TASK_NOT_FOUND on both bindings: JSON-RPC
-/// -32001, HTTP+JSON 404, both with the `a2a-protocol.org` ErrorInfo.
 #[test]
 fn an_absent_task_is_task_not_found_on_both_bindings() {
     let f = RpcFail::task_not_found("ghost");
@@ -347,9 +318,6 @@ fn an_absent_task_is_task_not_found_on_both_bindings() {
     assert_eq!(r["error"]["details"][0]["domain"], "a2a-protocol.org");
 }
 
-/// `AUTH-SCOPE-003`: another principal's task and a task that never existed must be indistinguishable. The
-/// plane's lookup is caller-scoped, so both are a miss and both render through the same refusal: code,
-/// status, reason and message agree modulo the id.
 #[test]
 fn a_foreign_task_and_an_absent_one_read_the_same() {
     let foreign = RpcFail::task_not_found("tid-of-alice");
@@ -373,7 +341,6 @@ fn a_foreign_task_and_an_absent_one_read_the_same() {
     }
 }
 
-/// `BIND-EQUIV-001`: the same operations are implemented on both bindings, and every task verb names its task.
 #[test]
 fn every_operation_exists_on_both_bindings() {
     let rpc_ops: Vec<Op> = [
@@ -432,9 +399,6 @@ fn every_operation_exists_on_both_bindings() {
     assert_eq!(rpc_ops, rest_ops);
 }
 
-/// `core.push_capability_is_honest`, `adv.response_to_nothing`: the v1.0 push-config verbs (a2a.proto v1.0.0)
-/// carry the task as `taskId`; `id`, where present, is the CONFIG's id. The list verb is
-/// `ListTaskPushNotificationConfigs`. The plane must find the task, not take the config id for it.
 #[test]
 fn the_v1_push_config_verbs_name_their_task_by_task_id() {
     let cases = [
@@ -472,8 +436,6 @@ fn the_v1_push_config_verbs_name_their_task_by_task_id() {
     }
 }
 
-/// The v0.3 push-config verbs: `set` carries a TaskPushNotificationConfig (`taskId`); `get`, `list` and `delete`
-/// carry the task as `id` (with `pushNotificationConfigId` for the config).
 #[test]
 fn the_v0_3_push_config_verbs_name_their_task() {
     let cases = [
@@ -506,7 +468,6 @@ fn the_v0_3_push_config_verbs_name_their_task() {
     }
 }
 
-/// A push verb with no task at all is still -32602 with the id echoed, whichever spelling.
 #[test]
 fn a_push_verb_without_a_task_is_invalid_params() {
     for (method, params) in [
@@ -523,8 +484,6 @@ fn a_push_verb_without_a_task_is_invalid_params() {
     }
 }
 
-/// `hostile.event_for_unknown_task`, `client.handles_malformed_response`: a malformed or truncated agent answer
-/// yields no task id (nothing is recorded), and never a panic.
 #[test]
 fn a_malformed_answer_records_no_task() {
     for body in [
@@ -539,7 +498,6 @@ fn a_malformed_answer_records_no_task() {
     }
 }
 
-/// A non-string task reference (`id: 5`, `taskId: {}`) is not taken for a task.
 #[test]
 fn a_task_reference_that_is_not_a_string_is_not_a_task() {
     let f = parse_rpc(&rpc("GetTask", r#"{"id":5}"#)).expect_err("numeric id");

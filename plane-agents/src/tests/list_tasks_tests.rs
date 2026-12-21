@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `ListTasks` is answered here (docs/a2a.md "ListTasks"): an agent's own task list names every caller's tasks
-//! under the agent's own ids, and since A2A-TASKIDS a task id is the whole capability to read or cancel a task
-//! (for an anonymous caller the only one), so Busbar never relays it. The caller's grant is asked first, then core
-//! LOOKUPs the task records in the caller's own scope, and the answer is built from them. A fake of core answers
-//! the plane: it keeps each caller's records apart, as core's caller scope does, and refuses a caller-scoped
-//! LOOKUP of a session that states no caller reference (the anonymous caller without a handle), which reads as a
-//! miss.
+//! Tests that `ListTasks` is answered from caller-scoped task records and never relayed to agents.
 
 use crate::sunk::Sunk as Reply;
 use busbar_plugin_sdk::plane::{
@@ -23,10 +17,8 @@ use crate::list;
 use crate::proto::{Binding, Op};
 use crate::{task, A2a};
 
-/// The audit action of a ListTasks (docs/a2a.md "ListTasks", "Audit").
 const ACTION: &str = "a2a.list_tasks";
 
-/// The plane with two registrations, `billing` and `travel`.
 fn a2a() -> A2a {
     let bag = br#"{"format": 2, "public_url": null, "agents": {"billing": {"pin": "cert_spki"}, "travel": {"pin": "cert_spki"}}}"#;
     let s = crate::migrate::settle(bag).expect("the bag settles");
@@ -42,14 +34,12 @@ fn a2a() -> A2a {
     }
 }
 
-/// Busbar's 22-character id for a task, minted from `seed` the way a create mints one from the host's bytes.
 fn ours(seed: u8) -> String {
     let id = task::mint(&[seed; task::MINT_BYTES]);
     assert_eq!(id.len(), 22);
     id
 }
 
-/// A ListTasks to `agent` on `binding`, waiting on core's ENTITLE answer.
 fn listing(binding: Binding, agent: &str) -> Call {
     Call {
         binding,
@@ -89,7 +79,6 @@ fn count(out: &[u8], wanted: u16) -> usize {
         .count()
 }
 
-/// The HTTP status the caller was answered with.
 fn status(out: &[u8]) -> Option<u32> {
     Records::new(out)
         .flatten()
@@ -97,7 +86,6 @@ fn status(out: &[u8]) -> Option<u32> {
         .and_then(|r| r.pod::<Respond>().ok().map(|r| r.status))
 }
 
-/// The body the caller was answered with, as bytes.
 fn body_bytes(out: &[u8]) -> Vec<u8> {
     Records::new(out)
         .flatten()
@@ -110,7 +98,6 @@ fn body(out: &[u8]) -> Value {
     sonic_rs::from_slice(&body_bytes(out)).expect("the body is JSON")
 }
 
-/// Every AUDIT row in `out`: its verdict, its action and its resource.
 fn audits(out: &[u8]) -> Vec<(u32, String, String)> {
     Records::new(out)
         .flatten()
@@ -128,18 +115,13 @@ fn audits(out: &[u8]) -> Vec<(u32, String, String)> {
         .collect()
 }
 
-/// A fake of core's records: each caller's task records apart, as core's caller scope keeps them.
 #[derive(Default)]
 struct Core {
-    /// `(caller, key length, key then value)`.
     records: Vec<(&'static str, usize, Vec<u8>)>,
-    /// Records core appends after the hits, as written (a malformed LOOKUP_HIT, say).
     tail: Vec<u8>,
 }
 
 impl Core {
-    /// `caller` holds busbar's task `ours` on `agent`, in `state`, the agent's own id being `far`. The record is
-    /// the one the plane writes (`task::record`).
     fn holds(
         &mut self,
         caller: &'static str,
@@ -152,8 +134,6 @@ impl Core {
         self.records.push((caller, key_len, record));
     }
 
-    /// Core's answer to the plane's LOOKUPs in `out`, for `caller` (None: the anonymous caller with no handle,
-    /// whose caller-scoped LOOKUP core refuses, the store never asked: it reads as a miss).
     fn answer(&self, out: &[u8], caller: Option<&str>) -> Vec<u8> {
         let mut ans = Reply::new();
         for rec in Records::new(out).flatten().filter(|r| r.tag == tag::LOOKUP) {
@@ -190,9 +170,6 @@ impl Core {
     }
 }
 
-/// Drive a granted ListTasks the whole way: the grant, then whatever the old relay would have been told by the
-/// trust book (an agent that serves), then core's answer to the plane's LOOKUP. Returns everything the plane
-/// wrote, in order. The agent is never asked: no FORWARD is ever stated.
 fn drive(a2a: &A2a, s: &mut Call, core: &Core, caller: Option<&str>) -> Vec<u8> {
     let mut all = Vec::new();
     let mut out = Reply::new();
@@ -262,7 +239,6 @@ fn drive(a2a: &A2a, s: &mut Call, core: &Core, caller: Option<&str>) -> Vec<u8> 
     all
 }
 
-/// The listed tasks: `(id, state)`.
 fn listed(result: &Value) -> Vec<(String, String)> {
     result
         .get("tasks")
@@ -281,8 +257,6 @@ fn listed(result: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// (a) Two callers each create a task on the same agent. Caller A's ListTasks never reaches the agent and answers
-/// exactly A's one task under Busbar's 22-character id; B's id and every agent's id are absent from every byte.
 #[test]
 fn list_tasks_answers_the_callers_own_tasks_and_never_relays() {
     let a2a = a2a();
@@ -342,8 +316,6 @@ fn list_tasks_answers_the_callers_own_tasks_and_never_relays() {
     }
 }
 
-/// (b) The grant refused: 403, one rejected `a2a.list_tasks` row before the answer, nothing looked up and no
-/// agent asked about.
 #[test]
 fn list_tasks_refused_grant_is_403_with_a_rejected_row_and_no_lookup() {
     let a2a = a2a();
@@ -389,7 +361,6 @@ fn list_tasks_refused_grant_is_403_with_a_rejected_row_and_no_lookup() {
     }
 }
 
-/// (c) The caller's tasks on another agent are not in the list of this one.
 #[test]
 fn list_tasks_lists_only_the_named_agents_tasks() {
     let a2a = a2a();
@@ -408,8 +379,6 @@ fn list_tasks_lists_only_the_named_agents_tasks() {
         .any(|w| w == on_travel.as_bytes()));
 }
 
-/// (d) Paging: sorted by id, 50 a page by default, `nextPageToken` set while tasks remain and empty on the last
-/// page; `totalSize` counts every matching task.
 #[test]
 fn list_tasks_pages_by_id_fifty_by_default() {
     let a2a = a2a();
@@ -435,8 +404,6 @@ fn list_tasks_pages_by_id_fifty_by_default() {
     assert!(listed(&answer).iter().all(|(_, state)| state == "unknown"));
 }
 
-/// (d) The bound: more than 256 tasks held for this caller, across all agents, is UNSUPPORTED_OPERATION, never a
-/// truncated list, with one rejected row before the answer.
 #[test]
 fn list_tasks_over_the_bound_is_refused_never_truncated() {
     let a2a = a2a();
@@ -479,10 +446,6 @@ fn list_tasks_over_the_bound_is_refused_never_truncated() {
     }
 }
 
-/// A LOOKUP_HIT core wrote but the plane cannot read (its key runs past its record) is a task record the bound
-/// cannot judge: dropped, it would leave 256 readable records plus one unread answered as a list within the bound,
-/// and one readable record plus one unread answered as a whole list. Either way the list is refused, with one
-/// rejected row before the answer, never answered over what could be read.
 #[test]
 fn list_tasks_with_an_unreadable_task_record_is_refused_never_truncated() {
     let mut unreadable = Reply::new();
@@ -529,8 +492,6 @@ fn list_tasks_with_an_unreadable_task_record_is_refused_never_truncated() {
     }
 }
 
-/// (e) An anonymous caller states no handle for a list, so core gives its caller-scoped LOOKUP no scope (the
-/// store is never asked): its list is empty, and it is never the agent's list.
 #[test]
 fn list_tasks_anonymous_caller_lists_nothing_and_never_the_agents_list() {
     let a2a = a2a();
@@ -555,12 +516,10 @@ fn list_tasks_anonymous_caller_lists_nothing_and_never_the_agents_list() {
     );
 }
 
-/// The JSON-RPC code of a refusal.
 fn code(fail: &crate::proto::RpcFail) -> i64 {
     fail.code
 }
 
-/// (d) Paging resumes after its token: the second page is the rest, in id order, and its token is empty.
 #[test]
 fn list_tasks_resumes_after_its_own_token() {
     let a2a = a2a();
@@ -600,7 +559,6 @@ fn list_tasks_resumes_after_its_own_token() {
     );
 }
 
-/// (d) `pageSize` is 1 to 100, default 50; anything else is INVALID_PARAMS.
 #[test]
 fn list_tasks_page_size_is_one_to_one_hundred() {
     for ok in ["pageSize=1", "pageSize=100", "", "pageSize="] {
@@ -643,7 +601,6 @@ fn list_tasks_page_size_is_one_to_one_hundred() {
     );
 }
 
-/// (d) A `pageToken` Busbar did not issue is INVALID_PARAMS: a bare task id, other text, or not a string.
 #[test]
 fn list_tasks_a_page_token_busbar_did_not_issue_is_refused() {
     let id = ours(1);
@@ -666,8 +623,6 @@ fn list_tasks_a_page_token_busbar_did_not_issue_is_refused() {
     );
 }
 
-/// (d) The spec filters are applied, not refused: what is malformed is INVALID_PARAMS, what is empty or false
-/// filters nothing (A2A 3.1.4).
 #[test]
 fn list_tasks_accepts_the_spec_filters_and_judges_malformed_ones() {
     for ok in [
@@ -710,8 +665,6 @@ fn list_tasks_accepts_the_spec_filters_and_judges_malformed_ones() {
     );
 }
 
-/// A record as the plane writes it once it keeps a task's status time and context (the state field carries
-/// `<state>\x1f<seconds>\x1f<context>`), built by hand so the fake of core holds what the plane stores.
 fn stamped(core: &mut Core, caller: &'static str, ours: &str, state: &str, at: u64, context: &str) {
     let key = task::record_key(ours);
     let value = format!("billing\n{state}\u{1f}{at}\u{1f}{context}\nfar-{ours}");
@@ -720,8 +673,6 @@ fn stamped(core: &mut Core, caller: &'static str, ours: &str, state: &str, at: u
     core.records.push((caller, key.len(), record));
 }
 
-/// CORE-LIST-001: only the caller's own tasks, filtered by `contextId` (the TCK isolates its tasks by it); another
-/// caller's task in the same context is never listed.
 #[test]
 fn list_tasks_filters_by_context_id_within_the_callers_own_tasks() {
     let a2a = a2a();
@@ -769,8 +720,6 @@ fn list_tasks_filters_by_context_id_within_the_callers_own_tasks() {
     assert_eq!(listed(&answer).len(), 3);
 }
 
-/// CORE-LIST-003: tasks are sorted by status timestamp, most recent first (id breaks a tie); each carries its
-/// `status.timestamp`; `statusTimestampAfter` keeps only tasks that moved strictly after it.
 #[test]
 fn list_tasks_sorts_by_status_time_descending_and_filters_by_it() {
     let a2a = a2a();
@@ -836,8 +785,6 @@ fn list_tasks_sorts_by_status_time_descending_and_filters_by_it() {
     assert_eq!(walked, want);
 }
 
-/// CORE-LIST-005: no artifacts in a task of the list, whether `includeArtifacts` is false, absent or true (Busbar
-/// keeps none; `GetTask` relays them).
 #[test]
 fn list_tasks_never_carries_artifacts_and_accepts_the_flag() {
     let a2a = a2a();
@@ -856,7 +803,6 @@ fn list_tasks_never_carries_artifacts_and_accepts_the_flag() {
     }
 }
 
-/// On the gRPC line the listed task carries its context and status timestamp.
 #[test]
 fn list_tasks_on_grpc_carries_context_and_status_time() {
     let a2a = a2a();
@@ -884,8 +830,6 @@ fn list_tasks_on_grpc_carries_context_and_status_time() {
     );
 }
 
-/// (d) `status` is applied: only tasks last seen in that state, in either spelling; the unspecified state filters
-/// nothing, and a word that names no state is refused.
 #[test]
 fn list_tasks_applies_the_status_filter() {
     let a2a = a2a();
@@ -919,8 +863,6 @@ fn list_tasks_applies_the_status_filter() {
     );
 }
 
-/// A refused parameter is judged after the grant: without the grant the caller reads the usual 403; with it, the
-/// refusal, one rejected row first, and nothing looked up.
 #[test]
 fn list_tasks_judges_its_parameters_after_the_grant() {
     let a2a = a2a();
@@ -1108,7 +1050,6 @@ fn malformed_grpc_list_messages_are_refused_before_entitlement() {
     }
 }
 
-/// A v1.0 request reads its states in v1.0's spelling, `TASK_STATE_UNSPECIFIED` for one Busbar has seen none of.
 #[test]
 fn list_tasks_spells_states_as_the_request_version_does() {
     let a2a = a2a();
@@ -1127,8 +1068,6 @@ fn list_tasks_spells_states_as_the_request_version_does() {
     assert_eq!(listed(&answer), expected);
 }
 
-/// On the gRPC line the list is one `ListTasksResponse` message and an OK status, built from the records as on
-/// the other lines.
 #[test]
 fn list_tasks_on_grpc_is_one_message_and_an_ok_status() {
     let a2a = a2a();

@@ -36,8 +36,7 @@ fn head_200(content_type: &str) -> Reply {
     head
 }
 
-/// `AUTH-INTASK-001`: an operation returning `TASK_STATE_AUTH_REQUIRED` is tracked as an active,
-/// non-expiring caller-scoped Task across JSON-RPC, HTTP+JSON, and gRPC.
+/// `AUTH-INTASK-001`
 #[test]
 fn auth_required_is_tracked_as_an_active_task_across_bindings() {
     const TASK: &str = r#"{"id":"far-auth-1","contextId":"ctx-auth","status":{"state":"TASK_STATE_AUTH_REQUIRED","message":{"messageId":"m-auth","role":"ROLE_AGENT","parts":[{"text":"Authorize at https://idp.example/consent"}]}}}"#;
@@ -90,8 +89,7 @@ fn auth_required_is_tracked_as_an_active_task_across_bindings() {
     }
 }
 
-/// `AUTH-INTASK-002`: a task transitions into `TASK_STATE_AUTH_REQUIRED` as an interrupted
-/// non-terminal state across JSON-RPC, HTTP+JSON, gRPC, and 0.3 translation, and resumes cleanly.
+/// `AUTH-INTASK-002`
 #[test]
 fn task_state_transitions_to_auth_required_and_resumes_on_all_bindings() {
     assert_eq!(
@@ -189,8 +187,7 @@ fn task_state_transitions_to_auth_required_and_resumes_on_all_bindings() {
     );
 }
 
-/// `AUTH-INTASK-003`: a `TASK_STATE_AUTH_REQUIRED` status message explaining the required
-/// authorization is preserved intact across JSON-RPC, HTTP+JSON, gRPC, and 0.3 translation.
+/// `AUTH-INTASK-003`
 #[test]
 fn auth_required_status_message_is_preserved_across_all_bindings() {
     const EXPLANATION: &str = "OAuth consent required at https://auth.example/authorize?req=42";
@@ -243,8 +240,7 @@ fn auth_required_status_message_is_preserved_across_all_bindings() {
     );
 }
 
-/// `AUTH-INTASK-004`: the plane never reads client credential headers and never stores credentials
-/// in task records while relaying out-of-band authorization instructions on an auth-required task.
+/// `AUTH-INTASK-004`
 #[test]
 fn auth_required_relays_oob_instructions_without_reading_or_storing_credentials() {
     for secret_header in [
@@ -276,8 +272,7 @@ fn auth_required_relays_oob_instructions_without_reading_or_storing_credentials(
     assert_eq!(parsed.tenant.as_deref(), Some("tenant-a"));
 }
 
-/// `AUTH-SCOPE-001`: refused `ENTITLE` blocks access across JSON-RPC (403), HTTP+JSON (403),
-/// and gRPC (`PERMISSION_DENIED`, status 7) without ever reaching `TRUST` or `FORWARD`.
+/// `AUTH-SCOPE-001`
 #[test]
 fn every_operation_requires_entitle_before_forwarding_across_bindings() {
     let a2a = super::trust_gate_tests::a2a("cert_spki", "5s");
@@ -341,8 +336,7 @@ fn every_operation_requires_entitle_before_forwarding_across_bindings() {
     }
 }
 
-/// `AUTH-SCOPE-003`: on gRPC as on HTTP, a foreign caller's task and an absent task produce the
-/// exact same `NOT_FOUND` (`grpc-status: 5`) refusal and `TASK_NOT_FOUND` `ErrorInfo`.
+/// `AUTH-SCOPE-003`
 #[test]
 fn foreign_and_absent_tasks_return_identical_not_found_on_grpc() {
     let foreign = RpcFail::task_not_found("tid-of-alice");
@@ -381,8 +375,7 @@ fn foreign_and_absent_tasks_return_identical_not_found_on_grpc() {
     assert_eq!(msg(&a, "tid-of-alice"), msg(&b, "tid-never-was"));
 }
 
-/// `BIND-EQUIV-001`: all 11 A2A 1.0 operations resolve to the exact same `Op` set across
-/// JSON-RPC, HTTP+JSON, and gRPC (`lf.a2a.v1.A2AService/*`).
+/// `BIND-EQUIV-001`
 #[test]
 fn all_eleven_operations_exist_across_jsonrpc_rest_and_grpc() {
     let rpc_methods = [
@@ -458,8 +451,7 @@ fn all_eleven_operations_exist_across_jsonrpc_rest_and_grpc() {
     assert_eq!(rpc_ops, grpc_ops);
 }
 
-/// `BIND-EQUIV-002`: the same upstream Task answer renders to semantically equivalent task id,
-/// contextId, status state, and artifact content on JSON-RPC, HTTP+JSON, and gRPC.
+/// `BIND-EQUIV-002`
 #[test]
 fn same_task_answer_yields_equivalent_result_on_jsonrpc_rest_and_grpc() {
     const UPSTREAM: &[u8] = br#"{"jsonrpc":"2.0","id":5,"result":{"task":{"id":"far-5","contextId":"ctx-5","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"art-5","parts":[{"text":"equivalent payload"}]}]}}}"#;
@@ -523,9 +515,7 @@ fn same_task_answer_yields_equivalent_result_on_jsonrpc_rest_and_grpc() {
     assert_eq!(rpc, grpc_res);
 }
 
-/// `BIND-EQUIV-004`: JSON-RPC, HTTP+JSON, and gRPC routes declare identical holder authentication
-/// and agent-scoped admission, and Busbar's AgentCard advertises all three bindings under the
-/// same mount without divergent per-binding security schemes.
+/// `BIND-EQUIV-004`
 #[test]
 fn all_three_bindings_share_identical_holder_auth_and_admission() {
     let binding_routes = [
@@ -560,8 +550,7 @@ fn all_three_bindings_share_identical_holder_auth_and_admission() {
     assert_eq!(bindings, ["JSONRPC", "HTTP+JSON", "GRPC"]);
 }
 
-/// `GRPC-SVC-003`: gRPC advertises TLS port 443 for an `https://` public URL, declares the `grpc`
-/// HTTP/2 transport protocol on outbound exchanges, and uses 5-byte length-prefixed gRPC framing.
+/// `GRPC-SVC-003`
 #[test]
 fn grpc_uses_http2_protocol_and_tls_port_for_https_public_url() {
     let bytes = crate::card::own("https://gw.example").expect("https card");
@@ -601,8 +590,7 @@ fn grpc_uses_http2_protocol_and_tls_port_for_https_public_url() {
     assert!(!payload.is_empty());
 }
 
-/// `VER-CLIENT-001`: every outbound agent call across JSON-RPC, HTTP+JSON, and gRPC (1.0 and 0.3)
-/// emits the `A2A-Version` header (`1.0` or `0.3`).
+/// `VER-CLIENT-001`
 #[test]
 fn outbound_agent_calls_always_send_a2a_version_header() {
     let legs = [
@@ -635,8 +623,7 @@ fn outbound_agent_calls_always_send_a2a_version_header() {
     }
 }
 
-/// `VER-CLIENT-002`: patch numbers do not affect version negotiation on HTTP+JSON or gRPC, and
-/// outbound requests and v1.0 AgentCard interfaces emit `Major.Minor` without patch numbers.
+/// `VER-CLIENT-002`
 #[test]
 fn patch_versions_do_not_affect_negotiation_and_are_omitted_on_wire() {
     for v1 in [b"1.0".as_slice(), b"1.0.0", b"1.0.42", b"1.2.9"] {
@@ -669,9 +656,7 @@ fn patch_versions_do_not_affect_negotiation_and_are_omitted_on_wire() {
     }
 }
 
-/// `VER-SERVER-001`: incoming requests are processed using the semantics of the requested
-/// `A2A-Version` (header precedence over query, 1.0 vs 0.3 wire rendering, and
-/// `VERSION_NOT_SUPPORTED` for unsupported major versions).
+/// `VER-SERVER-001`
 #[test]
 fn server_processes_requests_with_requested_a2a_version_semantics() {
     assert!(rest_version(Some(b"1.0"), "").expect("1.0 header"));

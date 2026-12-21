@@ -1,40 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE CONTROL LEG and the suite's report (2A H2 and g5, PM-INBOX 20955).
-//!
-//! The control is the pinned a2a-tck run directly against its own unmodified reference SUT
-//! (`sut/a2a-python`), exactly as the subject is run: `--transport jsonrpc,http_json,grpc --level
-//! must`. At this pin the reference fails one of its own gRPC MUST cases (GRPC-ERR-002), so the
-//! control holds iff that run fails EXACTLY the cases of [`BASELINE_FILE`] with their messages and
-//! nothing else, and it goes red the moment one of them stops failing (the baseline must then drop
-//! it). The baseline is keyed on the TCK commit and the reference SDK; another pin is refused. It
-//! applies to the control only: the subject (Busbar) passes every MUST with zero failures.
-//!
-//! Every count is the suite's own: pytest's short summary (`FAILED <case> - <message>`) and its
-//! final `N failed, M passed, K skipped` line. The report (`$CONFORMANCE_OUT/report.json`,
-//! busbar.conformance.report/1) is what busbar-conformance gate turns into the row.
+//! Control-leg baseline verification, pytest output parsing, binding selection, and `report.json` generation.
+//! Baselines apply strictly to the reference-SUT control leg (keyed by TCK commit and SDK version); Busbar's subject leg must pass with zero MUST failures.
 
 use serde_json::{json, Value};
 
 use crate::tally::{Counts, REPORT_SCHEMA};
 
-/// `a2aproject/a2a-tck` main by commit (past tag `1.0.0.alpha3`; requires Python >=3.15, staged by the gate's a2a-stage.sh).
 pub const TCK_REF: &str = "5e6f37c2d38eb3d7684686243c34d365c83df49b";
 const TCK_NAME: &str = "a2aproject/a2a-tck";
 const TCK_VERSION: &str = "1.0.0";
-/// The control leg's exact baseline, in the repository.
 const BASELINE_FILE: &str = "testing/conformance/baselines/a2a-tck-control.json";
 pub const BASELINE_TEXT: &str =
     include_str!("../../../testing/conformance/baselines/a2a-tck-control.json");
 
-/// One case the reference is expected to fail.
 #[derive(Debug)]
 pub struct Case {
     pub case: String,
     pub requirement: String,
     pub transport: String,
-    /// A substring of the failure message the reference must produce.
     pub expected: String,
 }
 
@@ -89,7 +74,6 @@ pub fn baseline(raw: &str) -> Result<Baseline, String> {
     })
 }
 
-/// The baseline was made at this pin: the same TCK commit and the same reference SDK version.
 pub fn keyed(b: &Baseline, tck: &str, sdk_version: Option<&str>) -> Result<(), String> {
     if b.tck != tck {
         return Err(format!(
@@ -107,10 +91,7 @@ pub fn keyed(b: &Baseline, tck: &str, sdk_version: Option<&str>) -> Result<(), S
     }
 }
 
-/// pytest's short summary: `(case, message)` for each `FAILED <case> [- <message>]` line.
-///
-/// Ignores non-test summary headers such as `FAILED REQUIREMENTS:`. When `-q` omits `- <message>`
-/// on the `FAILED` line, falls back to the `E   ...` line inside the matching `FAILURES` block.
+// Parses pytest `FAILED <case> [- <message>]` lines, falling back to `FAILURES` block `E   ...` under `-q`.
 pub fn failures(log: &str) -> Vec<(String, String)> {
     log.lines()
         .filter_map(|line| line.trim_end().strip_prefix("FAILED "))
@@ -153,8 +134,8 @@ fn section_error(log: &str, case: &str) -> Option<String> {
     None
 }
 
-/// pytest's final line (`2 failed, 186 passed, 47 skipped, 30 deselected in 122.38s`, with or
-/// without the `=` rule): the last such line in the log.
+/// Parses pytest's final summary line (last matching line in the log,
+/// with or without surrounding `=` rules).
 pub fn counts(log: &str) -> Option<Counts> {
     log.lines().rev().find_map(|line| {
         let line = line.trim().trim_matches('=').trim();
@@ -182,17 +163,11 @@ pub fn counts(log: &str) -> Option<Counts> {
     })
 }
 
-/// Whether a red `leg` of `suite` decides the driver's verdict and exit. The a2a and a2a-0.3 rows' control (the
-/// kit against its own reference) is control health (ruling #39.2): published as `controls.control`, never the
-/// subject's verdict. Each row's verdict is its negative control's and its subject's.
+// Reference-SUT control health on `a2a`/`a2a-0.3` is reported in `controls.control` without failing the subject verdict.
 pub fn decides(suite: &str, leg: &str) -> bool {
     !(matches!(suite, "a2a" | "a2a-0.3") && leg == "control")
 }
 
-/// The kit's per-requirement statuses (`reports/compatibility.json` `per_requirement`), read: PASS and FAIL were
-/// executed, the kit's other words are neutral, and anything else is a malformed report. With `strict` the report
-/// must also record at least one executed requirement; without it, statuses the instrument words differently
-/// pass.
 pub fn verdicts(per: &serde_json::Map<String, Value>, strict: bool) -> Result<(), String> {
     let mut executed = false;
     for (id, row) in per {
@@ -213,7 +188,6 @@ pub fn verdicts(per: &serde_json::Map<String, Value>, strict: bool) -> Result<()
     Ok(())
 }
 
-/// The control holds iff the reference failed exactly the baseline's cases, each with its message.
 pub fn held(b: &Baseline, failed: &[(String, String)]) -> Result<String, String> {
     let mut wrong = Vec::new();
     for case in &b.cases {
@@ -259,8 +233,8 @@ pub fn held(b: &Baseline, failed: &[(String, String)]) -> Result<String, String>
     }
 }
 
-/// `$CONFORMANCE_OUT/report.json`: the subject's MUST counts (pytest's own), both controls, and
-/// the control baseline the gate re-hashes.
+/// Renders `$CONFORMANCE_OUT/report.json` with subject counts, control verdicts,
+/// and the control baseline metadata re-hashed by the gate.
 pub fn report(
     subject: Option<Counts>,
     control: &str,
@@ -436,28 +410,15 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// The environment variable that selects which bindings a run judges.
 pub const BINDINGS_VAR: &str = "BINDINGS";
 
-/// The bindings a run judges (`BINDINGS`). `All` is the driver as it always ran. `Grpc` (suites `a2a` and
-/// `a2a-acts` only) judges only the gRPC binding: it is how busbar-transport-grpc's suite judges its carrier
-/// through this plane (PM ruling b, W-GRPC-99).
-///
-/// Under `Grpc` the TCK control runs the same subset as the subject (`--transport grpc`), and its baseline is cut to
-/// its gRPC cases ([`Bindings::subset`]). Both negative controls stay on JSON-RPC: the fault they inject is a JSON-RPC
-/// 1.0 envelope (main.rs `front_backend(.., true)`), which has no gRPC form. They prove that the instrument can fail
-/// a broken peer, and they do not judge the subject's binding. ACTS's control therefore runs gRPC plus JSON-RPC.
-/// Its negative control is conclusive only after the reference passes the JSON-RPC envelope case
-/// (judges.rs `acts_reports`, `pass_label_from_binding` reads the JSON-RPC results).
+// Under `Grpc`, negative controls remain on JSON-RPC (JSON-RPC 1.0 fault has no gRPC form), so ACTS control adds JSON-RPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bindings {
     All,
     Grpc,
 }
 
-/// The selection for `suite` from `BINDINGS` (`raw`). Unset or empty is every binding. `grpc` is accepted only for
-/// a suite that runs a gRPC binding the driver can isolate (`a2a`, `a2a-acts`). Anything else is an error, so the
-/// driver fails instead of silently running everything.
 pub fn bindings(suite: &str, raw: Option<&str>) -> Result<Bindings, String> {
     match raw {
         None | Some("") => Ok(Bindings::All),
@@ -480,7 +441,6 @@ pub fn bindings(suite: &str, raw: Option<&str>) -> Result<Bindings, String> {
 }
 
 impl Bindings {
-    /// The 1.0 TCK's `--transport` for the subject and the control.
     pub fn tck_transport(self) -> &'static str {
         match self {
             Self::All => "jsonrpc,http_json,grpc",
@@ -488,7 +448,6 @@ impl Bindings {
         }
     }
 
-    /// ACTS's `--transport` values for the subject.
     pub fn acts(self) -> &'static [&'static str] {
         match self {
             Self::All => &["all"],
@@ -496,7 +455,6 @@ impl Bindings {
         }
     }
 
-    /// ACTS's `--transport` values for the control (see [`Bindings`] for why `Grpc` adds JSON-RPC).
     pub fn acts_control(self) -> &'static [&'static str] {
         match self {
             Self::All => &["all"],
@@ -504,7 +462,6 @@ impl Bindings {
         }
     }
 
-    /// ACTS's `--transport` values for the subject's raw no-credential row (counts only, never a leg).
     pub fn acts_raw(self) -> &'static [&'static str] {
         match self {
             Self::All => &["jsonrpc"],
@@ -512,7 +469,6 @@ impl Bindings {
         }
     }
 
-    /// The words a leg's note uses for what was judged.
     pub fn described(self) -> &'static str {
         match self {
             Self::All => "every binding",
@@ -520,7 +476,6 @@ impl Bindings {
         }
     }
 
-    /// The control baseline cut to the selected bindings' cases.
     pub fn subset(self, mut b: Baseline) -> Baseline {
         if self == Self::Grpc {
             b.cases.retain(|c| c.transport == "grpc");
@@ -528,8 +483,6 @@ impl Bindings {
         b
     }
 
-    /// The one log line that names the selection and the exact transport argument each instrument is given. `None`
-    /// when unset: the driver then prints and records nothing new.
     pub fn line(self, suite: &str) -> Option<String> {
         if self == Self::All {
             return None;
@@ -558,7 +511,6 @@ impl Bindings {
         ))
     }
 
-    /// What the verdict records about the selection. `None` when unset, so an unselected verdict is unchanged.
     pub fn record(self, suite: &str) -> Option<Value> {
         if self == Self::All {
             return None;

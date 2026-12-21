@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A2A-IR stage 1: inventory the existing core/dialect dependencies before moving them.
-//! A row is one dependency (source file, dialect identifier), not a source line: formatting cannot hide it.
-//! The baseline must shrink as dependencies move into their binding/version modules. Stale rows fail too.
+//! Enforces the core/dialect dependency inventory by AST identifier so formatting cannot mask drift.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

@@ -1,22 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! An A2A 1.0 call's params, checked against the A2A 1.0 `lf.a2a.v1` proto (`proto/a2a.proto`, its
-//! `google.api.field_behavior = REQUIRED` members) before anything is asked of core or relayed (docs/a2a.md "The
-//! error vocabulary"): a refusal is InvalidParams (-32602; gRPC INVALID_ARGUMENT). The JSON-RPC and HTTP+JSON
-//! bindings carry the ProtoJSON of the request message; the gRPC binding its protobuf, judged on the decoded message
-//! where it is composed (`grpc::compose`).
+//! Validates A2A 1.0 JSON-RPC/HTTP+JSON params against `lf.a2a.v1` proto REQUIRED fields.
 use crate::ir::{Op, RpcFail};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-/// The params of a 1.0 `SendMessage` or `SendStreamingMessage` (a JSON-RPC request's `params`, or an HTTP+JSON
-/// send's body), or of a 1.0 `GetTask`: the refusal if the proto refuses them. Other verbs are not judged here.
-///
-/// A `SendMessageRequest` is an object holding a `message` object; the `Message` has a non-empty `messageId`, a
-/// `role` of `ROLE_USER` or `ROLE_AGENT` (ProtoJSON also spells an enum by its number), and a `parts` array of at
-/// least one `Part`; each part is an object setting at most one member of its `content` oneof: `text`, `raw` or
-/// `url` (strings) or `data` (any JSON value). A `GetTaskRequest`'s `historyLength`, when set, is a count: a
-/// non-negative int32 (ProtoJSON also spells one as a decimal string). ProtoJSON's proto field names
-/// (`message_id`, `history_length`) are read as well. Optional members and members the proto does not name are not
-/// judged.
 pub(crate) fn check(op: Op, params: Option<&Value>) -> Result<(), RpcFail> {
     match op {
         Op::Send | Op::Stream => message_send(params),
@@ -28,7 +14,6 @@ pub(crate) fn check(op: Op, params: Option<&Value>) -> Result<(), RpcFail> {
     }
 }
 
-/// A 1.0 HTTP+JSON `GET /tasks/{id}`'s `historyLength` query value, when given: a non-negative int32.
 pub(crate) fn check_history_query(value: Option<&str>) -> Result<(), RpcFail> {
     value.map_or(Ok(()), |n| {
         history_length(n.parse::<i64>().is_ok_and(in_count))
@@ -57,14 +42,12 @@ fn in_count(n: i64) -> bool {
     (0..=i64::from(i32::MAX)).contains(&n)
 }
 
-/// A ProtoJSON int32 count: a JSON integer, or a decimal string of one.
 fn count(n: &Value) -> bool {
     n.as_i64()
         .or_else(|| n.as_str().and_then(|s| s.parse::<i64>().ok()))
         .is_some_and(in_count)
 }
 
-/// The member spelled `json` (ProtoJSON's lowerCamelCase) or `field` (the proto field name).
 fn member<'v>(object: &'v Value, json: &str, field: &str) -> Option<&'v Value> {
     object.get(json).or_else(|| object.get(field))
 }
@@ -107,9 +90,7 @@ fn message_send(params: Option<&Value>) -> Result<(), RpcFail> {
     Ok(())
 }
 
-/// One `Part`: an object setting at most one member of the `content` oneof (two are a ProtoJSON parse error), each of
-/// its type. The oneof is not REQUIRED (an unset one reads as an empty `text`, as the gRPC line normalises it). A
-/// null member is not set (ProtoJSON), except `data`, a `google.protobuf.Value`, whose null is the value `null`.
+// ProtoJSON treats null as unset except on `data` (`google.protobuf.Value`), where null is a valid value.
 fn part(part: &Value) -> bool {
     if !part.is_object() {
         return false;

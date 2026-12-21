@@ -1,63 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE `a2a` CONFORMANCE SUITE (`testing/conformance/suites.tsv`): the official Agent2Agent
-//! Technology Compatibility Kit, `a2aproject/a2a-tck` at [`TCK_REF`], judging this plane as core
-//! serves it. It writes `$CONFORMANCE_OUT/verdict.json`; `pass` only when every leg held.
-//!
-//!   CONTROL           the TCK directly against its own unmodified reference SUT, run as the subject
-//!                     is (all three bindings, MUST). At this pin the reference fails two of its own
-//!                     gRPC MUST cases, so the control holds iff it fails EXACTLY the cases of
-//!                     `testing/conformance/baselines/a2a-tck-control.json` (keyed on the TCK commit
-//!                     and the reference SDK) and nothing else; it goes red if one stops failing
-//!                     (2A H2). The baseline never touches the subject. See `control.rs`.
-//!   NEGATIVE CONTROL  the TCK's own SUT agent behind a front that answers JSON-RPC 1.0. The TCK must
-//!                     grade it red, with a failed MUST that names the injected version: an
-//!                     instrument that cannot fail a broken peer would make the subject's green
-//!                     worthless.
-//!   SUBJECT           core's PUBLISHED test-harness build (`BUSBAR_TEST_HARNESS_BIN`, the same
-//!                     commit as `.busbar-ref` built with the test-harness feature; HARNESS-SIGN)
-//!                     with this plane's harness-signed pack (`BUSBAR_CONFORMANCE_SELF_PACK`) dropped
-//!                     into `plugins.dir`. The plane relays to its agents, and core grants provider
-//!                     egress to first-party plugins only; an unsigned pack under `allow_unsigned` is
-//!                     never first-party. So the pack is signed with the job's throwaway key, which
-//!                     only the harness build trusts (`BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY`). Nothing
-//!                     is loosened: no `allow_unsigned`, and a missing variable is a FAILURE. Booted
-//!                     on loopback, fronting the TCK's own SUT agent as a registered agent
-//!                     (its card JWS-signed by a vendor front, the registration connected and
-//!                     approved through the admin API the way an operator does it). The extended
-//!                     card is read in both spellings, and then the TCK runs over all three bindings
-//!                     (JSON-RPC, HTTP+JSON, gRPC) through a front that holds the caller's key. The
-//!                     TCK's own exit status is the verdict: no waiver turns a failed MUST green.
-//!
-//!                     The audience boundary of the caller's key (no credential, a plain key, a key
-//!                     for another audience and a flipped signature refused; the bound key
-//!                     admitted) is core's key verifier, not this plane, so it is judged in the qa
-//!                     pipeline (owner ruling Q2, 2026-11-15), not here.
-//!
-//!   PRODUCT STAGE     with `A2A_CONFORMANCE_PRODUCT_BIN` set, the SUBJECT is that binary instead: the
-//!                     assembled product, which already carries this plane signed by the release
-//!                     key. The 1.0 TCK and ACTS also need the release-sealed gRPC archive and its
-//!                     SHA-256 receipt beside the binary. The product verifies the seal at boot.
-//!                     For a paired dev qualification the product runner passes engine-green's
-//!                     test harness as its binary. The driver verifies the declared engine,
-//!                     plane and transport digests and boots the gate's dev-signed packs.
-//!                     The gate names the executable and primary pack with its usual SUBJECT
-//!                     and SUBJECT_PLUGIN variables and SHA256 companions. The other pack pin
-//!                     is `BUSBAR_CONFORMANCE_PACK_<REPO>_SHA256`. For both candidates the
-//!                     independent build receipt supplies `BUSBAR_CONFORMANCE_PACK_<REPO>_LIBRARY_SHA256`.
-//!                     The verified inputs are recorded in `work/subject/paired-subject.json`.
-//!                     The signed card, registration, bindings and negative control follow the same flow.
-//!
-//! THE INSTRUMENT is upstream's, used as a tool and never vendored here: the CI image provides it
-//! under [`INSTRUMENT_HOME`] (`tck-ref`, `tck/`, `venv/`, `sut-venv/`; see the image's own notes).
-//! Its pinned commit is stated here and checked against the image's. A missing or different
-//! instrument is a FAILURE, never a skip. Nothing here builds core.
-//!
-//! BINDINGS (control.rs `Bindings`): unset is every binding, as above. `BINDINGS=grpc` judges only the gRPC binding
-//! of the a2a and a2a-acts suites, with the controls as `Bindings` states; any other value exits 2 before any
-//! instrument starts. The driver prints one `a2a: BINDINGS=grpc selected [grpc] ...` line with every transport
-//! argument, and the verdict records the selection under `bindings`.
+//! A2A conformance suite driver (`a2aproject/a2a-tck` at [`TCK_REF`] plus 0.3 and third-party judges).
+//! Writes `$CONFORMANCE_OUT/verdict.json` and `report.json`; passes only when every required leg holds.
 
 mod companions;
 mod control;
@@ -77,56 +22,38 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-// `a2aproject/a2a-tck`, by commit (a tag is mutable; a commit is not). The suite defines what
-// "conformant" means here, so a silent upgrade would silently change the answer. The control
-// baseline is keyed on it (control.rs).
 use control::TCK_REF;
 
-/// The subject's MUST run counts (pytest's own summary), for the report.
 static SUBJECT_COUNTS: OnceLock<tally::Counts> = OnceLock::new();
 
-/// `a2aproject/a2a-tck` tag `0.3.0.beta4` (the A2A 0.3 line), by commit: the kit upstream runs its own 0.3
-/// reference against (a2a-java `run-tck.yml`, `TCK_VERSION`). `1.0.0.alpha3` is the tag that contains
-/// [`TCK_REF`]; the two kits are different generations of the instrument.
+// `a2aproject/a2a-tck` tag `0.3.0.beta4`
 const TCK03_REF: &str = "eb1f804c27ea25db8805264d9ed2d7ca077a7776";
 
-/// `a2aproject/a2a-java` tag `v0.3.4`, by commit: its `tck/` server is the 0.3 reference agent (port 9999;
-/// JSON-RPC, gRPC and HTTP+JSON), staged built and unmodified at `a2a-java-tck/` on the staged JDK (`jdk/`).
+// `a2aproject/a2a-java` tag `v0.3.4` (`tck/` server on port 9999)
 const A2A_JAVA_REF: &str = "c33ff5a5eb51e210b4ece95b145ad4fc2212e6d6";
 
-/// Where the CI image provisions the pinned instrument (`A2A_CONFORMANCE_HOME` overrides it).
 const INSTRUMENT_HOME: &str = "/opt/busbar-conformance/a2a";
 
-/// The product stage's subject: the assembled product binary (example-private/busbar-release,
-/// `busbar-conformance product suite a2a`). Unset in plugin CI, which judges the harness build.
 const PRODUCT_BIN: &str = "A2A_CONFORMANCE_PRODUCT_BIN";
 
-/// The fronted agent's registration name.
 const AGENT_ID: &str = "conformance";
 
-/// The protected-resource metadata path the plane mounts when it serves.
 const METADATA: &str = "/.well-known/oauth-protected-resource/a2a";
 
-/// Busbar's own agent card, at the protocol's well-known path on the public base.
 const CARD: &str = "/.well-known/agent-card.json";
 
-/// The card path of the A2A 0.2 line, which the 0.3 kit falls back to: where an agent on a 0.2 SDK serves its card.
 const LEGACY_CARD: &str = "/.well-known/agent.json";
 
-/// One TCK run's budget.
 const TCK_BUDGET: Duration = Duration::from_secs(20 * 60);
 
 type Res<T> = Result<T, String>;
 
-/// The pinned instrument as the image provides it.
 struct Instrument {
     tck: PathBuf,
     python: PathBuf,
     sut_python: PathBuf,
-    /// The 0.3 kit (tag 0.3.0.beta4): its own tree and venv.
     tck03: PathBuf,
     python03: PathBuf,
-    /// The 0.3 reference: a2a-java's tck server ([`A2A_JAVA_REF`]), its stated commit and the JDK it runs on.
     java: PathBuf,
     java_tck: PathBuf,
     java_ref: PathBuf,
@@ -192,7 +119,7 @@ impl Instrument {
     }
 }
 
-/// A child process, killed and reaped when it drops: a failed leg never leaks one.
+// Kills and reaps the child on drop so a failed leg never leaks a process.
 struct Proc {
     child: Child,
     what: String,
@@ -237,7 +164,6 @@ impl Drop for Proc {
     }
 }
 
-/// The last few KiB of a log, cut at a character boundary.
 fn tail(log: &Path) -> String {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let start = text.len().saturating_sub(6000);
@@ -247,7 +173,6 @@ fn tail(log: &Path) -> String {
     text[start..].to_owned()
 }
 
-/// Poll `ready` until it holds, `proc` (if any) still running, for at most `secs`.
 fn wait_until(
     what: &str,
     secs: u64,
@@ -270,11 +195,7 @@ fn wait_until(
     }
 }
 
-/// The first port of the range a shared machine gave this run (`A2A_CONFORMANCE_PORT_BASE`), and the
-/// next one to try. Unset: the system picks every port.
 const PORT_BASE: &str = "A2A_CONFORMANCE_PORT_BASE";
-
-/// How many ports past the base the run may use.
 const PORT_SPAN: u16 = 400;
 
 fn port_range() -> Option<&'static (u16, AtomicU16)> {
@@ -314,7 +235,7 @@ fn free_port() -> Res<u16> {
     port_of(&listener()?)
 }
 
-/// A port `p` with `p + 1` free as well (the SUT serves gRPC on the next one).
+// Reserves a consecutive pair `(p, p + 1)` because the SUT serves gRPC on `p + 1`.
 fn port_pair() -> Res<u16> {
     for _ in 0..64 {
         let first = listener()?;
@@ -355,7 +276,6 @@ fn show(v: &Value) -> String {
     s.chars().take(600).collect()
 }
 
-/// An absolute file named by `var`: unset or missing is a failure, never a skip.
 fn named(var: &str) -> Res<PathBuf> {
     let path = std::env::var_os(var).map(PathBuf::from).ok_or_else(|| {
         format!(
@@ -374,8 +294,6 @@ fn named(var: &str) -> Res<PathBuf> {
     }
 }
 
-/// The public half of the job's throwaway first-party key (`BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY`), which
-/// the harness build trusts and which signed every pack this suite drops in. Unset is a failure.
 fn first_party_key() -> Res<String> {
     std::env::var("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY")
         .ok()
@@ -389,7 +307,6 @@ fn first_party_key() -> Res<String> {
         })
 }
 
-/// Every string in `v` that is `from` or a path under it, rebased onto `to`.
 fn rebase(v: &mut Value, from: &str, to: &str) {
     match v {
         Value::String(s) => {
@@ -403,16 +320,13 @@ fn rebase(v: &mut Value, from: &str, to: &str) {
     }
 }
 
-/// The backend's card as the front publishes it: its addresses the front's, and (for the vendor)
-/// signed by the issuer.
 fn fronted_card(
     sut: u16,
     grpc_port: u16,
     front: u16,
     issuer: Option<&sign::Issuer>,
 ) -> Res<Vec<u8>> {
-    // A2A 0.3 names `/.well-known/agent-card.json`; an agent on an SDK of the 0.2 line (the 0.3 kit's own
-    // reference, on the SDK it is written against) serves `/.well-known/agent.json`, where the kit itself looks next.
+    // A2A 0.2 SDKs serve `/.well-known/agent.json` instead of `agent-card.json`.
     let mut r =
         get(sut, CARD, None).map_err(|e| format!("the backend's card could not be read: {e}"))?;
     if r.status == 404 {
@@ -462,8 +376,6 @@ fn fronted_card(
     serde_json::to_vec(&card).map_err(|e| e.to_string())
 }
 
-/// A front for the backend on a fresh port: its card rebased (and signed, given an issuer), its
-/// answers corrupted when asked.
 fn front_backend(sut: u16, issuer: Option<sign::Issuer>, corrupt_version: bool) -> Res<u16> {
     serve_backend(sut, sut + 1, issuer, corrupt_version)
 }
@@ -509,7 +421,6 @@ impl ReferenceAgent {
     }
 }
 
-/// Both the 1.0 TCK and ACTS start their gRPC listener on the second port of the reserved pair.
 fn split_reference_ports((process, port): (Proc, u16)) -> ReferenceAgent {
     ReferenceAgent {
         process,
@@ -518,12 +429,10 @@ fn split_reference_ports((process, port): (Proc, u16)) -> ReferenceAgent {
     }
 }
 
-/// The TCK's own SUT agent (`sut/a2a-python`), serving its card.
 fn start_sut(i: &Instrument, dir: &Path) -> Res<(Proc, u16)> {
     start_sut_at(&i.tck, &i.sut_python, dir)
 }
 
-/// [`start_sut`] for a tree and interpreter named directly (another bundle carries the same SUT).
 fn start_sut_at(tck: &Path, sut_python: &Path, dir: &Path) -> Res<(Proc, u16)> {
     let port = port_pair()?;
     let mut cmd = Command::new(sut_python);
@@ -559,14 +468,11 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// One TCK run against `sut_host` from a private copy of the pinned tree (the suite writes its
-/// reports beside itself): its exit code and its fresh compatibility report.
 fn run_tck(i: &Instrument, dir: &Path, sut_host: &str, args: &[&str]) -> Res<(i32, Value)> {
     run_tck_as(i, dir, sut_host, args, true)
 }
 
-/// [`run_tck`]; with `strict` false a report whose requirements all skipped, or whose statuses the
-/// instrument words differently (SHOULD rows are expected-failures there), is still returned and counted.
+// Runs the TCK from a private tree copy because the suite writes reports beside itself.
 fn run_tck_as(
     i: &Instrument,
     dir: &Path,
@@ -623,7 +529,6 @@ fn run_tck_as(
     Ok((code, report))
 }
 
-/// The MUST rows the report records as failed: `(id, errors)`.
 fn failed_musts(report: &Value) -> Vec<(String, Vec<String>)> {
     report
         .get("per_requirement")
@@ -652,7 +557,6 @@ fn failed_musts(report: &Value) -> Vec<(String, Vec<String>)> {
         .unwrap_or_default()
 }
 
-/// `MUST: <n> PASS, <n> FAIL, ...` over the report's MUST rows.
 fn must_tally(report: &Value) -> String {
     let mut tally: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     if let Some(per) = report.get("per_requirement").and_then(Value::as_object) {
@@ -667,9 +571,9 @@ fn must_tally(report: &Value) -> String {
     format!("MUST: {}", parts.join(", "))
 }
 
-/// One level's true counts from a compatibility report: the requirement rows of that level by
-/// status (and the failed ids), and the instrument's own per-binding test counts. `exit` is the
-/// kit's exit status. An instrument that did not report is `{"error": ...}`: never a zero count.
+/// Summarizes one conformance level's rows and per-binding counts.
+/// `exit` is the kit's exit status; missing reports yield `{"error": ...}`
+/// rather than synthetic zero counts.
 fn counted(run: Res<(i32, Value)>, level: &str) -> Value {
     let (exit, report) = match run {
         Ok(done) => done,
@@ -697,8 +601,6 @@ fn counted(run: Res<(i32, Value)>, level: &str) -> Value {
     })
 }
 
-/// Keep the counts as an artifact (`$CONFORMANCE_OUT/counts.json`) after every step, so a run that
-/// stops early still shows what it counted.
 fn write_counts(counts: &serde_json::Map<String, Value>) {
     if let Some(out) = std::env::var_os("CONFORMANCE_OUT") {
         let text = serde_json::to_string_pretty(&Value::Object(counts.clone())).unwrap_or_default();
@@ -706,15 +608,10 @@ fn write_counts(counts: &serde_json::Map<String, Value>) {
     }
 }
 
-/// The 0.3 kit's budget (it runs every category once per binding, then the equivalence category).
 const TCK03_BUDGET: Duration = Duration::from_secs(30 * 60);
 const TCK03_TREE: &str = "a2a-tck03";
 
-/// The 0.3 kit (tag 0.3.0.beta4) once, by its own entry command, over JSON-RPC and HTTP+JSON:
-/// `run_tck.py --sut-url <base> --category all --transports jsonrpc,rest`. Its exit status and the
-/// kit's own per-category, per-binding pytest summaries (`reports/*_results.json`) are the result;
-/// nothing is excluded. gRPC is not armed: A2A 0.3 over gRPC is not spoken (the plane's gRPC is the
-/// lf.a2a.v1 service only).
+// A2A 0.3 runs over JSON-RPC and HTTP+JSON only; the plane's gRPC speaks lf.a2a.v1.
 fn run_tck03(i: &Instrument, dir: &Path, sut_url: &str) -> Res<(i32, Value)> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("no 0.3 TCK work directory at {}: {e}", dir.display()))?;
@@ -811,12 +708,6 @@ fn run_tck03(i: &Instrument, dir: &Path, sut_url: &str) -> Res<(i32, Value)> {
     ))
 }
 
-// ------------------------------------------------------------------------------------------------
-// NEGATIVE CONTROL
-// ------------------------------------------------------------------------------------------------
-
-/// THE CONTROL (2A H2): the pinned TCK directly against its own reference SUT, as the subject is
-/// run. It holds iff the reference fails exactly the baseline's cases (control.rs).
 fn control(i: &Instrument, work: &Path, sel: control::Bindings) -> Res<String> {
     let b = sel.subset(control::baseline(control::BASELINE_TEXT)?);
     let venv = i
@@ -844,7 +735,6 @@ fn control(i: &Instrument, work: &Path, sel: control::Bindings) -> Res<String> {
     })
 }
 
-/// The reference SUT venv's installed a2a-sdk version (`lib/python*/site-packages/a2a_sdk-<v>.dist-info`).
 fn sdk_version(venv: &Path) -> Option<String> {
     let lib = std::fs::read_dir(venv.join("lib")).ok()?;
     for python in lib.flatten() {
@@ -904,10 +794,10 @@ fn negative_control(i: &Instrument, work: &Path) -> Res<String> {
     ))
 }
 
-// ------------------------------------------------------------------------------------------------
-// SUBJECT
-// ------------------------------------------------------------------------------------------------
-
+/// Ephemeral loopback ports bound for the conformance subject:
+/// `data` (gateway ingress), `admin` (control plane),
+/// `public` (external card URL), and `vendor` (mock upstream agent).
+/// Each port is allocated fresh per run to avoid collisions.
 struct Ports {
     data: u16,
     admin: u16,
@@ -915,20 +805,20 @@ struct Ports {
     vendor: u16,
 }
 
-/// How the registration is written: the plane's section key, and where the issuer key lives.
+/// Config shape specifying the plane section key and issuer key location.
 #[derive(Clone, Copy)]
 struct Form {
-    /// The top-level key of the plane's section.
+    /// Top-level config key for the plane section.
     section: &'static str,
-    /// `Some(k)`: `pin: jws_issuer_key` with the key at `trust.<k>.<agent>.root`; `None`: the key
-    /// inline in the pin, `pin: {mechanism: jws_issuer_key, key}`.
+    /// `Some(k)`: issuer key at `trust.<k>.<agent>.root`;
+    /// `None`: key inline under `pin: {mechanism: jws_issuer_key, key}`.
     trust: Option<&'static str>,
-    /// Where this form is written down, for the report.
+    /// Documentation reference recorded in the conformance report.
     source: &'static str,
 }
 
-/// The forms tried, in order; the first that boots is judged. The first is the current one, so a
-/// binary that refuses it is reported; the others are what earlier 1.6 builds booted.
+/// Candidate registration forms tried in order; the first that boots is judged.
+/// Form 0 is current; later entries cover legacy config layouts.
 const FORMS: [Form; 3] = [
     Form {
         section: "agents",
@@ -947,15 +837,9 @@ const FORMS: [Form; 3] = [
     },
 ];
 
-/// The reason written beside each loopback plaintext acceptance (the 1.6 grammar asks for one).
 const PLAINTEXT_REASON: &str =
     "a2a conformance run on loopback: the TCK and its SUT speak plain HTTP";
 
-/// The subject's settings, in the 1.6 grammar (docs/configuration.md; docs/a2a.md): both loopback
-/// listeners accept plaintext with a stated reason, the operator credential is the digest of its
-/// token, and the plane's section (`format: 2`) registers the vendor-fronted agent under its JWS
-/// issuer key, reached on loopback (`allow_private`) over plaintext (`insecure_transport`), written
-/// in `form`. The plugin block pins the packs installed for this subject's binding profile.
 fn config(
     p: &Ports,
     plugins_block: &str,
@@ -1003,7 +887,6 @@ fn config(
     )
 }
 
-/// The line of a log that says why busbar stopped: its last `[error]` line, else its last line.
 fn refusal(log: &Path) -> String {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let line = text
@@ -1015,8 +898,6 @@ fn refusal(log: &Path) -> String {
     line.chars().take(400).collect()
 }
 
-/// The caller's key, minted by busbar over its admin API: bound to `audience` (RFC 8707) and
-/// granted the one fronted agent (`allowed_agents`).
 fn mint(admin: u16, operator: &str, name: &str, audience: &str) -> Res<String> {
     let auth = format!("Bearer {operator}");
     let (code, v) = post_json(
@@ -1038,12 +919,10 @@ fn mint(admin: u16, operator: &str, name: &str, audience: &str) -> Res<String> {
         })
 }
 
-/// Connect, then approve the fingerprint `connect` reported: the operator's two acts, in order.
 fn promote(admin: u16, operator: &str, dir: &Path) -> Res<String> {
     let base = format!("/api/v1/admin/agents/{AGENT_ID}");
     let auth = format!("Bearer {operator}");
     let headers = [("authorization", auth.as_str())];
-    // `connect` takes no body: it fetches, verifies and reports, and approves nothing.
     let connected = http::call(admin, "POST", &format!("{base}/connect"), &headers, b"", 60)
         .map_err(|e| format!("`connect` failed outright: {e}"))?;
     let (code, preview) = (
@@ -1081,9 +960,7 @@ fn promote(admin: u16, operator: &str, dir: &Path) -> Res<String> {
     }
 }
 
-/// The extended card in both live spellings of its name, as docs/a2a.md "The two cards" states it: disabled. The
-/// A2A 1.0 operation is answered UnsupportedOperation (-32004) and the 0.3 one ExtendedAgentCardNotConfigured
-/// (-32007), by busbar, naming no backend authority. A served card, or any other answer, is a finding.
+// Verifies both 1.0 (-32004) and 0.3 (-32007) extended-card spellings fail closed without leaking backend authority.
 fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
     let auth = format!("Bearer {bound}");
     for (method, documented) in [
@@ -1115,16 +992,12 @@ fn read_the_extended_card(data: u16, bound: &str, backends: &[u16]) -> Res<()> {
     Ok(())
 }
 
-/// The binary the subject leg boots, the `plugins:` block of its settings, and (harness build
-/// only) the throwaway first-party key it is told to trust.
 struct Build {
     bin: PathBuf,
     plugins_block: String,
     first_party: Option<String>,
 }
 
-/// Stage the producer's release-sealed transport beside the subject under the operator's archive pin.
-/// The producer supplies a single sha256sum row with the binary. Boot verifies release trust.
 fn product_grpc_plugins(bin: &Path, subject: &Path) -> Res<String> {
     const REPO: &str = "busbar-transport-grpc";
     let file = companions::archive(REPO);
@@ -1152,7 +1025,6 @@ fn product_grpc_plugins(bin: &Path, subject: &Path) -> Res<String> {
     ))
 }
 
-/// The product carries the plane and loads the separate gRPC transport for suites using that binding.
 fn product_build(product: Option<PathBuf>, subject: &Path, grpc: bool) -> Res<Option<Build>> {
     if paired_dev_requested() {
         let engine = named("BUSBAR_CONFORMANCE_SUBJECT")?;
@@ -1203,11 +1075,7 @@ fn paired_dev_requested() -> bool {
     .any(|name| std::env::var_os(name).is_some())
 }
 
-/// PLUGIN CI (HARNESS-SIGN): the harness build at .busbar-ref, the key it trusts as first-party,
-/// and this plane's own pack signed with it (made by the conformance job from this repo's release
-/// cdylib), dropped into `<dir>/plugins` beside every companion pack `testing/conformance/plugins`
-/// lists ([`companions`]): core's test-harness build links no store, no secret source, no
-/// admin-token provider and no outbound HTTP carrier, so each module the settings name is one of them.
+// Loads the test-harness binary with this plane and companion packs signed by the job's throwaway first-party key.
 fn harness_build(dir: &Path, paired: bool) -> Res<Build> {
     let mut bin = named("BUSBAR_TEST_HARNESS_BIN")?;
     let first_party = first_party_key()?;
@@ -1314,12 +1182,10 @@ fn verify_pin(label: &str, variable: &str, actual: &str) -> Res<()> {
     Ok(())
 }
 
-/// A booted busbar fronting one registered agent, as an operator sets it up: what a judge is pointed at.
 struct Deployed {
     busbar: Proc,
     ports: Ports,
     dir: PathBuf,
-    /// The operator steps busbar got wrong (the run goes on: the judge still judges what busbar serves).
     findings: Vec<String>,
     _backend: Proc,
 }
@@ -1332,10 +1198,6 @@ enum Judge {
     Compliance,
 }
 
-/// Boot busbar (the product, or the harness build with this plane dropped in), register the backend agent that
-/// `start` starts (its card signed by a vendor front), connect and approve it over the admin API, and put the
-/// credential front (`ports.public`) before it. With `third_party` (a judge that sends a token of its own) the front replaces a credential the
-/// caller itself sends (HTTP/1.1) instead of only supplying a missing one.
 fn deploy(
     start: &dyn Fn(&Path) -> Res<ReferenceAgent>,
     work: &Path,
@@ -1352,7 +1214,6 @@ fn deploy(
     };
     let bin = build.bin.clone();
 
-    // The backend agent, behind the vendor that signs its card.
     let ReferenceAgent {
         process: backend,
         http_port: sut,
@@ -1365,7 +1226,6 @@ fn deploy(
         status(vendor, "/.well-known/agent-card.json", None) == 200
     })?;
 
-    // The deployment's signing key, generated by busbar itself.
     let generated = Command::new(&bin)
         .arg("--generate-signing-key")
         .output()
@@ -1379,11 +1239,10 @@ fn deploy(
     }
     let key_file = dir.join("signing.key");
     std::fs::write(&key_file, &generated.stdout).map_err(|e| e.to_string())?;
-    // The operator's admin credential: busbar holds only its digest.
     let operator = sign::random_hex(24)?;
     let operator_sha256 = sha256_hex(operator.as_bytes());
 
-    // The suite-facing front is bound now, so `public_url` names the address the TCK will post to.
+    // Bind the suite-facing front first so `public_url` matches the address the TCK posts to.
     let shim = listener()?;
     let p = Ports {
         data: free_port()?,
@@ -1392,8 +1251,7 @@ fn deploy(
         vendor,
     };
     std::fs::write(dir.join("providers.yaml"), "{}\n").map_err(|e| e.to_string())?;
-    // Every documented operator step is taken and judged, but a step busbar gets wrong does not
-    // stop the run: the TCK still judges what busbar serves, and the step is reported beside it.
+    // Record operator-step findings without aborting so the TCK still evaluates what busbar serves.
     let mut findings: Vec<String> = Vec::new();
     let mut booted = None;
     let mut refused: Vec<String> = Vec::new();
@@ -1424,8 +1282,6 @@ fn deploy(
         };
         let log = dir.join(format!("busbar-{n}.log"));
         let mut busbar = Proc::spawn(cmd, "busbar", log.clone())?;
-        // Busbar's own card (docs/a2a.md "The three bindings"): public, served once the plane
-        // claims its routes. It is the document the TCK starts from.
         let up = wait_until(
             "busbar serving its own agent card",
             90,
@@ -1469,11 +1325,10 @@ fn deploy(
         || TcpStream::connect((Ipv4Addr::LOCALHOST, p.admin)).is_ok(),
     )?;
 
-    // The audience is derived, never configured (docs/a2a.md "The audience"): `<public_url>/a2a`.
     let canonical = format!("http://127.0.0.1:{}/a2a", p.public);
     let bound = mint(p.admin, &operator, "a2a-conformance-subject", &canonical)?;
 
-    // RFC 9728 metadata: unauthenticated, naming the derived audience.
+    // RFC 9728 metadata must be unauthenticated and advertise the derived audience.
     match get(p.data, METADATA, None) {
         Ok(r) if r.status == 200 => {
             let named = serde_json::from_slice::<Value>(&r.body)
@@ -1583,13 +1438,8 @@ fn subject(i: &Instrument, work: &Path, sel: control::Bindings) -> Res<String> {
         Judge::Tck,
     )?;
 
-    // The TCK starts at busbar's own card on the public base (the credential front), over every
-    // binding the card offers (JSON-RPC, HTTP+JSON, gRPC). The 1.0 kit runs once at each level:
-    // MUST decides the verdict; SHOULD and MAY are published as they are. The raw row (no
-    // credential, straight at the data port) is kept beside the proxied one. Every count is the
-    // instrument's own. The 0.3 kit is the a2a-0.3 row's (`tck03`), never folded into this verdict.
+    // MUST decides the verdict; SHOULD, MAY, and the unauthenticated raw row are recorded alongside it.
     let base = format!("http://127.0.0.1:{}", p.public);
-    // `BINDINGS=grpc` narrows it to the gRPC binding (control.rs `Bindings`).
     let bindings = sel.tck_transport();
     let mut counts = serde_json::Map::new();
     let raw = run_tck_as(
@@ -1656,16 +1506,14 @@ fn subject(i: &Instrument, work: &Path, sel: control::Bindings) -> Res<String> {
     ))
 }
 
-// ------------------------------------------------------------------------------------------------
-
+/// Runs the selected A2A conformance suite into `$CONFORMANCE_OUT`
+/// and writes the verdict and report artifacts.
 fn main() -> ExitCode {
     let Some(out) = std::env::var_os("CONFORMANCE_OUT").map(PathBuf::from) else {
         eprintln!("a2a: CONFORMANCE_OUT names the verdict directory");
         return ExitCode::from(2);
     };
     let suite = std::env::var("CONFORMANCE_SUITE").unwrap_or_else(|_| "a2a".to_owned());
-    // `BINDINGS` (control.rs `Bindings`): unset is every binding; `grpc` judges only the gRPC binding of a2a and
-    // a2a-acts; anything else stops the run here, before any instrument starts.
     let raw_bindings = std::env::var(control::BINDINGS_VAR).ok();
     let sel = match control::bindings(&suite, raw_bindings.as_deref()) {
         Ok(sel) => sel,
@@ -1722,8 +1570,7 @@ fn main() -> ExitCode {
         }
     }
     let mut failed = Vec::new();
-    // A red leg that does not decide the verdict (ruling #39.2: the control is control health) is published, in
-    // the log, the reason and the report's `controls`, and never fails the subject.
+    // Control-health failures are published in the report without failing the subject verdict.
     let mut health = Vec::new();
     for (name, result) in &legs {
         match result {
@@ -1739,7 +1586,6 @@ fn main() -> ExitCode {
         }
     }
     let pass = failed.is_empty();
-    // Which subject was judged is part of the verdict: the two are never described alike.
     let product = std::env::var_os(PRODUCT_BIN).is_some();
     let (subject_was, plan_subject) = if paired_dev_requested() {
         (
@@ -1789,7 +1635,6 @@ fn main() -> ExitCode {
         "spec_version": if profile03 { format!("a2a-tck@{TCK03_REF} (A2A 0.3, tag 0.3.0.beta4)") } else { third_party.as_ref().map_or_else(|| format!("a2a-tck@{TCK_REF} (A2A 1.0, tag 1.0.0.alpha3)"), |t| t.1.clone()) },
         "reason": reason,
     });
-    // The selection is part of the verdict: a gRPC-only run is never read as one over every binding.
     if let Some(record) = sel.record(&suite) {
         verdict["plan"] = json!(format!(
             "{}. {}=grpc: only the gRPC binding is judged",
@@ -1804,7 +1649,6 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     println!("{text}");
-    // The suite's own counts and both controls, for busbar-conformance gate's row (g5).
     let written = if suite == "a2a" {
         let (control_state, negative) = report::controls(&legs);
         let cases = control::baseline(control::BASELINE_TEXT)
@@ -1817,7 +1661,6 @@ fn main() -> ExitCode {
             cases,
         ))
     } else {
-        // The third-party judges: the judge's own summary, its pin, and the legs that ran.
         judges::pin(&suite).and_then(|pin| report::for_suite(&suite, &pin, &legs, &record))
     };
     if let Some(report) = written {
@@ -1834,12 +1677,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// Lowercase hex of the SHA-256 of `bytes`: the pin a signed pack is dropped in under.
 fn sha256_hex(bytes: &[u8]) -> String {
     control::sha256_hex(bytes)
 }
 
-/// Parses `cargo test` stdout into `busbar_plane_agents::<path> -> ok`.
 fn parse_own_tests(stdout: &str) -> std::collections::BTreeMap<String, bool> {
     let mut results = std::collections::BTreeMap::new();
     for line in stdout.lines() {
@@ -1863,9 +1704,7 @@ fn parse_own_tests(stdout: &str) -> std::collections::BTreeMap<String, bool> {
     results
 }
 
-/// Runs the plane's own unit tests against the candidate commit and writes `work/own-tests.tsv`
-/// for `busbar-conformance` (`readers::own_tests_at`: first line `# busbar-plane-a2a <sha>`,
-/// followed by `<test id>\t<ok|failed>`).
+// Runs the plane's unit tests and writes `work/own-tests.tsv` (`# busbar-plane-a2a <sha>` header + `<id>\t<ok|failed>`).
 fn write_own_tests(out: &Path, work: &Path) -> Res<usize> {
     let head = Command::new("git")
         .args(["rev-parse", "HEAD"])

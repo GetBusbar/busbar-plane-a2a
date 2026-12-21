@@ -12,12 +12,10 @@ use crate::proto::{Binding, Op, RpcFail, CODE_REFUSED};
 use crate::route::KIND_AGENT;
 use crate::A2a;
 
-/// What the caller's call sends the agent.
 const BODY: &[u8] =
     br#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"role":"user"}}}"#;
 
-/// docs/a2a.md "The error vocabulary", row by row: each error's JSON-RPC code and the HTTP status A2A
-/// section 5.4 binds to it.
+// A2A section 5.4 JSON-RPC error codes and their HTTP status mappings.
 const VOCABULARY: [(i64, u16); 14] = [
     (-32001, 404),
     (-32002, 409),
@@ -35,7 +33,6 @@ const VOCABULARY: [(i64, u16); 14] = [
     (-32700, 400),
 ];
 
-/// The plane with one registration, `billing`.
 fn a2a() -> A2a {
     let bag = br#"{"format": 2, "public_url": null, "agents": {"billing": {"pin": "cert_spki", "reverify_ttl": "5s"}}}"#;
     let s = crate::migrate::settle(bag).expect("the bag settles");
@@ -51,7 +48,6 @@ fn a2a() -> A2a {
     }
 }
 
-/// A `message/send` to `billing` on `binding`, waiting on core's ENTITLE answer.
 fn entitling(binding: Binding) -> Call {
     Call {
         binding,
@@ -64,7 +60,6 @@ fn entitling(binding: Binding) -> Call {
     }
 }
 
-/// Core's ENTITLE_ANS for check 1.
 fn entitled(granted: u32) -> Vec<u8> {
     let mut r = Reply::new();
     r.put_pod(tag::ENTITLE_ANS, &EntitleAns { check: 1, granted })
@@ -72,7 +67,6 @@ fn entitled(granted: u32) -> Vec<u8> {
     r.as_bytes().to_vec()
 }
 
-/// The HTTP status the caller was answered with.
 fn status(out: &Reply) -> Option<u32> {
     Records::new(out.as_bytes())
         .flatten()
@@ -80,7 +74,6 @@ fn status(out: &Reply) -> Option<u32> {
         .and_then(|r| r.pod::<Respond>().ok().map(|r| r.status))
 }
 
-/// The body the caller was answered with, read.
 fn body(out: &Reply) -> Value {
     let body = Records::new(out.as_bytes())
         .flatten()
@@ -96,7 +89,6 @@ fn count(out: &Reply, wanted: u16) -> usize {
         .count()
 }
 
-/// The JSON-RPC error's `data[0]` (the `ErrorInfo`) member `name`.
 fn info(body: &Value, name: &str) -> Option<String> {
     body.get("error")
         .and_then(|e| e.get("data"))
@@ -105,9 +97,6 @@ fn info(body: &Value, name: &str) -> Option<String> {
         .and_then(|v| v.as_str().map(str::to_owned))
 }
 
-/// (a) The ENTITLE the plane states for an agent (`request` writes `grant(agent)` as its tail, verbatim) asks
-/// the kind the plane declares, `agent`: a kind core never heard of is refused for every caller, so no real
-/// grant would ever be judged.
 #[test]
 fn grant_kind_entitle_asks_the_declared_agent_kind() {
     assert_eq!(KIND_AGENT, "agent");
@@ -115,8 +104,6 @@ fn grant_kind_entitle_asks_the_declared_agent_kind() {
     assert_eq!(grant("billing"), format!("{KIND_AGENT}:billing"));
 }
 
-/// (b) Core refuses the grant: the caller is answered 403 on JSON-RPC as on HTTP+JSON, the body the documented
-/// error naming the grant, and nothing is asked of the trust book or forwarded.
 #[test]
 fn grant_kind_refused_grant_is_403_with_the_documented_error() {
     let a2a = a2a();
@@ -169,8 +156,6 @@ fn grant_kind_refused_grant_is_403_with_the_documented_error() {
     }
 }
 
-/// (c) Core grants it: the call goes on to the trust book (TRUST, nothing answered, nothing forwarded), and on
-/// the book's DISTRUST_NONE to FORWARD, as before.
 #[test]
 fn grant_kind_granted_call_goes_on_to_trust_then_forward() {
     let a2a = a2a();
@@ -216,8 +201,6 @@ fn grant_kind_granted_call_goes_on_to_trust_then_forward() {
     assert_eq!(s.stage, Stage::Forwarded);
 }
 
-/// (d) Every refusal `Call::refuse` answers carries the status the error vocabulary binds to its code, on
-/// JSON-RPC as on HTTP+JSON; a refusal at a status (core's, or the plane's own) carries that status.
 #[test]
 fn grant_kind_every_refusal_carries_its_documented_status() {
     let documented = [

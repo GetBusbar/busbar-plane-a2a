@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A task's record and its event chain (IF 8.6 / 12.5, WBS P r12 (d)). Pure functions, no host.
-//!
-//! - The record `task/<id>` (caller-scoped) names the agent that holds the task. An active task is stored with
-//!   `ttl_s` 0 (no expiry, bounded by the instance's records quota, IF 16.111); once the plane sees it in a
-//!   terminal state it re-stores it with [`TERMINAL_TTL_S`].
-//! - The chain `task_event/<id>` (caller-scoped, STORE `LK_CHAIN`) gets one entry per accepted state transition.
-//!   Core frames, links, seals and verifies it (host_chains); the plane computes no hash (I12).
-//! - A task's id is busbar's own (docs/a2a.md "Task ids"): [`mint`]ed from the host's randomness for a fresh
-//!   task, the agent's own id held in the task's record. Every message that names the task is translated both
-//!   ways ([`to_agent`], [`tail_to_agent`], [`to_caller`], [`event_to_caller`]): the agent's id never reaches a
-//!   caller and a caller's id never reaches the agent. For an anonymous caller the id is the whole capability
-//!   to the task, so its entropy is the host's, never the agent's.
+//! Caller-scoped task records (`task/<id>`), transition event chains (`task_event/<id>`), and bidirectional task ID translation.
+//! Busbar mints caller-facing IDs from host CSPRNG so upstream IDs never leak to callers (for anonymous callers, the ID is the bearer capability).
 
 use std::borrow::Cow;
 use std::io;
@@ -24,30 +14,14 @@ use sonic_rs::{Array, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Obj
 use crate::json::members;
 use crate::proto::{self, Op};
 
-/// How long a terminal task stays readable after the plane saw it end.
 pub(crate) const TERMINAL_TTL_S: u64 = 300;
-
-/// The most finished tasks one instance keeps, stated to core as `D_RETAIN_MAX` (docs/a2a.md): a finished task's
-/// record is stored `LK_RETAIN`, and core deletes the oldest-written one in the commit of the write that passes it.
 pub(crate) const FINISHED_MAX: u64 = 4096;
-
-/// The longest a streamed answer runs, in seconds (predev's `RELAY_STREAM_TIMEOUT`, 600 s, which the plane's
-/// STREAM-CEILING ruling of 2026-10-07 carried as `STREAM_CEILING_SECS`; the site's "A stream runs at most 600
-/// seconds"). Stated to core as `D_SESSION_CEILING_S`; core cuts the stream there and the plane ends its task.
 pub(crate) const STREAM_CEILING_S: u64 = 600;
-
-/// The bytes of host randomness one task id carries (docs/a2a.md "Task ids").
 pub(crate) const MINT_BYTES: usize = 16;
-
-/// The `resourceType` of the `google.rpc.ResourceInfo` a refusal that ended a task carries (docs/a2a.md "What a
-/// tripped agent returns"), and its `description`.
 pub(crate) const RESOURCE_TYPE: &str = "a2a.busbar/task";
 pub(crate) const ABOUT_TASK: &str = "about_task";
 
-/// A refusal's error body (JSON-RPC's `error.data`, HTTP+JSON's `error.details`) with one more detail: a
-/// `google.rpc.ResourceInfo` naming busbar's task `ours`, the task the refusal ended. JSON-RPC 2.0 section 5
-/// admits only `code`, `message` and `data` in an error, so the task rides in `data`, never as a member of its
-/// own. A body that is not one is returned as it came.
+// Appends `google.rpc.ResourceInfo` into `error.data` (JSON-RPC 2.0 §5 forbids extra top-level error keys) or `error.details`.
 pub(crate) fn about(body: &[u8], ours: &str) -> Vec<u8> {
     let Ok(mut root) = crate::json::parse(body) else {
         return body.to_vec();
@@ -76,9 +50,6 @@ pub(crate) fn about(body: &[u8], ours: &str) -> Vec<u8> {
     sonic_rs::to_vec(&root).unwrap_or_else(|_| body.to_vec())
 }
 
-/// A finished task busbar holds no agent's id for (one a refusal ended before any request reached the agent), as
-/// its caller reads it: its id, its state, nothing else known. A rejected task is its own context. `v1`: A2A
-/// v1.0's shape (the ProtoJSON state token); else v0.3's `Task` (`kind: task`, the lower-case word).
 pub(crate) fn unreached(ours: &str, state: &str, v1: bool) -> Value {
     if v1 {
         let token = format!(
@@ -91,13 +62,11 @@ pub(crate) fn unreached(ours: &str, state: &str, v1: bool) -> Value {
     }
 }
 
-/// The record key of one task.
 pub(crate) fn record_key(task: &str) -> String {
     format!("task/{task}")
 }
 
-/// Busbar's id for a fresh task: `random`, the host's bytes, in unpadded base64url (RFC 4648 section 5), 22
-/// characters. The plane holds no random source of its own.
+// Encodes 16 random bytes as 22-char unpadded base64url (RFC 4648 §5).
 pub(crate) fn mint(random: &[u8; MINT_BYTES]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(MINT_BYTES.div_ceil(3) * 4);
@@ -111,7 +80,6 @@ pub(crate) fn mint(random: &[u8; MINT_BYTES]) -> String {
             ((b1 & 0x0f) << 2) | (b2 >> 6),
             b2 & 0x3f,
         ];
-        // n bytes carry n + 1 characters; no padding is written.
         for sextet in &sextets[..=chunk.len()] {
             out.push(char::from(ALPHABET[usize::from(*sextet)]));
         }
@@ -119,7 +87,6 @@ pub(crate) fn mint(random: &[u8; MINT_BYTES]) -> String {
     out
 }
 
-/// One task's id on each side of busbar: the caller's (`ours`, busbar's own) and the agent's (`far`), once known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ids {
     pub ours: String,
@@ -127,12 +94,10 @@ pub(crate) struct Ids {
 }
 
 impl Ids {
-    /// A fresh task: busbar's id is minted, the agent's is the first its answer names.
     pub(crate) fn fresh(ours: String) -> Self {
         Ids { ours, far: None }
     }
 
-    /// A task the caller holds: its record names the agent's id.
     pub(crate) fn held(ours: String, far: String) -> Self {
         Ids {
             ours,
@@ -145,17 +110,11 @@ impl Ids {
     }
 }
 
-/// One task's record, `(key length, key then value)`: keyed by busbar's id `ours`, its value
-/// `<agent>\n<state>\n<agent's task id>` (the state empty while none was seen; the agent's id last, so it may hold
-/// any character).
 #[cfg(test)]
 pub(crate) fn record(ours: &str, agent: &str, state: Option<&str>, far: &str) -> (usize, Vec<u8>) {
     record_stamped(ours, agent, state, far, None, None)
 }
 
-/// Encode the task record with its optional status timestamp (UNIX seconds) and context id for listing.
-/// They ride in the state field after a unit separator (`<state>\x1f<seconds>\x1f<context>`, the context with `%`,
-/// line feed and unit separator percent-escaped), so a record from an earlier build still reads.
 #[cfg(test)]
 pub(crate) fn record_stamped(
     ours: &str,
@@ -168,10 +127,7 @@ pub(crate) fn record_stamped(
     record_bound(ours, agent, state, far, at, context, None)
 }
 
-/// Encode the task record with its optional status timestamp, context id, and bound A2A 1.0 tenant.
-/// When `tenant` is non-empty, it rides as a fourth unit-separated field
-/// (`<state>\x1f<seconds>\x1f<context>\x1f<tenant>`, percent-escaped like `context`), keeping records
-/// without a tenant byte-identical to [`record_stamped`].
+// Value layout: `<agent>\n<state>[\x1f<at>\x1f<context>[\x1f<tenant>]]\n<far>` (`far` last so it may contain newlines).
 pub(crate) fn record_bound(
     ours: &str,
     agent: &str,
@@ -223,26 +179,19 @@ fn unescape_unit(text: &str) -> String {
         .replace("%25", "%")
 }
 
-/// What a task's record holds: the agent that holds the task, the last state seen, and the agent's own id. A
-/// record that names no agent's id (`far` None) holds a task nothing may be sent to the agent about: a request
-/// that would reach the agent with it is `TASK_NOT_FOUND`, as for a missing record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Held {
     pub agent: String,
     pub state: Option<&'static str>,
+    // `None` means the task was refused before reaching an agent; any upstream request must treat it as TASK_NOT_FOUND.
     pub far: Option<String>,
-    /// When the state last moved, UNIX seconds (None: a record from before it was kept).
     pub at: Option<u64>,
-    /// The task's context id as the agent named it, busbar's id where it is the task's own (None: none known).
     pub context: Option<String>,
-    /// The A2A 1.0 upstream tenant the task was created under (None: default / untenanted).
     pub tenant: Option<String>,
 }
 
-/// The separator of the state field's parts ([`record_stamped`]).
 const UNIT: char = '\u{1f}';
 
-/// A task record's value ([`record_stamped`]). None if the value is unreadable, names no agent, or names an unknown state.
 pub(crate) fn held(value: &[u8]) -> Option<Held> {
     let text = std::str::from_utf8(value).ok()?;
     let mut fields = text.splitn(3, '\n');
@@ -269,7 +218,6 @@ pub(crate) fn held(value: &[u8]) -> Option<Held> {
     })
 }
 
-/// Why the agent's request could not be prepared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestRewriteError {
     AmbiguousTask,
@@ -278,8 +226,7 @@ pub(crate) enum RequestRewriteError {
     Allocation,
 }
 
-/// Rewrite only the named task and remove other references. Fresh submissions send no references. On
-/// success, `None` lets the caller use the original bytes.
+// Rewrites only the admitted task ID and strips other task references; `Ok(None)` keeps the original bytes.
 pub(crate) fn to_agent(
     op: Op,
     rpc: bool,
@@ -326,9 +273,7 @@ pub(crate) fn to_agent(
     Ok(Some(out))
 }
 
-/// Every occurrence of an effective task selector must agree with the admitted task. For a task verb
-/// an explicit string id has the same precedence over the resource name as in `proto::task_reference`.
-/// REST task verbs are bound by the path. Send and stream select a task through each message's taskId.
+// Every occurrence of a task selector must agree with `admitted` (id takes precedence over name as in `proto::task_reference`).
 fn matches_admitted_task(root: &Value, op: Op, rpc: bool, admitted: Option<&str>) -> bool {
     if op.creates_task() {
         return proto::message_task(root, rpc).is_ok_and(|selected| selected == admitted);
@@ -377,7 +322,6 @@ impl io::Write for RewriteCount {
     }
 }
 
-/// A lower bound on the JSON bytes: all the raw replacement bytes together, before syntax and escaping.
 fn debit(remaining: &mut usize, bytes: usize) -> Result<(), RequestRewriteError> {
     *remaining = remaining
         .checked_sub(bytes)
@@ -417,8 +361,7 @@ impl Scope {
     }
 }
 
-/// An immutable view of the rewrite. Sonic's mutable objects collapse duplicate members. Iterating the parsed
-/// objects instead lets us check and emit every occurrence while borrowing task ids and opaque values.
+// Immutable view because sonic's mutable objects collapse duplicate keys; we must validate and emit every occurrence.
 enum RequestValue<'a> {
     Original(&'a Value),
     Object(&'a Object, Scope, Option<(&'a str, &'a str)>),
@@ -557,10 +500,7 @@ fn push_path_segment(out: &mut String, segment: &str) {
     }
 }
 
-/// An HTTP+JSON request's path (and query) as the agent is sent it: `/tasks/<ours>...` (A2A 0.3.0's
-/// `/v1/tasks/<ours>...` too) names `/tasks/<far>...`, the agent's id percent-encoded as one path segment.
-/// When `tenant` is given for an A2A 1.0 path, the bound tenant segment is prepended before `/tasks/`.
-/// None: the path names no task by `ours`.
+// Rewrites `/tasks/<ours>` (and `/v1/tasks/<ours>`) to `/tasks/<far>`, prepending any bound A2A 1.0 tenant.
 pub(crate) fn tail_to_agent_bound(
     tail: &str,
     ours: &str,
@@ -593,17 +533,11 @@ pub(crate) fn tail_to_agent_bound(
     Some(out)
 }
 
-/// An HTTP+JSON request's path (and query) as the agent is sent it without a tenant segment.
 pub(crate) fn tail_to_agent(tail: &str, ours: &str, far: &str) -> Option<String> {
     tail_to_agent_bound(tail, ours, far, None)
 }
 
-/// An agent's answer (a JSON body, or one event's data) as the caller reads it: every task id it states, in
-/// every shape the protocol answers with, is busbar's id `ids.ours`; a context id that is the
-/// agent's task id is too, and a task reference other than this task is not relayed. The first task id the
-/// answer states is the agent's, held in `ids.far` when it was not known. The JSON-RPC envelope's `id`, an error
-/// and a part's content are left as the agent wrote them. When given, `seen` reads task metadata before the
-/// ids are rewritten. None: not JSON, nothing to rewrite.
+// Rewrites upstream task IDs in a JSON response/event back to `ids.ours`, binding `ids.far` on first sight.
 pub(crate) fn to_caller(json: &[u8], ids: &mut Ids, seen: Option<&mut Seen>) -> Option<Vec<u8>> {
     let mut root = crate::json::parse(json).ok()?;
     if let Some(seen) = seen {
@@ -617,7 +551,7 @@ pub(crate) fn to_caller(json: &[u8], ids: &mut Ids, seen: Option<&mut Seen>) -> 
     sonic_rs::to_vec(&root).ok()
 }
 
-/// Split an SSE event into lines on `\r\n`, `\n`, or bare `\r` per WHATWG EventSource framing.
+// WHATWG EventSource line splitting (`\r\n`, `\n`, or bare `\r`).
 pub(crate) fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
@@ -644,9 +578,6 @@ pub(crate) fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// One server-sent event of an agent's stream as the caller reads it: its data, read as one JSON text, is
-/// [`to_caller`]'s, stated on one `data:` line where its first data line stood; every other line is kept, and
-/// the event ends with its blank line. An event whose data is not JSON is relayed as it came.
 pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids, seen: Option<&mut Seen>) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(event) else {
         return event.to_vec();
@@ -687,7 +618,7 @@ pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids, seen: Option<&mut See
     out
 }
 
-/// The payload of one answer or event, in the shapes `note` reads.
+/// Extracts task IDs from a response or event payload.
 fn payload(holder: &mut Value, ids: &mut Ids) {
     if let Some(task) = holder.get_mut("task") {
         return task_object(task, ids);
@@ -717,8 +648,7 @@ fn payload(holder: &mut Value, ids: &mut Ids) {
     }
 }
 
-/// A slot that names the task: busbar's id, the agent's held when it was not known.
-/// Once `ids.far` is bound to an upstream task id, a different upstream id is never rewritten into `ids.ours`.
+// Once `ids.far` is bound, never rewrite a different upstream task ID into `ids.ours`.
 fn task_slot(slot: Option<&mut Value>, ids: &mut Ids) {
     let Some(slot) = slot else {
         return;
@@ -734,19 +664,16 @@ fn task_slot(slot: Option<&mut Value>, ids: &mut Ids) {
     *slot = Value::from(ids.ours.as_str());
 }
 
-/// A context id: busbar's id where it is the agent's task id (an agent may make a task its own context).
 fn context_slot(slot: Option<&mut Value>, ids: &Ids) {
     if let Some(slot) = slot.filter(|slot| slot.as_str().is_some_and(|text| ids.far_is(text))) {
         *slot = Value::from(ids.ours.as_str());
     }
 }
 
-/// An `id` beside a payload that names no task (a message or an artifact update) is read as the task's.
 fn loose(holder: &mut Value, ids: &mut Ids) {
     task_slot(holder.get_mut("id"), ids);
 }
 
-/// A task: its id, its context, its status message and its history.
 fn task_object(task: &mut Value, ids: &mut Ids) {
     task_slot(task.get_mut("id"), ids);
     context_slot(task.get_mut("contextId"), ids);
@@ -763,7 +690,6 @@ fn task_object(task: &mut Value, ids: &mut Ids) {
     }
 }
 
-/// A status or artifact update: its task, its context and its status message.
 fn status_update(update: &mut Value, ids: &mut Ids) {
     task_slot(update.get_mut("taskId"), ids);
     context_slot(update.get_mut("contextId"), ids);
@@ -772,7 +698,7 @@ fn status_update(update: &mut Value, ids: &mut Ids) {
     }
 }
 
-/// A standalone message can identify its task. A message nested in a task or update can only reference it.
+// A standalone message may bind `ids.far`; nested/history messages only translate references to the selected task.
 fn standalone_message(message: &mut Value, ids: &mut Ids) {
     if ids.far.is_none() {
         ids.far = message
@@ -785,7 +711,6 @@ fn standalone_message(message: &mut Value, ids: &mut Ids) {
     message_object(message, ids);
 }
 
-/// Translate only references to the selected task. A historic message cannot create a public task.
 fn message_object(message: &mut Value, ids: &Ids) {
     let Some(fields) = message.as_object_mut() else {
         return;
@@ -832,13 +757,11 @@ fn message_object(message: &mut Value, ids: &Ids) {
     });
 }
 
-/// The chain key of one task's events.
 pub(crate) fn chain_key(task: &str) -> String {
     format!("task_event/{task}")
 }
 
-/// A task state the protocol names, folded to one spelling: v0.3's kebab word (`input-required`) and v1.0's enum
-/// token (`TASK_STATE_INPUT_REQUIRED`) are the same state. None for anything else.
+// Normalizes v0.3 kebab-case and v1.0 `TASK_STATE_*` enum spellings to one canonical word.
 pub(crate) fn state_word(text: &str) -> Option<&'static str> {
     const WORDS: [&str; 8] = [
         "submitted",
@@ -851,14 +774,13 @@ pub(crate) fn state_word(text: &str) -> Option<&'static str> {
         "rejected",
     ];
     let text = text.strip_prefix("TASK_STATE_").unwrap_or(text);
-    // v0.3 also spells the cancelled state with two `l`s in some agents.
+    // Some v0.3 agents spell "canceled" with two `l`s.
     if folds_to(text, "cancelled") {
         return Some("canceled");
     }
     WORDS.into_iter().find(|word| folds_to(text, word))
 }
 
-/// `text` is `word` once its `_` read as `-` and its letters as lowercase.
 fn folds_to(text: &str, word: &str) -> bool {
     text.len() == word.len()
         && text.bytes().zip(word.bytes()).all(|(t, w)| match t {
@@ -867,13 +789,10 @@ fn folds_to(text: &str, word: &str) -> bool {
         })
 }
 
-/// A state nothing leaves.
 pub(crate) fn is_terminal(word: &str) -> bool {
     matches!(word, "completed" | "failed" | "canceled" | "rejected")
 }
 
-/// Whether a task last recorded in `from` can enter `to`. The first observation may be any state. Only an
-/// active task can move to a different state, and it cannot return to `submitted`.
 pub(crate) fn moves(from: Option<&str>, to: &str) -> bool {
     match from {
         None => true,
@@ -881,7 +800,6 @@ pub(crate) fn moves(from: Option<&str>, to: &str) -> bool {
     }
 }
 
-/// The STORE flags of a task record in `state`: the caller's own, and `LK_RETAIN` once it has finished.
 pub(crate) fn record_flags(state: Option<&str>) -> u32 {
     if state.is_some_and(is_terminal) {
         plane::LK_CALLER | plane::LK_RETAIN
@@ -890,7 +808,6 @@ pub(crate) fn record_flags(state: Option<&str>) -> u32 {
     }
 }
 
-/// The `ttl_s` a task record is stored with in `state` (None = not known yet: active).
 pub(crate) fn ttl_for(state: Option<&str>) -> u64 {
     if state.is_some_and(is_terminal) {
         TERMINAL_TTL_S
@@ -899,7 +816,6 @@ pub(crate) fn ttl_for(state: Option<&str>) -> u64 {
     }
 }
 
-/// The chain event kind for a task seen in `state`, coming from `from` (None = first sight).
 pub(crate) fn event_kind(from: Option<&str>, state: &str) -> &'static str {
     match state {
         "submitted" => "task.submitted",
@@ -912,8 +828,7 @@ pub(crate) fn event_kind(from: Option<&str>, state: &str) -> &'static str {
     }
 }
 
-/// One chain entry: `ts`, `kind`, `context_id`, `agent_id`, `state`, each a u32 big-endian length then its bytes,
-/// so no byte can cross a field boundary unseen (the principal is the chain's own caller scope).
+// Length-prefixed (u32 BE) fields prevent field-boundary smuggling in the sealed event chain.
 pub(crate) fn event_entry(ts: u64, kind: &str, context: &str, agent: &str, state: &str) -> Vec<u8> {
     let ts = ts.to_string();
     let fields = [ts.as_str(), kind, context, agent, state];
@@ -926,7 +841,6 @@ pub(crate) fn event_entry(ts: u64, kind: &str, context: &str, agent: &str, state
     out
 }
 
-/// What one answer said about one task: its id, its context and its state, as far as it said.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Seen {
     pub id: Option<String>,
@@ -934,22 +848,12 @@ pub(crate) struct Seen {
     pub state: Option<&'static str>,
 }
 
-/// Task metadata in one already parsed JSON answer.
 pub(crate) fn seen(root: &Value) -> Seen {
     let mut seen = Seen::default();
     note(root, &mut seen, None);
     seen
 }
 
-/// What an agent's answer says about the task it answers about, in every shape the protocol answers with: a
-/// JSON-RPC result or an HTTP+JSON body (a task, v1.0's `{task}` or `{statusUpdate}`, v0.3's `kind:
-/// status-update`), or the events of an SSE stream, where the last event to state a value is the one that stands.
-/// A message result names no task. `head` is the answer from its start and `tail` the end of a long one. The
-/// task's id is read from the answer as the agent sent it: the agent's own (the caller reads busbar's,
-/// [`to_caller`]).
-///
-/// The second value is an `id` the answer carries where a task's would be in a shape that names no task (the
-/// first such in `head`), which [`to_caller`] reads as the task's too.
 #[cfg(test)]
 pub(crate) fn heard(head: &[u8], tail: &[u8]) -> (Seen, Option<String>) {
     let mut seen = Seen::default();
@@ -959,9 +863,6 @@ pub(crate) fn heard(head: &[u8], tail: &[u8]) -> (Seen, Option<String>) {
     (seen, loose)
 }
 
-/// Fill what `seen` lacks from `body`. A stream's events are read last first and only until nothing is lacking,
-/// so a long stream costs its last event, not every one. Lines are split as bytes: a stream cut at a byte bound
-/// loses the line it was cut in, never the lines before it.
 #[cfg(test)]
 fn read(body: &[u8], seen: &mut Seen, mut loose: Option<&mut Option<String>>) {
     if let Ok(root) = crate::json::parse(body) {
@@ -985,7 +886,6 @@ fn text(value: Option<&Value>) -> Option<&str> {
     value.and_then(|v| v.as_str())
 }
 
-/// Fill what `seen` lacks from one answer or event; it is read after every later one, so what is held stands.
 fn note(root: &Value, seen: &mut Seen, loose: Option<&mut Option<String>>) {
     let holder = if root.get("jsonrpc").is_some() {
         match root.get("result") {

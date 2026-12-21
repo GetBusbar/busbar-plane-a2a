@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE ONE READER of an untrusted JSON document in this plane: a caller's request, an agent's answer, and each
-//! SSE event of one (#23). The nesting depth is bounded before sonic-rs reads a byte, so a hostile document is
-//! refused, never parsed into a stack overflow that aborts the process.
-//!
-//! The bound and the scan are the sdk's (`json::MAX_JSON_DEPTH` and `json::exceeds_max_depth`: strings and
-//! their escapes skipped, a stray close saturating at zero).
+//! Depth-bounded JSON parser for untrusted requests, upstream responses, and SSE events.
+//! Rejects nesting past `MAX_JSON_DEPTH` before `sonic_rs` parses to prevent stack overflow.
 
 use std::fmt;
 
@@ -14,12 +10,9 @@ use sonic_rs::{JsonContainerTrait, Object, Value};
 
 pub(crate) use busbar_plugin_sdk::json::{exceeds_max_depth, MAX_JSON_DEPTH};
 
-/// Why a document was not read.
 #[derive(Debug)]
 pub(crate) enum Unread {
-    /// It nests deeper than [`MAX_JSON_DEPTH`].
     TooDeep,
-    /// It is not one JSON document.
     Invalid(sonic_rs::Error),
 }
 
@@ -32,11 +25,6 @@ impl fmt::Display for Unread {
     }
 }
 
-/// Read one untrusted JSON document.
-///
-/// # Errors
-/// [`Unread::TooDeep`] for nesting beyond [`MAX_JSON_DEPTH`] (checked before parsing), [`Unread::Invalid`] for
-/// a document that is not JSON.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Value, Unread> {
     #[cfg(test)]
     PARSES.with(|n| n.set(n.get() + 1));
@@ -48,11 +36,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Value, Unread> {
 
 #[cfg(test)]
 thread_local! {
-    /// How many documents this thread has read (tests count what a request reads).
     pub(crate) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Every occurrence of a decoded member name in the parsed object.
 pub(crate) fn members<'a>(value: &'a Value, key: &'a str) -> impl Iterator<Item = &'a Value> {
     value
         .as_object()

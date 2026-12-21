@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open; the conformance cases it answers itself; a call through ENTITLE, TRUST, the card
-//! look and the call's own exchange; task lookups; a denied caller; the failed, exhausted and cut attempts; a
-//! hook's rewrite; the sighting probe; a pushed callback; the browser run line; a cancelled session; and the
-//! refusal renders) was recorded from pipeline 68201, job 286048, against engine-green 64b59aaf after the typed port.
-//! The public card's `conf.card` answer (the gateway's own skill) was re-recorded from pipeline 75227, job 313736.
-//! This is a regression record, not historical byte parity with 1.5.5. A changed byte fails with the transcript.
+//! Byte-for-byte wire golden transcript (`wire_golden.txt`) across all plugin ABI crossings.
 
 mod golden;
 
@@ -21,7 +15,6 @@ use busbar_plugin_sdk::records::commit::{APPLIED, CONFLICT};
 use busbar_plugin_sdk::records::{Reply, Writer};
 use golden::{core, head, refusal, up, Open, Render, Req, Script, Step, Tgt};
 
-/// One ID_SUBJECT record: the verified subject `alice`.
 const ALICE: &[u8] = &[
     0x50, 0, 0, 0, 5, 0, 0, 0, b'a', b'l', b'i', b'c', b'e', 0, 0, 0,
 ];
@@ -131,7 +124,6 @@ fn on(exchange: u32, flags: u32, bytes: &[u8]) -> Step<'static> {
     }
 }
 
-/// The card look (exchange 0): fetched, then the book's word on the card just sighted.
 fn look(tgt: Tgt<'static>) -> Vec<Step<'static>> {
     vec![
         Step::Upstream(tgt),
@@ -142,7 +134,6 @@ fn look(tgt: Tgt<'static>) -> Vec<Step<'static>> {
     ]
 }
 
-/// A call through the grant, the gate and the look, then its own exchange answered `body` and ended.
 fn called(label: &'static str, request: Req<'static>, answer: &'static [u8]) -> Script<'static> {
     let mut steps = vec![entitle(1, 1), trust(1, wire::DISTRUST_NONE)];
     steps.extend(look(agent("a2a", "vendor", 0)));
@@ -212,7 +203,6 @@ fn flows() -> Vec<Script<'static>> {
         ),
         RESULT,
     ));
-    // A streamed call: the answer arrives as events.
     let mut steps = vec![entitle(1, 1), trust(1, wire::DISTRUST_NONE)];
     steps.extend(look(agent("a2a", "vendor", 0)));
     steps.extend([
@@ -231,7 +221,6 @@ fn flows() -> Vec<Script<'static>> {
         open: Open::Request(rpc(STREAM)),
         steps,
     });
-    // An existing task: found, then the same walk.
     for (label, body) in [("get-task", GET_TASK), ("cancel-task", CANCEL_TASK)] {
         let mut steps = vec![
             hit("task/t1", "vendor\nworking\nfar1"),
@@ -260,7 +249,6 @@ fn flows() -> Vec<Script<'static>> {
         open: Open::Request(rpc(GET_TASK)),
         steps: vec![hit("task/t1", "vendor\ncompleted\nfar1"), Step::End],
     });
-    // Refused: no grant; the book will not serve the agent; each ending.
     v.push(Script {
         label: "denied",
         open: Open::Request(rpc(SEND)),
@@ -292,7 +280,6 @@ fn flows() -> Vec<Script<'static>> {
             steps
         },
     });
-    // The card cannot be fetched: retried, then exhausted.
     v.push(Script {
         label: "card-down",
         open: Open::Request(rpc(SEND)),
@@ -322,7 +309,6 @@ fn flows() -> Vec<Script<'static>> {
             Step::End,
         ],
     });
-    // The call's own exchange fails: a rejected head, a cut stream.
     for (label, status) in [("agent-422", 422), ("agent-500", 500), ("agent-401", 401)] {
         let mut steps = vec![entitle(1, 1), trust(1, wire::DISTRUST_NONE)];
         steps.extend(look(agent("a2a", "vendor", 0)));
@@ -359,7 +345,6 @@ fn flows() -> Vec<Script<'static>> {
         open: Open::Request(rpc(SEND)),
         steps,
     });
-    // A hook's rewrite of the conversation, and one that does not fit.
     for (label, rewrite) in [
         (
             "rewrite",
@@ -385,13 +370,11 @@ fn flows() -> Vec<Script<'static>> {
             steps,
         });
     }
-    // The call names no agent in a deployment with several, and the cancelled session.
     v.push(Script {
         label: "cancelled",
         open: Open::Request(rpc(SEND)),
         steps: vec![entitle(1, 1)],
     });
-    // A push callback set inline, judged; a push-config set and a list.
     v.push(Script {
         label: "send-push",
         open: Open::Request(rpc(SEND_PUSH)),
@@ -411,7 +394,6 @@ fn flows() -> Vec<Script<'static>> {
         open: Open::Request(rpc(LIST)),
         steps: vec![entitle(1, 1), core(P_LOOKUP, Vec::new()), Step::End],
     });
-    // The agent's push arriving at busbar's callback endpoint.
     v.push(Script {
         label: "push-in",
         open: Open::Request(Req {
@@ -428,7 +410,6 @@ fn flows() -> Vec<Script<'static>> {
         }),
         steps: vec![Step::End],
     });
-    // The operator's verbs.
     v.push(case("admin-health", 8, "GET", "/health", b""));
     v.push(case(
         "admin-connect-unknown",
@@ -449,7 +430,6 @@ fn flows() -> Vec<Script<'static>> {
             Step::End,
         ],
     });
-    // gRPC: a version this line does not speak, and one framed call.
     v.push(Script {
         label: "grpc-version",
         open: Open::Request(Req {
@@ -471,7 +451,6 @@ fn flows() -> Vec<Script<'static>> {
         }),
         steps: vec![entitle(1, 1), Step::End],
     });
-    // The sighting probe: the card, sighted; a probe that is not a sighting; an unknown agent.
     v.push(Script {
         label: "probe",
         open: Open::Probe(Tgt {
@@ -502,22 +481,16 @@ fn flows() -> Vec<Script<'static>> {
     v
 }
 
-// The paths the transcript above leaves unwalked, each with its accepted and refused cases: output screening
-// (RQ_OUTPUT) and the hook projection (RQ_PROJECT); a hook's rewrite in A2A `parts`; a task's first context
-// committed; the gRPC line answered, unary and streamed; ListTasks pages and its bound; the health verb's
-// CHAIN_STATE; and a push set held to its target, the agent's push under the minted token and its delivery.
-// Every call on the bound plane above has the agent's card verified within `reverify_ttl` (both clocks are
-// fixed), so a call goes out on exchange 0 with no look.
+// Additional crossings where the card is already verified within `reverify_ttl` (clocks are fixed),
+// so each call proceeds directly on exchange 0 without a card lookup.
 
 const RESULT_FILE: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"kind":"task","id":"far8","contextId":"c8","status":{"state":"completed"},"artifacts":[{"artifactId":"a1","parts":[{"kind":"file","file":{"uri":"https://files.example.com/r.pdf","mimeType":"application/pdf"}}]}]}}"#;
 const GET_TASK_T2: &[u8] = br#"{"jsonrpc":"2.0","id":4,"method":"tasks/get","params":{"id":"t2"}}"#;
 const GET_TASK_T3: &[u8] = br#"{"jsonrpc":"2.0","id":4,"method":"tasks/get","params":{"id":"t3"}}"#;
 const WORKING_T2: &[u8] = br#"{"jsonrpc":"2.0","id":4,"result":{"kind":"task","id":"far2","contextId":"ctx2","status":{"state":"working"}}}"#;
 const WORKING_T3: &[u8] = br#"{"jsonrpc":"2.0","id":4,"result":{"kind":"task","id":"far3","contextId":"ctx3","status":{"state":"working"}}}"#;
-/// A hook's rewrite: the params, an A2A message in `parts`, as an object and as JSON text.
 const REWRITE_PARTS: &[u8] = br#"{"messages":[{"role":"user","content":{"message":{"messageId":"m1","role":"user","kind":"message","parts":[{"kind":"text","text":"rewritten"}]}}}]}"#;
 const REWRITE_PARTS_TEXT: &[u8] = br#"{"messages":[{"role":"user","content":"{\"message\":{\"messageId\":\"m1\",\"role\":\"user\",\"kind\":\"message\",\"parts\":[{\"kind\":\"text\",\"text\":\"rewritten\"}]}}"}]}"#;
-/// Rewrites that would move the request: a push callback set, another task named.
 const REWRITE_PUSH: &[u8] = br#"{"messages":[{"role":"user","content":{"message":{"messageId":"m1","role":"user","kind":"message","parts":[{"kind":"text","text":"hi"}]},"configuration":{"pushNotificationConfig":{"url":"https://hooks.example.com/a2a/cb"}}}}]}"#;
 const REWRITE_TASK: &[u8] = br#"{"messages":[{"role":"user","content":{"message":{"messageId":"m1","role":"user","kind":"message","taskId":"t9","parts":[{"kind":"text","text":"hi"}]}}}]}"#;
 /// gRPC `SendMessageRequest{message: {message_id: "m1", role: ROLE_USER, parts: [{text: "hello"}]}}`, framed.
@@ -569,7 +542,6 @@ fn grpc(method: &'static str, body: &'static [u8]) -> Req<'static> {
     }
 }
 
-/// A push to busbar's callback endpoint about the agent's task `far`, presenting the token minted for it last.
 fn pushed(
     label: &'static str,
     far: &'static str,
@@ -586,7 +558,6 @@ fn pushed(
     }
 }
 
-/// One task record as core stores it: `task/<id>` and `<agent>\n<state>[\x1f<at>\x1f<context>]\n<far>`.
 fn row(
     id: &str,
     agent: &str,
@@ -601,7 +572,6 @@ fn row(
     (format!("task/{id}"), format!("{agent}\n{state}\n{far}"))
 }
 
-/// Core's P_LOOKUP answer: one LOOKUP_HIT per row, all for lookup 0.
 fn hits(rows: &[(String, String)]) -> Step<'static> {
     let mut r = Reply::new();
     for (key, value) in rows {
@@ -620,7 +590,6 @@ fn hits(rows: &[(String, String)]) -> Step<'static> {
     core(P_LOOKUP, r.as_bytes().to_vec())
 }
 
-/// `n` task records the caller holds on the agent `other`, none of them the listed agent's.
 fn others(n: usize) -> Vec<(String, String)> {
     (0..n)
         .map(|i| {
@@ -635,7 +604,6 @@ fn others(n: usize) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Core's answer to one batch of LK_CHAIN lookups: a CHAIN_STATE `(lookup, len, broken_at)` each, well formed.
 fn chain_states(states: &[(u32, u64, u64)]) -> Step<'static> {
     let mut r = Reply::new();
     for &(lookup, len, broken_at) in states {
@@ -653,7 +621,6 @@ fn chain_states(states: &[(u32, u64, u64)]) -> Step<'static> {
     core(P_LOOKUP, r.as_bytes().to_vec())
 }
 
-/// Core's COMMITTED answer to the commit under `check`.
 fn committed(check: u32, outcome: u32) -> Step<'static> {
     let mut r = Reply::new();
     r.put_pod(
@@ -669,7 +636,6 @@ fn committed(check: u32, outcome: u32) -> Step<'static> {
     core(P_COMMITTED, r.as_bytes().to_vec())
 }
 
-/// Core's P_PUSH answer to a set's held target (check 1): done with its reference, or refused.
 fn target(status: u32, reference: &str) -> Step<'static> {
     let mut r = Reply::new();
     r.put_pod_tail(
@@ -681,7 +647,6 @@ fn target(status: u32, reference: &str) -> Step<'static> {
     core(P_PUSH, r.as_bytes().to_vec())
 }
 
-/// The call's own exchange 0 (the card is verified): answered `body` under `content_type`, whole or in two pieces.
 fn answered(
     content_type: &'static str,
     body: &'static [u8],
@@ -702,7 +667,6 @@ fn answered(
     steps
 }
 
-/// A granted call through the trust gate, answered on exchange 0.
 fn granted(
     label: &'static str,
     request: Req<'static>,
@@ -713,14 +677,12 @@ fn granted(
     script(label, request, steps)
 }
 
-/// A rewrite of a granted call's conversation, then the call.
 fn rewritten(label: &'static str, conversation: &'static [u8]) -> Script<'static> {
     let mut steps = vec![Step::Rewrite(conversation)];
     steps.extend(answered("application/json", RESULT, None));
     granted(label, flagged(RQ_PROJECT, rpc(SEND)), steps)
 }
 
-/// A granted ListTasks answered with the caller's task records `rows`.
 fn listing(
     label: &'static str,
     request: Req<'static>,
@@ -729,7 +691,6 @@ fn listing(
     script(label, request, vec![entitle(1, 1), hits(rows), Step::End])
 }
 
-/// The health verb over the caller's `tasks`, core stating `states` for their chains.
 fn health_read(label: &'static str, tasks: &[&str], states: &[(u32, u64, u64)]) -> Script<'static> {
     let rows: Vec<(String, String)> = tasks
         .iter()
@@ -747,7 +708,6 @@ fn coverage() -> Vec<Script<'static>> {
     let json = "application/json";
     let sse = "text/event-stream";
     let mut v = vec![
-        // Output screening: an answer, a stream, unreadable content, a refusal, a local answer.
         granted(
             "send-output",
             flagged(RQ_OUTPUT, rpc(SEND)),
@@ -769,8 +729,6 @@ fn coverage() -> Vec<Script<'static>> {
             vec![entitle(1, 0), Step::End],
         ),
         local("conf-output", flagged(RQ_OUTPUT, rpc(b"{not json"))),
-        // The hook projection: a submission, both flags on a 1.0 call, a task verb, a bodyless HTTP+JSON read,
-        // and a request setting a push callback (never projected).
         script(
             "send-project",
             flagged(RQ_PROJECT, rpc(SEND)),
@@ -799,14 +757,11 @@ fn coverage() -> Vec<Script<'static>> {
             flagged(RQ_PROJECT, rpc(SEND_PUSH)),
             vec![judged(1, DEST_ALLOWED), Step::End],
         ),
-        // A hook's rewrite in A2A `parts`: an object and JSON text applied; a push callback, another task refused.
         rewritten("rewrite-parts", REWRITE_PARTS),
         rewritten("rewrite-parts-text", REWRITE_PARTS_TEXT),
         rewritten("rewrite-push", REWRITE_PUSH),
         rewritten("rewrite-task", REWRITE_TASK),
     ];
-    // A task's first context: its record held none, the agent names one, the row is committed on the record
-    // read; applied, and in conflict with a write since.
     for (label, body, ours, far, answer, outcome) in [
         (
             "get-task-context",
@@ -833,7 +788,6 @@ fn coverage() -> Vec<Script<'static>> {
         steps.insert(steps.len() - 1, committed(1, outcome));
         v.push(script(label, rpc(body), steps));
     }
-    // The gRPC line answered: unary, streamed, its list; refused by the grant and by the agent.
     v.extend([
         granted(
             "grpc-send-ok",
@@ -869,8 +823,6 @@ fn coverage() -> Vec<Script<'static>> {
             ],
         ),
     ]);
-    // ListTasks over the caller's records: a page and its next token, a filter, the gRPC line, HTTP+JSON;
-    // parameters refused after the grant; exactly HELD_MAX records answered, one more refused.
     let listed = [
         row(
             "a1",
@@ -943,8 +895,6 @@ fn coverage() -> Vec<Script<'static>> {
         listing("list-at-bound", rpc(LIST), &others(256)[..]),
         listing("list-over-bound", rpc(LIST), &others(257)[..]),
     ]);
-    // The health verb: no tasks; intact chains; a break inside a chain, one at its tail, a state that cannot be
-    // (past the chain's length) and a chain core stated nothing for, the last two unread.
     v.extend([
         health_read("health-empty", &[], &[]),
         health_read("health-intact", &["a", "b"], &[(0, 3, 0), (1, 2, 0)]),
@@ -954,8 +904,6 @@ fn coverage() -> Vec<Script<'static>> {
             &[(0, 4, 0), (1, 5, 3), (2, 4, 4), (3, 2, 7)],
         ),
     ]);
-    // A push-config set held: judged, its target held by core, the agent's card served, busbar's own registration
-    // sent to the agent; then read back.
     let mut set = vec![
         hits(&[row("t5", "vendor", "working", None, "far5")]),
         judged(1, DEST_ALLOWED),
@@ -972,8 +920,6 @@ fn coverage() -> Vec<Script<'static>> {
             Step::End,
         ],
     ));
-    // The agent pushes under the token minted for it: a move delivered onward, a push about another task, a body
-    // that is not JSON, a move whose callback core now refuses, the terminal move; then the retired token.
     v.extend([
         pushed(
             "push-in-moved",
@@ -1007,7 +953,6 @@ fn coverage() -> Vec<Script<'static>> {
             vec![Step::End],
         ),
     ]);
-    // A set whose held target core refuses, and one the trust book answers before any target answer.
     v.push(script(
         "set-push-target-refused",
         rpc(SET_PUSH_T6),
@@ -1082,7 +1027,6 @@ fn browser() -> Vec<Script<'static>> {
             open: Open::Request(req(14, "POST", "/a2a/ag-ui/browser", b"{}")),
             steps: vec![Step::End],
         },
-        // The run screened: its output (text the agent streamed), its projection, and a refusal screened.
         script(
             "run-output",
             flagged(RQ_OUTPUT, run),

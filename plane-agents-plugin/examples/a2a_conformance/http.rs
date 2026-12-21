@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Just enough HTTP over `std::net` for the suite's own calls and its fronts. Every exchange is one
-//! request per connection (`connection: close` both ways); a body is read by `content-length`,
-//! `chunked` or the end of the stream.
-//!
-//! A FRONT is a loopback listener that carries each connection to one upstream port, byte for byte,
-//! with at most these changes, each the job of the party it stands in for:
-//!   * `bearer`: the caller's credential, attached to a request that carries none (HTTP/1.1), or
-//!     appended to the header block that opens each HTTP/2 stream (gRPC, prior knowledge). The TCK
-//!     takes `--sut-host` and nothing else, so its credential has to live here.
-//!   * `card`: the agent card paths answered by the front itself (the vendor's signed card).
-//!   * `corrupt_version`: every JSON-RPC `"jsonrpc":"2.0"` in an answer rewritten to `"1.0"` (the
-//!     negative control's injected violation; the same length, so no framing changes).
+//! Minimal `std::net` HTTP/1.1 client and loopback HTTP/1.1 + HTTP/2 front proxy for the conformance suite.
+//! Supports bearer injection, synthetic card serving, and length-preserving `"jsonrpc":"1.0"` fault injection.
 
 mod acts_grpc;
 
@@ -27,16 +17,9 @@ pub(crate) struct Response {
     pub(crate) body: Vec<u8>,
 }
 
-/// The largest message head either side may send.
 const HEAD_CAP: usize = 64 * 1024;
-
-/// The paths an A2A client reads an agent card from.
 const CARD_PATHS: [&str; 2] = ["/.well-known/agent-card.json", "/.well-known/agent.json"];
-
-/// The HTTP/2 connection preface after its first line (`PRI * HTTP/2.0`) and the blank line.
 const H2_PREFACE_TAIL: &[u8] = b"SM\r\n\r\n";
-
-/// The two spellings of the JSON-RPC version member an answer may carry, and their corruption.
 const VERSION_SPELLINGS: [(&[u8], &[u8]); 2] = [
     (br#""jsonrpc":"2.0""#, br#""jsonrpc":"1.0""#),
     (br#""jsonrpc": "2.0""#, br#""jsonrpc": "1.0""#),
@@ -50,8 +33,8 @@ fn bad(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.to_owned())
 }
 
-/// Read up to the end of a message head, starting from any buffered bytes already read.
-/// Returns `Ok(None)` on a clean EOF before any byte of the next head arrives.
+/// Reads up to the end of an HTTP head from buffered bytes and `stream`.
+/// Returns `Ok(None)` on clean EOF before the next head begins.
 fn read_head_from(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
@@ -78,7 +61,6 @@ fn read_head_from(
     }
 }
 
-/// Read up to the end of a message head: the head's text and the bytes already read past it.
 fn read_head(stream: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
     let mut buf = Vec::new();
     read_head_from(stream, &mut buf)?.ok_or_else(|| bad("the stream ended inside the message head"))
@@ -138,7 +120,6 @@ fn parse_response(raw: &[u8]) -> io::Result<Response> {
     Ok(Response { status, body })
 }
 
-/// One request to `127.0.0.1:port`, answered whole.
 pub(crate) fn call(
     port: u16,
     method: &str,
@@ -169,7 +150,6 @@ pub(crate) fn call(
     parse_response(&raw)
 }
 
-/// A whole answer the front gives itself.
 fn answer(status: u16, body: &[u8]) -> Vec<u8> {
     let reason = if status == 200 { "OK" } else { "Bad Gateway" };
     let mut out = format!(
@@ -181,7 +161,6 @@ fn answer(status: u16, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The card a front answers on the card paths, or why it has none.
 pub(crate) type CardFn = dyn Fn() -> Result<Vec<u8>, String> + Send + Sync;
 
 pub(crate) struct Front {
@@ -190,13 +169,11 @@ pub(crate) struct Front {
     pub(crate) bearer: Option<String>,
     pub(crate) card: Option<Box<CardFn>>,
     pub(crate) corrupt_version: bool,
-    /// Drop a credential the caller itself sends on an HTTP/1.1 request, so `bearer` is the only one (a tool that
-    /// has a fixed token of its own and no option to change it). Not applied to HTTP/2.
+    // Replaces HTTP/1.1 `authorization` with `bearer` (not applied to HTTP/2).
     pub(crate) replace_authorization: bool,
     pub(crate) acts_grpc: bool,
 }
 
-/// Serve `front` on `listener` for the life of the process.
 pub(crate) fn serve(listener: TcpListener, front: Front) {
     let front = Arc::new(front);
     std::thread::spawn(move || {
@@ -212,7 +189,6 @@ pub(crate) fn serve(listener: TcpListener, front: Front) {
     });
 }
 
-/// Read exactly `need` body bytes from `early` (leaving any pipelined tail in `pending`) and `stream`.
 fn take_exact_body(
     stream: &mut TcpStream,
     early: Vec<u8>,
@@ -344,9 +320,6 @@ fn carry(mut client: TcpStream, front: &Front) -> io::Result<()> {
     }
 }
 
-/// The upstream's answer to the client: keeps the client connection alive when the response is
-/// explicitly framed (`content-length` or `transfer-encoding: chunked`) and `allow_keep_alive` is set;
-/// otherwise writes `connection: close`. Returns whether the connection stays open for another request.
 fn carry_answer(
     upstream: &mut TcpStream,
     client: &mut TcpStream,
@@ -407,7 +380,6 @@ fn corrupt_in_place(buf: &mut [u8]) {
     }
 }
 
-/// Copy `r` to `w`, corrupting the version member; a spelling split across reads is held back.
 fn copy_corrupting(r: &mut TcpStream, w: &mut TcpStream, mut pending: Vec<u8>) -> io::Result<()> {
     let keep = VERSION_SPELLINGS
         .iter()
@@ -431,7 +403,7 @@ fn copy_corrupting(r: &mut TcpStream, w: &mut TcpStream, mut pending: Vec<u8>) -
     }
 }
 
-/// An HPACK integer with a 7-bit prefix (RFC 7541 5.1), the string's Huffman bit clear.
+// RFC 7541 §5.1 7-bit prefix integer (Huffman bit clear).
 fn hpack_int(out: &mut Vec<u8>, mut value: usize) {
     if value < 127 {
         out.push(value as u8);
@@ -446,8 +418,7 @@ fn hpack_int(out: &mut Vec<u8>, mut value: usize) {
     out.push(value as u8);
 }
 
-/// A literal header field without indexing, new name (RFC 7541 6.2.2): it leaves both dynamic
-/// tables as they were, so appending it to a header block changes nothing else in the stream.
+// RFC 7541 §6.2.2 literal without indexing so HPACK dynamic tables stay synchronized.
 fn hpack_field(name: &str, value: &str) -> Vec<u8> {
     let mut out = vec![0x00];
     hpack_int(&mut out, name.len());
@@ -462,7 +433,6 @@ const H2_CONTINUATION: u8 = 0x9;
 const H2_END_HEADERS: u8 = 0x4;
 const H2_PADDED: u8 = 0x8;
 
-/// `frame` with `field` appended to its header block fragment (before any padding).
 fn with_field(frame: &[u8], field: &[u8]) -> io::Result<Vec<u8>> {
     let (kind, flags, payload) = (frame[3], frame[4], &frame[9..]);
     let pad = if kind == H2_HEADERS && flags & H2_PADDED != 0 {
@@ -499,8 +469,6 @@ fn with_field(frame: &[u8], field: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The client's frames to the upstream, the credential appended to the header block that opens
-/// each stream.
 fn inject_h2(
     mut from: TcpStream,
     mut to: TcpStream,
@@ -542,14 +510,12 @@ fn inject_h2(
     }
 }
 
-/// `first`, then everything `from` sends, to `to`; then `to`'s write side closed.
 fn pipe(mut from: TcpStream, mut to: TcpStream, first: &[u8]) -> io::Result<()> {
     to.write_all(first)?;
     io::copy(&mut from, &mut to)?;
     to.shutdown(Shutdown::Write)
 }
 
-/// HTTP/2 with prior knowledge (the gRPC binding): the preface, then frames.
 fn carry_h2(mut client: TcpStream, front: &Front, mut early: Vec<u8>) -> io::Result<()> {
     let mut chunk = [0u8; 64];
     while early.len() < H2_PREFACE_TAIL.len() {

@@ -8,13 +8,11 @@ use sonic_rs::JsonValueTrait;
 
 use crate::proto::{error_body, locate, message_task, parse_rest, Binding, Op, Parsed, RpcFail};
 
-/// One JSON-RPC request body, read and understood as `request` does.
 fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
     let root = crate::json::parse(body).map_err(|e| RpcFail::unread(&e))?;
     crate::proto::parse_rpc(&root)
 }
 
-/// The id a create's answer is recorded under.
 fn task_id_of(body: &[u8]) -> Option<String> {
     let (seen, loose) = crate::task::heard(body, &[]);
     seen.id.or(loose)
@@ -297,9 +295,6 @@ fn the_task_a_response_created_is_found_in_every_shape() {
     );
 }
 
-/// A gateway refusal on HTTP+JSON is an AIP-193 error (A2A 1.0 section 11.6): the HTTP status, `error.code`,
-/// `error.status` and the words, and no `details`: the no-upstream 503 is not an A2A error, so it names no
-/// `google.rpc.ErrorInfo` (and no reason is invented for it).
 #[test]
 fn a_rest_refusal_is_aip193_with_no_error_info() {
     for (http, word) in [
@@ -322,10 +317,7 @@ fn a_rest_refusal_is_aip193_with_no_error_info() {
     }
 }
 
-/// Only an A2A-specific error (-32001..-32009) names a `google.rpc.ErrorInfo` on HTTP+JSON (A2A 1.0 section
-/// 11.6 defines reasons for those alone; designer 2A-sec, XD-A2A-GRPC-REST): a parse, invalid-request,
-/// method-not-found, invalid-params or internal error carries the status, the code word and the text, and no
-/// details, so no reason under `a2a-protocol.org` is invented for it. JSON-RPC's `error.data` is unchanged.
+// A2A 1.0 section 11.6 defines google.rpc.ErrorInfo reasons only for A2A-specific errors (-32001..-32009).
 #[test]
 fn only_an_a2a_error_names_an_error_info_on_rest() {
     let fail = |code: i64, reason: &'static str, http: u16| RpcFail {
@@ -400,7 +392,6 @@ fn only_an_a2a_error_names_an_error_info_on_rest() {
     }
 }
 
-/// An A2A-specific error still carries its `ErrorInfo` on HTTP+JSON.
 #[test]
 fn a_rest_a2a_error_keeps_its_error_info() {
     let body = error_body(Binding::Rest, None, &RpcFail::task_not_found("t9"));
