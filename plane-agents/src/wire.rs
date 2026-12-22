@@ -49,6 +49,7 @@ out_sink! {
     fn method => sink_method(verb: &str);
     fn path => sink_path(target: &str);
     fn path_parts => sink_path_parts(parts: &[&[u8]]);
+    fn up_origin_path => sink_up_origin_path();
     fn up_body => sink_up_body(bytes: &[u8]);
     fn up_new => sink_up_new(exchange: u32, carrier: u32, outbound: u32);
     fn forward => sink_forward(flags: u32);

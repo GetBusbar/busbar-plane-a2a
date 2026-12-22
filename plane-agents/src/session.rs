@@ -1742,7 +1742,7 @@ const GRPC_PROTOCOL: &str = "grpc";
 
 fn put_outbound(
     out: &mut dyn OutSink,
-    base: &str,
+    (base, origin_path): (&str, bool),
     sent: &leg::Outbound,
     far: Leg,
     opening: bool,
@@ -1758,6 +1758,9 @@ fn put_outbound(
         out.path(if base.is_empty() { "/" } else { base })?;
     } else {
         out.path_parts(&[base.trim_end_matches('/').as_bytes(), sent.path.as_bytes()])?;
+    }
+    if origin_path {
+        out.up_origin_path()?;
     }
     if far.binding != Binding::Grpc {
         out.pair("accept", accept.as_bytes())?;
@@ -1778,12 +1781,21 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
     s.answer = None;
     let interface = s.interface.clone();
     let base = leg::dial_base(interface.as_deref(), base);
+    let origin_path = interface.as_deref() == Some(base) && !base.is_empty();
     let named = s.named_task();
     if let (Some(to), Some((far_task, at, token)), true) =
         (s.far, s.mirror_of.as_ref(), s.mirror.is_some())
     {
         let sent = leg::mirror_bound(to, far_task, s.held_tenant.as_deref(), at, token)?;
-        return put_outbound(out, base, &sent, to, opening, "application/json", None);
+        return put_outbound(
+            out,
+            (base, origin_path),
+            &sent,
+            to,
+            opening,
+            "application/json",
+            None,
+        );
     }
     let body = s.upstream_body.as_deref().unwrap_or_else(|| s.body_bytes());
     if let (Some(to), None) = (s.far, &s.mirror) {
@@ -1821,7 +1833,7 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
         };
         put_outbound(
             out,
-            base,
+            (base, origin_path),
             &sent,
             to,
             opening,
@@ -1859,6 +1871,9 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
                 ])?;
             }
         }
+        if origin_path {
+            out.up_origin_path()?;
+        }
         out.pair("accept", b"application/json")?;
         out.pair("content-type", b"application/json")?;
         out.pair("a2a-version", wire_version)?;
@@ -1890,6 +1905,9 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
                     .as_bytes(),
             ])?;
         }
+    }
+    if origin_path {
+        out.up_origin_path()?;
     }
     let accept = if s.op.streams() {
         "text/event-stream"
