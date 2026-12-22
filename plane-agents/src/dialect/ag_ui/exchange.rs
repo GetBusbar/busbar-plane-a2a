@@ -2,7 +2,7 @@
 //! Single AG-UI upstream exchange after routing, entitlement, and destination selection.
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
-use busbar_plugin_sdk::typed::plane::Sink;
+use busbar_plugin_sdk::typed::plane::{Piece as PlanePiece, Sink};
 
 use super::chat::Transcoder;
 use super::stream::{failure_output, RunFrame, RunStream, RunSubmission, RUN_ERROR};
@@ -26,6 +26,7 @@ pub struct RunExchange {
     sent: u64,
     received: u64,
     stated: Option<(u64, u64)>,
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -63,6 +64,7 @@ impl Piece {
 }
 
 impl RunExchange {
+    #[cfg(test)]
     pub(crate) fn open(
         input: RunSubmission<'_>,
         line: BrowserLine,
@@ -70,17 +72,33 @@ impl RunExchange {
         screen: bool,
         out: &mut dyn OutSink,
     ) -> Result<Self, Fail> {
+        Self::open_with(input, line, base, screen, false, out)
+    }
+
+    pub(crate) fn open_with(
+        input: RunSubmission<'_>,
+        line: BrowserLine,
+        base: &str,
+        screen: bool,
+        body_unchanged: bool,
+        out: &mut dyn OutSink,
+    ) -> Result<Self, Fail> {
         let chat = match line {
             BrowserLine::Run => None,
             BrowserLine::Chat => Some(Transcoder::new(input.run_id())),
         };
+        let rendered = input.render();
         out.method("POST")?;
         out.path(if base.is_empty() { "/" } else { base })?;
         out.pair("content-type", b"application/json")?;
         out.pair("accept", SSE.as_bytes())?;
-        out.up_body(input.render())?;
+        if body_unchanged && !rendered.is_empty() {
+            out.up_body_unchanged()?;
+        } else {
+            out.up_body(rendered)?;
+        }
         Ok(Self {
-            sent: input.render().len() as u64,
+            sent: rendered.len() as u64,
             stream: Some(input.into_stream()),
             head: None,
             committed: false,
@@ -88,7 +106,12 @@ impl RunExchange {
             chat,
             received: 0,
             stated: None,
+            closed: false,
         })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// Consume a FROM_UPSTREAM callback. Frames and their output facts travel in the same answer.
@@ -101,19 +124,35 @@ impl RunExchange {
         if self.stream.is_none() {
             return Ok(());
         }
-        if flags & plane::P_HEAD != 0 && (!self.header(bytes, out)? || flags & plane::P_END == 0) {
-            return Ok(());
-        }
+        let body = if flags & plane::P_HEAD != 0 {
+            let piece = PlanePiece {
+                from: plane::FROM_UPSTREAM,
+                exchange: 0,
+                flags,
+                bytes,
+            };
+            let Some((head_bytes, body_bytes)) = piece.head_and_body() else {
+                self.stream = None;
+                self.attempt_failure(out, plane::FC_PROTOCOL)?;
+                return Ok(());
+            };
+            if !self.header(head_bytes, out)? || flags & (plane::P_BODY | plane::P_END) == 0 {
+                return Ok(());
+            }
+            body_bytes
+        } else {
+            bytes
+        };
         let mut window = Piece::default();
         let ending = flags & plane::P_END != 0;
         let mut broken = flags & plane::P_ERROR != 0 || (!self.committed && self.head.is_none());
         let screen = self.screen;
-        if !broken && flags & plane::P_BODY != 0 && flags & plane::P_HEAD == 0 {
-            self.received = self.received.saturating_add(bytes.len() as u64);
+        if !broken && flags & plane::P_BODY != 0 && !body.is_empty() {
+            self.received = self.received.saturating_add(body.len() as u64);
             if let Some(stream) = self.stream.as_mut() {
                 let chat = &mut self.chat;
                 broken = stream
-                    .push(bytes, |frame| {
+                    .push(body, |frame| {
                         window.frame(frame, screen, chat.as_mut());
                         Ok(())
                     })
@@ -167,6 +206,7 @@ impl RunExchange {
         if ending || broken {
             out.end()?;
             self.usage(out)?;
+            self.closed = true;
             if self.screen {
                 let terminal = if broken {
                     failure_output("agent run failed")
@@ -230,6 +270,7 @@ impl RunExchange {
                         out.output(&doc)?;
                     }
                     self.usage(out)?;
+                    self.closed = true;
                 }
                 return Ok(false);
             }

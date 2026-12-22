@@ -41,6 +41,7 @@ out_sink! {
     fn respond => sink_respond(status: u32, flags: u32);
     fn pair => sink_pair(name: &str, value: &[u8]);
     fn body => sink_body(bytes: &[u8]);
+    fn body_unchanged => sink_body_unchanged();
     fn trailers => sink_trailers();
     fn end => sink_end();
     fn output => sink_output(document: &[u8]);
@@ -51,6 +52,7 @@ out_sink! {
     fn path_parts => sink_path_parts(parts: &[&[u8]]);
     fn up_origin_path => sink_up_origin_path();
     fn up_body => sink_up_body(bytes: &[u8]);
+    fn up_body_unchanged => sink_up_body_unchanged();
     fn up_new => sink_up_new(exchange: u32, carrier: u32, outbound: u32);
     fn forward => sink_forward(flags: u32);
     fn fact => sink_fact(key: u32, value: u64);
