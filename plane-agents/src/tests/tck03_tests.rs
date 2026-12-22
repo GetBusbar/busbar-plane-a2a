@@ -244,7 +244,7 @@ fn an_a2a_0_3_http_json_protojson_send_is_forwarded_as_protojson() {
     assert_eq!(msg.get("task_id").and_then(|v| v.as_str()), Some("far-1"));
     assert_eq!(msg.get("role").and_then(|v| v.as_str()), Some("ROLE_USER"));
 
-    // Body already in the 0.3 JSON data model stays in that model.
+    // Body already in the 0.3 JSON data model stays in that model (zero-copy UP_BODY_UNCHANGED).
     let model = br#"{"message":{"kind":"message","messageId":"m","role":"user","parts":[{"kind":"text","text":"x"}]}}"#;
     let mut read_out = Reply::new();
     let mut call = a2a
@@ -257,17 +257,17 @@ fn an_a2a_0_3_http_json_protojson_send_is_forwarded_as_protojson() {
         .expect("read");
     let mut out = Reply::new();
     encode_call(&mut call, "", &mut out, true).expect("encode");
-    let wire = Records::new(out.as_bytes())
-        .flatten()
-        .find(|r| r.tag == tag::UP_BODY)
-        .expect("UP_BODY")
-        .body;
-    let sent: Value = json::from_slice(wire).expect("JSON");
-    assert_eq!(
-        sent.get("message")
-            .and_then(|m| m.get("kind"))
-            .and_then(|v| v.as_str()),
-        Some("message")
+    assert!(
+        Records::new(out.as_bytes())
+            .flatten()
+            .any(|r| r.tag == tag::UP_BODY_UNCHANGED),
+        "unmodified 0.3 model body emits UP_BODY_UNCHANGED"
+    );
+    assert!(
+        !Records::new(out.as_bytes())
+            .flatten()
+            .any(|r| r.tag == tag::UP_BODY),
+        "UP_BODY_UNCHANGED must not be paired with UP_BODY"
     );
 }
 
