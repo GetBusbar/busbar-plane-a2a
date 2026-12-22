@@ -57,11 +57,12 @@ fn envelope(
     out.extend_from_slice(member.as_bytes());
     out.extend_from_slice(b"\":");
     if let Some(method) = method {
-        sonic_rs::to_writer(&mut out, method)
+        busbar_plugin_sdk::json::to_writer(&mut out, method)
             .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
         out.extend_from_slice(br#","params":"#);
     }
-    sonic_rs::to_writer(&mut out, value).map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
+    busbar_plugin_sdk::json::to_writer(&mut out, value)
+        .map_err(|e| RpcFail::invalid_params(&e.to_string()))?;
     out.push(b'}');
     Ok(out)
 }

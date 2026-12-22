@@ -359,3 +359,17 @@ fn the_projection_states_end_once_at_the_end_of_the_response() {
     );
     assert_eq!(ends(&end), 1, "the response ended once");
 }
+
+#[test]
+fn chat_exchange_open_reuses_parsed_run_id_without_reparsing() {
+    let input = RunSubmission::parse(include_bytes!("fixtures/run.json")).unwrap();
+    let before = crate::json::PARSES.with(std::cell::Cell::get);
+    let _exchange =
+        RunExchange::open(input, BrowserLine::Chat, "", true, &mut Reply::new()).unwrap();
+    let after = crate::json::PARSES.with(std::cell::Cell::get);
+    assert_eq!(
+        after - before,
+        0,
+        "RunExchange::open must reuse RunSubmission's parsed runId instead of re-parsing the body"
+    );
+}

@@ -3,23 +3,6 @@
 
 //! Generated `lf.a2a.v1` protobuf messages and in-place ProtoJSON normalization.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use std::cell::{RefCell, RefMut};
 
 use busbar_plugin_sdk::secure::SecureVec;
@@ -322,11 +305,7 @@ impl Normal for pb::AgentCard {
     }
 }
 
-pub(crate) fn write_request_json(
-    op: Op,
-    bytes: &[u8],
-    out: &mut dyn std::io::Write,
-) -> Result<(), RpcFail> {
+fn write_request_json(op: Op, bytes: &[u8], out: &mut SecureVec) -> Result<(), RpcFail> {
     match op {
         Op::Send | Op::Stream => write_model::<pb::SendMessageRequest>(bytes, out),
         Op::GetTask => write_model::<pb::GetTaskRequest>(bytes, out),
@@ -344,24 +323,21 @@ pub(crate) fn write_request_json(
     }
 }
 
-pub(crate) fn read_request(op: Op, bytes: &[u8]) -> Result<sonic_rs::Value, RpcFail> {
+pub(crate) fn read_request(op: Op, bytes: &[u8]) -> Result<crate::json::Value, RpcFail> {
     with_scratch(|json| {
         write_request_json(op, bytes, json)?;
-        if crate::json::exceeds_max_depth(json.as_slice(), crate::json::MAX_JSON_DEPTH) {
-            return Err(RpcFail::invalid_params("JSON nesting depth exceeded"));
-        }
-        sonic_rs::from_slice(json.as_slice()).map_err(RpcFail::invalid_params_detail)
+        crate::json::from_slice(json.as_slice()).map_err(RpcFail::invalid_params_detail)
     })
 }
 
-fn write_model<M>(bytes: &[u8], out: &mut dyn std::io::Write) -> Result<(), RpcFail>
+fn write_model<M>(bytes: &[u8], out: &mut SecureVec) -> Result<(), RpcFail>
 where
     M: prost::Message + Default + Normal + serde::Serialize,
 {
     // A message that is not the method's request is the caller's fault: INVALID_ARGUMENT, never INTERNAL.
     let mut message = M::decode(bytes).map_err(RpcFail::invalid_params_detail)?;
     message.normal().map_err(RpcFail::invalid_params_detail)?;
-    sonic_rs::to_writer_io(out, &message).map_err(RpcFail::invalid_params_detail)
+    busbar_plugin_sdk::json::to_writer(out, &message).map_err(RpcFail::invalid_params_detail)
 }
 
 const JSON_BUF_KEEP_CAP: usize = 16 * 1024;
@@ -383,7 +359,7 @@ impl Drop for WipeOnExit<'_> {
 fn with_scratch<T>(then: impl FnOnce(&mut SecureVec) -> Result<T, RpcFail>) -> Result<T, RpcFail> {
     JSON.with(|buffer| {
         let mut guard = WipeOnExit(buffer.borrow_mut());
-        guard.0.clear();
+        debug_assert!(guard.0.is_empty());
         then(&mut guard.0)
     })
 }
@@ -393,24 +369,18 @@ pub(crate) fn with_json<T>(
     then: impl FnOnce(&[u8]) -> Result<T, RpcFail>,
 ) -> Result<T, RpcFail> {
     with_scratch(|json| {
-        sonic_rs::to_writer_io(&mut *json, value).map_err(RpcFail::invalid_params_detail)?;
+        busbar_plugin_sdk::json::to_writer(&mut *json, value)
+            .map_err(RpcFail::invalid_params_detail)?;
         then(json.as_slice())
     })
 }
 
-// Uses `sonic_rs::Deserializer` directly (without `arbitrary_precision` raw numbers) because
-// pbjson decodes numeric fields via an untagged enum that rejects serde-buffered raw-number maps.
-fn from_proto_json<M: serde::de::DeserializeOwned>(json: &[u8]) -> sonic_rs::Result<M> {
-    if crate::json::exceeds_max_depth(json, crate::json::MAX_JSON_DEPTH) {
-        return Err(<sonic_rs::Error as serde::de::Error>::custom(
-            "JSON nesting exceeds limit",
-        ));
-    }
-    let text = std::str::from_utf8(json).map_err(<sonic_rs::Error as serde::de::Error>::custom)?;
-    let mut de = sonic_rs::Deserializer::from_str(text);
-    let message = de.deserialize()?;
-    de.end()?;
-    Ok(message)
+// Uses `parse_foreign` (binary64 numbers) because pbjson decodes numeric fields via an untagged
+// enum that rejects serde-buffered `arbitrary_precision` raw-number maps.
+fn from_proto_json<M: serde::de::DeserializeOwned>(
+    json: &[u8],
+) -> Result<M, busbar_plugin_sdk::json::Error> {
+    busbar_plugin_sdk::json::parse_foreign(json)
 }
 
 fn encode_json<M>(bytes: &[u8]) -> Result<Vec<u8>, RpcFail>

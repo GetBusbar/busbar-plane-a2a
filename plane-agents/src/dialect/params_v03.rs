@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Validates A2A 0.3 params against the A2A 0.3.0 JSON schema (`InvalidParams` on mismatch).
 use crate::ir::{Op, RpcFail};
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use crate::json::Value;
 
 pub(crate) fn check(op: Op, params: Option<&Value>) -> Result<(), RpcFail> {
     match op {

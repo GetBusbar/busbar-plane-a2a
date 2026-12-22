@@ -148,3 +148,89 @@ fn run_input_preserves_extension_bytes_and_projects_typed_messages() {
     )
     .is_err());
 }
+
+#[test]
+fn stream_events_are_decoded_once_without_secondary_dom_parse() {
+    let input = RunSubmission::parse(INPUT).expect("run input");
+    let mut stream = input.into_stream();
+    let before = crate::json::PARSES.with(std::cell::Cell::get);
+    stream.push(EVENTS, |_| Ok(())).expect("valid stream");
+    stream.finish(|_| Ok(())).expect("complete stream");
+    let after = crate::json::PARSES.with(std::cell::Cell::get);
+    assert_eq!(
+        after - before,
+        0,
+        "RunStream must share the validated AG-UI event instead of re-parsing each SSE frame with json::parse"
+    );
+}
+
+#[test]
+fn top_level_keys_and_compact_json_match_dom_oracle() {
+    use super::stream::{compact_json_into, top_level_keys_allowed};
+
+    let keys: &[&str] = &["messageId", "delta"];
+    let cases = [
+        br#"{"type":"TEXT_MESSAGE_CONTENT","messageId":"m1","delta":"hi"}"#.as_slice(),
+        b"{\n  \"type\" : \"TEXT_MESSAGE_CONTENT\",\r\n  \"messageId\" : \"m1\",\n  \"delta\" : \"a, } { \\\"b\\\"\"\n}",
+        br#"{"type":"TEXT_MESSAGE_CONTENT","message\u0049d":"m1","delta":"hi","timestamp":123}"#,
+        br#"{"type":"TEXT_MESSAGE_CONTENT","messageId":"m1","delta":"hi","extra":{"nested":"x,y}"}}"#,
+        br#"{"type":"TEXT_MESSAGE_CONTENT","messageId":"m1","delta":"hi","metadata":{"a":[1,2,3]}}"#,
+        br#"{}"#,
+    ];
+    for raw in cases {
+        let dom = crate::json::parse(raw).expect("valid JSON");
+        let dom_complete = dom.as_object().is_some_and(|fields| {
+            fields
+                .iter()
+                .all(|(k, _)| matches!(k, "type" | "timestamp") || keys.contains(&k))
+        });
+        assert_eq!(
+            top_level_keys_allowed(raw, keys),
+            dom_complete,
+            "{}",
+            String::from_utf8_lossy(raw)
+        );
+        let mut compacted = Vec::new();
+        compact_json_into(raw, &mut compacted);
+        assert!(!compacted.contains(&b'\n') && !compacted.contains(&b'\r'));
+        assert_eq!(compacted, crate::json::to_vec(&dom).unwrap());
+        assert_eq!(crate::json::parse(&compacted).unwrap(), dom);
+    }
+}
+
+#[test]
+fn subagent_errors_are_sanitized_preserving_subagent_id() {
+    let mut stream = RunSubmission::parse(INPUT).unwrap().into_stream();
+    stream
+        .push(
+            b"data: {\"type\":\"RUN_STARTED\",\"threadId\":\"thread-1\",\"runId\":\"run-1\"}\n\n",
+            |_| Ok(()),
+        )
+        .unwrap();
+    stream
+        .push(
+            b"data: {\"type\":\"SUBAGENT_STARTED\",\"subagentRunId\":\"sub-1\",\"name\":\"helper\"}\n\n",
+            |_| Ok(()),
+        )
+        .unwrap();
+    let mut saw = false;
+    stream
+        .push(
+            b"data: {\"type\":\"SUBAGENT_ERROR\",\"subagentRunId\":\"sub-1\",\"message\":\"secret details\"}\n\n",
+            |frame| {
+                saw = true;
+                let wire = std::str::from_utf8(frame.wire).unwrap();
+                let output = std::str::from_utf8(frame.output).unwrap();
+                assert_eq!(
+                    wire,
+                    "data: {\"type\":\"SUBAGENT_ERROR\",\"subagentRunId\":\"sub-1\",\"message\":\"subagent failed\"}\n\n"
+                );
+                assert!(output.contains("subagent failed"));
+                assert!(!output.contains("secret"));
+                assert!(frame.unread);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(saw);
+}

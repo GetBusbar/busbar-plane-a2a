@@ -6,9 +6,9 @@
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt};
+use busbar_plugin_sdk::json::{self as sdk_json, json as sdk_json_value};
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::typed::plane::{Answer, Answers, Sink, Staged};
-use sonic_rs::JsonValueTrait;
 
 use crate::card_verify::{self, Asked};
 use crate::migrate::Mechanism;
@@ -35,7 +35,7 @@ pub(crate) struct Connect {
     agent: String,
     status: u16,
     card: Vec<u8>,
-    report_card: sonic_rs::Value,
+    report_card: sdk_json::Value,
     over: bool,
     digest: Option<[u8; 32]>,
     // `None` fails closed to `jws_issuer_key` verification against core's root.
@@ -163,7 +163,7 @@ impl Connect {
     pub(crate) fn encode(&mut self, base: &str, out: &mut dyn OutSink) -> Result<(), Fail> {
         self.status = 0;
         self.card.clear();
-        self.report_card = sonic_rs::Value::default();
+        self.report_card = sdk_json::Value::default();
         self.over = false;
         let mut path = String::with_capacity(base.len() + CARD_PATH.len());
         path.push_str(base.trim_end_matches('/'));
@@ -211,7 +211,7 @@ impl Connect {
             Err(_) => return Ok(Some((502, self.failure(card_verify::NOT_JSON)))),
         };
         let field = |name: &str| parsed.get(name).and_then(|value| value.as_str());
-        self.report_card = sonic_rs::json!({
+        self.report_card = sdk_json_value!({
             "name": field("name"),
             "version": field("version"),
             "protocolVersion": field("protocolVersion"),
@@ -316,7 +316,7 @@ impl Connect {
     }
 
     fn report(&self, state: &str, failure: Option<&str>) -> Vec<u8> {
-        let body = sonic_rs::json!({
+        let body = sdk_json_value!({
             "agent": self.agent,
             "fingerprint": self.digest.as_ref().map(hex),
             "state": state,
@@ -325,26 +325,26 @@ impl Connect {
             "failure": failure,
             "card": self.report_card,
         });
-        sonic_rs::to_vec(&body).unwrap_or_default()
+        sdk_json::to_vec(&body).unwrap_or_default()
     }
 
     fn failure(&self, why: &str) -> Vec<u8> {
-        let body = sonic_rs::json!({
+        let body = sdk_json_value!({
             "error": { "code": "agent_unreachable", "message": why },
             "agent": self.agent,
         });
-        sonic_rs::to_vec(&body).unwrap_or_default()
+        sdk_json::to_vec(&body).unwrap_or_default()
     }
 }
 
 pub(crate) fn unknown(agent: &str) -> Vec<u8> {
-    let body = sonic_rs::json!({
+    let body = sdk_json_value!({
         "error": {
             "code": "unknown_resource",
             "message": format!("no agent named `{agent}` is registered"),
         },
     });
-    sonic_rs::to_vec(&body).unwrap_or_default()
+    sdk_json::to_vec(&body).unwrap_or_default()
 }
 
 #[cfg(test)]

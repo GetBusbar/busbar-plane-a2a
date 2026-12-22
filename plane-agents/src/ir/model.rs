@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Ordered neutral Task, Artifact, event and send-control fields.
 use super::{Message, Part};
-use sonic_rs::Value;
+use crate::json::Value;
 
 pub(crate) struct Task<'a>(pub(crate) Vec<TaskField<'a>>);
 

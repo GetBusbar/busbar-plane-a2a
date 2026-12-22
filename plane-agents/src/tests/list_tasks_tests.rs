@@ -3,13 +3,13 @@
 
 //! Tests that `ListTasks` is answered from caller-scoped task records and never relayed to agents.
 
+use crate::json::{self, Value};
 use crate::sunk::Sunk as Reply;
 use busbar_plugin_sdk::plane::{
     self, tag, AuditRec, EntitleAns, LookupHit, LookupRec, Respond, TrustAns,
 };
 use busbar_plugin_sdk::records::{tag as generic, Records, Writer};
 use prost::Message;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use super::{unhashed, Call, Stage, CHECK_GATE};
 use crate::grpc_model::pb;
@@ -95,7 +95,7 @@ fn body_bytes(out: &[u8]) -> Vec<u8> {
 }
 
 fn body(out: &[u8]) -> Value {
-    sonic_rs::from_slice(&body_bytes(out)).expect("the body is JSON")
+    json::from_slice(&body_bytes(out)).expect("the body is JSON")
 }
 
 fn audits(out: &[u8]) -> Vec<(u32, String, String)> {
@@ -580,21 +580,21 @@ fn list_tasks_page_size_is_one_to_one_hundred() {
         r#"{"pageSize":2.5}"#,
         r#"{"pageSize":true}"#,
     ] {
-        let params: Value = sonic_rs::from_str(bad).expect("json");
+        let params: Value = json::from_str(bad).expect("json");
         assert_eq!(
             list::query_json(Some(&params)).map_err(|f| f.code),
             Err(-32602),
             "{bad}"
         );
     }
-    let params: Value = sonic_rs::from_str(r#"{"pageSize":100}"#).expect("json");
+    let params: Value = json::from_str(r#"{"pageSize":100}"#).expect("json");
     assert_eq!(
         list::query_json(Some(&params))
             .map(|q| q.page_size)
             .map_err(|f| f.code),
         Ok(100)
     );
-    let not_object: Value = sonic_rs::from_str("[1]").expect("json");
+    let not_object: Value = json::from_str("[1]").expect("json");
     assert_eq!(
         list::query_json(Some(&not_object)).map_err(|f| f.code),
         Err(-32602)
@@ -609,7 +609,7 @@ fn list_tasks_a_page_token_busbar_did_not_issue_is_refused() {
         assert_eq!(code(&fail), -32602, "{bad}");
         assert!(fail.message.contains("pageToken"), "{bad}");
     }
-    let params: Value = sonic_rs::from_str(r#"{"pageToken":7}"#).expect("json");
+    let params: Value = json::from_str(r#"{"pageToken":7}"#).expect("json");
     assert_eq!(
         list::query_json(Some(&params)).map_err(|f| f.code),
         Err(-32602)
@@ -642,7 +642,7 @@ fn list_tasks_accepts_the_spec_filters_and_judges_malformed_ones() {
         r#"{"historyLength":3}"#,
         r#"{"contextId":null,"statusTimestampAfter":null}"#,
     ] {
-        let params: Value = sonic_rs::from_str(json).expect("json");
+        let params: Value = json::from_str(json).expect("json");
         assert!(list::query_json(Some(&params)).is_ok(), "{json}");
     }
     for bad in [
@@ -658,7 +658,7 @@ fn list_tasks_accepts_the_spec_filters_and_judges_malformed_ones() {
             "{bad}"
         );
     }
-    let params: Value = sonic_rs::from_str(r#"{"contextId":7}"#).expect("json");
+    let params: Value = json::from_str(r#"{"contextId":7}"#).expect("json");
     assert_eq!(
         list::query_json(Some(&params)).map_err(|f| f.code),
         Err(-32602)
@@ -686,11 +686,7 @@ fn list_tasks_filters_by_context_id_within_the_callers_own_tasks() {
         let mut s = listing(binding, "billing");
         s.list = match binding {
             Binding::Rest => list::query_rest("contextId=ctx-1"),
-            _ => list::query_json(
-                sonic_rs::from_str::<Value>(r#"{"contextId":"ctx-1"}"#)
-                    .ok()
-                    .as_ref(),
-            ),
+            _ => list::query_json(json::from_str(r#"{"contextId":"ctx-1"}"#).ok().as_ref()),
         }
         .expect("a filter");
         let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
@@ -845,7 +841,7 @@ fn list_tasks_applies_the_status_filter() {
         assert_eq!(listed(&answer), [(done.clone(), "completed".to_owned())]);
         assert_eq!(answer.get("totalSize").and_then(|v| v.as_u64()), Some(1));
     }
-    let params: Value = sonic_rs::from_str(r#"{"status":"TASK_STATE_WORKING"}"#).expect("json");
+    let params: Value = json::from_str(r#"{"status":"TASK_STATE_WORKING"}"#).expect("json");
     let mut s = listing(Binding::JsonRpc, "billing");
     s.list = list::query_json(Some(&params)).expect("a state");
     let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));

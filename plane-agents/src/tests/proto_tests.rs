@@ -4,8 +4,6 @@
 //! The protocol layer: which operation a request is (both spellings, both bindings), which task and agent it
 //! names, and what an A2A error looks like on the wire. Pure functions, no host.
 
-use sonic_rs::JsonValueTrait;
-
 use crate::proto::{error_body, locate, message_task, parse_rest, Binding, Op, Parsed, RpcFail};
 
 fn parse_rpc(body: &[u8]) -> Result<Parsed, RpcFail> {
@@ -154,7 +152,7 @@ fn a_task_verb_without_a_task_is_invalid_params() {
     let f = parse_rpc(&rpc("tasks/cancel", "{}")).expect_err("no task");
     assert_eq!(f.code, -32602);
     assert_eq!(
-        f.id.as_ref().map(|v| sonic_rs::to_string(v).unwrap()),
+        f.id.as_ref().map(|v| crate::json::to_string(v).unwrap()),
         Some("7".into())
     );
 }
@@ -165,7 +163,7 @@ fn an_unknown_method_is_32601_and_echoes_the_id() {
     assert_eq!(f.code, -32601);
     assert_eq!(f.http, 404);
     assert_eq!(
-        f.id.as_ref().map(|v| sonic_rs::to_string(v).unwrap()),
+        f.id.as_ref().map(|v| crate::json::to_string(v).unwrap()),
         Some("7".into())
     );
 }

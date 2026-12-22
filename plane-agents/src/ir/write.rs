@@ -3,9 +3,9 @@
 //! another output tree or retaining the original Message/Part object.
 
 use super::{wire::J, File, FileField, Message, MessageField, Part, PartField, Role};
+use crate::json::Value;
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
-use sonic_rs::{JsonValueTrait, Value};
 
 pub(crate) fn write_message(message: Message<'_>, v1: bool) -> J<'_> {
     J::Message(message, v1)

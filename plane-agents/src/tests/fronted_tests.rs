@@ -3,7 +3,7 @@
 
 //! Tests for rewriting a fronted agent's card on egress.
 
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use crate::json::{self, Value};
 
 use crate::fronted;
 
@@ -44,7 +44,7 @@ fn payload(card: &[u8]) -> Result<Vec<u8>, &'static str> {
 
 fn served(card: &[u8], at: &str) -> Value {
     let bytes = rewrite(card, at).expect("the card is served");
-    sonic_rs::from_slice(&bytes).expect("the served card is JSON")
+    json::from_slice(&bytes).expect("the served card is JSON")
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn the_websites_example_is_served_as_the_website_shows_it() {
     ] {
         assert!(!text.contains(gone), "`{gone}` survives: {text}");
     }
-    let card: Value = sonic_rs::from_slice(&bytes).expect("json");
+    let card: Value = json::from_slice(&bytes).expect("json");
     assert_eq!(card.get("url").and_then(|v| v.as_str()), Some(AT));
     let interfaces = card
         .get("supportedInterfaces")
@@ -132,22 +132,22 @@ fn skills_in_the_served_card_inherit_the_gateway_security_requirement() {
         "served as its own canonical form"
     );
 
-    let card: Value = sonic_rs::from_slice(&bytes).expect("card");
-    let expected_skills = sonic_rs::json!([
+    let card: Value = json::from_slice(&bytes).expect("card");
+    let expected_skills = json::json!([
         {"id": "modern", "name": "Modern", "description": "Build a plan", "tags": ["planning"]},
         {"id": "legacy", "name": "Legacy", "x-metadata": {"security": "General topic"}}
     ]);
     assert_eq!(card.get("skills"), Some(&expected_skills));
     assert_eq!(
         card.get("capabilities"),
-        Some(&sonic_rs::json!({"pushNotifications": false}))
+        Some(&json::json!({"pushNotifications": false}))
     );
     assert_eq!(
         card.get("securityRequirements")
             .and_then(|v| v.get(0))
             .and_then(|v| v.get("schemes"))
             .and_then(|v| v.get(fronted::SCHEME)),
-        Some(&sonic_rs::json!({}))
+        Some(&json::json!({}))
     );
 }
 
@@ -251,14 +251,14 @@ fn a_backend_address_that_survives_the_rewrite_refuses_the_card() {
 #[test]
 fn a_single_label_host_is_matched_at_text_boundaries() {
     let card = |description: &str| {
-        let backend = sonic_rs::json!({
+        let backend = json::json!({
             "supportedInterfaces": [
                 {"url": "https://rpc-backend.example/rpc", "protocolBinding": "JSONRPC"},
                 {"url": "rpc:7443", "protocolBinding": "GRPC"}
             ],
             "description": description
         });
-        sonic_rs::to_vec(&backend).expect("backend card")
+        json::to_vec(&backend).expect("backend card")
     };
     let description = "JSONRPC support and rpc_tools";
     let shown = served(&card(description), AT);
@@ -285,14 +285,14 @@ fn bare_ipv6_literals_in_metadata_are_matched_by_address() {
             "Documentation host 2001:db8::2.",
         ),
     ] {
-        let backend = sonic_rs::json!({
+        let backend = json::json!({
             "supportedInterfaces": [
                 {"url": "https://rpc-backend.example/rpc", "protocolBinding": "JSONRPC"},
                 {"url": address, "protocolBinding": "GRPC"}
             ],
             "description": description
         });
-        let bytes = sonic_rs::to_vec(&backend).expect("backend card");
+        let bytes = json::to_vec(&backend).expect("backend card");
         assert_eq!(
             rewrite(&bytes, AT),
             Err(fronted::BACKEND_SURVIVES),
@@ -328,14 +328,14 @@ fn the_documentation_for_a_bare_grpc_endpoint_is_rewritten() {
             "https://[2001:0db8:0:0:0:0:0:2]/guide",
         ),
     ] {
-        let backend = sonic_rs::json!({
+        let backend = json::json!({
             "supportedInterfaces": [
                 {"url": "https://rpc-backend.example/rpc", "protocolBinding": "JSONRPC"},
                 {"url": address, "protocolBinding": "GRPC"}
             ],
             "documentationUrl": documentation
         });
-        let bytes = sonic_rs::to_vec(&backend).expect("backend card");
+        let bytes = json::to_vec(&backend).expect("backend card");
         let card = served(&bytes, AT);
         assert_eq!(
             card.get("documentationUrl").and_then(|v| v.as_str()),
@@ -430,11 +430,11 @@ fn busbars_ipv6_address_can_use_a_different_spelling_from_the_backend() {
 fn the_exact_public_url_is_exempt_in_metadata_prose() {
     let at = "https://shared.example/a2a/agents/planner";
     let card = |description: &str| {
-        let backend = sonic_rs::json!({
+        let backend = json::json!({
             "url": "https://shared.example:8443/rpc",
             "description": description
         });
-        sonic_rs::to_vec(&backend).expect("backend card")
+        json::to_vec(&backend).expect("backend card")
     };
     let description = format!("See <{at}>.");
     let shown = served(&card(&description), at);
@@ -470,7 +470,7 @@ fn public_documentation_may_name_a_short_backend_host_in_its_path() {
         "https://public.example/docs/rpc",
         "See https://public.example/docs/rpc.",
     ] {
-        let bytes = sonic_rs::to_vec(&sonic_rs::json!({
+        let bytes = json::to_vec(&json::json!({
             "url": "https://primary.example/",
             "additionalInterfaces": [{"url": "rpc:7443", "transport": "GRPC"}],
             "documentation": doc,
@@ -508,8 +508,7 @@ fn the_public_url_in_prose_preserves_port_and_path_case() {
         ),
     ] {
         let card = |description| {
-            sonic_rs::to_vec(&sonic_rs::json!({"url": backend, "description": description}))
-                .expect("card")
+            json::to_vec(&json::json!({"url": backend, "description": description})).expect("card")
         };
         assert_eq!(
             served(&card(allowed), public)
@@ -548,10 +547,10 @@ fn legacy_cards_publish_the_gateway_security_in_the_legacy_schema() {
     assert!(scheme.get("httpAuthSecurityScheme").is_none());
     assert_eq!(
         card.get("security"),
-        Some(&sonic_rs::json!([{"busbarA2aInbound": []}]))
+        Some(&json::json!([{"busbarA2aInbound": []}]))
     );
     assert!(card.get("securityRequirements").is_none());
-    assert_eq!(card.get("skills"), Some(&sonic_rs::json!([{}])));
+    assert_eq!(card.get("skills"), Some(&json::json!([{}])));
 }
 
 #[test]
@@ -572,7 +571,7 @@ fn fronted_cards_disable_both_extended_card_declarations_and_keep_other_capabili
 #[test]
 fn encoded_documentation_links_are_checked_without_changing_public_metadata() {
     let card = |documentation: &str| {
-        sonic_rs::to_vec(&sonic_rs::json!({
+        json::to_vec(&json::json!({
             "supportedInterfaces": [
                 {"url": "https://planner.example/rpc", "protocolBinding": "JSONRPC"},
                 {"url": "service.example:7443", "protocolBinding": "GRPC"}

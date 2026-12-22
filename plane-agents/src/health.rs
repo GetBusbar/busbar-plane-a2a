@@ -153,7 +153,8 @@ impl Health {
     }
 
     fn report(&self) -> Vec<u8> {
-        let quote = |s: &str| sonic_rs::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
+        let quote =
+            |s: &str| busbar_plugin_sdk::json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
         let breaks: Vec<String> = self
             .breaks
             .iter()

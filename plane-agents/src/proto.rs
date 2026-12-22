@@ -4,9 +4,8 @@
 //! Pure A2A request classification (v0.3/v1.0 over JSON-RPC and HTTP+JSON), path routing, and wire error formatting.
 
 use serde::Serialize;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Object, Value};
 
-use crate::json;
+use crate::json::{self, Object, Value};
 
 pub(crate) const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 pub(crate) const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
@@ -263,14 +262,14 @@ pub(crate) fn rest03_task_not_cancelable_body(fail: &RpcFail) -> Vec<u8> {
         error: &'static str,
         message: &'a str,
     }
-    sonic_rs::to_vec(&Rest03Error {
+    busbar_plugin_sdk::json::to_vec(&Rest03Error {
         error: "TaskNotCancelableError",
         message: fail.message.as_str(),
     })
     .unwrap_or_default()
 }
 
-// Rendered via typed structs (never `sonic_rs::json!` maps) so wire field order is deterministic
+// Rendered via typed structs (never dynamic JSON maps) so wire field order is deterministic
 // and indistinguishable between foreign-task and absent-task refusals.
 pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -> Vec<u8> {
     let detail = [ErrorInfo {
@@ -282,7 +281,7 @@ pub(crate) fn error_body(binding: Binding, id: Option<&Value>, fail: &RpcFail) -
     let rendered = match binding {
         Binding::JsonRpc => {
             let null = Value::default();
-            sonic_rs::to_vec(&RpcErrorBody {
+            busbar_plugin_sdk::json::to_vec(&RpcErrorBody {
                 jsonrpc: "2.0",
                 id: id.unwrap_or(&null),
                 error: RpcError {
@@ -330,7 +329,7 @@ fn rest_body(fail: &RpcFail, ours: Option<&str>) -> Vec<u8> {
             description: crate::task::ABOUT_TASK,
         }));
     }
-    sonic_rs::to_vec(&RestErrorBody {
+    busbar_plugin_sdk::json::to_vec(&RestErrorBody {
         error: RestError {
             code: fail.http,
             status: match fail.code {

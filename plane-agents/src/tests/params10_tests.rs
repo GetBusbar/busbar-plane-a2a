@@ -3,9 +3,9 @@
 
 //! A2A 1.0 request parameter validation tests across JSON-RPC, HTTP+JSON, and gRPC.
 
+use crate::json::{self, Value};
 use busbar_plugin_sdk::plane::{tag, Respond};
 use busbar_plugin_sdk::records::Records;
-use sonic_rs::{JsonValueTrait, Value};
 
 use super::parse_once_tests::{plane, Seeded};
 use super::Head;
@@ -140,7 +140,7 @@ fn answered(out: &Reply) -> (Option<u32>, Option<Value>) {
     let body = Records::new(out.as_bytes())
         .flatten()
         .find(|r| r.tag == tag::BODY)
-        .and_then(|r| sonic_rs::from_slice(r.body).ok());
+        .and_then(|r| json::from_slice(r.body).ok());
     (status, body)
 }
 

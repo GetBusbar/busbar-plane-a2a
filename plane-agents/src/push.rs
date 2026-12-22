@@ -15,8 +15,8 @@ use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::typed::egress;
 use busbar_plugin_sdk::typed::plane::{Answer as Rec, Answers, Sink, Staged};
 use serde::Serialize;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
+use crate::json::Value;
 use crate::proto::{Binding, Op, RpcFail};
 use crate::wire::OutSink;
 
@@ -372,7 +372,7 @@ pub(crate) fn error_body(text: &str) -> Vec<u8> {
     struct Error<'a> {
         error: Message<'a>,
     }
-    sonic_rs::to_vec(&Error {
+    busbar_plugin_sdk::json::to_vec(&Error {
         error: Message { message: text },
     })
     .unwrap_or_default()
@@ -1103,7 +1103,7 @@ impl Onward {
         };
         let timestamp = rfc3339(self.at_s);
         let body = if self.v1 {
-            sonic_rs::to_vec(&StreamV1 {
+            busbar_plugin_sdk::json::to_vec(&StreamV1 {
                 task: TaskV1 {
                     id: &self.ours,
                     status: Status {
@@ -1113,7 +1113,7 @@ impl Onward {
                 },
             })
         } else {
-            sonic_rs::to_vec(&TaskV03 {
+            busbar_plugin_sdk::json::to_vec(&TaskV03 {
                 id: &self.ours,
                 // Records predating context storage use the caller's task as its own context.
                 context: self.context.as_deref().unwrap_or(&self.ours),
@@ -1153,12 +1153,12 @@ pub(crate) fn render(answer: &Answer<'_>, rpc_id: Option<&Value>) -> Vec<u8> {
         result: &'a Answer<'a>,
     }
     let rendered = match rpc_id {
-        Some(id) => sonic_rs::to_vec(&Rpc {
+        Some(id) => busbar_plugin_sdk::json::to_vec(&Rpc {
             jsonrpc: "2.0",
             id,
             result: answer,
         }),
-        None => sonic_rs::to_vec(answer),
+        None => busbar_plugin_sdk::json::to_vec(answer),
     };
     rendered.unwrap_or_default()
 }

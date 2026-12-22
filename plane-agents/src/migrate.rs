@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::json::{self, json, Value};
 use serde::Deserialize;
-use sonic_rs::{json, JsonValueTrait, Value};
 
 pub(crate) const FORMAT: u64 = 2;
 
@@ -123,7 +123,7 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     let top: BTreeMap<String, Value> = if trimmed.is_empty() || trimmed == b"null" {
         BTreeMap::new()
     } else {
-        sonic_rs::from_slice(trimmed).map_err(|e| {
+        json::parse(trimmed).map_err(|e| {
             config_error(format!(
                 "the a2a plane's settings must be one JSON object: {e}"
             ))
@@ -153,8 +153,8 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
             ));
         }
     }
-    let current: Current = sonic_rs::from_slice(bag)
-        .map_err(|e| config_error(format!("the a2a plane's settings: {e}")))?;
+    let current: Current =
+        json::parse(bag).map_err(|e| config_error(format!("the a2a plane's settings: {e}")))?;
     for (name, agent) in &current.agents {
         check_name(name)?;
         let mut seen = std::collections::BTreeSet::new();
@@ -211,7 +211,7 @@ fn unmarked(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
 }
 
 fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Fail> {
-    sonic_rs::to_vec(value).map_err(|e| {
+    json::to_vec(value).map_err(|e| {
         Fail::failed_because(
             busbar_plugin_sdk::fail::failed::F_INTERNAL,
             format!("the a2a plane could not write its settings: {e}"),

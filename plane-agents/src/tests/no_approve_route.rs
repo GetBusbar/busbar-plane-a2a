@@ -18,8 +18,8 @@ fn no_declared_route_ends_in_approve() {
 
 #[test]
 fn the_admin_openapi_documents_no_approve_operation() {
-    let doc: sonic_rs::Value = sonic_rs::from_str(crate::ADMIN_OPENAPI).expect("openapi json");
-    let paths = sonic_rs::to_string(&doc).expect("text");
+    let doc = crate::json::from_str(crate::ADMIN_OPENAPI).expect("openapi json");
+    let paths = crate::json::to_string(&doc).expect("text");
     assert!(
         !paths.contains("/approve\":"),
         "an approve operation is declared"
@@ -41,8 +41,7 @@ fn no_source_makes_a_trust_approval_call() {
 
 #[test]
 fn the_connect_verb_declares_the_config_budget() {
-    use sonic_rs::JsonValueTrait;
-    let doc: sonic_rs::Value = sonic_rs::from_str(crate::ADMIN_OPENAPI).expect("openapi json");
+    let doc = crate::json::from_str(crate::ADMIN_OPENAPI).expect("openapi json");
     for (_, methods, pattern) in route::ADMIN {
         let method = if *methods == route::POST {
             "post"

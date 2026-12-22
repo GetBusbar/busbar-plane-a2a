@@ -16,7 +16,7 @@ fn ask<S: Sink>(out: &mut S, agent: &str, card: &[u8], check: u32) -> Result<Ask
 }
 
 fn canonical_of(text: &str) -> String {
-    let value: Value = sonic_rs::from_str(text).unwrap();
+    let value: Value = crate::json::from_str(text).unwrap();
     let mut out = String::new();
     canonical(&mut out, &value, Field::Json).unwrap();
     out
@@ -67,8 +67,8 @@ fn defaults_follow_the_declared_field_even_inside_map_entries() {
         "x-extra":{"capabilities":{"extensions":[]},"tenant":""}
     }"#;
     let canonical = payload(card).unwrap();
-    let got: Value = sonic_rs::from_slice(&canonical).unwrap();
-    let expected = sonic_rs::json!({
+    let got: Value = crate::json::from_slice(&canonical).unwrap();
+    let expected = crate::json::json!({
         "supportedInterfaces":[{"url":"","protocolBinding":"","protocolVersion":""}],
         "capabilities":{"extensions":[{"params":{"extensions":[],"description":"","required":false,"nullable":null}}]},
         "skills":[{"name":"","description":"","tags":[],

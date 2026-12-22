@@ -5,11 +5,12 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
+use busbar_plugin_sdk::spans::{resolve_pointer, Resolved};
 use serde::Serialize;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-use crate::json;
+use crate::json::{self, Value};
 use crate::proto::{Binding, Op};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +36,7 @@ struct Turn<'a> {
 }
 
 // Preserves raw JSON text rather than re-serializing from `Value` so key order stays as written
-// (sonic-rs `sort_keys` would otherwise sort keys).
+// (DOM serialization sorts object keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Params<'a>(Cow<'a, str>);
 
@@ -81,43 +82,86 @@ pub(crate) fn bodyless(binding: Binding, body: &[u8]) -> bool {
 
 // Builds JSON-RPC-equivalent params (`id` plus URL-ordered query params); rejects duplicate keys.
 pub(crate) fn path_params(task: &str, query: &str) -> Option<Params<'static>> {
-    let mut names = BTreeSet::from(["id".to_owned()]);
-    let mut text = String::from("{\"id\":");
-    text.push_str(&sonic_rs::to_string(task).ok()?);
+    let mut names = BTreeSet::from([Cow::Borrowed("id")]);
+    let mut text = String::with_capacity(task.len() + query.len() + 16);
+    text.push_str("{\"id\":");
+    quote_into(&mut text, task);
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = decoded(name)?;
         text.push(',');
-        text.push_str(&sonic_rs::to_string(name.as_str()).ok()?);
+        quote_into(&mut text, &name);
         if !names.insert(name) {
             return None;
         }
         let value = decoded(value)?;
         text.push(':');
         match value.parse::<i64>() {
-            Ok(number) => text.push_str(&number.to_string()),
-            Err(_) => text.push_str(&sonic_rs::to_string(value.as_str()).ok()?),
+            Ok(number) => {
+                let _ = write!(text, "{number}");
+            }
+            Err(_) => quote_into(&mut text, &value),
         }
     }
     text.push('}');
     Some(Params(Cow::Owned(text)))
 }
 
-fn decoded(text: &str) -> Option<String> {
+fn quote_into(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
     let bytes = text.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                out.push_str(&text[start..i]);
+                out.push_str("\\u00");
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 0x0f)]));
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&text[start..i]);
+        out.push_str(esc);
+        start = i + 1;
+    }
+    out.push_str(&text[start..]);
+    out.push('"');
+}
+
+fn decoded(text: &str) -> Option<Cow<'_, str>> {
+    let bytes = text.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'%') else {
+        return Some(Cow::Borrowed(text));
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
+    out.extend_from_slice(&bytes[..first]);
+    let mut at = first;
     while let Some(&b) = bytes.get(at) {
         if b == b'%' {
             let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             at += 3;
         } else {
-            out.push(b);
+            let start = at;
             at += 1;
+            while bytes.get(at).is_some_and(|&next| next != b'%') {
+                at += 1;
+            }
+            out.extend_from_slice(&bytes[start..at]);
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out).ok().map(Cow::Owned)
 }
 
 pub(crate) fn same_params(a: &Params<'_>, b: &Params<'_>) -> bool {
@@ -126,18 +170,17 @@ pub(crate) fn same_params(a: &Params<'_>, b: &Params<'_>) -> bool {
     };
     match (a.as_object(), b.as_object()) {
         (Some(a), Some(b)) => {
-            a.len() == b.len() && a.iter().all(|(name, value)| b.get(&name) == Some(value))
+            a.len() == b.len() && a.iter().all(|(name, value)| b.get(name) == Some(value))
         }
         _ => false,
     }
 }
 
 fn params_span(body: &[u8]) -> Option<std::ops::Range<usize>> {
-    let lazy = sonic_rs::get(body, ["params"]).ok()?;
-    let raw = lazy.as_raw_str();
-    let start = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
-    let end = start.checked_add(raw.len())?;
-    (body.get(start..end) == Some(raw.as_bytes())).then_some(start..end)
+    match resolve_pointer(body, "/params") {
+        Resolved::Found(span) => Some(span.start..span.end),
+        _ => None,
+    }
 }
 
 fn params_in<'a>(binding: Binding, body: &'a [u8], root: &Value) -> Option<Params<'a>> {
@@ -158,7 +201,7 @@ fn params_in<'a>(binding: Binding, body: &'a [u8], root: &Value) -> Option<Param
 }
 
 pub(crate) fn project(params: &Params<'_>, op: Op) -> Option<Projection> {
-    let conversation = sonic_rs::to_vec(&Conversation {
+    let conversation = busbar_plugin_sdk::json::to_vec(&Conversation {
         messages: [Turn {
             role: "user",
             content: params.text(),
@@ -186,23 +229,21 @@ pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
         .ok_or(Unfit::Unreadable)?;
     let index = messages.len().checked_sub(1).ok_or(Unfit::NoParams)?;
     let last = &messages[index];
-    let array_text = sonic_rs::get(conversation, ["messages"]).map_err(|_| Unfit::Unreadable)?;
-    let last_text =
-        sonic_rs::get(array_text.as_raw_str(), [index]).map_err(|_| Unfit::Unreadable)?;
-    let content;
-    let candidate = if last.get("content").is_some() {
-        content =
-            sonic_rs::get(last_text.as_raw_str(), ["content"]).map_err(|_| Unfit::Unreadable)?;
-        content.as_raw_str()
+    let pointer = if last.get("content").is_some() {
+        format!("/messages/{index}/content")
     } else if last.get("role").is_none() {
-        last_text.as_raw_str()
+        format!("/messages/{index}")
     } else {
         return Err(Unfit::NoParams);
     };
+    let Resolved::Found(span) = resolve_pointer(conversation, &pointer) else {
+        return Err(Unfit::Unreadable);
+    };
+    let candidate = std::str::from_utf8(span.of(conversation)).map_err(|_| Unfit::Unreadable)?;
     Params::from_text(candidate)
         .map(Params::owned)
         .or_else(|| {
-            sonic_rs::from_str::<String>(candidate)
+            busbar_plugin_sdk::json::parse_str::<String>(candidate)
                 .ok()
                 .and_then(|text| Params::from_text(&text).map(Params::owned))
         })
@@ -238,5 +279,42 @@ pub(crate) fn with_params(binding: Binding, body: &[u8], params: &Params<'_>) ->
             Some(out)
         }
         Binding::Rest => Some(params.text().as_bytes().to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_borrows_when_no_percent_escape_is_present() {
+        assert!(matches!(
+            decoded("historyLength"),
+            Some(Cow::Borrowed("historyLength"))
+        ));
+        assert!(matches!(decoded(""), Some(Cow::Borrowed(""))));
+        assert!(matches!(
+            decoded("a%20b%C3%A9"),
+            Some(Cow::Owned(ref s)) if s == "a bé"
+        ));
+        assert_eq!(decoded("bad%2"), None);
+        assert_eq!(decoded("bad%zz"), None);
+    }
+
+    #[test]
+    fn quote_into_matches_json_serializer_for_ascii_controls_and_utf8() {
+        let mut samples: Vec<String> = vec![
+            String::new(),
+            "plain-id_123".to_owned(),
+            "say \"hi\" \\ path\t\r\n\u{08}\u{0c} ☃ cé".to_owned(),
+        ];
+        for b in 0u8..0x20 {
+            samples.push(format!("x{}y", char::from(b)));
+        }
+        for sample in samples {
+            let mut buf = String::new();
+            quote_into(&mut buf, &sample);
+            assert_eq!(buf, busbar_plugin_sdk::json::to_string(&sample).unwrap());
+        }
     }
 }

@@ -10,7 +10,7 @@ const USE_CHAT_FILE: &[u8] = include_bytes!("fixtures/use-chat-file.json");
 const STARTED: &[u8] =
     b"data: {\"type\":\"RUN_STARTED\",\"threadId\":\"thread-1\",\"runId\":\"run-1\"}\n\n";
 
-/// Feed a raw wire frame as `RunStream` would: its data lines joined and parsed once.
+/// Feed a raw wire frame as `RunStream` would: its data lines joined and decoded once.
 fn feed(chat: &mut Transcoder, wire: &[u8]) -> Vec<u8> {
     let data: Vec<&str> = std::str::from_utf8(wire)
         .unwrap()
@@ -18,8 +18,12 @@ fn feed(chat: &mut Transcoder, wire: &[u8]) -> Vec<u8> {
         .filter_map(|line| line.strip_prefix("data:"))
         .map(|value| value.strip_prefix(' ').unwrap_or(value))
         .collect();
-    let event = (!data.is_empty()).then(|| crate::json::parse(data.join("\n").as_bytes()).unwrap());
-    chat.frame(event.as_ref())
+    let mut out = Vec::new();
+    if !data.is_empty() {
+        let event: agui_sdk::Event = serde_json::from_str(&data.join("\n")).unwrap();
+        chat.push_event(&event, &mut out);
+    }
+    out
 }
 
 #[test]
@@ -108,14 +112,14 @@ fn ag_ui_text_events_become_ui_message_stream_chunks() {
     for byte in EVENTS.chunks(1) {
         stream
             .push(byte, |frame| {
-                out.extend(chat.frame(frame.event));
+                chat.push_events(frame.events, &mut out);
                 Ok(())
             })
             .unwrap();
     }
     stream
         .finish(|frame| {
-            out.extend(chat.frame(frame.event));
+            chat.push_events(frame.events, &mut out);
             Ok(())
         })
         .unwrap();
@@ -165,14 +169,15 @@ fn a_run_error_becomes_a_fixed_error_chunk() {
     let mut chat = Transcoder::new("run-1");
     stream
         .push(STARTED, |frame| {
-            chat.frame(frame.event);
+            let mut ignored = Vec::new();
+            chat.push_events(frame.events, &mut ignored);
             Ok(())
         })
         .unwrap();
     let mut out = Vec::new();
     stream
         .push(provider, |frame| {
-            out.extend(chat.frame(frame.event));
+            chat.push_events(frame.events, &mut out);
             Ok(())
         })
         .unwrap();
@@ -209,8 +214,8 @@ fn a_multi_line_frame_is_parsed_once_and_transcodes_like_its_single_line_form() 
     for bytes in [STARTED, opened.as_slice(), multi.as_slice()] {
         stream
             .push(bytes, |frame| {
-                events += usize::from(frame.event.is_some());
-                out.extend(chat.frame(frame.event));
+                events += usize::from(!frame.events.is_empty());
+                chat.push_events(frame.events, &mut out);
                 Ok(())
             })
             .unwrap();

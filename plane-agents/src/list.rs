@@ -8,9 +8,9 @@ use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::typed::plane::{Answer as Rec, Answers};
 
+use crate::json::Value;
 use crate::wire::OutSink;
 use serde::Serialize;
-use sonic_rs::{JsonValueTrait, Value};
 
 use crate::proto::RpcFail;
 use crate::task;
@@ -496,12 +496,12 @@ pub(crate) fn render(page: &Page, v1: bool, rpc_id: Option<&Value>) -> Result<Ve
         total_size: page.total_size,
     };
     let rendered = match rpc_id {
-        Some(id) => sonic_rs::to_vec(&RpcAnswer {
+        Some(id) => busbar_plugin_sdk::json::to_vec(&RpcAnswer {
             jsonrpc: "2.0",
             id,
             result: answer,
         }),
-        None => sonic_rs::to_vec(&answer),
+        None => busbar_plugin_sdk::json::to_vec(&answer),
     };
     rendered.map_err(|_| Fail::unsupported())
 }

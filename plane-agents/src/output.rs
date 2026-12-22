@@ -5,7 +5,8 @@
 //! answers preserves document boundaries, including core's previous-window overlap.
 
 use serde::Serialize;
-use sonic_rs::Value;
+
+use crate::json::Value;
 
 // File parts stay marked unread because naming a URI or base64 payload does not screen its content.
 #[derive(Debug, Serialize)]
@@ -107,8 +108,11 @@ impl Answer<'_> {
         }
     }
 
-    pub(crate) fn write(&self, destination: &mut Vec<u8>) -> Result<(), sonic_rs::Error> {
-        sonic_rs::to_writer(&mut *destination, self)?;
+    pub(crate) fn write(
+        &self,
+        destination: &mut Vec<u8>,
+    ) -> Result<(), busbar_plugin_sdk::json::Error> {
+        busbar_plugin_sdk::json::to_writer(&mut *destination, self)?;
         destination.push(b'\n');
         Ok(())
     }

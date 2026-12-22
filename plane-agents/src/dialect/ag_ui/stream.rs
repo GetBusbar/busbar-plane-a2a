@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Sans-I/O run admission and same-wire response decoding.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use agui_sdk::content::Content;
-use agui_sdk::diagnostics::{NullSink, Reporter};
-use agui_sdk::pipeline::{enforce::Enforcer, Limits, Processor, Termination};
+use agui_sdk::diagnostics::{DiagnosticSink, NullSink, Reporter};
+use agui_sdk::pipeline::{enforce::Enforcer, Limits, Processed, Processor, Termination};
 use agui_sdk::version::PeerVersion;
 use agui_sdk::{Event, Message, RunAgentInput};
 use busbar_plugin_sdk::protocol::{sse_lines, SseFrames};
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::ir::{ContentFacts, OutputAnswer, OutputMessage, OutputPart};
+
+fn null_sink() -> Arc<dyn DiagnosticSink> {
+    static SHARED: OnceLock<Arc<dyn DiagnosticSink>> = OnceLock::new();
+    Arc::clone(SHARED.get_or_init(|| Arc::new(NullSink)))
+}
 
 const MAX_FRAME: usize = 512 * 1024;
 pub(super) const RUN_ERROR: &[u8] =
@@ -64,7 +68,7 @@ impl<'a> RunSubmission<'a> {
         // Request size has already been bounded at the HTTP boundary. The response
         // frame limit does not apply to the submitted history.
         limits.max_frame_bytes = wire.len();
-        let mut reporter = Reporter::new(Arc::new(NullSink), limits.max_diagnostics_per_event);
+        let mut reporter = Reporter::new(null_sink(), limits.max_diagnostics_per_event);
         let input = Enforcer::new(limits)
             .enforce_incoming_input(wire, &mut reporter)
             .map_err(|_| StreamError::InvalidRequest)?;
@@ -131,7 +135,7 @@ impl<'a> RunSubmission<'a> {
         struct Conversation<'a> {
             messages: &'a [Message],
         }
-        sonic_rs::to_vec(&Conversation {
+        busbar_plugin_sdk::json::to_vec(&Conversation {
             messages: &self.input.messages,
         })
         .map_err(|_| StreamError::InvalidRequest)
@@ -142,10 +146,15 @@ impl<'a> RunSubmission<'a> {
         self.input.tools().len()
     }
 
+    /// Validated run identifier from the submitted input.
+    pub(crate) fn run_id(&self) -> &str {
+        self.input.run_id.as_str()
+    }
+
     /// Start a fresh response verifier, scoped to this history, thread and run.
     pub fn into_stream(self) -> RunStream {
         let config = agui_sdk::pipeline::PipelineConfig::default();
-        let reporter = Reporter::new(Arc::new(NullSink), config.limits.max_diagnostics_per_event);
+        let reporter = Reporter::new(null_sink(), config.limits.max_diagnostics_per_event);
         let state = self
             .input
             .state
@@ -154,8 +163,14 @@ impl<'a> RunSubmission<'a> {
             .expecting(self.input.thread_id, self.input.run_id);
         RunStream {
             frames: SseFrames::new(),
-            processor,
-            reporter,
+            state: DecodeState {
+                processor,
+                reporter,
+                verified: Vec::new(),
+                output: Vec::new(),
+                sanitized: Vec::new(),
+                data_buf: String::new(),
+            },
             first: true,
             failed: None,
         }
@@ -170,15 +185,23 @@ pub struct RunFrame<'a> {
     pub output: &'a [u8],
     /// The frame contains content outside the projection.
     pub unread: bool,
-    /// The frame's parsed JSON event, or None for a frame without data. Parsed once, here.
-    pub event: Option<&'a Value>,
+    /// The frame's validated AG-UI events, empty when the frame carried no data or was dropped.
+    pub events: &'a [Processed],
+}
+
+struct DecodeState {
+    processor: Processor,
+    reporter: Reporter,
+    verified: Vec<Processed>,
+    output: Vec<u8>,
+    sanitized: Vec<u8>,
+    data_buf: String,
 }
 
 /// Per-attempt decoder. Dropping it releases the pending frame and the SDK verifier.
 pub struct RunStream {
     frames: SseFrames,
-    processor: Processor,
-    reporter: Reporter,
+    state: DecodeState,
     first: bool,
     failed: Option<StreamError>,
 }
@@ -200,13 +223,9 @@ impl RunStream {
             bytes = &bytes[count..];
             while let Some(frame) = self.frames.next_frame() {
                 let first = std::mem::take(&mut self.first);
-                if let Err(error) = decode(
-                    frame,
-                    first,
-                    &mut self.processor,
-                    &mut self.reporter,
-                    &mut accept,
-                ) {
+                let result = decode(frame, first, &mut self.state, &mut accept);
+                self.state.verified.clear();
+                if let Err(error) = result {
                     self.failed = Some(error);
                     return Err(error);
                 }
@@ -232,17 +251,21 @@ impl RunStream {
             // internally, but expose only bytes actually received from the backend.
             self.frames.push(b"\n");
             if let Some(frame) = self.frames.next_frame() {
-                decode(
+                let result = decode(
                     &frame[..frame.len() - 1],
                     self.first,
-                    &mut self.processor,
-                    &mut self.reporter,
+                    &mut self.state,
                     &mut accept,
-                )?;
+                );
+                self.state.verified.clear();
+                result?;
             }
         }
         if self.frames.pending() != 0
-            || !matches!(self.processor.finish_checked(), Ok(Termination::Complete))
+            || !matches!(
+                self.state.processor.finish_checked(),
+                Ok(Termination::Complete)
+            )
         {
             return Err(StreamError::Incomplete);
         }
@@ -253,8 +276,7 @@ impl RunStream {
 fn decode(
     wire: &[u8],
     first: bool,
-    processor: &mut Processor,
-    reporter: &mut Reporter,
+    state: &mut DecodeState,
     accept: &mut impl FnMut(RunFrame<'_>) -> Result<(), StreamError>,
 ) -> Result<(), StreamError> {
     if wire.len() > MAX_FRAME {
@@ -266,78 +288,100 @@ fn decode(
     } else {
         text
     };
-    let mut fields = Vec::new();
+    let mut single: Option<&str> = None;
+    let mut multi = false;
     let mut side_fields = false;
     for line in sse_lines(text) {
         let (key, value) = line.split_once(':').unwrap_or((line, ""));
         if key == "data" {
-            fields.push(value.strip_prefix(' ').unwrap_or(value));
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            if multi {
+                state.data_buf.push('\n');
+                state.data_buf.push_str(value);
+            } else if let Some(prev) = single {
+                state.data_buf.clear();
+                state.data_buf.push_str(prev);
+                state.data_buf.push('\n');
+                state.data_buf.push_str(value);
+                multi = true;
+            } else {
+                single = Some(value);
+            }
         } else if !line.is_empty() {
             side_fields = true;
         }
     }
-    if fields.is_empty() {
-        let mut output = Vec::new();
+    state.output.clear();
+    let data: &str = if multi {
+        state.data_buf.as_str()
+    } else if let Some(only) = single {
+        only
+    } else {
         if side_fields {
-            write(&OutputAnswer::Unread, &mut output)?;
+            write(&OutputAnswer::Unread, &mut state.output)?;
         }
         return accept(RunFrame {
             wire,
-            output: &output,
+            output: state.output.as_slice(),
             unread: side_fields,
-            event: None,
+            events: &[],
         });
+    };
+    let data_bytes = data.as_bytes();
+    if crate::json::exceeds_max_depth(data_bytes, crate::json::MAX_JSON_DEPTH) {
+        return Err(StreamError::InvalidEvent);
     }
-    let data = fields.join("\n");
-    let mut verified = Vec::new();
-    processor
-        .push_json(data.as_bytes(), reporter, &mut verified)
+    state.verified.clear();
+    state
+        .processor
+        .push_json(data_bytes, &mut state.reporter, &mut state.verified)
         .map_err(|_| StreamError::InvalidEvent)?;
-    let value = crate::json::parse(data.as_bytes()).map_err(|_| StreamError::InvalidEvent)?;
-    let event_type = value
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or(StreamError::InvalidEvent)?;
-    let mut output = Vec::new();
     let mut unread = side_fields;
-    let mut rendered = wire;
-    let sanitized;
-    if event_type == "RUN_ERROR" {
-        rendered = RUN_ERROR;
-        write(&failure_output("agent run failed"), &mut output)?;
-        unread = false;
-    } else if event_type == "SUBAGENT_ERROR" {
-        let id = value
-            .get("subagentRunId")
-            .and_then(Value::as_str)
-            .ok_or(StreamError::InvalidEvent)?;
-        let id = sonic_rs::to_string(id).map_err(|_| StreamError::InvalidEvent)?;
-        sanitized = format!("data: {{\"type\":\"SUBAGENT_ERROR\",\"subagentRunId\":{id},\"message\":\"subagent failed\"}}\n\n");
-        rendered = sanitized.as_bytes();
-        write(&failure_output("subagent failed"), &mut output)?;
-        unread = true; // The caller still receives the provider's subagent identifier.
+    let rendered: &[u8] = if let [item] = state.verified.as_slice() {
+        match item.event.as_ref() {
+            Event::RunError(_) => {
+                write(&failure_output("agent run failed"), &mut state.output)?;
+                unread = false;
+                RUN_ERROR
+            }
+            Event::SubagentError(err) => {
+                state.sanitized.clear();
+                state
+                    .sanitized
+                    .extend_from_slice(b"data: {\"type\":\"SUBAGENT_ERROR\",\"subagentRunId\":");
+                quote_json_bytes(err.subagent_run_id.as_str(), &mut state.sanitized);
+                state
+                    .sanitized
+                    .extend_from_slice(b",\"message\":\"subagent failed\"}\n\n");
+                write(&failure_output("subagent failed"), &mut state.output)?;
+                unread = true; // The caller still receives the provider's subagent identifier.
+                state.sanitized.as_slice()
+            }
+            event => {
+                // The raw semantic data covers extension fields even when the SDK discarded them.
+                write_raw_data_output(data_bytes, &mut state.output);
+                let (answer, complete) = project(event, data_bytes);
+                write(&answer, &mut state.output)?;
+                unread |= !complete;
+                wire
+            }
+        }
     } else {
-        // The raw semantic data covers extension fields even when the SDK discarded them.
-        write(
-            &OutputAnswer::Message {
-                message: OutputMessage {
-                    parts: vec![OutputPart::Data { value: &value }],
-                },
-            },
-            &mut output,
-        )?;
-        unread |= verified.is_empty();
-        for item in &verified {
-            let (answer, complete) = project(item.event.as_ref(), &value);
-            write(&answer, &mut output)?;
+        // Covers unknown/dropped events (`verified.is_empty()`) and expanded multi-event chunks.
+        write_raw_data_output(data_bytes, &mut state.output);
+        unread |= state.verified.is_empty();
+        for item in &state.verified {
+            let (answer, complete) = project(item.event.as_ref(), data_bytes);
+            write(&answer, &mut state.output)?;
             unread |= !complete;
         }
-    }
+        wire
+    };
     accept(RunFrame {
         wire: rendered,
-        output: &output,
+        output: state.output.as_slice(),
         unread,
-        event: Some(&value),
+        events: state.verified.as_slice(),
     })
 }
 
@@ -354,7 +398,399 @@ fn write(answer: &OutputAnswer<'_>, output: &mut Vec<u8>) -> Result<(), StreamEr
     answer.write(output).map_err(|_| StreamError::InvalidEvent)
 }
 
-fn project<'a>(event: &'a Event, raw: &Value) -> (OutputAnswer<'a>, bool) {
+fn write_raw_data_output(data: &[u8], output: &mut Vec<u8>) {
+    output.extend_from_slice(br#"{"kind":"message","message":{"parts":[{"kind":"data","value":"#);
+    compact_json_into(data, output);
+    output.extend_from_slice(b"}]}}\n");
+}
+
+pub(super) fn compact_json_into(src: &[u8], dst: &mut Vec<u8>) {
+    dst.reserve(src.len());
+    let start_len = dst.len();
+    let mut pos = 0;
+    if write_canonical_json(src, &mut pos, dst, 0) && skip_ws(src, pos) == src.len() {
+        return;
+    }
+    dst.truncate(start_len);
+    compact_json_raw(src, dst);
+}
+
+fn compact_json_raw(src: &[u8], dst: &mut Vec<u8>) {
+    let mut i = 0;
+    let mut start = 0;
+    let mut in_string = false;
+    while i < src.len() {
+        let b = src[i];
+        if in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_string = true;
+            i += 1;
+        } else if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            if start < i {
+                dst.extend_from_slice(&src[start..i]);
+            }
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < src.len() {
+        dst.extend_from_slice(&src[start..]);
+    }
+}
+
+fn scan_json_string<'a>(src: &'a [u8], pos: &mut usize) -> Option<(&'a [u8], bool)> {
+    if src.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    let start = *pos;
+    let mut i = start + 1;
+    let mut escaped = false;
+    while let Some(&b) = src.get(i) {
+        if b == b'\\' {
+            escaped = true;
+            i = i.checked_add(2)?;
+            if i > src.len() {
+                return None;
+            }
+            continue;
+        }
+        if b == b'"' {
+            *pos = i + 1;
+            return Some((&src[start..=i], escaped));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_json_value(src: &[u8], pos: &mut usize, depth: usize) -> bool {
+    if depth > crate::json::MAX_JSON_DEPTH + 1 {
+        return false;
+    }
+    *pos = skip_ws(src, *pos);
+    match src.get(*pos) {
+        Some(&b'"') => scan_json_string(src, pos).is_some(),
+        Some(&b'{') | Some(&b'[') => {
+            let mut nest = 0usize;
+            while let Some(&b) = src.get(*pos) {
+                match b {
+                    b'"' => {
+                        if scan_json_string(src, pos).is_none() {
+                            return false;
+                        }
+                    }
+                    b'{' | b'[' => {
+                        nest += 1;
+                        if depth.saturating_add(nest) > crate::json::MAX_JSON_DEPTH + 1 {
+                            return false;
+                        }
+                        *pos += 1;
+                    }
+                    b'}' | b']' => {
+                        nest -= 1;
+                        *pos += 1;
+                        if nest == 0 {
+                            return true;
+                        }
+                    }
+                    _ => *pos += 1,
+                }
+            }
+            false
+        }
+        Some(_) => {
+            let start = *pos;
+            while let Some(&b) = src.get(*pos) {
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}') {
+                    break;
+                }
+                *pos += 1;
+            }
+            *pos > start
+        }
+        None => false,
+    }
+}
+
+fn decode_json_key(raw: &[u8], escaped: bool) -> std::borrow::Cow<'_, str> {
+    match (!escaped)
+        .then(|| std::str::from_utf8(&raw[1..raw.len() - 1]).ok())
+        .flatten()
+    {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => busbar_plugin_sdk::json::parse::<String>(raw)
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or(std::borrow::Cow::Borrowed("")),
+    }
+}
+
+fn write_canonical_json(src: &[u8], pos: &mut usize, dst: &mut Vec<u8>, depth: usize) -> bool {
+    if depth > crate::json::MAX_JSON_DEPTH + 1 {
+        return false;
+    }
+    *pos = skip_ws(src, *pos);
+    match src.get(*pos) {
+        Some(&b'{') => {
+            *pos = skip_ws(src, *pos + 1);
+            if src.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                dst.extend_from_slice(b"{}");
+                return true;
+            }
+            let mut entries: Vec<(&[u8], &[u8], bool)> = Vec::new();
+            let mut any_escaped = false;
+            loop {
+                let Some((key, escaped)) = scan_json_string(src, pos) else {
+                    return false;
+                };
+                any_escaped |= escaped;
+                *pos = skip_ws(src, *pos);
+                if src.get(*pos) != Some(&b':') {
+                    return false;
+                }
+                *pos = skip_ws(src, *pos + 1);
+                let val_start = *pos;
+                if !skip_json_value(src, pos, depth + 1) {
+                    return false;
+                }
+                entries.push((key, &src[val_start..*pos], escaped));
+                *pos = skip_ws(src, *pos);
+                match src.get(*pos) {
+                    Some(&b',') => *pos = skip_ws(src, *pos + 1),
+                    Some(&b'}') => {
+                        *pos += 1;
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            if any_escaped {
+                entries.sort_by(|a, b| decode_json_key(a.0, a.2).cmp(&decode_json_key(b.0, b.2)));
+            } else {
+                entries.sort_by(|a, b| a.0[1..a.0.len() - 1].cmp(&b.0[1..b.0.len() - 1]));
+            }
+            dst.push(b'{');
+            for (idx, &(key, val, escaped)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    dst.push(b',');
+                }
+                if escaped {
+                    let decoded = decode_json_key(key, true);
+                    quote_json_bytes(decoded.as_ref(), dst);
+                } else {
+                    dst.extend_from_slice(key);
+                }
+                dst.push(b':');
+                let mut sub = 0;
+                if !write_canonical_json(val, &mut sub, dst, depth + 1) {
+                    return false;
+                }
+            }
+            dst.push(b'}');
+            true
+        }
+        Some(&b'[') => {
+            *pos = skip_ws(src, *pos + 1);
+            dst.push(b'[');
+            if src.get(*pos) == Some(&b']') {
+                *pos += 1;
+                dst.push(b']');
+                return true;
+            }
+            loop {
+                if !write_canonical_json(src, pos, dst, depth + 1) {
+                    return false;
+                }
+                *pos = skip_ws(src, *pos);
+                match src.get(*pos) {
+                    Some(&b',') => {
+                        *pos += 1;
+                        dst.push(b',');
+                    }
+                    Some(&b']') => {
+                        *pos += 1;
+                        dst.push(b']');
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        Some(&b'"') => {
+            let Some((slice, _)) = scan_json_string(src, pos) else {
+                return false;
+            };
+            dst.extend_from_slice(slice);
+            true
+        }
+        Some(_) => {
+            let start = *pos;
+            while let Some(&b) = src.get(*pos) {
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}') {
+                    break;
+                }
+                *pos += 1;
+            }
+            if *pos == start {
+                return false;
+            }
+            dst.extend_from_slice(&src[start..*pos]);
+            true
+        }
+        None => false,
+    }
+}
+
+fn quote_json_bytes(text: &str, out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                out.extend_from_slice(&bytes[start..i]);
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[usize::from(b >> 4)],
+                    HEX[usize::from(b & 0x0f)],
+                ]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.extend_from_slice(&bytes[start..i]);
+        out.extend_from_slice(esc);
+        start = i + 1;
+    }
+    out.extend_from_slice(&bytes[start..]);
+    out.push(b'"');
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while bytes
+        .get(i)
+        .is_some_and(|b| matches!(*b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        i += 1;
+    }
+    i
+}
+
+pub(super) fn top_level_keys_allowed(json: &[u8], allowed: &[&str]) -> bool {
+    let mut i = skip_ws(json, 0);
+    if json.get(i) != Some(&b'{') {
+        return false;
+    }
+    i = skip_ws(json, i + 1);
+    if json.get(i) == Some(&b'}') {
+        return true;
+    }
+    loop {
+        if json.get(i) != Some(&b'"') {
+            return false;
+        }
+        let quote_start = i;
+        i += 1;
+        let key_start = i;
+        let mut escaped = false;
+        while let Some(&b) = json.get(i) {
+            if b == b'\\' {
+                escaped = true;
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        if json.get(i) != Some(&b'"') {
+            return false;
+        }
+        let key_end = i;
+        i += 1;
+        let ok = if !escaped {
+            std::str::from_utf8(&json[key_start..key_end])
+                .is_ok_and(|k| matches!(k, "type" | "timestamp") || allowed.contains(&k))
+        } else {
+            busbar_plugin_sdk::json::parse::<String>(&json[quote_start..=key_end]).is_ok_and(|k| {
+                matches!(k.as_str(), "type" | "timestamp") || allowed.contains(&k.as_str())
+            })
+        };
+        if !ok {
+            return false;
+        }
+        i = skip_ws(json, i);
+        if json.get(i) != Some(&b':') {
+            return false;
+        }
+        i = skip_ws(json, i + 1);
+        let mut depth = 0usize;
+        let mut in_string = false;
+        while let Some(&b) = json.get(i) {
+            if in_string {
+                if b == b'\\' {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' => {
+                    in_string = true;
+                    i += 1;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        return b == b'}';
+                    }
+                    depth -= 1;
+                    i += 1;
+                }
+                b',' if depth == 0 => {
+                    i = skip_ws(json, i + 1);
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        if i >= json.len() {
+            return false;
+        }
+    }
+}
+
+fn project<'a>(event: &'a Event, raw: &[u8]) -> (OutputAnswer<'a>, bool) {
     let text = |text| OutputAnswer::Message {
         message: OutputMessage {
             parts: vec![OutputPart::Text { text }],
@@ -377,10 +813,6 @@ fn project<'a>(event: &'a Event, raw: &Value) -> (OutputAnswer<'a>, bool) {
         Event::ToolCallArgs(t) => (text(&t.delta), &["toolCallId", "delta"]),
         _ => return (OutputAnswer::Unread, false),
     };
-    let complete = raw.as_object().is_some_and(|fields| {
-        fields
-            .iter()
-            .all(|(k, _)| matches!(k, "type" | "timestamp") || keys.contains(&k))
-    });
+    let complete = top_level_keys_allowed(raw, keys);
     (answer, complete)
 }

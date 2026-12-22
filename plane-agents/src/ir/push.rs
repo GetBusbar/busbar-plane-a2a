@@ -2,9 +2,9 @@
 //! A webhook registration after the plane has read the config fields it accepts.
 //! Neither the model nor its authentication implements Debug.
 use super::RpcFail;
+use crate::json::Value;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
-use sonic_rs::{JsonValueTrait, Value};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Authentication<'a> {

@@ -4,8 +4,7 @@
 //! Verifies the plane owns no `/approve` route (core owns approval), exposes root term `agents`,
 //! sights the same `card` digest that `connect` reports, and omits `security` in its admin OpenAPI fragment.
 
-use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
-
+use crate::json::{self, JsonType, Value};
 use crate::route;
 
 #[test]
@@ -47,7 +46,7 @@ fn states_security(value: &Value) -> bool {
 
 #[test]
 fn the_admin_openapi_fragment_states_no_security() {
-    let doc: Value = sonic_rs::from_str(crate::ADMIN_OPENAPI).expect("openapi json");
+    let doc: Value = json::from_str(crate::ADMIN_OPENAPI).expect("openapi json");
     assert!(
         !states_security(&doc),
         "core injects the admin security scheme; the plane's fragment states none"

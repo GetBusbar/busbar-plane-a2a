@@ -4,13 +4,12 @@
 //! Busbar's own agent card: every address is built from core's `public_url`, the card is a v1.0 `AgentCard`, and it
 //! names no agent and no security scheme (auth is core's, never this plane's).
 
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
-
 use crate::card::own;
+use crate::json::{self, Value};
 
 fn card(public_url: &str) -> Value {
     let bytes = own(public_url).expect("a card for an http(s) public_url");
-    sonic_rs::from_slice(&bytes).expect("the card is JSON")
+    json::from_slice(&bytes).expect("the card is JSON")
 }
 
 fn url_of(card: &Value, binding: &str) -> String {
@@ -160,7 +159,7 @@ fn the_protected_resource_is_public_url_a2a() {
         ("http://127.0.0.1:18090", "http://127.0.0.1:18090/a2a"),
     ] {
         let bytes = crate::card::protected_resource(public_url).expect("an http(s) public_url");
-        let document: Value = sonic_rs::from_slice(&bytes).expect("the document is JSON");
+        let document: Value = json::from_slice(&bytes).expect("the document is JSON");
         assert_eq!(
             document.get("resource").and_then(|v| v.as_str()),
             Some(resource),
