@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use busbar_plugin_sdk::spans::{resolve_pointer, Resolved};
+use busbar_plugin_sdk::spans;
 use serde::Serialize;
 
 use crate::json::{self, Value};
@@ -42,8 +42,8 @@ pub(crate) struct Params<'a>(Cow<'a, str>);
 
 impl<'a> Params<'a> {
     pub(crate) fn from_text(text: &'a str) -> Option<Self> {
-        let value = json::parse(text.as_bytes()).ok()?;
-        value.is_object().then_some(Self(Cow::Borrowed(text)))
+        let bytes = text.as_bytes();
+        (json::valid(bytes) && json::is_object_bytes(bytes)).then_some(Self(Cow::Borrowed(text)))
     }
 
     pub(crate) fn text(&self) -> &str {
@@ -177,10 +177,7 @@ pub(crate) fn same_params(a: &Params<'_>, b: &Params<'_>) -> bool {
 }
 
 fn params_span(body: &[u8]) -> Option<std::ops::Range<usize>> {
-    match resolve_pointer(body, "/params") {
-        Resolved::Found(span) => Some(span.start..span.end),
-        _ => None,
-    }
+    json::last_member(body, 0, "params").map(|span| span.start..span.end)
 }
 
 fn params_in<'a>(binding: Binding, body: &'a [u8], root: &Value) -> Option<Params<'a>> {
@@ -222,24 +219,35 @@ pub(crate) enum Unfit {
 }
 
 pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
-    let reply = json::parse(conversation).map_err(|_| Unfit::Unreadable)?;
-    let messages = reply
-        .get("messages")
-        .and_then(|m| m.as_array())
-        .ok_or(Unfit::Unreadable)?;
-    let index = messages.len().checked_sub(1).ok_or(Unfit::NoParams)?;
-    let last = &messages[index];
-    let pointer = if last.get("content").is_some() {
-        format!("/messages/{index}/content")
-    } else if last.get("role").is_none() {
-        format!("/messages/{index}")
-    } else {
-        return Err(Unfit::NoParams);
-    };
-    let Resolved::Found(span) = resolve_pointer(conversation, &pointer) else {
+    if !json::valid(conversation) || !json::is_object_bytes(conversation) {
         return Err(Unfit::Unreadable);
+    }
+    let messages = json::last_member(conversation, 0, "messages").ok_or(Unfit::Unreadable)?;
+    let mut last = None;
+    json::for_each_array(conversation, messages.start, |span| last = Some(span))
+        .ok_or(Unfit::Unreadable)?;
+    let last = last.ok_or(Unfit::NoParams)?;
+    let candidate_span = if json::is_object_bytes(last.of(conversation)) {
+        let mut content = None;
+        let mut has_role = false;
+        spans::scan(conversation, last.start, |m| {
+            if m.is("content") {
+                content = Some(m.value());
+            } else if m.is("role") {
+                has_role = true;
+            }
+        })
+        .ok_or(Unfit::Unreadable)?;
+        match content {
+            Some(span) => span,
+            None if has_role => return Err(Unfit::NoParams),
+            None => last,
+        }
+    } else {
+        last
     };
-    let candidate = std::str::from_utf8(span.of(conversation)).map_err(|_| Unfit::Unreadable)?;
+    let candidate =
+        std::str::from_utf8(candidate_span.of(conversation)).map_err(|_| Unfit::Unreadable)?;
     Params::from_text(candidate)
         .map(Params::owned)
         .or_else(|| {
@@ -251,12 +259,17 @@ pub(crate) fn rewritten(conversation: &[u8]) -> Result<Params<'static>, Unfit> {
 }
 
 pub(crate) fn with_params(binding: Binding, body: &[u8], params: &Params<'_>) -> Option<Vec<u8>> {
-    params_in(binding, body, &json::parse(body).ok()?)?;
+    if !json::valid(body) || !json::is_object_bytes(body) {
+        return None;
+    }
     match binding {
         Binding::JsonRpc | Binding::Grpc => {
             let mut out = Vec::with_capacity(body.len() + params.text().len());
-            match params_span(body) {
+            match json::last_member(body, 0, "params") {
                 Some(span) => {
+                    if !json::is_object_bytes(span.of(body)) {
+                        return None;
+                    }
                     out.extend_from_slice(&body[..span.start]);
                     out.extend_from_slice(params.text().as_bytes());
                     out.extend_from_slice(&body[span.end..]);

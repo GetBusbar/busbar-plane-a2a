@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::sync::Arc;
 
-use crate::json::{JsonValueTrait, Value};
+use crate::json::Value;
 use busbar_plugin_sdk::fail::{fact, refused, Fail};
 use busbar_plugin_sdk::host::{CryptoErr, HostExt};
 use busbar_plugin_sdk::plane;
@@ -143,6 +143,7 @@ pub struct Call {
     far: Option<Leg>,
     interface: Option<Arc<str>>,
     answer: Option<leg::Answer>,
+    events_scratch: Vec<Vec<u8>>,
     mirror_of: Option<(String, String, String)>,
     run: Option<Run>,
 }
@@ -350,15 +351,13 @@ fn sse_event(body: &[u8]) -> Vec<u8> {
     let mut rest = body;
     loop {
         event.extend_from_slice(b"data: ");
-        let mut i = 0;
-        while i < rest.len() && rest[i] != b'\n' && rest[i] != b'\r' {
-            i += 1;
-        }
+        let Some(i) = memchr::memchr2(b'\r', b'\n', rest) else {
+            event.extend_from_slice(rest);
+            event.push(b'\n');
+            break;
+        };
         event.extend_from_slice(&rest[..i]);
         event.push(b'\n');
-        if i == rest.len() {
-            break;
-        }
         if rest[i] == b'\r' && rest.get(i + 1) == Some(&b'\n') {
             rest = &rest[i + 2..];
         } else {
@@ -477,17 +476,28 @@ fn speaks_ag_ui(agent: &str) -> RpcFail {
 }
 
 fn no_card(agent: &str) -> Vec<u8> {
-    let body = busbar_plugin_sdk::json::json!({
-        "error": {
-            "code": "no_card",
-            "message": format!(
-                "agent `{agent}` speaks ag-ui and publishes no card, so there is nothing to connect to; \
-                 approve it in config under trust.agents.{agent}.items"
-            ),
+    #[derive(serde::Serialize)]
+    struct NoCardError<'a> {
+        code: &'static str,
+        message: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct NoCard<'a> {
+        agent: &'a str,
+        error: NoCardError<'a>,
+    }
+    let message = format!(
+        "agent `{agent}` speaks ag-ui and publishes no card, so there is nothing to connect to; \
+         approve it in config under trust.agents.{agent}.items"
+    );
+    busbar_plugin_sdk::json::to_vec(&NoCard {
+        agent,
+        error: NoCardError {
+            code: "no_card",
+            message: message.as_str(),
         },
-        "agent": agent,
-    });
-    busbar_plugin_sdk::json::to_vec(&body).unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 trait ReqView<'a> {
@@ -1620,10 +1630,12 @@ fn rewrite_run(s: &mut Call, conversation: &[u8], out: &mut dyn OutSink) -> Resu
         )
         .with_error(ERR_REWRITE_UNREADABLE)
     };
-    if !json::parse(conversation).is_ok_and(|root| root.get("messages").is_array()) {
+    if !json::valid(conversation) || !json::is_object_bytes(conversation) {
         return Err(unreadable());
     }
-    let Resolved::Found(span) = resolve_pointer(conversation, "/messages") else {
+    let Some(span) = json::last_member(conversation, 0, "messages")
+        .filter(|span| json::is_array_bytes(span.of(conversation)))
+    else {
         return Err(unreadable());
     };
     let messages = std::str::from_utf8(span.of(conversation)).map_err(|_| unreadable())?;
@@ -1961,7 +1973,11 @@ fn put_facts(
 
 // `PROJECT_FIELD` is valid only in `request` under `RQ_PROJECT`; core treats it in `rewrite` as a plane fault.
 fn put_tool_count(tools: u64, out: &mut dyn OutSink) -> Result<(), Fail> {
-    out.project_field(crate::content::TOOL_COUNT_KEY, tools.to_string().as_bytes())?;
+    let mut buf = [0u8; 20];
+    out.project_field(
+        crate::content::TOOL_COUNT_KEY,
+        json::format_u64(tools, &mut buf).as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -2071,19 +2087,15 @@ fn reject(h: &impl HostExt, s: &mut Call, bytes: &[u8], out: &mut dyn OutSink) -
 }
 
 fn answer_unreached(s: &mut Call, state: &str, out: &mut dyn OutSink) -> Result<(), Fail> {
-    let ours = s.task.clone().unwrap_or_default();
-    let task =
-        json::to_vec(&task::unreached(&ours, state, s.v1)).map_err(|_| Fail::unsupported())?;
+    let ours = s.task.as_deref().unwrap_or_default();
+    let task = task::write_unreached(ours, state, s.v1).map_err(|_| Fail::unsupported())?;
     let body = match s.binding {
         Binding::Rest => task,
         Binding::JsonRpc | Binding::Grpc => {
-            let null = Value::default();
-            let rpc_id = s.rpc_id_value();
-            let id =
-                json::to_vec(rpc_id.as_ref().unwrap_or(&null)).map_err(|_| Fail::unsupported())?;
+            let id = s.rpc_id.as_deref().unwrap_or("null").as_bytes();
             let mut body = Vec::with_capacity(task.len() + id.len() + 32);
             body.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
-            body.extend_from_slice(&id);
+            body.extend_from_slice(id);
             body.extend_from_slice(br#","result":"#);
             body.extend_from_slice(&task);
             body.push(b'}');
@@ -2183,15 +2195,27 @@ fn translated(
     }
     if flags & plane::P_BODY != 0 && !bytes.is_empty() {
         s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut s.events_scratch);
+        events.clear();
         if let Some(answer) = s.answer.as_mut() {
             answer.body(bytes, &mut events);
         }
+        let mut ended = false;
         for event in &events {
-            relayed(h, s, plane::P_BODY, event, out)?;
-            if s.grpc_ended {
-                return Ok(());
+            if let Err(err) = relayed(h, s, plane::P_BODY, event, out) {
+                events.clear();
+                s.events_scratch = events;
+                return Err(err);
             }
+            if s.grpc_ended {
+                ended = true;
+                break;
+            }
+        }
+        events.clear();
+        s.events_scratch = events;
+        if ended {
+            return Ok(());
         }
     }
     if flags & plane::P_END != 0 {
@@ -4187,15 +4211,20 @@ pub(crate) fn sse_start(bytes: &[u8], after_cr: &mut bool) -> usize {
 }
 
 pub(crate) fn event_len(bytes: &[u8], searched: usize) -> Option<usize> {
-    let from = searched.saturating_sub(2);
-    for (i, pair) in bytes.get(from..)?.windows(2).enumerate() {
-        match pair {
-            b"\n\n" => return Some(from + i + 2),
-            b"\n\r" | b"\r\r" => {
-                let end = from + i + 2;
+    let mut cursor = searched.saturating_sub(2);
+    if cursor >= bytes.len() {
+        return None;
+    }
+    while let Some(rel) = memchr::memchr2(b'\r', b'\n', &bytes[cursor..]) {
+        let pos = cursor + rel;
+        let &next = bytes.get(pos + 1)?;
+        match (bytes[pos], next) {
+            (b'\n', b'\n') => return Some(pos + 2),
+            (b'\n' | b'\r', b'\r') => {
+                let end = pos + 2;
                 return Some(end + usize::from(bytes.get(end) == Some(&b'\n')));
             }
-            _ => {}
+            _ => cursor = pos + 1,
         }
     }
     None
@@ -4205,34 +4234,46 @@ fn grpc_events(h: &impl HostExt, s: &mut Call, out: &mut dyn OutSink) -> Result<
     let mut done = sse_start(&s.grpc_pending, &mut s.sse_after_cr);
     let mut searched = s.grpc_searched;
     while let Some(len) = event_len(&s.grpc_pending[done..], searched) {
-        let text = String::from_utf8_lossy(&s.grpc_pending[done..done + len]).into_owned();
-        done += len;
-        searched = 0;
-        let mut lines = task::sse_lines(&text)
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|line| line.strip_prefix(' ').unwrap_or(line));
-        let data = match (lines.next(), lines.next()) {
-            (None, _) => continue,
-            (Some(only), None) => Cow::Borrowed(only),
-            (Some(first), Some(second)) => {
-                let mut data = [first, second].join("\n");
-                for line in lines {
-                    data.push('\n');
-                    data.push_str(line);
+        let mut seen = task::Seen::default();
+        let outcome = {
+            let slice = &s.grpc_pending[done..done + len];
+            done += len;
+            searched = 0;
+            let text = String::from_utf8_lossy(slice);
+            let mut lines = task::sse_lines(&text)
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(|line| line.strip_prefix(' ').unwrap_or(line));
+            let data = match (lines.next(), lines.next()) {
+                (None, _) => None,
+                (Some(only), None) => Some(Cow::Borrowed(only)),
+                (Some(first), Some(second)) => {
+                    let mut data = [first, second].join("\n");
+                    for line in lines {
+                        data.push('\n');
+                        data.push_str(line);
+                    }
+                    Some(Cow::Owned(data))
                 }
-                Cow::Owned(data)
+            };
+            match data {
+                Some(data) if !data.is_empty() => {
+                    commit(&mut s.held_head, &mut s.responded, out)?;
+                    let named = s
+                        .ids
+                        .as_mut()
+                        .and_then(|ids| task::to_caller(data.as_bytes(), ids, Some(&mut seen)));
+                    Some(grpc::answer(
+                        s.op,
+                        named.as_deref().unwrap_or(data.as_bytes()),
+                    ))
+                }
+                _ => None,
             }
         };
-        if data.is_empty() {
+        let Some(answer) = outcome else {
             continue;
-        }
-        commit(&mut s.held_head, &mut s.responded, out)?;
-        let mut seen = task::Seen::default();
-        let named = s
-            .ids
-            .as_mut()
-            .and_then(|ids| task::to_caller(data.as_bytes(), ids, Some(&mut seen)));
-        match grpc::answer(s.op, named.as_deref().unwrap_or(data.as_bytes())) {
+        };
+        match answer {
             Ok(message) => {
                 grpc_message(out, &message)?;
                 record_event(h, s, out, seen)?;

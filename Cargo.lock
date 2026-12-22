@@ -118,6 +118,7 @@ dependencies = [
  "base64",
  "busbar-plugin-sdk",
  "jsonschema",
+ "memchr",
  "pbjson",
  "pbjson-build",
  "prost",
@@ -126,7 +127,6 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "sonic-rs",
 ]
 
 [[package]]

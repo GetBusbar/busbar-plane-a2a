@@ -185,3 +185,62 @@ fn content_facts_count_the_submitted_message_and_its_own_parts() {
     let facts = crate::ir::ContentFacts::submission(Op::GetTask, Some(&params));
     assert_eq!((facts.messages, facts.parts), (0, 0));
 }
+
+#[test]
+fn projection_from_text_rewritten_and_with_params_avoid_dom_parsing() {
+    let conv = format!(r#"{{"messages":[{{"role":"user","content":{PARAMS}}}]}}"#);
+    let rpc_body = rpc(PARAMS);
+
+    let before = crate::json::PARSES.with(std::cell::Cell::get);
+    let direct = Params::from_text(PARAMS).expect("params");
+    let parsed_rw = rewritten(conv.as_bytes()).expect("rewritten");
+    let replaced = with_params(Binding::JsonRpc, &rpc_body, &parsed_rw).expect("with_params");
+    let after = crate::json::PARSES.with(std::cell::Cell::get);
+
+    assert_eq!(
+        after - before,
+        0,
+        "projection helpers must validate and splice wire spans without DOM parsing"
+    );
+    assert_eq!(direct.text(), PARAMS);
+    assert_eq!(parsed_rw.text(), PARAMS);
+    assert_eq!(replaced, rpc_body);
+}
+
+#[test]
+fn rewritten_and_with_params_handle_escaped_keys_and_non_object_params() {
+    let escaped_conv = br#"{"\u006dessages":[{"role":"user","\u0063ontent":{"k":1}}]}"#;
+    let rw = rewritten(escaped_conv).expect("escaped keys");
+    assert_eq!(rw.text(), r#"{"k":1}"#);
+
+    assert_eq!(
+        rewritten(br#"{"messages":[]}"#).err(),
+        Some(Unfit::NoParams)
+    );
+    assert_eq!(
+        rewritten(br#"{"messages":["{\"k\":2}"]}"#)
+            .expect("string-encoded last turn")
+            .text(),
+        r#"{"k":2}"#
+    );
+
+    let new_params = Params::from_text(r#"{"z":9}"#).unwrap();
+    assert_eq!(
+        with_params(
+            Binding::JsonRpc,
+            br#"{"jsonrpc":"2.0","id":1,"method":"m","params":"bad"}"#,
+            &new_params
+        ),
+        None
+    );
+    let inserted = with_params(
+        Binding::JsonRpc,
+        br#"{"jsonrpc":"2.0","id":1,"method":"m"}"#,
+        &new_params,
+    )
+    .expect("inserted params");
+    assert_eq!(
+        inserted,
+        br#"{"jsonrpc":"2.0","id":1,"method":"m","params":{"z":9}}"#
+    );
+}

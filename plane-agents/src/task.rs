@@ -8,9 +8,11 @@ use std::borrow::Cow;
 use std::io;
 
 use busbar_plugin_sdk::plane;
-use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
+use busbar_plugin_sdk::spans::{self, Span};
+use serde::ser::{SerializeMap, SerializeSeq, Serializer};
+use serde::Serialize;
 
-use crate::json::{self, json, members, Array, Object, Value};
+use crate::json::{self, members, Array, Object, Value};
 use crate::proto::{self, Op};
 
 pub(crate) const TERMINAL_TTL_S: u64 = 300;
@@ -20,41 +22,66 @@ pub(crate) const MINT_BYTES: usize = 16;
 pub(crate) const RESOURCE_TYPE: &str = "a2a.busbar/task";
 pub(crate) const ABOUT_TASK: &str = "about_task";
 
-// Appends `google.rpc.ResourceInfo` into `error.data` (JSON-RPC 2.0 §5 forbids extra top-level error keys) or `error.details`.
-pub(crate) fn about(body: &[u8], ours: &str) -> Vec<u8> {
-    let Ok(mut root) = crate::json::parse(body) else {
-        return body.to_vec();
-    };
-    let info = json!({
-        "@type": "type.googleapis.com/google.rpc.ResourceInfo",
-        "resourceType": RESOURCE_TYPE,
-        "resourceName": ours,
-        "description": ABOUT_TASK,
-    });
-    let Some(error) = root.get_mut("error") else {
-        return body.to_vec();
-    };
-    let member = if error.get("data").is_some() {
-        "data"
-    } else {
-        "details"
-    };
-    let Some(list) = error.get_mut(member).and_then(Value::as_array_mut) else {
-        return body.to_vec();
-    };
-    list.push(info);
-    json::to_vec(&root).unwrap_or_else(|_| body.to_vec())
+#[derive(Serialize)]
+struct UnreachedStatus<'a> {
+    state: &'a str,
 }
 
-pub(crate) fn unreached(ours: &str, state: &str, v1: bool) -> Value {
-    if v1 {
-        let token = format!(
+#[derive(Serialize)]
+struct UnreachedV1<'a> {
+    #[serde(rename = "contextId")]
+    context_id: &'a str,
+    id: &'a str,
+    status: UnreachedStatus<'a>,
+}
+
+#[derive(Serialize)]
+struct UnreachedV03<'a> {
+    #[serde(rename = "contextId")]
+    context_id: &'a str,
+    id: &'a str,
+    kind: &'static str,
+    status: UnreachedStatus<'a>,
+}
+
+fn v1_state_token(state: &str) -> Cow<'static, str> {
+    match state {
+        "submitted" => Cow::Borrowed("TASK_STATE_SUBMITTED"),
+        "working" => Cow::Borrowed("TASK_STATE_WORKING"),
+        "input-required" => Cow::Borrowed("TASK_STATE_INPUT_REQUIRED"),
+        "auth-required" => Cow::Borrowed("TASK_STATE_AUTH_REQUIRED"),
+        "completed" => Cow::Borrowed("TASK_STATE_COMPLETED"),
+        "failed" => Cow::Borrowed("TASK_STATE_FAILED"),
+        "canceled" => Cow::Borrowed("TASK_STATE_CANCELED"),
+        "rejected" => Cow::Borrowed("TASK_STATE_REJECTED"),
+        _ => Cow::Owned(format!(
             "TASK_STATE_{}",
             state.replace('-', "_").to_ascii_uppercase()
-        );
-        json!({"id": ours, "contextId": ours, "status": {"state": token}})
+        )),
+    }
+}
+
+pub(crate) fn write_unreached(
+    ours: &str,
+    state: &str,
+    v1: bool,
+) -> Result<Vec<u8>, crate::json::Error> {
+    if v1 {
+        let token = v1_state_token(state);
+        busbar_plugin_sdk::json::to_vec(&UnreachedV1 {
+            context_id: ours,
+            id: ours,
+            status: UnreachedStatus {
+                state: token.as_ref(),
+            },
+        })
     } else {
-        json!({"kind": "task", "id": ours, "contextId": ours, "status": {"state": state}})
+        busbar_plugin_sdk::json::to_vec(&UnreachedV03 {
+            context_id: ours,
+            id: ours,
+            kind: "task",
+            status: UnreachedStatus { state },
+        })
     }
 }
 
@@ -133,40 +160,54 @@ pub(crate) fn record_bound(
     context: Option<&str>,
     tenant: Option<&str>,
 ) -> (usize, Vec<u8>) {
-    let mut tail = record_key(ours).into_bytes();
-    let key_len = tail.len();
-    let mut state = state.unwrap_or_default().to_owned();
+    let state_str = state.unwrap_or_default();
     let tenant = tenant.filter(|t| !t.is_empty());
-    if at.is_some() || context.is_some() || tenant.is_some() {
-        state.push(UNIT);
-        if let Some(at) = at {
-            state.push_str(&at.to_string());
-        }
-        state.push(UNIT);
-        escape_unit(&mut state, context.unwrap_or_default());
-        if let Some(tenant) = tenant {
-            state.push(UNIT);
-            escape_unit(&mut state, tenant);
-        }
-    }
-    tail.reserve(agent.len() + state.len() + far.len() + 2);
+    let key_len = 5 + ours.len();
+    let extra = if at.is_some() || context.is_some() || tenant.is_some() {
+        24 + context.map_or(0, str::len) + tenant.map_or(0, str::len)
+    } else {
+        0
+    };
+    let mut tail =
+        Vec::with_capacity(key_len + agent.len() + state_str.len() + far.len() + extra + 2);
+    tail.extend_from_slice(b"task/");
+    tail.extend_from_slice(ours.as_bytes());
     tail.extend_from_slice(agent.as_bytes());
     tail.push(b'\n');
-    tail.extend_from_slice(state.as_bytes());
+    tail.extend_from_slice(state_str.as_bytes());
+    if at.is_some() || context.is_some() || tenant.is_some() {
+        tail.push(UNIT_BYTE);
+        if let Some(at) = at {
+            let mut buf = [0u8; 20];
+            tail.extend_from_slice(json::format_u64(at, &mut buf).as_bytes());
+        }
+        tail.push(UNIT_BYTE);
+        escape_unit_bytes(&mut tail, context.unwrap_or_default());
+        if let Some(tenant) = tenant {
+            tail.push(UNIT_BYTE);
+            escape_unit_bytes(&mut tail, tenant);
+        }
+    }
     tail.push(b'\n');
     tail.extend_from_slice(far.as_bytes());
     (key_len, tail)
 }
 
-fn escape_unit(out: &mut String, text: &str) {
-    for c in text.chars() {
-        match c {
-            '%' => out.push_str("%25"),
-            '\n' => out.push_str("%0A"),
-            UNIT => out.push_str("%1F"),
-            c => out.push(c),
-        }
+fn escape_unit_bytes(out: &mut Vec<u8>, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'%' => b"%25",
+            b'\n' => b"%0A",
+            UNIT_BYTE => b"%1F",
+            _ => continue,
+        };
+        out.extend_from_slice(&bytes[start..i]);
+        out.extend_from_slice(esc);
+        start = i + 1;
     }
+    out.extend_from_slice(&bytes[start..]);
 }
 
 fn unescape_unit(text: &str) -> String {
@@ -187,6 +228,7 @@ pub(crate) struct Held {
 }
 
 const UNIT: char = '\u{1f}';
+const UNIT_BYTE: u8 = 0x1f;
 
 pub(crate) fn held(value: &[u8]) -> Option<Held> {
     let text = std::str::from_utf8(value).ok()?;
@@ -540,17 +582,38 @@ pub(crate) fn tail_to_agent(tail: &str, ours: &str, far: &str) -> Option<String>
 }
 
 // Rewrites upstream task IDs in a JSON response/event back to `ids.ours`, binding `ids.far` on first sight.
+// Validates and rewrites directly over wire spans without building a `Value` DOM tree.
 pub(crate) fn to_caller(json: &[u8], ids: &mut Ids, seen: Option<&mut Seen>) -> Option<Vec<u8>> {
-    let mut root = crate::json::parse(json).ok()?;
-    if let Some(seen) = seen {
-        note(&root, seen, None);
+    if !crate::json::valid(json) {
+        return None;
     }
-    if root.get("jsonrpc").is_some() {
-        payload(root.get_mut("result")?, ids);
-    } else {
-        payload(&mut root, ids);
+    let root_start = json::skip_ws(json, 0);
+    let root_end = spans::value_end(json, root_start)?;
+    let root = Span::new(root_start, root_end);
+
+    let mut edits = CallerEdits::default();
+    if json.get(root.start) == Some(&b'{') {
+        let mut has_jsonrpc = false;
+        let mut result_span = None;
+        spans::scan(json, root.start, |m| {
+            if m.is("jsonrpc") {
+                has_jsonrpc = true;
+            } else if m.is("result") {
+                result_span = Some(m.value());
+            }
+        })?;
+        let holder = if has_jsonrpc { result_span? } else { root };
+        if let Some(seen) = seen {
+            note_holder_span(json, holder, seen);
+        }
+        plan_payload(json, holder, ids, &mut edits);
+        edits.finish();
     }
-    json::to_vec(&root).ok()
+
+    let mut out = Vec::with_capacity(json.len().saturating_add(32));
+    let mut members = CanonicalMembers::new();
+    write_canonical(json, root.start, &edits, &ids.ours, &mut members, &mut out)?;
+    Some(out)
 }
 
 // WHATWG EventSource line splitting (`\r\n`, `\n`, or bare `\r`).
@@ -560,7 +623,7 @@ pub(crate) fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
         if rest.is_empty() {
             return None;
         }
-        match rest.find(['\r', '\n']) {
+        match memchr::memchr2(b'\r', b'\n', rest.as_bytes()) {
             Some(i) => {
                 let line = &rest[..i];
                 rest = if rest.as_bytes()[i] == b'\r' && rest.as_bytes().get(i + 1) == Some(&b'\n')
@@ -620,140 +683,520 @@ pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids, seen: Option<&mut See
     out
 }
 
-/// Extracts task IDs from a response or event payload.
-fn payload(holder: &mut Value, ids: &mut Ids) {
-    if let Some(task) = holder.get_mut("task") {
-        return task_object(task, ids);
+#[derive(Default)]
+struct CallerEdits {
+    /// Sorted `value_start` byte offsets of string values to replace with `ids.ours`.
+    replace_with_ours: Vec<usize>,
+    /// Sorted `key_start` byte offsets of object members to drop.
+    remove_member: Vec<usize>,
+    /// Sorted `(value_start, kept_count)` of `referenceTaskIds` arrays to emit as `[ours, ...]`.
+    replace_refs: Vec<(usize, usize)>,
+}
+
+impl CallerEdits {
+    fn finish(&mut self) {
+        self.replace_with_ours.sort_unstable();
+        self.remove_member.sort_unstable();
+        self.replace_refs.sort_unstable_by_key(|&(start, _)| start);
     }
-    if let Some(update) = holder.get_mut("statusUpdate") {
-        return status_update(update, ids);
+
+    fn replaces_with_ours(&self, start: usize) -> bool {
+        self.replace_with_ours.binary_search(&start).is_ok()
     }
-    if let Some(update) = holder.get_mut("artifactUpdate") {
-        status_update(update, ids);
-        return loose(holder, ids);
+
+    fn removes_member(&self, key_start: usize) -> bool {
+        self.remove_member.binary_search(&key_start).is_ok()
     }
-    if let Some(message) = holder.get_mut("message") {
-        standalone_message(message, ids);
-        return loose(holder, ids);
+
+    fn replaces_refs(&self, start: usize) -> Option<usize> {
+        self.replace_refs
+            .binary_search_by_key(&start, |&(s, _)| s)
+            .ok()
+            .map(|idx| self.replace_refs[idx].1)
     }
-    match holder.get("kind").and_then(|k| k.as_str()) {
-        Some("status-update") => status_update(holder, ids),
+}
+
+fn note_holder_span(doc: &[u8], holder: Span, seen: &mut Seen) {
+    if doc.get(holder.start) != Some(&b'{') {
+        return;
+    }
+    let mut task_span = None;
+    let mut status_update_span = None;
+    let mut message_span = None;
+    let mut artifact_update_span = None;
+    let mut kind_span = None;
+    if spans::scan(doc, holder.start, |m| {
+        if m.is("task") {
+            task_span = Some(m.value());
+        } else if m.is("statusUpdate") {
+            status_update_span = Some(m.value());
+        } else if m.is("message") {
+            message_span = Some(m.value());
+        } else if m.is("artifactUpdate") {
+            artifact_update_span = Some(m.value());
+        } else if m.is("kind") {
+            kind_span = Some(m.value());
+        }
+    })
+    .is_none()
+    {
+        return;
+    }
+    let (payload_span, k1, k2, has_status) = if let Some(span) = task_span {
+        (span, "id", None, true)
+    } else if let Some(span) = status_update_span {
+        (span, "taskId", Some("task_id"), true)
+    } else if let Some(span) = message_span {
+        (span, "taskId", Some("task_id"), false)
+    } else if let Some(span) = artifact_update_span {
+        (span, "taskId", Some("task_id"), false)
+    } else {
+        match kind_span
+            .and_then(|s| json::decode_string(s.of(doc)))
+            .as_deref()
+        {
+            Some("status-update") => (holder, "taskId", Some("task_id"), true),
+            Some("message" | "artifact-update") => (holder, "taskId", Some("task_id"), false),
+            _ => (holder, "id", None, true),
+        }
+    };
+    if doc.get(payload_span.start) != Some(&b'{') {
+        return;
+    }
+    let mut id1 = None;
+    let mut id2 = None;
+    let mut ctx1 = None;
+    let mut ctx2 = None;
+    let mut status_span = None;
+    let _ = spans::scan(doc, payload_span.start, |m| {
+        if m.is(k1) {
+            id1 = Some(m.value());
+        } else if k2.is_some_and(|k| m.is(k)) {
+            id2 = Some(m.value());
+        } else if m.is("contextId") {
+            ctx1 = Some(m.value());
+        } else if m.is("context_id") {
+            ctx2 = Some(m.value());
+        } else if m.is("status") {
+            status_span = Some(m.value());
+        }
+    });
+    let id = id1
+        .and_then(|s| json::decode_string(s.of(doc)))
+        .or_else(|| id2.and_then(|s| json::decode_string(s.of(doc))));
+    if (has_status || id.is_some()) && seen.context.is_none() {
+        seen.context = ctx1
+            .and_then(|s| json::decode_string(s.of(doc)))
+            .or_else(|| ctx2.and_then(|s| json::decode_string(s.of(doc))))
+            .map(Cow::into_owned);
+    }
+    if has_status && seen.state.is_none() {
+        if let Some(st) = status_span {
+            seen.state = json::last_member(doc, st.start, "state")
+                .and_then(|s| json::decode_string(s.of(doc)))
+                .and_then(|s| state_word(&s));
+        }
+    }
+    if let Some(id) = id {
+        if seen.id.is_none() {
+            seen.id = Some(id.into_owned());
+        }
+    }
+}
+
+fn plan_payload(doc: &[u8], holder: Span, ids: &mut Ids, edits: &mut CallerEdits) {
+    if doc.get(holder.start) != Some(&b'{') {
+        return;
+    }
+    let mut task_span = None;
+    let mut status_update_span = None;
+    let mut artifact_update_span = None;
+    let mut message_span = None;
+    let mut kind_span = None;
+    let mut loose_id = None;
+    if spans::scan(doc, holder.start, |m| {
+        if m.is("task") {
+            task_span = Some(m.value());
+        } else if m.is("statusUpdate") {
+            status_update_span = Some(m.value());
+        } else if m.is("artifactUpdate") {
+            artifact_update_span = Some(m.value());
+        } else if m.is("message") {
+            message_span = Some(m.value());
+        } else if m.is("kind") {
+            kind_span = Some(m.value());
+        } else if m.is("id") {
+            loose_id = Some(m.value());
+        }
+    })
+    .is_none()
+    {
+        return;
+    }
+    if let Some(task) = task_span {
+        plan_task_object(doc, task, ids, edits);
+        return;
+    }
+    if let Some(update) = status_update_span {
+        plan_status_update(doc, update, ids, edits);
+        return;
+    }
+    if let Some(update) = artifact_update_span {
+        plan_status_update(doc, update, ids, edits);
+        plan_task_slot(doc, loose_id, ids, edits);
+        return;
+    }
+    if let Some(message) = message_span {
+        plan_standalone_message(doc, message, ids, edits);
+        plan_task_slot(doc, loose_id, ids, edits);
+        return;
+    }
+    match kind_span
+        .and_then(|s| json::decode_string(s.of(doc)))
+        .as_deref()
+    {
+        Some("status-update") => plan_status_update(doc, holder, ids, edits),
         Some("artifact-update") => {
-            status_update(holder, ids);
-            loose(holder, ids);
+            plan_status_update(doc, holder, ids, edits);
+            plan_task_slot(doc, loose_id, ids, edits);
         }
         Some("message") => {
-            standalone_message(holder, ids);
-            loose(holder, ids);
+            plan_standalone_message(doc, holder, ids, edits);
+            plan_task_slot(doc, loose_id, ids, edits);
         }
-        _ => task_object(holder, ids),
+        _ => plan_task_object(doc, holder, ids, edits),
     }
 }
 
 // Once `ids.far` is bound, never rewrite a different upstream task ID into `ids.ours`.
-fn task_slot(slot: Option<&mut Value>, ids: &mut Ids) {
+fn plan_task_slot(doc: &[u8], slot: Option<Span>, ids: &mut Ids, edits: &mut CallerEdits) {
     let Some(slot) = slot else {
         return;
     };
-    let Some(text) = slot.as_str().filter(|text| !text.is_empty()) else {
+    let Some(text) = json::decode_string(slot.of(doc)).filter(|text| !text.is_empty()) else {
         return;
     };
     match ids.far.as_deref() {
-        None => ids.far = Some(text.to_owned()),
-        Some(expected) if expected != text => return,
+        None => ids.far = Some(text.into_owned()),
+        Some(expected) if expected != text.as_ref() => return,
         Some(_) => {}
     }
-    *slot = Value::from(ids.ours.as_str());
+    edits.replace_with_ours.push(slot.start);
 }
 
-fn context_slot(slot: Option<&mut Value>, ids: &Ids) {
-    if let Some(slot) = slot.filter(|slot| slot.as_str().is_some_and(|text| ids.far_is(text))) {
-        *slot = Value::from(ids.ours.as_str());
+fn plan_context_slot(doc: &[u8], slot: Option<Span>, ids: &Ids, edits: &mut CallerEdits) {
+    if let Some(slot) =
+        slot.filter(|slot| json::decode_string(slot.of(doc)).is_some_and(|text| ids.far_is(&text)))
+    {
+        edits.replace_with_ours.push(slot.start);
     }
 }
 
-fn loose(holder: &mut Value, ids: &mut Ids) {
-    task_slot(holder.get_mut("id"), ids);
-}
-
-fn task_object(task: &mut Value, ids: &mut Ids) {
-    task_slot(task.get_mut("id"), ids);
-    context_slot(task.get_mut("contextId"), ids);
-    if let Some(message) = task.get_mut("status").and_then(|s| s.get_mut("message")) {
-        message_object(message, ids);
+fn plan_task_object(doc: &[u8], task: Span, ids: &mut Ids, edits: &mut CallerEdits) {
+    if doc.get(task.start) != Some(&b'{') {
+        return;
     }
-    if let Some(history) = task.get_mut("history").and_then(Value::as_array_mut) {
-        for message in history.iter_mut() {
-            message_object(message, ids);
+    let mut id_span = None;
+    let mut ctx_span = None;
+    let mut status_span = None;
+    let mut history_span = None;
+    let _ = spans::scan(doc, task.start, |m| {
+        if m.is("id") {
+            id_span = Some(m.value());
+        } else if m.is("contextId") {
+            ctx_span = Some(m.value());
+        } else if m.is("status") {
+            status_span = Some(m.value());
+        } else if m.is("history") {
+            history_span = Some(m.value());
+        }
+    });
+    plan_task_slot(doc, id_span, ids, edits);
+    plan_context_slot(doc, ctx_span, ids, edits);
+    if let Some(st) = status_span {
+        if let Some(msg) = json::last_member(doc, st.start, "message") {
+            plan_message_object(doc, msg, ids, edits);
         }
     }
+    if let Some(history) = history_span {
+        let _ = json::for_each_array(doc, history.start, |msg| {
+            plan_message_object(doc, msg, ids, edits);
+        });
+    }
 }
 
-fn status_update(update: &mut Value, ids: &mut Ids) {
-    task_slot(update.get_mut("taskId"), ids);
-    context_slot(update.get_mut("contextId"), ids);
-    if let Some(message) = update.get_mut("status").and_then(|s| s.get_mut("message")) {
-        message_object(message, ids);
+fn plan_status_update(doc: &[u8], update: Span, ids: &mut Ids, edits: &mut CallerEdits) {
+    if doc.get(update.start) != Some(&b'{') {
+        return;
+    }
+    let mut task_id_span = None;
+    let mut ctx_span = None;
+    let mut status_span = None;
+    let _ = spans::scan(doc, update.start, |m| {
+        if m.is("taskId") {
+            task_id_span = Some(m.value());
+        } else if m.is("contextId") {
+            ctx_span = Some(m.value());
+        } else if m.is("status") {
+            status_span = Some(m.value());
+        }
+    });
+    plan_task_slot(doc, task_id_span, ids, edits);
+    plan_context_slot(doc, ctx_span, ids, edits);
+    if let Some(st) = status_span {
+        if let Some(msg) = json::last_member(doc, st.start, "message") {
+            plan_message_object(doc, msg, ids, edits);
+        }
     }
 }
 
 // A standalone message may bind `ids.far`; nested/history messages only translate references to the selected task.
-fn standalone_message(message: &mut Value, ids: &mut Ids) {
-    if ids.far.is_none() {
-        ids.far = message
-            .get("taskId")
-            .or_else(|| message.get("task_id"))
-            .and_then(|value| value.as_str())
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
+fn plan_standalone_message(doc: &[u8], message: Span, ids: &mut Ids, edits: &mut CallerEdits) {
+    if doc.get(message.start) != Some(&b'{') {
+        return;
     }
-    message_object(message, ids);
+    if ids.far.is_none() {
+        let mut camel = None;
+        let mut snake = None;
+        let _ = spans::scan(doc, message.start, |m| {
+            if m.is("taskId") {
+                camel = Some(m.value());
+            } else if m.is("task_id") {
+                snake = Some(m.value());
+            }
+        });
+        ids.far = camel
+            .or(snake)
+            .and_then(|span| json::decode_string(span.of(doc)))
+            .filter(|id| !id.is_empty())
+            .map(Cow::into_owned);
+    }
+    plan_message_object(doc, message, ids, edits);
 }
 
-fn message_object(message: &mut Value, ids: &Ids) {
-    let Some(fields) = message.as_object_mut() else {
+fn plan_message_object(doc: &[u8], message: Span, ids: &Ids, edits: &mut CallerEdits) {
+    if doc.get(message.start) != Some(&b'{') {
         return;
-    };
+    }
+    let mut last_camel = None;
+    let mut last_snake = None;
+    let _ = spans::scan(doc, message.start, |m| {
+        if m.is("taskId") {
+            last_camel = Some(m.value());
+        } else if m.is("task_id") {
+            last_snake = Some(m.value());
+        }
+    });
     // If the nested task used its own private id for its context, omit that reference as well.
-    let private_task = fields
-        .get("taskId")
-        .or_else(|| fields.get("task_id"))
-        .and_then(|value| value.as_str())
-        .filter(|id| !id.is_empty() && !ids.far_is(id))
-        .map(str::to_owned);
-    fields.retain(|key, slot| {
-        match key {
-            "taskId" | "task_id" => match slot.as_str() {
-                Some("") => {}
-                Some(id) if ids.far_is(id) => *slot = Value::from(ids.ours.as_str()),
-                _ => return false,
-            },
-            "contextId" | "context_id" => {
-                if private_task
-                    .as_deref()
-                    .is_some_and(|id| slot.as_str() == Some(id))
-                {
-                    return false;
-                }
-                context_slot(Some(slot), ids);
+    let private_task = last_camel
+        .or(last_snake)
+        .and_then(|span| json::decode_string(span.of(doc)))
+        .filter(|id| !id.is_empty() && !ids.far_is(id));
+
+    let _ = spans::scan(doc, message.start, |m| {
+        if m.is("taskId") || m.is("task_id") {
+            match json::decode_string(m.value().of(doc)) {
+                Some(ref s) if s.is_empty() => {}
+                Some(ref s) if ids.far_is(s) => edits.replace_with_ours.push(m.value_start),
+                _ => edits.remove_member.push(m.key_start),
             }
-            "referenceTaskIds" | "reference_task_ids" => {
-                let Some(refs) = slot.as_array_mut() else {
-                    return false;
-                };
-                refs.retain_mut(|reference| {
-                    if reference.as_str().is_some_and(|id| ids.far_is(id)) {
-                        *reference = Value::from(ids.ours.as_str());
-                        true
-                    } else {
-                        false
+        } else if m.is("contextId") || m.is("context_id") {
+            if let Some(ref s) = json::decode_string(m.value().of(doc)) {
+                if private_task.as_deref().is_some_and(|id| id == s.as_ref()) {
+                    edits.remove_member.push(m.key_start);
+                } else if ids.far_is(s) {
+                    edits.replace_with_ours.push(m.value_start);
+                }
+            }
+        } else if m.is("referenceTaskIds") || m.is("reference_task_ids") {
+            if doc.get(m.value_start) != Some(&b'[') {
+                edits.remove_member.push(m.key_start);
+            } else {
+                let mut count = 0usize;
+                let _ = json::for_each_array(doc, m.value_start, |el| {
+                    if json::decode_string(el.of(doc)).is_some_and(|s| ids.far_is(&s)) {
+                        count += 1;
                     }
                 });
+                edits.replace_refs.push((m.value_start, count));
             }
-            _ => {}
         }
-        true
     });
+}
+
+const INLINE_CANONICAL_MEMBERS: usize = 16;
+
+struct CanonicalMembers<'a> {
+    inline: [(Cow<'a, str>, Span); INLINE_CANONICAL_MEMBERS],
+    inline_len: usize,
+    overflow: Vec<(Cow<'a, str>, Span)>,
+}
+
+impl<'a> CanonicalMembers<'a> {
+    fn new() -> Self {
+        Self {
+            inline: [const { (Cow::Borrowed(""), Span::new(0, 0)) }; INLINE_CANONICAL_MEMBERS],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        if self.overflow.is_empty() {
+            self.inline_len
+        } else {
+            self.overflow.len()
+        }
+    }
+
+    fn push(&mut self, key: Cow<'a, str>, span: Span) {
+        if !self.overflow.is_empty() {
+            self.overflow.push((key, span));
+            return;
+        }
+        if self.inline_len < INLINE_CANONICAL_MEMBERS {
+            self.inline[self.inline_len] = (key, span);
+            self.inline_len += 1;
+            return;
+        }
+        self.overflow.reserve(INLINE_CANONICAL_MEMBERS * 2);
+        for slot in &mut self.inline[..self.inline_len] {
+            let moved = std::mem::replace(slot, (Cow::Borrowed(""), Span::new(0, 0)));
+            self.overflow.push(moved);
+        }
+        self.inline_len = 0;
+        self.overflow.push((key, span));
+    }
+
+    fn sort_from(&mut self, base: usize) {
+        let slice = if self.overflow.is_empty() {
+            &mut self.inline[base..self.inline_len]
+        } else {
+            &mut self.overflow[base..]
+        };
+        slice.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+    }
+
+    fn get(&self, idx: usize) -> (&str, Span) {
+        let entry = if self.overflow.is_empty() {
+            &self.inline[idx]
+        } else {
+            &self.overflow[idx]
+        };
+        (entry.0.as_ref(), entry.1)
+    }
+
+    fn truncate(&mut self, base: usize) {
+        if self.overflow.is_empty() {
+            for slot in &mut self.inline[base..self.inline_len] {
+                *slot = (Cow::Borrowed(""), Span::new(0, 0));
+            }
+            self.inline_len = base;
+        } else {
+            self.overflow.truncate(base);
+        }
+    }
+}
+
+fn write_canonical<'a>(
+    doc: &'a [u8],
+    at: usize,
+    edits: &CallerEdits,
+    ours: &str,
+    members: &mut CanonicalMembers<'a>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let start = json::skip_ws(doc, at);
+    if edits.replaces_with_ours(start) {
+        json::quote_bytes_into(out, ours);
+        return Some(());
+    }
+    if let Some(count) = edits.replaces_refs(start) {
+        out.push(b'[');
+        for i in 0..count {
+            if i > 0 {
+                out.push(b',');
+            }
+            json::quote_bytes_into(out, ours);
+        }
+        out.push(b']');
+        return Some(());
+    }
+    match *doc.get(start)? {
+        b'{' => {
+            let base = members.len();
+            let mut ok = true;
+            spans::scan(doc, start, |m| {
+                if edits.removes_member(m.key_start) {
+                    return;
+                }
+                match json::decode_string(m.raw_key) {
+                    Some(key) => members.push(key, m.value()),
+                    None => ok = false,
+                }
+            })?;
+            if !ok {
+                members.truncate(base);
+                return None;
+            }
+            members.sort_from(base);
+            let end = members.len();
+            out.push(b'{');
+            for idx in base..end {
+                if idx > base {
+                    out.push(b',');
+                }
+                let val_start = {
+                    let (key, span) = members.get(idx);
+                    json::quote_bytes_into(out, key);
+                    out.push(b':');
+                    span.start
+                };
+                if write_canonical(doc, val_start, edits, ours, members, out).is_none() {
+                    members.truncate(base);
+                    return None;
+                }
+            }
+            members.truncate(base);
+            out.push(b'}');
+            Some(())
+        }
+        b'[' => {
+            out.push(b'[');
+            let mut first = true;
+            json::try_for_each_array(doc, start, |el| {
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                write_canonical(doc, el.start, edits, ours, members, out).ok_or(())
+            })
+            .ok()??;
+            out.push(b']');
+            Some(())
+        }
+        b'"' => {
+            let end = spans::string_end(doc, start)?;
+            let raw = doc.get(start..end)?;
+            let inner = raw.get(1..raw.len().checked_sub(1)?)?;
+            if memchr::memchr(b'\\', inner).is_none() {
+                out.extend_from_slice(raw);
+            } else {
+                let decoded = json::decode_string(raw)?;
+                json::quote_bytes_into(out, &decoded);
+            }
+            Some(())
+        }
+        b't' | b'f' | b'n' => {
+            let end = spans::value_end(doc, start)?;
+            out.extend_from_slice(doc.get(start..end)?);
+            Some(())
+        }
+        _ => {
+            let end = spans::value_end(doc, start)?;
+            json::write_canonical_number(doc.get(start..end)?, out)
+        }
+    }
 }
 
 pub(crate) fn chain_key(task: &str) -> String {
@@ -829,8 +1272,9 @@ pub(crate) fn event_kind(from: Option<&str>, state: &str) -> &'static str {
 
 // Length-prefixed (u32 BE) fields prevent field-boundary smuggling in the sealed event chain.
 pub(crate) fn event_entry(ts: u64, kind: &str, context: &str, agent: &str, state: &str) -> Vec<u8> {
-    let ts = ts.to_string();
-    let fields = [ts.as_str(), kind, context, agent, state];
+    let mut ts_buf = [0u8; 20];
+    let ts = json::format_u64(ts, &mut ts_buf);
+    let fields = [ts, kind, context, agent, state];
     let mut out = Vec::with_capacity(fields.iter().map(|f| 4 + f.len()).sum());
     for field in fields {
         let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
