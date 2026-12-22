@@ -328,6 +328,17 @@ fn matches_admitted_task(root: &Value, op: Op, rpc: bool, admitted: Option<&str>
         if ids.any(|id| id != first) {
             return false;
         }
+        // The agent may read another selector than the one admitted here, so none may name another task. On a
+        // push-config verb `id` and `name` can be the config's own.
+        if !op.is_push_config()
+            && (members(params, "taskId")
+                .any(|value| !value.is_null() && value.as_str() != admitted)
+                || members(params, "name")
+                    .filter_map(|value| value.as_str().and_then(proto::task_of_name))
+                    .any(|task| Some(task) != admitted))
+        {
+            return false;
+        }
         if first.is_some() {
             return first == admitted;
         }
@@ -644,11 +655,10 @@ pub(crate) fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
 }
 
 pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids, seen: Option<&mut Seen>) -> Vec<u8> {
-    let Ok(text) = std::str::from_utf8(event) else {
-        return event.to_vec();
-    };
+    // An SSE reader replaces invalid bytes and still reads the event, so its ids are rewritten all the same.
+    let text = String::from_utf8_lossy(event);
     let mut data: Option<Cow<'_, str>> = None;
-    for line in sse_lines(text) {
+    for line in sse_lines(&text) {
         if let Some(part) = line.strip_prefix("data:") {
             let part = part.strip_prefix(' ').unwrap_or(part);
             match data.as_mut() {
@@ -666,7 +676,7 @@ pub(crate) fn event_to_caller(event: &[u8], ids: &mut Ids, seen: Option<&mut See
     };
     let mut out = Vec::with_capacity(event.len() + json.len());
     let mut stated = false;
-    for line in sse_lines(text) {
+    for line in sse_lines(&text) {
         if line.starts_with("data:") {
             if !stated {
                 out.extend_from_slice(b"data: ");
@@ -843,12 +853,12 @@ fn plan_payload(doc: &[u8], holder: Span, ids: &mut Ids, edits: &mut CallerEdits
     }
     if let Some(update) = artifact_update_span {
         plan_status_update(doc, update, ids, edits);
-        plan_task_slot(doc, loose_id, ids, edits);
+        plan_ids(doc, holder, &[loose_id], &["id"], ids, edits);
         return;
     }
     if let Some(message) = message_span {
         plan_standalone_message(doc, message, ids, edits);
-        plan_task_slot(doc, loose_id, ids, edits);
+        plan_ids(doc, holder, &[loose_id], &["id"], ids, edits);
         return;
     }
     match kind_span
@@ -858,38 +868,42 @@ fn plan_payload(doc: &[u8], holder: Span, ids: &mut Ids, edits: &mut CallerEdits
         Some("status-update") => plan_status_update(doc, holder, ids, edits),
         Some("artifact-update") => {
             plan_status_update(doc, holder, ids, edits);
-            plan_task_slot(doc, loose_id, ids, edits);
+            plan_ids(doc, holder, &[loose_id], &["id"], ids, edits);
         }
         Some("message") => {
             plan_standalone_message(doc, holder, ids, edits);
-            plan_task_slot(doc, loose_id, ids, edits);
+            plan_ids(doc, holder, &[loose_id], &["id"], ids, edits);
         }
         _ => plan_task_object(doc, holder, ids, edits),
     }
 }
 
-// Once `ids.far` is bound, never rewrite a different upstream task ID into `ids.ours`.
-fn plan_task_slot(doc: &[u8], slot: Option<Span>, ids: &mut Ids, edits: &mut CallerEdits) {
-    let Some(slot) = slot else {
-        return;
-    };
-    let Some(text) = json::decode_string(slot.of(doc)).filter(|text| !text.is_empty()) else {
-        return;
-    };
-    match ids.far.as_deref() {
-        None => ids.far = Some(text.into_owned()),
-        Some(expected) if expected != text.as_ref() => return,
-        Some(_) => {}
+// Binds `ids.far` on first sight from the first of `selectors` that names a task, then rewrites every occurrence of
+// `names` in `holder` that states it, repeats included. Once `ids.far` is bound, a different upstream task ID is
+// never rewritten into `ids.ours`.
+fn plan_ids(
+    doc: &[u8],
+    holder: Span,
+    selectors: &[Option<Span>],
+    names: &[&str],
+    ids: &mut Ids,
+    edits: &mut CallerEdits,
+) {
+    if ids.far.is_none() {
+        ids.far = selectors
+            .iter()
+            .flatten()
+            .filter_map(|span| json::decode_string(span.of(doc)))
+            .find(|id| !id.is_empty())
+            .map(Cow::into_owned);
     }
-    edits.replace_with_ours.push(slot.start);
-}
-
-fn plan_context_slot(doc: &[u8], slot: Option<Span>, ids: &Ids, edits: &mut CallerEdits) {
-    if let Some(slot) =
-        slot.filter(|slot| json::decode_string(slot.of(doc)).is_some_and(|text| ids.far_is(&text)))
-    {
-        edits.replace_with_ours.push(slot.start);
-    }
+    let _ = spans::scan(doc, holder.start, |m| {
+        if names.iter().any(|name| m.is(name))
+            && json::decode_string(m.value().of(doc)).is_some_and(|text| ids.far_is(&text))
+        {
+            edits.replace_with_ours.push(m.value_start);
+        }
+    });
 }
 
 fn plan_task_object(doc: &[u8], task: Span, ids: &mut Ids, edits: &mut CallerEdits) {
@@ -897,22 +911,19 @@ fn plan_task_object(doc: &[u8], task: Span, ids: &mut Ids, edits: &mut CallerEdi
         return;
     }
     let mut id_span = None;
-    let mut ctx_span = None;
     let mut status_span = None;
     let mut history_span = None;
     let _ = spans::scan(doc, task.start, |m| {
         if m.is("id") {
             id_span = Some(m.value());
-        } else if m.is("contextId") {
-            ctx_span = Some(m.value());
         } else if m.is("status") {
             status_span = Some(m.value());
         } else if m.is("history") {
             history_span = Some(m.value());
         }
     });
-    plan_task_slot(doc, id_span, ids, edits);
-    plan_context_slot(doc, ctx_span, ids, edits);
+    let names = ["id", "contextId", "context_id"];
+    plan_ids(doc, task, &[id_span], &names, ids, edits);
     if let Some(st) = status_span {
         if let Some(msg) = json::last_member(doc, st.start, "message") {
             plan_message_object(doc, msg, ids, edits);
@@ -929,20 +940,20 @@ fn plan_status_update(doc: &[u8], update: Span, ids: &mut Ids, edits: &mut Calle
     if doc.get(update.start) != Some(&b'{') {
         return;
     }
-    let mut task_id_span = None;
-    let mut ctx_span = None;
+    let mut camel = None;
+    let mut snake = None;
     let mut status_span = None;
     let _ = spans::scan(doc, update.start, |m| {
         if m.is("taskId") {
-            task_id_span = Some(m.value());
-        } else if m.is("contextId") {
-            ctx_span = Some(m.value());
+            camel = Some(m.value());
+        } else if m.is("task_id") {
+            snake = Some(m.value());
         } else if m.is("status") {
             status_span = Some(m.value());
         }
     });
-    plan_task_slot(doc, task_id_span, ids, edits);
-    plan_context_slot(doc, ctx_span, ids, edits);
+    let names = ["taskId", "task_id", "contextId", "context_id"];
+    plan_ids(doc, update, &[camel, snake], &names, ids, edits);
     if let Some(st) = status_span {
         if let Some(msg) = json::last_member(doc, st.start, "message") {
             plan_message_object(doc, msg, ids, edits);

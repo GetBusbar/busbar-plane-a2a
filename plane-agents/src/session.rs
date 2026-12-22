@@ -42,6 +42,9 @@ const ERR_REWRITE_NOT_APPLIED: u16 = 7045;
 const ERR_REWRITE_UNREADABLE: u16 = 7046;
 const TASK_REWRITE_REFUSAL: &str = "the request could not be rewritten for the agent";
 const ERR_PUSH_MINT: u16 = 7050;
+// Consecutive lost commits after which a call stops reading its row again: a store that refuses every commit must
+// not keep the exchange going.
+const RELOADS_MAX: u32 = 3;
 const CHECK_GATE: u32 = 1;
 const CHECK_VERIFY: u32 = 2;
 const CHECK_RESIGHTED: u32 = 3;
@@ -114,6 +117,10 @@ pub struct Call {
     record_check: u32,
     pending_state: Option<&'static str>,
     pending_records: std::collections::BTreeMap<u32, PendingRecord>,
+    // A lost commit's row is being read again; `unrecorded` is the newest observation waiting for it.
+    refreshing: bool,
+    reloads: u32,
+    unrecorded: task::Seen,
     upstream_json: bool,
     ids: Option<task::Ids>,
     withheld: Vec<u8>,
@@ -1372,6 +1379,7 @@ impl A2a {
                         && (flags & plane::P_END != 0 || s.grpc_ended || s.cut)
                         && s.pending_context.is_none()
                         && s.pending_records.is_empty()
+                        && !s.refreshing
                 };
                 Ok(close)
             }
@@ -1403,6 +1411,12 @@ impl A2a {
                         )
                     })
                 })?;
+                if !s.refreshing {
+                    let seen = std::mem::take(&mut s.unrecorded);
+                    if seen.state.is_some() || seen.context.is_some() {
+                        record_event(h, s, out, seen)?;
+                    }
+                }
                 let emitted_intent = prev_stage == Stage::Delivering
                     || (prev_stage == Stage::Looking && s.op == Op::PushDelete);
                 Ok(s.stage == Stage::Answered && s.responded && !emitted_intent)
@@ -2738,6 +2752,10 @@ fn record_task(
     let (id, Some(far)) = (ids.ours.as_str(), ids.far.as_deref()) else {
         return Ok(());
     };
+    if s.refreshing {
+        follow(&mut s.unrecorded, seen);
+        return Ok(());
+    }
     let fresh = s.op.creates_task() && s.task.is_none() && !s.recorded;
     let base_state = s.pending_state.or(s.held_state);
     let moved = ended
@@ -2865,6 +2883,47 @@ fn record_task(
         s.context_basis = None;
         return Ok(());
     }
+    Ok(())
+}
+
+// Moves `last` on to what `seen` adds; a finished task stays finished.
+fn follow(last: &mut task::Seen, seen: task::Seen) {
+    if let Some(state) = seen.state.filter(|state| task::moves(last.state, state)) {
+        last.state = Some(state);
+    }
+    if last.context.is_none() {
+        last.id = seen.id;
+        last.context = seen.context;
+    }
+}
+
+// A lost commit means another call wrote the row first. Nothing is written over it: the row is read again, and what
+// the lost commit held waits to be judged against it.
+fn reload_record(
+    s: &mut Call,
+    out: &mut dyn OutSink,
+    context: Option<String>,
+    state: Option<&'static str>,
+) -> Result<(), Fail> {
+    s.held_record = None;
+    s.context_basis = None;
+    let Some(ids) = s.ids.as_ref() else {
+        return Ok(());
+    };
+    if !s.refreshing {
+        if s.reloads == RELOADS_MAX {
+            return Ok(());
+        }
+        out.lookup(plane::LK_CALLER, 1, task::record_key(&ids.ours).as_bytes())?;
+        s.reloads += 1;
+        s.refreshing = true;
+    }
+    let lost = task::Seen {
+        id: ids.far.clone(),
+        context,
+        state,
+    };
+    follow(&mut s.unrecorded, lost);
     Ok(())
 }
 
@@ -3015,8 +3074,8 @@ fn end_broken(
     }
     out.end()?;
     report_usage(s, out)?;
-    let ended = s.op.creates_task().then_some("failed");
-    record_task(h, s, out, task::Seen::default(), ended)
+    // Losing the agent says nothing about its task: the row keeps the state the agent last stated.
+    record_task(h, s, out, task::Seen::default(), None)
 }
 
 fn relay_events(h: &impl HostExt, s: &mut Call, out: &mut dyn OutSink) -> Result<(), Fail> {
@@ -3127,15 +3186,17 @@ impl A2a {
         let mut hit: Option<task::Held> = None;
         let mut granted: Option<bool> = None;
         let mut answered: Vec<(u32, bool)> = Vec::new();
+        let reloaded = s.refreshing && flags & plane::P_LOOKUP != 0;
         for answer in Answers::new(bytes).flatten() {
             match answer {
                 Answer::LookupHit { key, value, .. } => {
                     if let Some(held) = task::held(value) {
                         // CAS must compare against the exact stored bytes, including legacy state spellings.
-                        let active_basis = (s.stage == Stage::Looking
+                        let active_basis = ((s.stage == Stage::Looking || reloaded)
                             && !held.state.is_some_and(task::is_terminal)
                             && s.task
                                 .as_deref()
+                                .or_else(|| s.ids.as_ref().map(|ids| ids.ours.as_str()))
                                 .is_some_and(|id| key == task::record_key(id).as_bytes()))
                         .then(|| [key, value].concat());
                         s.context_basis = active_basis
@@ -3157,7 +3218,11 @@ impl A2a {
                         if outcome == APPLIED && proposed.is_some() {
                             s.held_context = proposed;
                             s.held_record = proposed_record;
+                            s.reloads = 0;
+                        } else if s.op.streams() {
+                            reload_record(s, out, proposed, None)?;
                         } else {
+                            // A unary answer states no later state, so its row is not needed again.
                             s.held_record = None;
                             s.context_basis = None;
                         }
@@ -3179,9 +3244,9 @@ impl A2a {
                             if s.held_context.is_none() {
                                 s.held_context = pending.context;
                             }
+                            s.reloads = 0;
                         } else {
-                            s.held_record = None;
-                            s.context_basis = None;
+                            reload_record(s, out, pending.context, pending.state)?;
                         }
                         if s.pending_records.is_empty() {
                             s.pending_state = None;
@@ -3196,6 +3261,13 @@ impl A2a {
                     answered.push((check, g == 1));
                 }
                 _ => {}
+            }
+        }
+        if reloaded {
+            s.refreshing = false;
+            // The row is gone or its task has ended: nothing more is written to it.
+            if s.held_record.is_none() {
+                s.unrecorded = task::Seen::default();
             }
         }
         match s.stage {

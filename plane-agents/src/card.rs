@@ -52,8 +52,8 @@ struct ProtectedResource<'a> {
 }
 
 pub(crate) fn protected_resource(public_url: &str) -> Option<Vec<u8>> {
-    origin(public_url)?;
-    let resource = format!("{}{MOUNT}", public_url.trim_end_matches('/'));
+    let (scheme, authority) = origin(public_url)?;
+    let resource = format!("{}://{authority}{MOUNT}", scheme.to_ascii_lowercase());
     let document = ProtectedResource {
         bearer_methods_supported: ["header"],
         resource: resource.as_str(),

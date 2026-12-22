@@ -45,7 +45,8 @@ pub(crate) fn read_message(value: &Value) -> Message<'_> {
                             _ => Role::Other(value),
                         },
                     }),
-                    "parts" => MessageField::Parts(
+                    // A malformed member is omitted, never stated as an empty list.
+                    "parts" if value.is_array() => MessageField::Parts(
                         value
                             .as_array()
                             .into_iter()
@@ -114,7 +115,7 @@ pub(crate) fn read_task(value: &Value) -> Task<'_> {
                     "context_id" if !has_canonical_ctx => TaskField::Context(value),
                     "metadata" => TaskField::Metadata(value),
                     "status" => TaskField::Status(read_status(value)),
-                    "artifacts" => TaskField::Artifacts(
+                    "artifacts" if value.is_array() => TaskField::Artifacts(
                         value
                             .as_array()
                             .into_iter()
@@ -122,7 +123,7 @@ pub(crate) fn read_task(value: &Value) -> Task<'_> {
                             .map(read_artifact)
                             .collect(),
                     ),
-                    "history" => TaskField::History(
+                    "history" if value.is_array() => TaskField::History(
                         value
                             .as_array()
                             .into_iter()
@@ -149,7 +150,7 @@ pub(crate) fn read_artifact(value: &Value) -> Artifact<'_> {
                     "description" => ArtifactField::Description(value),
                     "metadata" => ArtifactField::Metadata(value),
                     "extensions" => ArtifactField::Extensions(value),
-                    "parts" => ArtifactField::Parts(
+                    "parts" if value.is_array() => ArtifactField::Parts(
                         value
                             .as_array()
                             .into_iter()
@@ -170,7 +171,7 @@ pub(crate) fn read_status(value: &Value) -> Status<'_> {
             .filter_map(|(name, value)| {
                 Some(match name {
                     "state" => StatusField::State(value.as_str().and_then(crate::task::state_word)),
-                    "message" => StatusField::Message(read_message(value)),
+                    "message" if value.is_object() => StatusField::Message(read_message(value)),
                     "timestamp" => StatusField::Timestamp(value),
                     _ => return None,
                 })

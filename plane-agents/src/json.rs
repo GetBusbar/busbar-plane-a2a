@@ -130,38 +130,33 @@ impl Object {
 
     pub(crate) fn insert(&mut self, key: impl Into<String>, value: impl Into<Value>) {
         let key = key.into();
-        let value = value.into();
-        let mut slot = None;
-        let mut i = 0;
-        while i < self.0.len() {
-            if self.0[i].0 == key {
-                if slot.is_none() {
-                    slot = Some(i);
-                    i += 1;
-                } else {
-                    self.0.remove(i);
-                }
-            } else {
-                i += 1;
+        let mut value = Some(value.into());
+        self.0.retain_mut(|(k, v)| {
+            if *k != key {
+                return true;
             }
-        }
-        if let Some(idx) = slot {
-            self.0[idx].1 = value;
-        } else {
+            match value.take() {
+                Some(first) => {
+                    *v = first;
+                    true
+                }
+                None => false,
+            }
+        });
+        if let Some(value) = value {
             self.0.push((key, value));
         }
     }
 
     pub(crate) fn remove(&mut self, key: &str) -> Option<Value> {
         let mut removed = None;
-        let mut i = 0;
-        while i < self.0.len() {
-            if self.0[i].0 == key {
-                removed = Some(self.0.remove(i).1);
-            } else {
-                i += 1;
+        self.0.retain_mut(|(k, v)| {
+            if k.as_str() != key {
+                return true;
             }
-        }
+            removed = Some(std::mem::take(v));
+            false
+        });
         removed
     }
 
@@ -175,9 +170,7 @@ impl PartialEq for Object {
         if self.0.len() != other.0.len() {
             return false;
         }
-        if self.0 == other.0 {
-            return true;
-        }
+        // Values compare once per level: a second comparison here would double at every depth.
         let mut a: Vec<(&str, &Value)> = self.0.iter().map(|(k, v)| (k.as_str(), v)).collect();
         let mut b: Vec<(&str, &Value)> = other.0.iter().map(|(k, v)| (k.as_str(), v)).collect();
         a.sort_by(|x, y| x.0.cmp(y.0));

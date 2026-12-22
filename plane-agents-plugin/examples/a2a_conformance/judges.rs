@@ -638,6 +638,13 @@ impl Compliance {
     }
 }
 
+// A clean exit alone is not a pass: at least one MUST check has to have run and passed.
+fn musts_passed(report: &Value) -> bool {
+    exit_of(report) == 0
+        && report["passed_must"].as_u64().is_some_and(|n| n > 0)
+        && report["failed_must"].as_array().is_some_and(Vec::is_empty)
+}
+
 fn compliance(work: &Path) -> (Legs, Counts) {
     let mut counts = serde_json::Map::new();
     let mut legs: Legs = Vec::new();
@@ -655,16 +662,12 @@ fn compliance(work: &Path) -> (Legs, Counts) {
         c.run(&dir, &format!("http://127.0.0.1:{port}"))
     })();
     let control_result = control.as_ref().map_err(Clone::clone).and_then(|report| {
-        let exit = exit_of(report);
-        if exit == 0
-            && report["passed_must"].as_u64().is_some_and(|n| n > 0)
-            && report["failed_must"].as_array().is_some_and(Vec::is_empty)
-        {
+        if musts_passed(report) {
             Ok("a2a-compliance passed its own reference agent".to_owned())
         } else {
             Err(format!(
-                "a2a-compliance against its own reference agent exited {exit}; passed MUSTs: {}; failed MUSTs: {}",
-                report["passed_must"], report["failed_must"]
+                "a2a-compliance against its own reference agent exited {}; passed MUSTs: {}; failed MUSTs: {}",
+                exit_of(report), report["passed_must"], report["failed_must"]
             ))
         }
     });
@@ -737,12 +740,13 @@ fn compliance(work: &Path) -> (Legs, Counts) {
         let run = run?;
         counts.insert("subject".to_owned(), run.clone());
         counts.insert("operator_steps_wrong".to_owned(), json!(findings));
-        if exit_of(&run) == 0 && findings.is_empty() {
+        if musts_passed(&run) && findings.is_empty() {
             Ok("a2a-compliance passed busbar".to_owned())
         } else {
             Err(format!(
-                "a2a-compliance exited {} against busbar; failed MUSTs: {}; operator steps busbar got wrong: {}",
+                "a2a-compliance exited {} against busbar; passed MUSTs: {}; failed MUSTs: {}; operator steps busbar got wrong: {}",
                 exit_of(&run),
+                run["passed_must"],
                 run.get("failed_must").map_or(String::new(), show),
                 if findings.is_empty() { "none".to_owned() } else { findings.join("; ") }
             ))
@@ -798,5 +802,20 @@ pub(crate) fn pin(suite: &str) -> Option<report::Pin<'static>> {
             commit: COMPLIANCE_REFERENCE_REF,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compliance_run_that_passed_no_must_is_not_a_pass() {
+        let clean = json!({"exit": 0, "passed_must": 1, "failed_must": []});
+        assert!(musts_passed(&clean));
+        let failed = json!({"exit": 1, "passed_must": 1, "failed_must": ["card.schema"]});
+        assert!(!musts_passed(&failed));
+        let none_ran = json!({"exit": 0, "passed_must": 0, "failed_must": []});
+        assert!(!musts_passed(&none_ran));
     }
 }

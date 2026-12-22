@@ -79,11 +79,14 @@ fn dechunk(mut raw: &[u8]) -> io::Result<Vec<u8>> {
         if size == 0 {
             return Ok(out);
         }
-        if raw.len() < size + 2 {
+        let need = size
+            .checked_add(2)
+            .ok_or_else(|| bad("a chunk size is too large"))?;
+        if raw.len() < need {
             return Err(bad("a chunk is truncated"));
         }
         out.extend_from_slice(&raw[..size]);
-        raw = &raw[size + 2..];
+        raw = &raw[need..];
     }
 }
 

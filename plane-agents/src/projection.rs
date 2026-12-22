@@ -149,7 +149,12 @@ fn decoded(text: &str) -> Option<Cow<'_, str>> {
     let mut at = first;
     while let Some(&b) = bytes.get(at) {
         if b == b'%' {
-            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            // `from_str_radix` also takes a sign, which is no hex digit.
+            let hex = bytes.get(at + 1..at + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let hex = std::str::from_utf8(hex).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             at += 3;
         } else {
@@ -267,7 +272,9 @@ pub(crate) fn with_params(binding: Binding, body: &[u8], params: &Params<'_>) ->
             let mut out = Vec::with_capacity(body.len() + params.text().len());
             match json::last_member(body, 0, "params") {
                 Some(span) => {
-                    if !json::is_object_bytes(span.of(body)) {
+                    // An earlier repeat would travel beside the rewritten member, unread by the hook.
+                    let repeated = json::unique_member(body, 0, "params").is_none();
+                    if repeated || !json::is_object_bytes(span.of(body)) {
                         return None;
                     }
                     out.extend_from_slice(&body[..span.start]);

@@ -125,6 +125,10 @@ pub(crate) fn parse_rpc_with(
     if let Some(fail) = unsupported(op) {
         return Err(fail.with_id(id));
     }
+    // Hooks and rewrites read one `params`; a repeat would reach the agent unread.
+    if json::members(root, "params").nth(1).is_some() {
+        return Err(RpcFail::invalid_params("the request repeats params").with_id(id));
+    }
     let params = root.get("params");
     // A push-config verb names its task as `taskId` (v1.0, and v0.3's `set`), where `id` is the config's own id;
     // v0.3's `get`/`list`/`delete` name it as `id`. Every other task verb names it as `id` or a resource name.

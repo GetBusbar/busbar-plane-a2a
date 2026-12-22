@@ -225,7 +225,7 @@ impl Paths {
     }
 }
 
-// Extracts an absolute `http`/`https` URL path, rejecting `..` traversal segments and non-printable ASCII.
+// Extracts an absolute `http`/`https` URL path, rejecting traversal (literal or encoded) and non-printable ASCII.
 pub(crate) fn interface_path(url: &str) -> Option<&str> {
     let (scheme, rest) = url.split_once("://")?;
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
@@ -238,10 +238,32 @@ pub(crate) fn interface_path(url: &str) -> Option<&str> {
     }
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let printable = path.bytes().all(|b| b.is_ascii_graphic());
-    if !printable || path.split('/').any(|segment| segment == "..") {
+    if !printable || may_climb(path.as_bytes()) {
         return None;
     }
     Some(path)
+}
+
+// Whether an upstream that decodes or normalizes the path could leave the directory it names: a `..` segment in
+// any spelling, or a separator the textual prefix check in `dial_base` cannot see.
+fn may_climb(path: &[u8]) -> bool {
+    path.contains(&b'\\')
+        || path
+            .windows(3)
+            .any(|w| w.eq_ignore_ascii_case(b"%2f") || w.eq_ignore_ascii_case(b"%5c"))
+        || path.split(|b| *b == b'/').any(is_parent_segment)
+}
+
+fn is_parent_segment(mut segment: &[u8]) -> bool {
+    let mut dots = 0usize;
+    while !segment.is_empty() {
+        segment = match segment {
+            [b'.', rest @ ..] | [b'%', b'2', b'e' | b'E', rest @ ..] => rest,
+            _ => return false,
+        };
+        dots += 1;
+    }
+    dots == 2
 }
 
 // Accepts the card's declared path only when confined under the registration's configured `base` path.
@@ -1405,6 +1427,22 @@ fn extra(value: &Value, known: &[&str]) -> bool {
     !value.is_object() || members(value).any(|(name, _)| !known.contains(&name))
 }
 
+fn not_text(value: &Value, name: &str) -> bool {
+    value.get(name).is_some_and(|v| v.as_str().is_none())
+}
+
+// File content `output_part` does not carry: unknown or ill-typed members, and a name or media type the part's
+// own member shadows.
+fn unread_file(part: &Value) -> bool {
+    const KNOWN: [&str; 4] = ["bytes", "uri", "name", "mimeType"];
+    part.get("file").is_some_and(|file| {
+        extra(file, &KNOWN)
+            || KNOWN.iter().any(|name| not_text(file, name))
+            || (file.get("name").is_some() && part.get("filename").is_some())
+            || (file.get("mimeType").is_some() && part.get("mediaType").is_some())
+    })
+}
+
 fn unread_parts(value: &Value) -> bool {
     value
         .get("parts")
@@ -1423,7 +1461,10 @@ fn unread_parts(value: &Value) -> bool {
                         "filename",
                         "mediaType",
                     ],
-                ) || p.get("kind").is_some_and(|k| k.as_str().is_none())
+                ) || ["kind", "filename", "mediaType"]
+                    .iter()
+                    .any(|name| not_text(p, name))
+                    || unread_file(p)
                     || (p.get("text").is_some() || p.get("data").is_some())
                         && (p.get("filename").is_some() || p.get("mediaType").is_some())
             })
