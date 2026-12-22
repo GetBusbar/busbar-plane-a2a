@@ -1,0 +1,85 @@
+{
+  "target": "http://127.0.0.1:21230/",
+  "specVersion": "1.0",
+  "startedAt": "2026-11-23T01:26:46.642Z",
+  "finishedAt": "2026-11-23T01:26:46.681Z",
+  "checks": [
+    {
+      "id": "card.reachable",
+      "title": "Agent card reachable at /.well-known/agent-card.json",
+      "severity": "must",
+      "status": "pass",
+      "durationMs": 27.7063,
+      "category": "card",
+      "specRef": {
+        "section": "Agent Card Discovery",
+        "url": "https://a2a-protocol.org/latest/specification/#agent-card-discovery"
+      }
+    },
+    {
+      "id": "card.json",
+      "title": "Agent card body is valid JSON",
+      "severity": "must",
+      "status": "pass",
+      "durationMs": 1.7316299999999956,
+      "category": "card",
+      "specRef": {
+        "section": "Agent Card",
+        "url": "https://a2a-protocol.org/latest/specification/#agent-card"
+      }
+    },
+    {
+      "id": "card.schema",
+      "title": "Agent card conforms to A2A schema",
+      "severity": "must",
+      "status": "fail",
+      "message": "url: Invalid input: expected string, received undefined",
+      "evidence": [
+        {
+          "expected": "string",
+          "code": "invalid_type",
+          "path": [
+            "url"
+          ],
+          "message": "Invalid input: expected string, received undefined"
+        }
+      ],
+      "durationMs": 3.2402800000000127,
+      "category": "card",
+      "specRef": {
+        "section": "Agent Card Schema",
+        "url": "https://a2a-protocol.org/latest/specification/#agent-card"
+      }
+    },
+    {
+      "id": "card.contentType",
+      "title": "Content-Type is application/json",
+      "severity": "should",
+      "status": "pass",
+      "message": "got application/json",
+      "durationMs": 0,
+      "category": "card",
+      "specRef": {
+        "section": "Agent Card Discovery",
+        "url": "https://a2a-protocol.org/latest/specification/#agent-card-discovery"
+      }
+    },
+    {
+      "id": "sec.card.fetch",
+      "title": "Agent card parsed for security checks",
+      "severity": "info",
+      "status": "skip",
+      "message": "card did not parse, nothing to probe",
+      "durationMs": 1.8341700000000003,
+      "category": "security"
+    }
+  ],
+  "summary": {
+    "total": 5,
+    "pass": 3,
+    "fail": 1,
+    "warn": 0,
+    "skip": 1,
+    "tier": "NON_COMPLIANT"
+  }
+}
