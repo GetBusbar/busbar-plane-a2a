@@ -24,6 +24,7 @@ crate-type = ["rlib"]
 [dependencies]
 agui-sdk = { workspace = true }
 busbar-plugin-sdk = { workspace = true }
+memchr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

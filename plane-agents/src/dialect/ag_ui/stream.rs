@@ -78,13 +78,10 @@ impl<'a> RunSubmission<'a> {
         // The SDK's compatibility boundary drops a message whose role it does not know, but the backend is sent
         // these bytes whole ([`Self::render`]): a dropped message would reach the agent unread by any hook and
         // uncounted. Every listed message must be one the typed input kept.
-        let listed = crate::json::parse(wire)
-            .ok()
-            .and_then(|root| {
-                root.get("messages")
-                    .and_then(|messages| messages.as_array())
-                    .map(|messages| messages.len())
-            })
+        let listed = (!crate::json::exceeds_max_depth(wire, crate::json::MAX_JSON_DEPTH))
+            .then(|| crate::json::last_member(wire, 0, "messages"))
+            .flatten()
+            .and_then(|span| crate::json::array_len(wire, span.start))
             .unwrap_or(0);
         if listed != input.messages.len() {
             return Err(StreamError::InvalidRequest);

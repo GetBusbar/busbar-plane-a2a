@@ -2,12 +2,15 @@
 //! Sans-I/O translation between Vercel AI SDK useChat (UI message stream v1) and AG-UI runs.
 //! Refuses non-text request parts (never drops them) and sanitizes upstream error text.
 
+use std::borrow::Cow;
+
 use agui_sdk::pipeline::Processed;
 use agui_sdk::Event;
+use busbar_plugin_sdk::spans::Span;
 use serde::Serialize;
 
 use super::stream::{fits_id, StreamError};
-use crate::json::{self, Value};
+use crate::json;
 
 const DONE: &[u8] = b"data: [DONE]\n\n";
 const RUN_FAILED: &str = "agent run failed";
@@ -26,62 +29,62 @@ struct RunInput<'a> {
 
 #[derive(Serialize)]
 struct RunMessage<'a> {
-    id: &'a str,
-    role: &'a str,
+    id: Cow<'a, str>,
+    role: Cow<'a, str>,
     content: String,
 }
 
 #[derive(Serialize)]
 struct Empty {}
 
-fn one<'a>(value: &'a Value, key: &'a str) -> Result<&'a Value, StreamError> {
-    let mut found = json::members(value, key);
-    match (found.next(), found.next()) {
-        (Some(value), None) => Ok(value),
-        _ => Err(StreamError::InvalidRequest),
-    }
+fn one_span(doc: &[u8], at: usize, key: &str) -> Result<Span, StreamError> {
+    json::unique_member(doc, at, key).ok_or(StreamError::InvalidRequest)
 }
 
-fn text<'a>(value: &'a Value, key: &'a str) -> Result<&'a str, StreamError> {
-    one(value, key)?.as_str().ok_or(StreamError::InvalidRequest)
+fn text_span<'a>(doc: &'a [u8], at: usize, key: &str) -> Result<Cow<'a, str>, StreamError> {
+    let span = one_span(doc, at, key)?;
+    json::decode_string(span.of(doc)).ok_or(StreamError::InvalidRequest)
 }
 
-fn id(value: &Value) -> Result<&str, StreamError> {
-    let id = text(value, "id")?;
-    fits_id(id).then_some(id).ok_or(StreamError::InvalidRequest)
+fn id_span(doc: &[u8], at: usize) -> Result<Cow<'_, str>, StreamError> {
+    let id = text_span(doc, at, "id")?;
+    fits_id(id.as_ref())
+        .then_some(id)
+        .ok_or(StreamError::InvalidRequest)
 }
 
 pub(crate) fn to_run_input(body: &[u8], run_id: &str) -> Result<Vec<u8>, StreamError> {
-    let root = json::parse(body).map_err(|_| StreamError::InvalidRequest)?;
-    let thread_id = id(&root)?;
-    let messages = one(&root, "messages")?
-        .as_array()
-        .ok_or(StreamError::InvalidRequest)?
-        .iter()
-        .map(|message| {
-            let role = text(message, "role")?;
-            if !matches!(role, "user" | "assistant" | "system") {
+    if !json::valid(body) || !json::is_object_bytes(body) {
+        return Err(StreamError::InvalidRequest);
+    }
+    let thread_id = id_span(body, 0)?;
+    let messages_span = one_span(body, 0, "messages")?;
+    let mut messages = Vec::new();
+    json::try_for_each_array(body, messages_span.start, |message| {
+        let role = text_span(body, message.start, "role")?;
+        if !matches!(role.as_ref(), "user" | "assistant" | "system") {
+            return Err(StreamError::InvalidRequest);
+        }
+        let parts_span = one_span(body, message.start, "parts")?;
+        let mut content = String::new();
+        json::try_for_each_array(body, parts_span.start, |part| {
+            if text_span(body, part.start, "type")?.as_ref() != "text" {
                 return Err(StreamError::InvalidRequest);
             }
-            let mut content = String::new();
-            for part in one(message, "parts")?
-                .as_array()
-                .ok_or(StreamError::InvalidRequest)?
-            {
-                if text(part, "type")? != "text" {
-                    return Err(StreamError::InvalidRequest);
-                }
-                content.push_str(text(part, "text")?);
-            }
-            Ok(RunMessage {
-                id: id(message)?,
-                role,
-                content,
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            content.push_str(text_span(body, part.start, "text")?.as_ref());
+            Ok(())
+        })?
+        .ok_or(StreamError::InvalidRequest)?;
+        messages.push(RunMessage {
+            id: id_span(body, message.start)?,
+            role,
+            content,
+        });
+        Ok(())
+    })?
+    .ok_or(StreamError::InvalidRequest)?;
     busbar_plugin_sdk::json::to_vec(&RunInput {
-        thread_id,
+        thread_id: thread_id.as_ref(),
         run_id,
         messages,
         tools: [],

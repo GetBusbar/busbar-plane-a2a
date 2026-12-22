@@ -4,14 +4,18 @@
 //! Depth-bounded JSON parser and duplicate-key-preserving DOM for untrusted requests, upstream
 //! responses, and SSE events, backed by `busbar_plugin_sdk::json`.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Index;
 
+use busbar_plugin_sdk::spans::{self, Span};
 use serde::de::{self, Deserialize, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 
+#[cfg(test)]
+pub(crate) use busbar_plugin_sdk::json::to_vec;
 pub(crate) use busbar_plugin_sdk::json::{
-    exceeds_max_depth, to_string, to_vec, Error, JsonType, MAX_JSON_DEPTH,
+    exceeds_max_depth, to_string, Error, JsonType, MAX_JSON_DEPTH,
 };
 
 pub(crate) type Array = Vec<Value>;
@@ -41,6 +45,42 @@ impl Serialize for Num {
             Self::Neg(v) => serializer.serialize_i64(v),
             Self::Float(v) => serializer.serialize_f64(v),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for Num {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NumVisitor;
+
+        impl Visitor<'_> for NumVisitor {
+            type Value = Num;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON number")
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Num, E> {
+                Ok(if v >= 0 {
+                    Num::Pos(v as u64)
+                } else {
+                    Num::Neg(v)
+                })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Num, E> {
+                Ok(Num::Pos(v))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Num, E> {
+                if v.is_finite() {
+                    Ok(Num::Float(v))
+                } else {
+                    Err(E::custom("JSON number out of range"))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(NumVisitor)
     }
 }
 
@@ -547,6 +587,245 @@ pub(crate) fn from_str(text: &str) -> Result<Value, Error> {
     busbar_plugin_sdk::json::parse_foreign(text.as_bytes())
 }
 
+struct Anything;
+
+impl<'de> Deserialize<'de> for Anything {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Walk;
+
+        impl<'de> Visitor<'de> for Walk {
+            type Value = Anything;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Anything, E> {
+                Ok(Anything)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Anything, E> {
+                Ok(Anything)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Anything, E> {
+                Ok(Anything)
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Anything, E> {
+                if v.is_finite() {
+                    Ok(Anything)
+                } else {
+                    Err(E::custom("JSON number out of range"))
+                }
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Anything, E> {
+                Ok(Anything)
+            }
+
+            fn visit_unit<E>(self) -> Result<Anything, E> {
+                Ok(Anything)
+            }
+
+            fn visit_none<E>(self) -> Result<Anything, E> {
+                Ok(Anything)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Anything, A::Error> {
+                while seq.next_element::<Anything>()?.is_some() {}
+                Ok(Anything)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Anything, A::Error> {
+                while map.next_entry::<Anything, Anything>()?.is_some() {}
+                Ok(Anything)
+            }
+        }
+
+        deserializer.deserialize_any(Walk)
+    }
+}
+
+/// Depth-bounded zero-DOM JSON validator matching [`parse`] acceptance without allocating a tree.
+/// `busbar_plugin_sdk::json::parse_foreign` enforces `MAX_JSON_DEPTH` before deserializing.
+pub(crate) fn valid(bytes: &[u8]) -> bool {
+    busbar_plugin_sdk::json::parse_foreign::<Anything>(bytes).is_ok()
+}
+
+pub(crate) fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while matches!(b.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        i += 1;
+    }
+    i
+}
+
+pub(crate) fn is_object_bytes(b: &[u8]) -> bool {
+    b.get(skip_ws(b, 0)) == Some(&b'{')
+}
+
+pub(crate) fn is_array_bytes(b: &[u8]) -> bool {
+    b.get(skip_ws(b, 0)) == Some(&b'[')
+}
+
+/// Decodes a validated JSON string span, borrowing when no backslash escape is present.
+pub(crate) fn decode_string(raw: &[u8]) -> Option<Cow<'_, str>> {
+    if raw.len() < 2 || raw.first() != Some(&b'"') || raw.last() != Some(&b'"') {
+        return None;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    if memchr::memchr(b'\\', inner).is_none() {
+        return std::str::from_utf8(inner).ok().map(Cow::Borrowed);
+    }
+    busbar_plugin_sdk::json::parse_foreign::<String>(raw)
+        .ok()
+        .map(Cow::Owned)
+}
+
+/// Last-occurrence member span in the JSON object at `at` (matches [`Object::get`]).
+pub(crate) fn last_member(doc: &[u8], at: usize, key: &str) -> Option<Span> {
+    let mut found = None;
+    spans::scan(doc, at, |m| {
+        if m.is(key) {
+            found = Some(m.value());
+        }
+    })?;
+    found
+}
+
+/// Member span in the JSON object at `at` if and only if `key` appears exactly once.
+pub(crate) fn unique_member(doc: &[u8], at: usize, key: &str) -> Option<Span> {
+    let mut found = None;
+    let mut duplicate = false;
+    spans::scan(doc, at, |m| {
+        if m.is(key) {
+            if found.is_some() {
+                duplicate = true;
+            } else {
+                found = Some(m.value());
+            }
+        }
+    })?;
+    if duplicate {
+        return None;
+    }
+    found
+}
+
+pub(crate) fn try_for_each_array<E>(
+    doc: &[u8],
+    at: usize,
+    mut f: impl FnMut(Span) -> Result<(), E>,
+) -> Result<Option<()>, E> {
+    let open = skip_ws(doc, at);
+    if doc.get(open) != Some(&b'[') {
+        return Ok(None);
+    }
+    let mut i = skip_ws(doc, open + 1);
+    if doc.get(i) == Some(&b']') {
+        return Ok(Some(()));
+    }
+    loop {
+        let Some(end) = spans::value_end(doc, i) else {
+            return Ok(None);
+        };
+        f(Span::new(i, end))?;
+        i = skip_ws(doc, end);
+        match doc.get(i) {
+            Some(b',') => i = skip_ws(doc, i + 1),
+            Some(b']') => return Ok(Some(())),
+            _ => return Ok(None),
+        }
+    }
+}
+
+pub(crate) fn for_each_array(doc: &[u8], at: usize, mut f: impl FnMut(Span)) -> Option<()> {
+    match try_for_each_array::<std::convert::Infallible>(doc, at, |span| {
+        f(span);
+        Ok(())
+    }) {
+        Ok(res) => res,
+        Err(never) => match never {},
+    }
+}
+
+pub(crate) fn array_len(doc: &[u8], at: usize) -> Option<usize> {
+    let mut count = 0usize;
+    for_each_array(doc, at, |_| count += 1)?;
+    Some(count)
+}
+
+pub(crate) fn quote_bytes_into(out: &mut Vec<u8>, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                out.extend_from_slice(&bytes[start..i]);
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[usize::from(b >> 4)],
+                    HEX[usize::from(b & 0x0f)],
+                ]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.extend_from_slice(&bytes[start..i]);
+        out.extend_from_slice(esc);
+        start = i + 1;
+    }
+    out.extend_from_slice(&bytes[start..]);
+    out.push(b'"');
+}
+
+pub(crate) fn format_u64(mut n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
+/// Emits a validated JSON number span identically to [`Num`]'s `Serialize` impl.
+pub(crate) fn write_canonical_number(raw: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let plain_int = if let Some(digits) = raw.strip_prefix(b"-") {
+        raw != b"-0"
+            && !digits.is_empty()
+            && digits.iter().all(u8::is_ascii_digit)
+            && std::str::from_utf8(raw).ok()?.parse::<i64>().is_ok()
+    } else {
+        !raw.is_empty()
+            && raw.iter().all(u8::is_ascii_digit)
+            && std::str::from_utf8(raw).ok()?.parse::<u64>().is_ok()
+    };
+    if plain_int {
+        out.extend_from_slice(raw);
+        return Some(());
+    }
+    let num: Num = busbar_plugin_sdk::json::parse_foreign(raw).ok()?;
+    busbar_plugin_sdk::json::to_writer(&mut *out, &num).ok()?;
+    Some(())
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -585,5 +864,84 @@ mod tests {
     #[test]
     fn a_document_that_is_not_json_is_invalid_not_too_deep() {
         assert!(matches!(parse(b"{\"a\":"), Err(Unread::Invalid(_))));
+    }
+
+    #[test]
+    fn valid_matches_parse_across_depths_escapes_and_numbers() {
+        let deep_ok = nested(MAX_JSON_DEPTH);
+        let deep_bad = nested(MAX_JSON_DEPTH + 1);
+        let cases: &[&[u8]] = &[
+            b"{}",
+            b"[]",
+            b"null",
+            b"true",
+            b"false",
+            b"0",
+            b"-0",
+            b"18446744073709551615",
+            b"-9223372036854775808",
+            b"1e309",
+            b"\"hello \\u0041 \\\"world\\\"\"",
+            b"{\"a\":1,\"a\":2}",
+            b"{\"a\":1} trailing",
+            b"",
+            b"{\"a\":",
+            deep_ok.as_bytes(),
+            deep_bad.as_bytes(),
+        ];
+        for &raw in cases {
+            assert_eq!(
+                super::valid(raw),
+                parse(raw).is_ok(),
+                "mismatch for {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn format_u64_and_quote_bytes_match_std_and_sdk() {
+        for n in [0u64, 1, 9, 10, 42, 999, 1_767_225_600, u64::MAX] {
+            let mut buf = [0u8; 20];
+            assert_eq!(super::format_u64(n, &mut buf), n.to_string());
+        }
+        let mut samples = vec![
+            String::new(),
+            "plain-id".to_owned(),
+            "say \"hi\" \\ path\t\r\n\u{08}\u{0c} ☃".to_owned(),
+        ];
+        for b in 0u8..0x20 {
+            samples.push(format!("a{}b", char::from(b)));
+        }
+        for sample in samples {
+            let mut out = Vec::new();
+            super::quote_bytes_into(&mut out, &sample);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                busbar_plugin_sdk::json::to_string(&sample).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn write_canonical_number_matches_num_serializer() {
+        for raw in [
+            "0",
+            "-0",
+            "1",
+            "-42",
+            "18446744073709551615",
+            "-9223372036854775808",
+            "1.5",
+            "1e2",
+            "1.0",
+            "0.0001",
+        ] {
+            let value = parse(raw.as_bytes()).expect("number");
+            let expected = super::to_vec(&value).expect("serialize");
+            let mut actual = Vec::new();
+            super::write_canonical_number(raw.as_bytes(), &mut actual).expect("canonical");
+            assert_eq!(actual, expected, "number {raw}");
+        }
     }
 }

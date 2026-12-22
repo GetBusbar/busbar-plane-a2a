@@ -305,8 +305,32 @@ pub(crate) fn error_body_about(
 ) -> Vec<u8> {
     match binding {
         Binding::Rest => rest_body(fail, Some(ours)),
-        Binding::JsonRpc | Binding::Grpc => {
-            crate::task::about(&error_body(binding, id, fail), ours)
+        Binding::Grpc => Vec::new(),
+        Binding::JsonRpc => {
+            let null = Value::default();
+            let data = [
+                SortedDetail::Error(SortedErrorInfo {
+                    kind: ERROR_INFO_TYPE,
+                    domain: ERROR_INFO_DOMAIN,
+                    reason: fail.reason,
+                }),
+                SortedDetail::Task(SortedResourceInfo {
+                    kind: RESOURCE_INFO_TYPE,
+                    description: crate::task::ABOUT_TASK,
+                    resource_name: ours,
+                    resource_type: crate::task::RESOURCE_TYPE,
+                }),
+            ];
+            busbar_plugin_sdk::json::to_vec(&RpcErrorBodyAbout {
+                error: RpcErrorAbout {
+                    code: fail.code,
+                    data,
+                    message: fail.message.as_str(),
+                },
+                id: id.unwrap_or(&null),
+                jsonrpc: "2.0",
+            })
+            .unwrap_or_default()
         }
     }
 }
@@ -385,6 +409,46 @@ struct RpcError<'a> {
     code: i64,
     message: &'a str,
     data: [ErrorInfo; 1],
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SortedDetail<'a> {
+    Error(SortedErrorInfo),
+    Task(SortedResourceInfo<'a>),
+}
+
+#[derive(Serialize)]
+struct SortedErrorInfo {
+    #[serde(rename = "@type")]
+    kind: &'static str,
+    domain: &'static str,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct SortedResourceInfo<'a> {
+    #[serde(rename = "@type")]
+    kind: &'static str,
+    description: &'static str,
+    #[serde(rename = "resourceName")]
+    resource_name: &'a str,
+    #[serde(rename = "resourceType")]
+    resource_type: &'static str,
+}
+
+#[derive(Serialize)]
+struct RpcErrorBodyAbout<'a> {
+    error: RpcErrorAbout<'a>,
+    id: &'a Value,
+    jsonrpc: &'static str,
+}
+
+#[derive(Serialize)]
+struct RpcErrorAbout<'a> {
+    code: i64,
+    data: [SortedDetail<'a>; 2],
+    message: &'a str,
 }
 
 #[derive(Serialize)]
