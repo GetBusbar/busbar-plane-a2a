@@ -438,7 +438,7 @@ fn translated_task_verbs_use_the_rewritten_resource_name_or_the_explicit_id() {
         ] {
             let mut call = serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": method,
-                "params": {"name": "tasks/local-task/child"}
+                "params": {"name": format!("tasks/{held_task}/child")}
             });
             if let Some(id) = explicit {
                 call["params"]["id"] = id;

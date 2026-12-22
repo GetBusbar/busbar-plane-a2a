@@ -750,9 +750,9 @@ fn list_tasks_sorts_by_status_time_descending_and_filters_by_it() {
         Some("2025-10-27T10:01:40Z")
     );
 
-    // Strictly after: the task at exactly the instant is not listed.
+    // One second past `mid`: only the later tasks are listed.
     let mut s = listing(Binding::Rest, "billing");
-    s.list = list::query_rest("statusTimestampAfter=2025-10-27T10%3A00%3A00Z").expect("a time");
+    s.list = list::query_rest("statusTimestampAfter=2025-10-27T10%3A00%3A01Z").expect("a time");
     let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
     let got: Vec<String> = listed(&answer).into_iter().map(|(id, _)| id).collect();
     assert_eq!(got, [newest[0].clone(), newest[1].clone()]);

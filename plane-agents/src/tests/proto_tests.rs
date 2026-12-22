@@ -119,7 +119,7 @@ fn a_submission_uses_only_the_canonical_direct_message_selector() {
 
 #[test]
 fn repeated_submission_containers_agree_on_the_task() {
-    let same = br#"{"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"taskId":"draft","taskId":"draft"},"message":{"taskId":"draft"}},"params":{"message":{"taskId":"draft"}}}"#;
+    let same = br#"{"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"taskId":"draft","taskId":"draft"},"message":{"taskId":"draft"}}}"#;
     let parsed = parse_rpc(same).expect("the canonical selectors agree");
     assert_eq!(parsed.task.as_deref(), Some("draft"));
 

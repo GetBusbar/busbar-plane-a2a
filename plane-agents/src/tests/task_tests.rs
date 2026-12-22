@@ -561,8 +561,9 @@ fn duplicate_direct_selectors_must_agree_with_the_admitted_task() {
         ),
         Err(RequestRewriteError::AmbiguousTask)
     );
-    let consistent = br#"{"params":{"id":"a","id":"a","name":"tasks/b/child"}}"#;
-    let expected = br#"{"params":{"id":"agent-one","id":"agent-one","name":"tasks/b/child"}}"#;
+    let consistent = br#"{"params":{"id":"a","id":"a","name":"tasks/a/child"}}"#;
+    let expected =
+        br#"{"params":{"id":"agent-one","id":"agent-one","name":"tasks/agent-one/child"}}"#;
     assert_eq!(
         rewrite_body(Op::GetTask, true, consistent, Some(("a", "agent-one")), 256)
             .expect("consistent ids")
