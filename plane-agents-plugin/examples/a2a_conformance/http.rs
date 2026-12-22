@@ -562,6 +562,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_chunk_size_at_the_integer_limit_is_refused() {
+        assert!(dechunk(b"ffffffffffffffff\r\nx\r\n").is_err());
+    }
+
+    #[test]
     fn grpc_front_preserves_an_unrecognized_authorization_without_adding_another() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("upstream");
         let port = listener.local_addr().expect("address").port();

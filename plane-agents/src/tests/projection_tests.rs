@@ -187,6 +187,19 @@ fn content_facts_count_the_submitted_message_and_its_own_parts() {
 }
 
 #[test]
+fn a_body_repeating_params_takes_no_rewrite() {
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":[{"text":"hidden"}]}},"params":{"message":{"parts":[{"text":"shown"}]}}}"#;
+    let params = Params::from_text(r#"{"x":1}"#).unwrap();
+    for binding in [Binding::JsonRpc, Binding::Grpc] {
+        assert_eq!(
+            with_params(binding, body, &params),
+            None,
+            "{binding:?}: the other params would travel unrewritten"
+        );
+    }
+}
+
+#[test]
 fn projection_from_text_rewritten_and_with_params_avoid_dom_parsing() {
     let conv = format!(r#"{{"messages":[{{"role":"user","content":{PARAMS}}}]}}"#);
     let rpc_body = rpc(PARAMS);

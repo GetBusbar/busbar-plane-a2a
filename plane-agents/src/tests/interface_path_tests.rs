@@ -57,6 +57,18 @@ fn only_an_absolute_http_interface_url_names_a_path() {
 }
 
 #[test]
+fn an_encoded_or_backslash_traversal_names_no_path() {
+    for url in [
+        "http://h/base/%2e%2e/admin",
+        "http://h/base/.%2E/admin",
+        "http://h/base/..%2fadmin",
+        r"http://h/base/..\admin",
+    ] {
+        assert_eq!(interface_path(url), None, "{url}");
+    }
+}
+
+#[test]
 fn a_declared_path_is_dialled_only_under_the_registration_s_base() {
     assert_eq!(dial_base(Some("/jsonrpc/"), "/"), "/jsonrpc/");
     assert_eq!(dial_base(Some("/jsonrpc/"), ""), "/jsonrpc/");

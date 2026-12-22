@@ -134,6 +134,15 @@ fn repeated_submission_containers_agree_on_the_task() {
 }
 
 #[test]
+fn a_request_repeating_params_is_refused() {
+    let repeated = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":[{"text":"hidden"}]}},"params":{"message":{"parts":[{"text":"shown"}]}}}"#;
+    assert!(
+        parse_rpc(repeated).is_err(),
+        "a hook reads one params while the agent may read the other"
+    );
+}
+
+#[test]
 fn a_task_is_named_by_id_or_by_a_tasks_resource_name() {
     let by_id = parse_rpc(&rpc("tasks/get", r#"{"id":"abc"}"#)).expect("id");
     assert_eq!(by_id.task.as_deref(), Some("abc"));

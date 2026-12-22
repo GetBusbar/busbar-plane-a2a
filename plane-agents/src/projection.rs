@@ -315,6 +315,11 @@ mod tests {
     }
 
     #[test]
+    fn decoded_refuses_a_signed_percent_escape() {
+        assert_eq!(decoded("bad%+f"), None);
+    }
+
+    #[test]
     fn quote_into_matches_json_serializer_for_ascii_controls_and_utf8() {
         let mut samples: Vec<String> = vec![
             String::new(),

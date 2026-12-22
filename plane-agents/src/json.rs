@@ -944,4 +944,53 @@ mod tests {
             assert_eq!(actual, expected, "number {raw}");
         }
     }
+
+    #[test]
+    fn replacing_or_removing_a_repeated_key_is_linear() {
+        const REPEATS: usize = 200_000;
+        let text = format!(r#"{{{}"url":1}}"#, r#""url":1,"#.repeat(REPEATS - 1));
+        for (remove, left) in [(false, 1), (true, 0)] {
+            let mut value = parse(text.as_bytes()).expect("an object");
+            assert_eq!(value.as_object().map(super::Object::len), Some(REPEATS));
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let object = value.as_object_mut().expect("an object");
+                if remove {
+                    object.remove("url");
+                } else {
+                    object.insert("url", "x");
+                }
+                let _ = done.send(object.len());
+            });
+            assert_eq!(
+                finished.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(left),
+                "remove: {remove}"
+            );
+        }
+    }
+
+    #[test]
+    fn comparing_nested_objects_is_linear_in_depth() {
+        fn nested_object(leaf: &str) -> super::Value {
+            let mut value = super::Value::from(leaf);
+            for _ in 0..64 {
+                let mut outer = super::Value::new_object();
+                let fields = outer.as_object_mut().expect("an object");
+                fields.insert("k", value);
+                value = outer;
+            }
+            value
+        }
+
+        let (left, right) = (nested_object("x"), nested_object("y"));
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(left == right);
+        });
+        assert_eq!(
+            finished.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(false)
+        );
+    }
 }

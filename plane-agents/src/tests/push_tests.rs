@@ -323,6 +323,19 @@ fn every_spelling_of_a_client_set_callback_is_found() {
 }
 
 #[test]
+fn a_snake_case_inline_callback_is_found() {
+    for name in ["push_notification_config", "task_push_notification_config"] {
+        let body = format!(
+            r#"{{"message":{{"messageId":"m1","parts":[]}},"configuration":{{"{name}":{{"url":"{CALLBACK}"}}}}}}"#
+        );
+        assert!(
+            callback(Op::Send, Binding::Rest, body.as_bytes()).is_some(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_request_without_a_callback_is_left_alone() {
     let plain = br#"{"message":{"messageId":"m1","role":"user","parts":[]}}"#;
     assert!(callback(Op::Send, Binding::Rest, plain).is_none());

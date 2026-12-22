@@ -1610,6 +1610,63 @@ fn same_leg_unknown_fields_and_malformed_json_are_explicitly_unread() {
 }
 
 #[test]
+fn a_file_part_with_members_the_facts_do_not_state_is_unread() {
+    for file in [
+        r#"{"uri":"https://f.example/a","note":"hidden"}"#,
+        r#"{"uri":"https://f.example/a","name":{"x":"hidden"}}"#,
+    ] {
+        let message = format!(
+            r#"{{"kind":"message","messageId":"m","role":"agent","parts":[{{"kind":"file","file":{file}}}]}}"#
+        );
+        let read = json::parse(message.as_bytes()).expect("message");
+        assert!(unread_parts(&read), "{file}");
+        let input = format!(r#"{{"jsonrpc":"2.0","id":7,"result":{message}}}"#);
+        let mut answer = Answer::new(Op::Send, JSONRPC_V03, JSONRPC_V03, Some("7"));
+        answer.screen_output();
+        answer.head(200, Some("application/json"), &[]);
+        answer.body(input.as_bytes(), &mut Vec::new());
+        assert!(matches!(answer.end(), End::Whole { .. }), "{file}");
+        assert!(answer.take_output().unwrap().unread, "{file}");
+    }
+}
+
+#[test]
+fn a_task_id_that_is_a_dot_segment_is_never_written_into_a_path() {
+    for id in [".", ".."] {
+        let body =
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{{"id":"{id}"}}}}"#);
+        let sent = request(
+            Op::GetTask,
+            JSONRPC_V10,
+            REST_V10,
+            body.as_bytes(),
+            "",
+            Some("1"),
+            None,
+        );
+        assert!(sent.is_err(), "{id}");
+    }
+}
+
+#[test]
+fn parts_that_are_no_list_are_never_stated_as_an_empty_one() {
+    let body = br#"{"message":{"messageId":"m","role":"user","parts":"hello"}}"#;
+    // A refusal is an answer too: only an invented list is wrong.
+    if let Ok(sent) = request(
+        Op::Send,
+        REST_V03,
+        REST_V10,
+        body,
+        "/message:send",
+        None,
+        None,
+    ) {
+        let sent: serde_json::Value = serde_json::from_slice(&sent.body).expect("JSON");
+        assert!(sent["message"].get("parts").is_none(), "{sent}");
+    }
+}
+
+#[test]
 fn same_leg_screen_refuses_repeated_keys_and_ambiguous_events() {
     // A repeated member at any depth reads two ways: refused like any rejected shape, whole and per event.
     let whole =

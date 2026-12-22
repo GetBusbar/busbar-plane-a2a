@@ -75,6 +75,54 @@ fn gates(out: &Reply) -> Vec<u16> {
         .collect()
 }
 
+/// A null status message is no message: translation must not invent an empty one.
+#[test]
+fn a_null_status_message_is_never_answered_as_an_empty_one() {
+    const UPSTREAM: &[u8] = br#"{"jsonrpc":"2.0","id":9,"result":{"kind":"task","id":"far-9","contextId":"c","status":{"state":"working","message":null}}}"#;
+    let from = Leg::new(Binding::JsonRpc, false);
+    let to = Leg::new(Binding::JsonRpc, true);
+    let mut answer = leg::Answer::new(Op::Send, from, to, Some("9"));
+    assert!(!answer.head(200, Some("application/json"), &[]));
+    let mut events = Vec::new();
+    answer.body(UPSTREAM, &mut events);
+    let leg::End::Whole { body, .. } = answer.end() else {
+        panic!("expected unary response");
+    };
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    let status = &v["result"]["task"]["status"];
+    assert_eq!(status["state"], "TASK_STATE_WORKING", "{v}");
+    assert!(status["message"].is_null(), "{v}");
+}
+
+/// Losing the stream says nothing about the task: its agent never said that it ended.
+#[test]
+fn a_broken_stream_keeps_the_state_the_agent_last_stated() {
+    const EVENT: &str = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"far-1\",\"contextId\":\"ctx-1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
+    let mut call = Call {
+        binding: Binding::JsonRpc,
+        v1: true,
+        op: Op::Stream,
+        agent: Some("vendor".to_owned()),
+        rpc_id: Some("1".to_owned()),
+        ids: Some(task::Ids::fresh("ours-1".to_owned())),
+        ..Call::default()
+    };
+    let head = head_200("text/event-stream");
+    let mut out = Reply::new();
+    from_upstream(&HOST, &mut call, plane::P_HEAD, head.as_bytes(), &mut out).expect("head");
+    from_upstream(&HOST, &mut call, plane::P_BODY, EVENT.as_bytes(), &mut out).expect("event");
+    from_upstream(&HOST, &mut call, plane::P_ERROR, &[], &mut out).expect("broken stream");
+    assert!(call.cut, "the stream was cut after its first event");
+
+    let rows = rows_written(&out, "task/ours-1");
+    assert!(!rows.is_empty(), "the task is recorded");
+    for row in &rows {
+        let held = task::held(row).expect("valid held task record");
+        assert_eq!(held.state, Some("working"));
+    }
+    assert_eq!(call.held_state, Some("working"));
+}
+
 /// `AUTH-INTASK-001`
 #[test]
 fn auth_required_is_tracked_as_an_active_task_across_bindings() {

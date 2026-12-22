@@ -2014,4 +2014,12 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out
             Some(&false)
         );
     }
+
+    #[test]
+    fn parse_own_tests_reads_a_should_panic_line_under_the_tests_own_name() {
+        for (outcome, ok) in [("ok", true), ("FAILED", false)] {
+            let got = parse_own_tests(&format!("test a::b - should panic ... {outcome}\n"));
+            assert_eq!(got.get("busbar_plane_agents::a::b"), Some(&ok), "{outcome}");
+        }
+    }
 }
