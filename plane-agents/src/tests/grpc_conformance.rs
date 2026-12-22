@@ -919,6 +919,126 @@ fn a_lost_commit_reloads_the_row_so_a_later_state_is_still_recorded() {
     assert_eq!(held.state, Some("completed"));
 }
 
+const LOST_KEY: &str = "task/public";
+
+/// A subscription whose move to `input-required` is committed and not yet answered.
+fn moving_call() -> Call {
+    let mut call = Call {
+        op: Op::Subscribe,
+        stage: Stage::Forwarded,
+        agent: Some("vendor".into()),
+        task: Some("public".into()),
+        ids: Some(task::Ids::held("public".into(), "far".into())),
+        held_state: Some("working"),
+        held_record: Some(lost_row("working")),
+        ..Call::default()
+    };
+    let seen = task::Seen {
+        id: Some("far".into()),
+        context: Some("ctx".into()),
+        state: Some("input-required"),
+    };
+    record_task(&HOST, &mut call, &mut Reply::new(), seen, None).expect("transition");
+    assert_eq!(call.pending_records.len(), 1);
+    call
+}
+
+fn lost_row(state: &str) -> Vec<u8> {
+    format!("{LOST_KEY}vendor\n{state}\x1f50\x1fctx\nfar").into_bytes()
+}
+
+fn from_core(call: &mut Call, flags: u32, answer: &Reply) -> Reply {
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+    let piece = Piece {
+        from: plane::FROM_CORE,
+        exchange: 0,
+        flags,
+        bytes: answer.as_bytes(),
+    };
+    let mut out = Reply::new();
+    a2a.read_piece(&HOST, call, piece, &mut out)
+        .expect("core answer");
+    out
+}
+
+fn lose_commit(call: &mut Call) -> Reply {
+    let mut answer = Reply::new();
+    answer
+        .put_pod(
+            tag::COMMITTED,
+            &plane::CommittedRec {
+                check: call.record_check,
+                outcome: record_commit::CONFLICT,
+                failed: 0,
+                status: 0,
+            },
+        )
+        .expect("conflict");
+    from_core(call, plane::P_COMMITTED, &answer)
+}
+
+fn reload(call: &mut Call, state: &str) -> Reply {
+    let mut answer = Reply::new();
+    answer
+        .put_pod_tail(
+            tag::LOOKUP_HIT,
+            &LookupHit {
+                lookup: 0,
+                key_len: LOST_KEY.len() as u32,
+            },
+            &lost_row(state),
+        )
+        .expect("lookup");
+    from_core(call, plane::P_LOOKUP, &answer)
+}
+
+fn count(out: &Reply, wanted: u16) -> usize {
+    Records::new(out.as_bytes())
+        .flatten()
+        .filter(|record| record.tag == wanted)
+        .count()
+}
+
+#[test]
+fn a_lost_state_is_judged_against_the_row_that_won() {
+    for (winner, commits, state) in [
+        ("working", 1, Some("input-required")),
+        ("completed", 0, None),
+    ] {
+        let mut call = moving_call();
+        let asked = lose_commit(&mut call);
+        assert_eq!(count(&asked, tag::LOOKUP), 1, "{winner}");
+        assert_eq!(count(&asked, tag::COMMIT), 0, "{winner}");
+        assert!(call.refreshing, "{winner}: the answer is awaited");
+
+        let written = reload(&mut call, winner);
+        assert!(!call.refreshing, "{winner}");
+        assert_eq!(count(&written, tag::COMMIT), commits, "{winner}");
+        assert_eq!(count(&written, tag::STORE), 0, "{winner}");
+        assert_eq!(call.pending_state, state, "{winner}");
+    }
+
+    // A row that is gone is not written again.
+    let mut call = moving_call();
+    lose_commit(&mut call);
+    let written = from_core(&mut call, plane::P_LOOKUP, &Reply::new());
+    assert!(!call.refreshing);
+    assert_eq!(count(&written, tag::COMMIT), 0);
+    assert_eq!(count(&written, tag::STORE), 0);
+}
+
+#[test]
+fn a_store_that_refuses_every_commit_is_not_asked_forever() {
+    let mut call = moving_call();
+    for _ in 0..RELOADS_MAX {
+        assert_eq!(count(&lose_commit(&mut call), tag::LOOKUP), 1);
+        assert_eq!(count(&reload(&mut call, "working"), tag::COMMIT), 1);
+    }
+    assert_eq!(count(&lose_commit(&mut call), tag::LOOKUP), 0);
+    assert!(!call.refreshing);
+    assert!(call.pending_records.is_empty());
+}
+
 #[test]
 fn batched_state_transitions_preserve_pending_context() {
     let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
