@@ -27,6 +27,19 @@ fn feed(chat: &mut Transcoder, wire: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn to_run_input_avoids_dom_parsing() {
+    let before = crate::json::PARSES.with(std::cell::Cell::get);
+    let wire = to_run_input(USE_CHAT, "run-1").expect("text-only useChat body");
+    let after = crate::json::PARSES.with(std::cell::Cell::get);
+    assert_eq!(
+        after - before,
+        0,
+        "to_run_input must read useChat submissions without building a DOM Value tree"
+    );
+    assert!(!wire.is_empty());
+}
+
+#[test]
 fn a_use_chat_submission_becomes_a_run_input() {
     let wire = to_run_input(USE_CHAT, "run-1").expect("text-only useChat body");
     let input: serde_json::Value = serde_json::from_slice(&wire).unwrap();

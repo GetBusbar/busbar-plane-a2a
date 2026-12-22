@@ -185,3 +185,24 @@ fn content_facts_count_the_submitted_message_and_its_own_parts() {
     let facts = crate::ir::ContentFacts::submission(Op::GetTask, Some(&params));
     assert_eq!((facts.messages, facts.parts), (0, 0));
 }
+
+#[test]
+fn projection_from_text_rewritten_and_with_params_avoid_dom_parsing() {
+    let conv = format!(r#"{{"messages":[{{"role":"user","content":{PARAMS}}}]}}"#);
+    let rpc_body = rpc(PARAMS);
+
+    let before = crate::json::PARSES.with(std::cell::Cell::get);
+    let direct = Params::from_text(PARAMS).expect("params");
+    let parsed_rw = rewritten(conv.as_bytes()).expect("rewritten");
+    let replaced = with_params(Binding::JsonRpc, &rpc_body, &parsed_rw).expect("with_params");
+    let after = crate::json::PARSES.with(std::cell::Cell::get);
+
+    assert_eq!(
+        after - before,
+        0,
+        "projection helpers must validate and splice wire spans without DOM parsing"
+    );
+    assert_eq!(direct.text(), PARAMS);
+    assert_eq!(parsed_rw.text(), PARAMS);
+    assert_eq!(replaced, rpc_body);
+}

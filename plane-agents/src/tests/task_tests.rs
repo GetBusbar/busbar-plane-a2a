@@ -592,3 +592,34 @@ fn fresh_references_are_removed_and_unchanged_source_bytes_are_borrowed() {
     assert_eq!(rewritten.as_deref().unwrap_or(body), body);
     assert!(rewritten.is_none());
 }
+
+#[test]
+fn to_caller_and_event_to_caller_avoid_dom_parsing() {
+    let ours = mint(&[0x33; MINT_BYTES]);
+    let mut ids = Ids::fresh(ours.clone());
+    let answer = br#"{"jsonrpc":"2.0","id":1,"result":{"kind":"task","id":"far-9","contextId":"far-9","status":{"state":"working"}}}"#;
+    let event = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"status-update\",\"taskId\":\"far-9\",\"contextId\":\"far-9\",\"status\":{\"state\":\"completed\"}}}\n\n";
+    let mut seen_unary = Seen::default();
+    let mut seen_event = Seen::default();
+
+    let before = crate::json::PARSES.with(std::cell::Cell::get);
+    let relayed = to_caller(answer, &mut ids, Some(&mut seen_unary)).expect("unary rewritten");
+    let relayed_event = event_to_caller(event, &mut ids, Some(&mut seen_event));
+    let after = crate::json::PARSES.with(std::cell::Cell::get);
+
+    assert_eq!(
+        after - before,
+        0,
+        "to_caller and event_to_caller must rewrite task IDs directly on the wire without DOM parsing"
+    );
+    assert_eq!(ids.far.as_deref(), Some("far-9"));
+    assert_eq!(seen_unary.state, Some("working"));
+    assert_eq!(seen_event.state, Some("completed"));
+    assert_eq!(
+        text_at(&relayed, &["result", "id"]).as_deref(),
+        Some(ours.as_str())
+    );
+    let text = String::from_utf8(relayed_event).expect("utf-8");
+    assert!(text.contains(&ours));
+    assert!(!text.contains("far-9"));
+}

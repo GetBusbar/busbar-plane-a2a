@@ -150,6 +150,19 @@ fn run_input_preserves_extension_bytes_and_projects_typed_messages() {
 }
 
 #[test]
+fn run_submission_parse_avoids_dom_parsing() {
+    let before = crate::json::PARSES.with(std::cell::Cell::get);
+    let input = RunSubmission::parse(INPUT).expect("run input");
+    let after = crate::json::PARSES.with(std::cell::Cell::get);
+    assert_eq!(
+        after - before,
+        0,
+        "RunSubmission::parse must count wire messages without a secondary DOM parse"
+    );
+    assert_eq!(input.messages(), 1);
+}
+
+#[test]
 fn stream_events_are_decoded_once_without_secondary_dom_parse() {
     let input = RunSubmission::parse(INPUT).expect("run input");
     let mut stream = input.into_stream();
