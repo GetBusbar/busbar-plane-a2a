@@ -217,3 +217,44 @@ fn request_path_modules_carry_busbar_request_path_marker_in_lib_rs() {
         "plane-agents/src/lib.rs must enable the busbar:request-path deny block on request-path modules"
     );
 }
+
+#[test]
+fn event_len_memchr_matches_window_oracle() {
+    fn oracle(bytes: &[u8], searched: usize) -> Option<usize> {
+        let from = searched.saturating_sub(2);
+        for (i, pair) in bytes.get(from..)?.windows(2).enumerate() {
+            match pair {
+                b"\n\n" => return Some(from + i + 2),
+                b"\n\r" | b"\r\r" => {
+                    let end = from + i + 2;
+                    return Some(end + usize::from(bytes.get(end) == Some(&b'\n')));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    for sample in [
+        b"".as_slice(),
+        b"data: x",
+        b"data: x\n",
+        b"data: x\r\n",
+        b"data: x\n\ndata: y\n\n",
+        b"data: x\r\n\r\ndata: y",
+        b"data: x\r\rdata: y",
+        b"data: x\r\r\ndata: y",
+        b"data: x\n\rdata: y",
+        b"data: x\n\r\ndata: y",
+        b"\n\n",
+        b"\r\r\n",
+    ] {
+        for searched in 0..=sample.len() + 3 {
+            assert_eq!(
+                super::event_len(sample, searched),
+                oracle(sample, searched),
+                "sample={sample:?} searched={searched}"
+            );
+        }
+    }
+}

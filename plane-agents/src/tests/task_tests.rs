@@ -623,3 +623,214 @@ fn to_caller_and_event_to_caller_avoid_dom_parsing() {
     assert!(text.contains(&ours));
     assert!(!text.contains("far-9"));
 }
+
+#[test]
+fn zero_dom_to_caller_matches_dom_oracle_on_adversarial_shapes() {
+    use crate::json::{self, Value};
+
+    fn oracle_task_slot(slot: Option<&mut Value>, ids: &mut Ids) {
+        let Some(slot) = slot else { return };
+        let Some(text) = slot.as_str().filter(|t| !t.is_empty()) else {
+            return;
+        };
+        match ids.far.as_deref() {
+            None => ids.far = Some(text.to_owned()),
+            Some(expected) if expected != text => return,
+            Some(_) => {}
+        }
+        *slot = Value::from(ids.ours.as_str());
+    }
+
+    fn oracle_context_slot(slot: Option<&mut Value>, ids: &Ids) {
+        if let Some(slot) =
+            slot.filter(|s| s.as_str().is_some_and(|t| ids.far.as_deref() == Some(t)))
+        {
+            *slot = Value::from(ids.ours.as_str());
+        }
+    }
+
+    fn oracle_message(message: &mut Value, ids: &Ids) {
+        let Some(fields) = message.as_object_mut() else {
+            return;
+        };
+        let private_task = fields
+            .get("taskId")
+            .or_else(|| fields.get("task_id"))
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty() && ids.far.as_deref() != Some(*id))
+            .map(str::to_owned);
+        fields.retain(|key, slot| {
+            match key {
+                "taskId" | "task_id" => match slot.as_str() {
+                    Some("") => {}
+                    Some(id) if ids.far.as_deref() == Some(id) => {
+                        *slot = Value::from(ids.ours.as_str())
+                    }
+                    _ => return false,
+                },
+                "contextId" | "context_id" => {
+                    if private_task
+                        .as_deref()
+                        .is_some_and(|id| slot.as_str() == Some(id))
+                    {
+                        return false;
+                    }
+                    oracle_context_slot(Some(slot), ids);
+                }
+                "referenceTaskIds" | "reference_task_ids" => {
+                    let Some(refs) = slot.as_array_mut() else {
+                        return false;
+                    };
+                    refs.retain_mut(|r| {
+                        if r.as_str().is_some_and(|id| ids.far.as_deref() == Some(id)) {
+                            *r = Value::from(ids.ours.as_str());
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                _ => {}
+            }
+            true
+        });
+    }
+
+    fn oracle_to_caller(raw: &[u8], ids: &mut Ids, seen: &mut Seen) -> Option<Vec<u8>> {
+        let mut root = json::parse(raw).ok()?;
+        *seen = crate::task::seen(&root);
+        let holder = if root.get("jsonrpc").is_some() {
+            root.get_mut("result")?
+        } else {
+            &mut root
+        };
+        if let Some(task) = holder.get_mut("task") {
+            oracle_task_slot(task.get_mut("id"), ids);
+            oracle_context_slot(task.get_mut("contextId"), ids);
+            if let Some(m) = task.get_mut("status").and_then(|s| s.get_mut("message")) {
+                oracle_message(m, ids);
+            }
+            if let Some(h) = task.get_mut("history").and_then(Value::as_array_mut) {
+                for m in h.iter_mut() {
+                    oracle_message(m, ids);
+                }
+            }
+        } else if let Some(upd) = holder.get_mut("statusUpdate") {
+            oracle_task_slot(upd.get_mut("taskId"), ids);
+            oracle_context_slot(upd.get_mut("contextId"), ids);
+            if let Some(m) = upd.get_mut("status").and_then(|s| s.get_mut("message")) {
+                oracle_message(m, ids);
+            }
+        } else if let Some(upd) = holder.get_mut("artifactUpdate") {
+            oracle_task_slot(upd.get_mut("taskId"), ids);
+            oracle_context_slot(upd.get_mut("contextId"), ids);
+            if let Some(m) = upd.get_mut("status").and_then(|s| s.get_mut("message")) {
+                oracle_message(m, ids);
+            }
+            oracle_task_slot(holder.get_mut("id"), ids);
+        } else if let Some(msg) = holder.get_mut("message") {
+            if ids.far.is_none() {
+                ids.far = msg
+                    .get("taskId")
+                    .or_else(|| msg.get("task_id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            oracle_message(msg, ids);
+            oracle_task_slot(holder.get_mut("id"), ids);
+        } else {
+            match holder.get("kind").and_then(|k| k.as_str()) {
+                Some("status-update") => {
+                    oracle_task_slot(holder.get_mut("taskId"), ids);
+                    oracle_context_slot(holder.get_mut("contextId"), ids);
+                    if let Some(m) = holder.get_mut("status").and_then(|s| s.get_mut("message")) {
+                        oracle_message(m, ids);
+                    }
+                }
+                Some("artifact-update") => {
+                    oracle_task_slot(holder.get_mut("taskId"), ids);
+                    oracle_context_slot(holder.get_mut("contextId"), ids);
+                    if let Some(m) = holder.get_mut("status").and_then(|s| s.get_mut("message")) {
+                        oracle_message(m, ids);
+                    }
+                    oracle_task_slot(holder.get_mut("id"), ids);
+                }
+                Some("message") => {
+                    if ids.far.is_none() {
+                        ids.far = holder
+                            .get("taskId")
+                            .or_else(|| holder.get("task_id"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                    }
+                    oracle_message(holder, ids);
+                    oracle_task_slot(holder.get_mut("id"), ids);
+                }
+                _ => {
+                    oracle_task_slot(holder.get_mut("id"), ids);
+                    oracle_context_slot(holder.get_mut("contextId"), ids);
+                    if let Some(m) = holder.get_mut("status").and_then(|s| s.get_mut("message")) {
+                        oracle_message(m, ids);
+                    }
+                    if let Some(h) = holder.get_mut("history").and_then(Value::as_array_mut) {
+                        for m in h.iter_mut() {
+                            oracle_message(m, ids);
+                        }
+                    }
+                }
+            }
+        }
+        json::to_vec(&root).ok()
+    }
+
+    // Include an object with > 16 members to exercise CanonicalMembers overflow spill.
+    let wide = br#"{"k01":1,"k02":2,"k03":3,"k04":4,"k05":5,"k06":6,"k07":7,"k08":8,"k09":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16,"k17":17,"k18":18,"id":"far-1","contextId":"far-1","status":{"state":"TASK_STATE_WORKING","message":{"taskId":"far-1","taskId":"priv","contextId":"priv","referenceTaskIds":["far-1","other",123,"far-1"],"reference_task_ids":"bad"}}}"#;
+
+    let cases: &[&[u8]] = &[
+        wide,
+        br#"{"jsonrpc":"2.0","id":1,"result":{"task":{"\u0069d":"far-1","contextId":"far-1","status":{"state":"TASK_STATE_COMPLETED"},"history":[{"taskId":"far-1","contextId":"far-1","referenceTaskIds":["far-1","x"]},{"taskId":"priv","contextId":"priv","task_id":null}]}}}"#,
+        br#"{"jsonrpc":"2.0","id":"req","result":{"artifactUpdate":{"taskId":"far-1","contextId":"far-1","artifact":{"name":"a\u0062c","score":1e2,"neg":-0}},"id":"far-1"}}"#,
+        br#"{"jsonrpc":"2.0","id":null,"result":{"message":{"task_id":"far-1","context_id":"far-1","reference_task_ids":["far-1","other"]},"id":"far-1"}}"#,
+        br#"{"kind":"message","taskId":"far-1","contextId":"far-1","referenceTaskIds":["far-1"],"id":"far-1"}"#,
+        br#"{"kind":"artifact-update","taskId":"far-1","contextId":"ctx","id":"far-1"}"#,
+        br#"{"kind":"status-update","taskId":"far-1","status":{"state":"input-required","message":{"taskId":"","contextId":"far-1"}}}"#,
+        br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"nope"}}"#,
+        br#"[1, 2.5, true, false, null, "hi\n"]"#,
+        b"not json",
+    ];
+
+    for initial_far in [None, Some("far-1"), Some("other-bound")] {
+        for &raw in cases {
+            let mut ids_fast = match initial_far {
+                Some(far) => Ids::held("ours\"id".to_owned(), far.to_owned()),
+                None => Ids::fresh("ours\"id".to_owned()),
+            };
+            let mut ids_ref = ids_fast.clone();
+            let mut seen_fast = Seen::default();
+            let mut seen_ref = Seen::default();
+
+            let actual = to_caller(raw, &mut ids_fast, Some(&mut seen_fast));
+            let expected = oracle_to_caller(raw, &mut ids_ref, &mut seen_ref);
+            assert_eq!(
+                actual,
+                expected,
+                "wire mismatch for {}",
+                String::from_utf8_lossy(raw)
+            );
+            assert_eq!(
+                ids_fast,
+                ids_ref,
+                "ids mismatch for {}",
+                String::from_utf8_lossy(raw)
+            );
+            assert_eq!(
+                seen_fast,
+                seen_ref,
+                "seen mismatch for {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+}

@@ -243,3 +243,27 @@ fn a_multi_line_frame_is_parsed_once_and_transcodes_like_its_single_line_form() 
         "data: {\"type\":\"text-delta\",\"id\":\"assistant-1\",\"delta\":\"Hello\"}\n\n"
     ));
 }
+
+#[test]
+fn to_run_input_handles_escaped_keys_and_rejects_duplicate_keys() {
+    let escaped = br#"{"\u0069d":"th-1","messages":[{"\u0069d":"m1","role":"user","parts":[{"type":"text","text":"a\"b"}]}]}"#;
+    let wire = to_run_input(escaped, "run-9").expect("escaped keys");
+    let parsed: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(parsed["threadId"], "th-1");
+    assert_eq!(parsed["messages"][0]["content"], "a\"b");
+
+    for bad in [
+        br#"{"id":"a","id":"b","messages":[]}"#.as_slice(),
+        br#"{"id":"a","messages":[],"messages":[]}"#,
+        br#"{"id":"a","messages":[{"id":"m1","role":"user","role":"user","parts":[]}]}"#,
+        br#"{"id":"a","messages":[{"id":"m1","role":"user","parts":[{"type":"text","text":"x","text":"y"}]}]}"#,
+        br#"[]"#,
+    ] {
+        assert_eq!(
+            to_run_input(bad, "run-9").err(),
+            Some(StreamError::InvalidRequest),
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
