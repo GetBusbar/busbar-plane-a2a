@@ -304,6 +304,23 @@ fn a_malformed_chain_state_leaves_its_slot_unread_around_a_valid_one() {
 }
 
 #[test]
+fn an_unreadable_task_listing_is_not_healthy() {
+    let mut out = Reply::new();
+    let mut health = Health::start(&mut out).expect("starts");
+    let mut listing = Reply::new();
+    listing
+        .put(tag::LOOKUP_HIT, &[0, 0])
+        .expect("a record too short to be a hit");
+    out = Reply::new();
+    let body = health
+        .step(listing.as_bytes(), &mut out)
+        .expect("steps")
+        .expect("finished");
+    let report: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(report["healthy"], false);
+}
+
+#[test]
 fn a_planted_break_is_reported_from_chain_state() {
     let mut core = Core::default().with("t1", 1_000_000, 500_000);
     let report = run(&mut core);

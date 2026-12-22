@@ -334,45 +334,43 @@ fn decode(
         .push_json(data_bytes, &mut state.reporter, &mut state.verified)
         .map_err(|_| StreamError::InvalidEvent)?;
     let mut unread = side_fields;
-    let rendered: &[u8] = if let [item] = state.verified.as_slice() {
-        match item.event.as_ref() {
-            Event::RunError(_) => {
-                write(&failure_output("agent run failed"), &mut state.output)?;
-                unread = false;
-                RUN_ERROR
-            }
-            Event::SubagentError(err) => {
-                state.sanitized.clear();
-                state
-                    .sanitized
-                    .extend_from_slice(b"data: {\"type\":\"SUBAGENT_ERROR\",\"subagentRunId\":");
-                quote_json_bytes(err.subagent_run_id.as_str(), &mut state.sanitized);
-                state
-                    .sanitized
-                    .extend_from_slice(b",\"message\":\"subagent failed\"}\n\n");
-                write(&failure_output("subagent failed"), &mut state.output)?;
-                unread = true; // The caller still receives the provider's subagent identifier.
-                state.sanitized.as_slice()
-            }
-            event => {
-                // The raw semantic data covers extension fields even when the SDK discarded them.
-                write_raw_data_output(data_bytes, &mut state.output);
-                let (answer, complete) = project(event, data_bytes);
+    // An error first ends any chunk stream it leaves open, so it need not be the frame's only event.
+    let failure = state
+        .verified
+        .iter()
+        .map(|item| item.event.as_ref())
+        .find(|event| matches!(event, Event::RunError(_) | Event::SubagentError(_)));
+    let rendered: &[u8] = match failure {
+        Some(Event::RunError(_)) => {
+            write(&failure_output("agent run failed"), &mut state.output)?;
+            unread = false;
+            RUN_ERROR
+        }
+        Some(Event::SubagentError(err)) => {
+            state.sanitized.clear();
+            state
+                .sanitized
+                .extend_from_slice(b"data: {\"type\":\"SUBAGENT_ERROR\",\"subagentRunId\":");
+            quote_json_bytes(err.subagent_run_id.as_str(), &mut state.sanitized);
+            state
+                .sanitized
+                .extend_from_slice(b",\"message\":\"subagent failed\"}\n\n");
+            write(&failure_output("subagent failed"), &mut state.output)?;
+            unread = true; // The caller still receives the provider's subagent identifier.
+            state.sanitized.as_slice()
+        }
+        _ => {
+            // The raw semantic data covers extension fields even when the SDK discarded them. No
+            // verified event at all is an unknown or dropped one.
+            write_raw_data_output(data_bytes, &mut state.output);
+            unread |= state.verified.is_empty();
+            for item in &state.verified {
+                let (answer, complete) = project(item.event.as_ref(), data_bytes);
                 write(&answer, &mut state.output)?;
                 unread |= !complete;
-                wire
             }
+            wire
         }
-    } else {
-        // Covers unknown/dropped events (`verified.is_empty()`) and expanded multi-event chunks.
-        write_raw_data_output(data_bytes, &mut state.output);
-        unread |= state.verified.is_empty();
-        for item in &state.verified {
-            let (answer, complete) = project(item.event.as_ref(), data_bytes);
-            write(&answer, &mut state.output)?;
-            unread |= !complete;
-        }
-        wire
     };
     accept(RunFrame {
         wire: rendered,

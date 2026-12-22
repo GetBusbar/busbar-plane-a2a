@@ -10,7 +10,7 @@ use crate::route_record::{Callers, Money, Scope};
 use crate::sunk::Sunk as Reply;
 use busbar_plugin_sdk::host::{Host, HostFns};
 use busbar_plugin_sdk::plane::{tag, EntitleAns, Respond, StoreRec};
-use busbar_plugin_sdk::records::{tag as generic, Records, U32Rec, Writer};
+use busbar_plugin_sdk::records::{tag as generic, RecPutRec, Records, U32Rec, Writer};
 
 static HOST: Host = Host::new(
     0,
@@ -34,6 +34,93 @@ fn head_200(content_type: &str) -> Reply {
     head.put_pair(generic::PAIR, "content-type", content_type.as_bytes())
         .expect("content-type");
     head
+}
+
+/// Every value `out` stores or commits under `key`, in order.
+fn rows_written(out: &Reply, key: &str) -> Vec<Vec<u8>> {
+    let mut rows = Vec::new();
+    for record in Records::new(out.as_bytes()).flatten() {
+        if record.tag == tag::STORE {
+            let (store, tail) = record.pod_tail::<StoreRec>().expect("store record");
+            let (name, value) = tail.split_at(store.key_len as usize);
+            if name == key.as_bytes() {
+                rows.push(value.to_vec());
+            }
+        } else if record.tag == tag::COMMIT {
+            let (_, ops) = record.pod_tail::<plane::CommitRec>().expect("commit");
+            for op in Records::new(ops).flatten() {
+                if op.tag == generic::REC_PUT {
+                    let (_, row) = op.pod_tail::<RecPutRec>().expect("put");
+                    rows.extend(row.strip_prefix(key.as_bytes()).map(<[u8]>::to_vec));
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// The tags in `out` that ask core for a gate or send the call on, in order.
+fn gates(out: &Reply) -> Vec<u16> {
+    const GATES: [u16; 5] = [
+        tag::ENTITLE,
+        tag::LOOKUP,
+        tag::TRUST,
+        tag::FORWARD,
+        tag::UP_NEW,
+    ];
+    Records::new(out.as_bytes())
+        .flatten()
+        .map(|record| record.tag)
+        .filter(|found| GATES.contains(found))
+        .collect()
+}
+
+/// A null status message is no message: translation must not invent an empty one.
+#[test]
+fn a_null_status_message_is_never_answered_as_an_empty_one() {
+    const UPSTREAM: &[u8] = br#"{"jsonrpc":"2.0","id":9,"result":{"kind":"task","id":"far-9","contextId":"c","status":{"state":"working","message":null}}}"#;
+    let from = Leg::new(Binding::JsonRpc, false);
+    let to = Leg::new(Binding::JsonRpc, true);
+    let mut answer = leg::Answer::new(Op::Send, from, to, Some("9"));
+    assert!(!answer.head(200, Some("application/json"), &[]));
+    let mut events = Vec::new();
+    answer.body(UPSTREAM, &mut events);
+    let leg::End::Whole { body, .. } = answer.end() else {
+        panic!("expected unary response");
+    };
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    let status = &v["result"]["task"]["status"];
+    assert_eq!(status["state"], "TASK_STATE_WORKING", "{v}");
+    assert!(status["message"].is_null(), "{v}");
+}
+
+/// Losing the stream says nothing about the task: its agent never said that it ended.
+#[test]
+fn a_broken_stream_keeps_the_state_the_agent_last_stated() {
+    const EVENT: &str = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"far-1\",\"contextId\":\"ctx-1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
+    let mut call = Call {
+        binding: Binding::JsonRpc,
+        v1: true,
+        op: Op::Stream,
+        agent: Some("vendor".to_owned()),
+        rpc_id: Some("1".to_owned()),
+        ids: Some(task::Ids::fresh("ours-1".to_owned())),
+        ..Call::default()
+    };
+    let head = head_200("text/event-stream");
+    let mut out = Reply::new();
+    from_upstream(&HOST, &mut call, plane::P_HEAD, head.as_bytes(), &mut out).expect("head");
+    from_upstream(&HOST, &mut call, plane::P_BODY, EVENT.as_bytes(), &mut out).expect("event");
+    from_upstream(&HOST, &mut call, plane::P_ERROR, &[], &mut out).expect("broken stream");
+    assert!(call.cut, "the stream was cut after its first event");
+
+    let rows = rows_written(&out, "task/ours-1");
+    assert!(!rows.is_empty(), "the task is recorded");
+    for row in &rows {
+        let held = task::held(row).expect("valid held task record");
+        assert_eq!(held.state, Some("working"));
+    }
+    assert_eq!(call.held_state, Some("working"));
 }
 
 /// `AUTH-INTASK-001`
@@ -272,6 +359,135 @@ fn auth_required_relays_oob_instructions_without_reading_or_storing_credentials(
     assert_eq!(parsed.tenant.as_deref(), Some("tenant-a"));
 }
 
+/// `AUTH-INTASK-004`
+#[test]
+fn a_credential_in_an_auth_required_answer_reaches_the_caller_and_no_record() {
+    const SECRET: &str = "SECRET-1";
+    const TASK: &str = r#"{"id":"far-oob","contextId":"ctx-oob","status":{"state":"TASK_STATE_AUTH_REQUIRED","message":{"messageId":"m-oob","role":"ROLE_AGENT","parts":[{"text":"Send Bearer SECRET-1"}]}}}"#;
+    const EVENTS: &str = concat!(
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"far-oob\",\"contextId\":\"ctx-oob\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"far-oob\",\"contextId\":\"ctx-oob\",\"status\":{\"state\":\"TASK_STATE_AUTH_REQUIRED\",\"message\":{\"messageId\":\"m-oob\",\"role\":\"ROLE_AGENT\",\"parts\":[{\"text\":\"Send Bearer SECRET-1\"}]}}}}}\n\n",
+    );
+    let rpc = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"task":{TASK}}}}}"#);
+    let rest = format!(r#"{{"task":{TASK}}}"#);
+    for (binding, op, body) in [
+        (Binding::JsonRpc, Op::Send, rpc.as_str()),
+        (Binding::Rest, Op::Send, rest.as_str()),
+        (Binding::Grpc, Op::Send, rpc.as_str()),
+        (Binding::JsonRpc, Op::Stream, EVENTS),
+    ] {
+        let content_type = if op == Op::Stream {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        let mut call = Call {
+            binding,
+            v1: true,
+            op,
+            agent: Some("vendor".to_owned()),
+            rpc_id: (binding != Binding::Rest).then(|| "1".to_owned()),
+            ids: Some(task::Ids::fresh("ours-oob".to_owned())),
+            ..Call::default()
+        };
+        let head = head_200(content_type);
+        let mut out = Reply::new();
+        from_upstream(&HOST, &mut call, plane::P_HEAD, head.as_bytes(), &mut out).expect("head");
+        from_upstream(&HOST, &mut call, plane::P_BODY, body.as_bytes(), &mut out).expect("body");
+        from_upstream(&HOST, &mut call, plane::P_END, &[], &mut out).expect("end");
+
+        let mut relayed = Vec::new();
+        let mut kept = Vec::new();
+        for record in Records::new(out.as_bytes()).flatten() {
+            match record.tag {
+                tag::BODY => relayed.extend_from_slice(record.body),
+                tag::STORE | tag::COMMIT => {
+                    let text = String::from_utf8_lossy(record.body);
+                    assert!(!text.contains(SECRET), "{binding:?} {op:?}: {text}");
+                    kept.push(record.tag);
+                }
+                _ => {}
+            }
+        }
+        let relayed = String::from_utf8_lossy(&relayed);
+        assert!(relayed.contains(SECRET), "{binding:?} {op:?}: {relayed}");
+        assert!(kept.contains(&tag::STORE), "{binding:?} {op:?}");
+        assert_eq!(
+            kept.contains(&tag::COMMIT),
+            op == Op::Stream,
+            "{binding:?} {op:?}: only the stream moves a recorded task"
+        );
+        let rows = rows_written(&out, "task/ours-oob");
+        let last = rows.last().expect("the task is recorded");
+        assert_eq!(
+            task::held(last).expect("valid held task record").state,
+            Some("auth-required"),
+            "{binding:?} {op:?}"
+        );
+    }
+}
+
+/// `AUTH-SCOPE-001`
+#[test]
+fn every_task_operation_meets_its_gate_first_and_goes_no_further_when_refused() {
+    use super::parse_once_tests::{req, Seeded};
+    const MESSAGE: &str =
+        r#"{"message":{"messageId":"m","role":"ROLE_USER","parts":[{"text":"hi"}]}}"#;
+    const NAMED: &str = r#"{"id":"t1"}"#;
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "5s");
+    let mut denied = Reply::new();
+    denied
+        .put_pod(
+            tag::ENTITLE_ANS,
+            &EntitleAns {
+                check: 1,
+                granted: 0,
+            },
+        )
+        .expect("entitle refusal");
+    let absent = Reply::new();
+    for (method, params, gate) in [
+        ("SendMessage", MESSAGE, tag::ENTITLE),
+        ("SendStreamingMessage", MESSAGE, tag::ENTITLE),
+        ("GetTask", NAMED, tag::LOOKUP),
+        ("CancelTask", NAMED, tag::LOOKUP),
+        ("SubscribeToTask", NAMED, tag::LOOKUP),
+    ] {
+        let (flags, refusal) = if gate == tag::ENTITLE {
+            (plane::P_ENTITLE, &denied)
+        } else {
+            (plane::P_LOOKUP, &absent)
+        };
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+        let post = req(route::AGENT_RPC, "/a2a/agents/vendor");
+        let mut asked = Reply::new();
+        let mut call = a2a
+            .read_call(&Seeded, &post, body.as_bytes(), &mut asked)
+            .expect("read");
+        assert_eq!(gates(&asked), [gate], "{method}: one gate and nothing else");
+        for record in Records::new(asked.as_bytes()).flatten() {
+            if record.tag == tag::LOOKUP {
+                let (lookup, key) = record.pod_tail::<plane::LookupRec>().expect("lookup");
+                assert_ne!(lookup.flags & plane::LK_CALLER, 0, "{method}");
+                assert_eq!(key, b"task/t1", "{method}");
+            }
+        }
+
+        let mut refused = Reply::new();
+        a2a.core_answer(
+            &mut call,
+            flags,
+            refusal.as_bytes(),
+            &mut refused,
+            &unhashed,
+            unexpected_push_nonce,
+        )
+        .expect("refusal handled");
+        assert_eq!(call.stage, Stage::Answered, "{method}");
+        assert!(gates(&refused).is_empty(), "{method}: nothing is sent on");
+    }
+}
+
 /// `AUTH-SCOPE-001`
 #[test]
 fn every_operation_requires_entitle_before_forwarding_across_bindings() {
@@ -373,6 +589,71 @@ fn foreign_and_absent_tasks_return_identical_not_found_on_grpc() {
             .replace(id, "<id>")
     };
     assert_eq!(msg(&a, "tid-of-alice"), msg(&b, "tid-never-was"));
+}
+
+/// `AUTH-SCOPE-003`
+#[test]
+fn a_task_held_with_another_agent_and_an_absent_one_answer_alike_on_grpc() {
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "5s");
+    let mut asked = Reply::new();
+    let push = a2a
+        .lookup_task(Op::GetTask, "t1", &mut asked)
+        .expect("lookup asked");
+    assert!(push.is_none(), "a read reserves no push");
+    let lookup = Records::new(asked.as_bytes())
+        .flatten()
+        .find(|r| r.tag == tag::LOOKUP)
+        .expect("a LOOKUP");
+    let (head, key) = lookup.pod_tail::<plane::LookupRec>().expect("lookup");
+    assert_ne!(head.flags & plane::LK_CALLER, 0, "scoped to the caller");
+    assert_eq!(key, b"task/t1");
+
+    let mut hit = Reply::new();
+    hit.put_pod_tail(
+        tag::LOOKUP_HIT,
+        &plane::LookupHit {
+            lookup: 0,
+            key_len: key.len() as u32,
+        },
+        b"task/t1vendor\nworking\nfar-1",
+    )
+    .expect("lookup hit");
+    let answer = |agent: &str, found: &[u8]| {
+        let mut call = Call {
+            binding: Binding::Grpc,
+            v1: true,
+            op: Op::GetTask,
+            agent: Some(agent.to_owned()),
+            task: Some("t1".to_owned()),
+            stage: Stage::Looking,
+            ..Call::default()
+        };
+        let mut out = Reply::new();
+        a2a.core_answer(
+            &mut call,
+            plane::P_LOOKUP,
+            found,
+            &mut out,
+            &unhashed,
+            unexpected_push_nonce,
+        )
+        .expect("lookup handled");
+        out
+    };
+    let absent = answer("another", &[]);
+    let foreign = answer("another", hit.as_bytes());
+    assert_eq!(foreign.as_bytes(), absent.as_bytes());
+    assert!(gates(&absent).is_empty(), "nothing is sent on");
+    let status = Records::new(absent.as_bytes())
+        .flatten()
+        .filter(|r| r.tag == generic::PAIR)
+        .filter_map(|r| r.pair().ok())
+        .find(|(name, _)| *name == "grpc-status")
+        .map(|(_, value)| value);
+    assert_eq!(status, Some(b"5".as_slice()), "gRPC NOT_FOUND");
+    // The same row is served to a call naming its own agent, so only the mismatch hid it.
+    let own = answer("vendor", hit.as_bytes());
+    assert_eq!(gates(&own), [tag::TRUST]);
 }
 
 /// `BIND-EQUIV-001`

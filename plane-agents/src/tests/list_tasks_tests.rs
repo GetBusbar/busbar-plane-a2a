@@ -750,9 +750,9 @@ fn list_tasks_sorts_by_status_time_descending_and_filters_by_it() {
         Some("2025-10-27T10:01:40Z")
     );
 
-    // Strictly after: the task at exactly the instant is not listed.
+    // One second past `mid`: only the later tasks are listed.
     let mut s = listing(Binding::Rest, "billing");
-    s.list = list::query_rest("statusTimestampAfter=2025-10-27T10%3A00%3A00Z").expect("a time");
+    s.list = list::query_rest("statusTimestampAfter=2025-10-27T10%3A00%3A01Z").expect("a time");
     let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
     let got: Vec<String> = listed(&answer).into_iter().map(|(id, _)| id).collect();
     assert_eq!(got, [newest[0].clone(), newest[1].clone()]);
@@ -779,6 +779,44 @@ fn list_tasks_sorts_by_status_time_descending_and_filters_by_it() {
         }
     }
     assert_eq!(walked, want);
+}
+
+#[test]
+fn list_tasks_lists_a_task_updated_at_exactly_the_filter_instant() {
+    let a2a = a2a();
+    let (old, mid, new, tie) = (ours(60), ours(61), ours(62), ours(63));
+    let mut core = Core::default();
+    // 2025-10-27T10:00:00Z is 1761559200.
+    stamped(&mut core, "alice", &old, "working", 1_761_559_100, "c");
+    stamped(&mut core, "alice", &mid, "working", 1_761_559_200, "c");
+    stamped(&mut core, "alice", &new, "working", 1_761_559_300, "c");
+    stamped(&mut core, "alice", &tie, "working", 1_761_559_300, "c");
+    let mut newest = [new, tie];
+    newest.sort();
+    let [first, second] = newest;
+    let mut s = listing(Binding::Rest, "billing");
+    s.list = list::query_rest("statusTimestampAfter=2025-10-27T10%3A00%3A00Z").expect("a time");
+    let answer = body(&drive(&a2a, &mut s, &core, Some("alice")));
+    let got: Vec<String> = listed(&answer).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(got, [first, second, mid]);
+    assert_eq!(answer.get("totalSize").and_then(|v| v.as_u64()), Some(3));
+}
+
+#[test]
+fn list_tasks_with_an_undecodable_task_record_is_refused_never_omitted() {
+    let a2a = a2a();
+    let mut core = Core::default();
+    core.holds("alice", &ours(8), "billing", Some("working"), "far-8");
+    let key = task::record_key(&ours(9));
+    let key_len = key.len();
+    let mut record = key.into_bytes();
+    // A value that names no agent decodes to no task.
+    record.extend_from_slice(b"\nworking\nfar");
+    core.records.push(("alice", key_len, record));
+    let mut s = listing(Binding::Rest, "billing");
+    let all = drive(&a2a, &mut s, &core, Some("alice"));
+    assert_eq!(status(&all), Some(500));
+    assert!(body(&all).get("error").is_some());
 }
 
 #[test]

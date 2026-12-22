@@ -123,6 +123,50 @@ fn provider_errors_are_sanitized_before_the_client_or_output_projection() {
     stream.finish(|_| panic!("unexpected frame")).unwrap();
 }
 
+/// An open chunk lane makes the verifier end the message ahead of the error, so the frame holds two events.
+#[test]
+fn provider_errors_are_sanitized_while_a_chunked_message_is_open() {
+    let started: &[u8] =
+        b"data: {\"type\":\"RUN_STARTED\",\"threadId\":\"thread-1\",\"runId\":\"run-1\"}\n\n";
+    let run: &[&[u8]] = &[
+        started,
+        b"data: {\"type\":\"TEXT_MESSAGE_CHUNK\",\"messageId\":\"chunk-1\",\"delta\":\"hi\"}\n\n",
+    ];
+    let subagent: &[&[u8]] = &[
+        started,
+        b"data: {\"type\":\"SUBAGENT_STARTED\",\"subagentRunId\":\"sub-1\",\"name\":\"helper\"}\n\n",
+        b"data: {\"type\":\"TEXT_MESSAGE_CHUNK\",\"messageId\":\"chunk-1\",\"delta\":\"hi\",\"subagentRunId\":\"sub-1\"}\n\n",
+    ];
+    let cases: [(&[&[u8]], &[u8]); 2] = [
+        (
+            run,
+            b"data: {\"type\":\"RUN_ERROR\",\"message\":\"private error text\"}\n\n",
+        ),
+        (
+            subagent,
+            b"data: {\"type\":\"SUBAGENT_ERROR\",\"subagentRunId\":\"sub-1\",\"message\":\"private error text\"}\n\n",
+        ),
+    ];
+    for (before, error) in cases {
+        let mut stream = RunSubmission::parse(INPUT).unwrap().into_stream();
+        for event in before {
+            stream.push(event, |_| Ok(())).expect("a valid event");
+        }
+        let mut released = 0;
+        stream
+            .push(error, |frame| {
+                released += 1;
+                for bytes in [frame.wire, frame.output] {
+                    let text = std::str::from_utf8(bytes).unwrap();
+                    assert!(!text.contains("private"), "{text}");
+                }
+                Ok(())
+            })
+            .expect("a valid error event");
+        assert!(released > 0, "the caller still learns of the failure");
+    }
+}
+
 #[test]
 fn a_partial_oversize_frame_is_refused_before_release() {
     let mut stream = RunSubmission::parse(INPUT).unwrap().into_stream();

@@ -807,6 +807,239 @@ fn non_terminal_update_uses_cas_and_never_overwrites_terminal_state() {
 }
 
 #[test]
+fn a_lost_commit_reloads_the_row_so_a_later_state_is_still_recorded() {
+    const RELOADED: &str = "task/publicvendor\nworking\x1f50\x1fctx\nfar";
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+    let key = "task/public";
+    let hit = |row: &str| {
+        let mut lookup = Reply::new();
+        lookup
+            .put_pod_tail(
+                tag::LOOKUP_HIT,
+                &LookupHit {
+                    lookup: 0,
+                    key_len: key.len() as u32,
+                },
+                row.as_bytes(),
+            )
+            .expect("lookup");
+        lookup
+    };
+    let seen = |state: &'static str| task::Seen {
+        id: Some("far".into()),
+        context: Some("ctx".into()),
+        state: Some(state),
+    };
+    let mut call = Call {
+        op: Op::Subscribe,
+        stage: Stage::Looking,
+        task: Some("public".into()),
+        ..Call::default()
+    };
+    a2a.core_answer(
+        &mut call,
+        plane::P_LOOKUP,
+        hit("task/publicvendor\nworking\x1f41\x1fctx\nfar").as_bytes(),
+        &mut Reply::new(),
+        &unhashed,
+        unexpected_push_nonce,
+    )
+    .expect("lookup answer");
+    call.stage = Stage::Forwarded;
+
+    let mut out = Reply::new();
+    record_task(&HOST, &mut call, &mut out, seen("input-required"), None).expect("transition");
+    let commit = Records::new(out.as_bytes())
+        .flatten()
+        .find(|r| r.tag == tag::COMMIT)
+        .expect("a commit");
+    let (lost, _) = commit.pod_tail::<plane::CommitRec>().expect("commit");
+    let mut conflict = Reply::new();
+    conflict
+        .put_pod(
+            tag::COMMITTED,
+            &plane::CommittedRec {
+                check: lost.check,
+                outcome: record_commit::CONFLICT,
+                failed: 0,
+                status: 0,
+            },
+        )
+        .expect("conflict");
+    let mut asked = Reply::new();
+    a2a.core_answer(
+        &mut call,
+        plane::P_COMMITTED,
+        conflict.as_bytes(),
+        &mut asked,
+        &unhashed,
+        unexpected_push_nonce,
+    )
+    .expect("conflict processed");
+    let reload = Records::new(asked.as_bytes())
+        .flatten()
+        .find(|r| r.tag == tag::LOOKUP)
+        .expect("the row that won is read again");
+    let (lookup, asked_key) = reload.pod_tail::<plane::LookupRec>().expect("lookup");
+    assert_ne!(lookup.flags & plane::LK_CALLER, 0);
+    assert_eq!(asked_key, key.as_bytes());
+    assert!(!Records::new(asked.as_bytes())
+        .flatten()
+        .any(|r| matches!(r.tag, tag::STORE | tag::COMMIT)));
+
+    // The winner is still active, so what the agent says next is recorded against it.
+    let mut after = Reply::new();
+    a2a.core_answer(
+        &mut call,
+        plane::P_LOOKUP,
+        hit(RELOADED).as_bytes(),
+        &mut after,
+        &unhashed,
+        unexpected_push_nonce,
+    )
+    .expect("reload answer");
+    record_task(&HOST, &mut call, &mut after, seen("completed"), None).expect("completion");
+    let commits: Vec<_> = Records::new(after.as_bytes())
+        .flatten()
+        .filter(|r| r.tag == tag::COMMIT)
+        .map(|commit| {
+            let (_, ops) = commit.pod_tail::<plane::CommitRec>().expect("commit");
+            let mut ops = Records::new(ops).map(|op| op.expect("op"));
+            let pred = ops.next().expect("predicate");
+            let (_, expected) = pred.pod_tail::<RecPredRec>().expect("pred");
+            let put = ops.next().expect("put");
+            let (_, replacement) = put.pod_tail::<RecPutRec>().expect("put");
+            (expected.to_vec(), replacement.to_vec())
+        })
+        .collect();
+    let (expected, _) = commits.first().expect("the completion is committed");
+    assert_eq!(expected, RELOADED.as_bytes());
+    let (_, row) = commits.last().expect("the completion is committed");
+    let held = task::held(&row[key.len()..]).expect("persisted row");
+    assert_eq!(held.state, Some("completed"));
+}
+
+const LOST_KEY: &str = "task/public";
+
+/// A subscription whose move to `input-required` is committed and not yet answered.
+fn moving_call() -> Call {
+    let mut call = Call {
+        op: Op::Subscribe,
+        stage: Stage::Forwarded,
+        agent: Some("vendor".into()),
+        task: Some("public".into()),
+        ids: Some(task::Ids::held("public".into(), "far".into())),
+        held_state: Some("working"),
+        held_record: Some(lost_row("working")),
+        ..Call::default()
+    };
+    let seen = task::Seen {
+        id: Some("far".into()),
+        context: Some("ctx".into()),
+        state: Some("input-required"),
+    };
+    record_task(&HOST, &mut call, &mut Reply::new(), seen, None).expect("transition");
+    assert_eq!(call.pending_records.len(), 1);
+    call
+}
+
+fn lost_row(state: &str) -> Vec<u8> {
+    format!("{LOST_KEY}vendor\n{state}\x1f50\x1fctx\nfar").into_bytes()
+}
+
+fn from_core(call: &mut Call, flags: u32, answer: &Reply) -> Reply {
+    let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
+    let piece = Piece {
+        from: plane::FROM_CORE,
+        exchange: 0,
+        flags,
+        bytes: answer.as_bytes(),
+    };
+    let mut out = Reply::new();
+    a2a.read_piece(&HOST, call, piece, &mut out)
+        .expect("core answer");
+    out
+}
+
+fn lose_commit(call: &mut Call) -> Reply {
+    let mut answer = Reply::new();
+    answer
+        .put_pod(
+            tag::COMMITTED,
+            &plane::CommittedRec {
+                check: call.record_check,
+                outcome: record_commit::CONFLICT,
+                failed: 0,
+                status: 0,
+            },
+        )
+        .expect("conflict");
+    from_core(call, plane::P_COMMITTED, &answer)
+}
+
+fn reload(call: &mut Call, state: &str) -> Reply {
+    let mut answer = Reply::new();
+    answer
+        .put_pod_tail(
+            tag::LOOKUP_HIT,
+            &LookupHit {
+                lookup: 0,
+                key_len: LOST_KEY.len() as u32,
+            },
+            &lost_row(state),
+        )
+        .expect("lookup");
+    from_core(call, plane::P_LOOKUP, &answer)
+}
+
+fn count(out: &Reply, wanted: u16) -> usize {
+    Records::new(out.as_bytes())
+        .flatten()
+        .filter(|record| record.tag == wanted)
+        .count()
+}
+
+#[test]
+fn a_lost_state_is_judged_against_the_row_that_won() {
+    for (winner, commits, state) in [
+        ("working", 1, Some("input-required")),
+        ("completed", 0, None),
+    ] {
+        let mut call = moving_call();
+        let asked = lose_commit(&mut call);
+        assert_eq!(count(&asked, tag::LOOKUP), 1, "{winner}");
+        assert_eq!(count(&asked, tag::COMMIT), 0, "{winner}");
+        assert!(call.refreshing, "{winner}: the answer is awaited");
+
+        let written = reload(&mut call, winner);
+        assert!(!call.refreshing, "{winner}");
+        assert_eq!(count(&written, tag::COMMIT), commits, "{winner}");
+        assert_eq!(count(&written, tag::STORE), 0, "{winner}");
+        assert_eq!(call.pending_state, state, "{winner}");
+    }
+
+    // A row that is gone is not written again.
+    let mut call = moving_call();
+    lose_commit(&mut call);
+    let written = from_core(&mut call, plane::P_LOOKUP, &Reply::new());
+    assert!(!call.refreshing);
+    assert_eq!(count(&written, tag::COMMIT), 0);
+    assert_eq!(count(&written, tag::STORE), 0);
+}
+
+#[test]
+fn a_store_that_refuses_every_commit_is_not_asked_forever() {
+    let mut call = moving_call();
+    for _ in 0..RELOADS_MAX {
+        assert_eq!(count(&lose_commit(&mut call), tag::LOOKUP), 1);
+        assert_eq!(count(&reload(&mut call, "working"), tag::COMMIT), 1);
+    }
+    assert_eq!(count(&lose_commit(&mut call), tag::LOOKUP), 0);
+    assert!(!call.refreshing);
+    assert!(call.pending_records.is_empty());
+}
+
+#[test]
 fn batched_state_transitions_preserve_pending_context() {
     let a2a = super::trust_gate_tests::a2a("cert_spki", "0s");
     let key = "task/public";

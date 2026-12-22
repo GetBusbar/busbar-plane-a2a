@@ -119,7 +119,7 @@ fn a_submission_uses_only_the_canonical_direct_message_selector() {
 
 #[test]
 fn repeated_submission_containers_agree_on_the_task() {
-    let same = br#"{"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"taskId":"draft","taskId":"draft"},"message":{"taskId":"draft"}},"params":{"message":{"taskId":"draft"}}}"#;
+    let same = br#"{"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"taskId":"draft","taskId":"draft"},"message":{"taskId":"draft"}}}"#;
     let parsed = parse_rpc(same).expect("the canonical selectors agree");
     assert_eq!(parsed.task.as_deref(), Some("draft"));
 
@@ -131,6 +131,15 @@ fn repeated_submission_containers_agree_on_the_task() {
         let fail = parse_rpc(body).expect_err("all occurrences participate in selector admission");
         assert_eq!(fail.reason, "INVALID_PARAMS");
     }
+}
+
+#[test]
+fn a_request_repeating_params_is_refused() {
+    let repeated = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":[{"text":"hidden"}]}},"params":{"message":{"parts":[{"text":"shown"}]}}}"#;
+    assert!(
+        parse_rpc(repeated).is_err(),
+        "a hook reads one params while the agent may read the other"
+    );
 }
 
 #[test]

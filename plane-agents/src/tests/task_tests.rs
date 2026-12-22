@@ -561,14 +561,61 @@ fn duplicate_direct_selectors_must_agree_with_the_admitted_task() {
         ),
         Err(RequestRewriteError::AmbiguousTask)
     );
-    let consistent = br#"{"params":{"id":"a","id":"a","name":"tasks/b/child"}}"#;
-    let expected = br#"{"params":{"id":"agent-one","id":"agent-one","name":"tasks/b/child"}}"#;
+    let consistent = br#"{"params":{"id":"a","id":"a","name":"tasks/a/child"}}"#;
+    let expected =
+        br#"{"params":{"id":"agent-one","id":"agent-one","name":"tasks/agent-one/child"}}"#;
     assert_eq!(
         rewrite_body(Op::GetTask, true, consistent, Some(("a", "agent-one")), 256)
             .expect("consistent ids")
             .as_deref(),
         Some(expected.as_slice())
     );
+}
+
+#[test]
+fn a_second_selector_naming_another_task_is_never_forwarded() {
+    for body in [
+        br#"{"params":{"id":"a","taskId":"b"}}"#.as_slice(),
+        br#"{"params":{"id":"a","name":"tasks/b"}}"#,
+    ] {
+        assert_eq!(
+            rewrite_body(Op::GetTask, true, body, Some(("a", "agent-one")), 256),
+            Err(RequestRewriteError::AmbiguousTask),
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+}
+
+#[test]
+fn an_event_that_is_not_utf_8_never_carries_the_agents_task_id() {
+    let event = b"data: {\"task\":{\"id\":\"far-1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"},\"x\":\"\xff\"}}\n\n";
+    let mut ids = Ids::held("ours-1".to_owned(), "far-1".to_owned());
+    let out = event_to_caller(event, &mut ids, None);
+    assert!(
+        !out.windows(5).any(|w| w == b"far-1"),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+#[test]
+fn every_repeat_of_the_agents_task_id_is_rewritten() {
+    let repeated =
+        br#"{"task":{"id":"far-1","id":"far-1","status":{"state":"TASK_STATE_WORKING"}}}"#;
+    let out = to_caller(repeated, &mut Ids::fresh("ours".to_owned()), None).expect("JSON");
+    let text = String::from_utf8(out).expect("UTF-8");
+    assert!(!text.contains("far-1"), "{text}");
+}
+
+#[test]
+fn snake_case_ids_on_an_update_are_rewritten_and_bound() {
+    let answer = br#"{"statusUpdate":{"task_id":"far-1","context_id":"far-1","status":{"state":"TASK_STATE_WORKING"}}}"#;
+    let mut ids = Ids::fresh("ours".to_owned());
+    let out = to_caller(answer, &mut ids, None).expect("JSON");
+    let text = String::from_utf8(out).expect("UTF-8");
+    assert!(!text.contains("far-1"), "{text}");
+    assert_eq!(ids.far.as_deref(), Some("far-1"));
 }
 
 #[test]

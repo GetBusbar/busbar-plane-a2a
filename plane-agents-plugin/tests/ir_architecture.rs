@@ -302,3 +302,41 @@ fn request_and_event_writers_dispatch_all_content_through_the_ir() {
     let part = function(&source("ir/write.rs"), "write_part");
     assert!(part.contains("Part") && !part.contains("Value") && !part.contains("get"));
 }
+
+fn version(text: &str) -> (u64, u64, u64) {
+    let mut parts = text
+        .split('.')
+        .map(|part| part.parse::<u64>().expect("a version number"));
+    let mut next = || parts.next().expect("three version parts");
+    (next(), next(), next())
+}
+
+#[test]
+fn the_pinned_dimpl_version_is_outside_every_banned_range() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).expect("a workspace file");
+    let (manifest, policy) = (read("Cargo.toml"), read("deny.toml"));
+    let pinned = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("dimpl = { version = \"="))
+        .and_then(|rest| rest.split('"').next())
+        .map(version)
+        .expect("the exact dimpl pin");
+    let mut rows = 0;
+    for range in policy
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("{ crate = \"dimpl:"))
+        .filter_map(|rest| rest.split('"').next())
+    {
+        rows += 1;
+        let banned = match range.strip_prefix(">=") {
+            Some(low) => pinned >= version(low),
+            None => pinned < version(range.strip_prefix('<').expect("an upper bound")),
+        };
+        assert!(
+            !banned,
+            "deny.toml bans dimpl {range}, which holds {pinned:?}"
+        );
+    }
+    assert_eq!(rows, 2, "one row below the pinned line and one above it");
+}

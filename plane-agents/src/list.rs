@@ -266,10 +266,8 @@ pub(crate) fn held(bytes: &[u8], agent: &str) -> Option<(usize, Vec<Listed>)> {
         let id = std::str::from_utf8(key)
             .ok()
             .and_then(|key| key.strip_prefix(prefix.as_str()))
-            .filter(|id| listable(id.as_bytes()));
-        let (Some(id), Some(held)) = (id, task::held(value)) else {
-            continue;
-        };
+            .filter(|id| listable(id.as_bytes()))?;
+        let held = task::held(value)?;
         if held.agent == agent && held.far.is_some() {
             tasks.push(Listed {
                 id: id.to_owned(),
@@ -341,8 +339,9 @@ pub(crate) fn page(query: &Query, mut tasks: Vec<Listed>) -> Page {
     }
     if let Some((secs, nanos)) = query.changed_after {
         let after = i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+        // A2A 1.0 `status_timestamp_after` is inclusive: at or after the given instant.
         tasks.retain(|t| {
-            t.at.is_some_and(|at| i128::from(at) * 1_000_000_000 > after)
+            t.at.is_some_and(|at| i128::from(at) * 1_000_000_000 >= after)
         });
     }
     // Sort most recently updated first per A2A §3.1.4; task ID breaks ties for a total order.

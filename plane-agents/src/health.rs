@@ -49,6 +49,7 @@ pub(crate) struct Health {
     phase: Phase,
     tasks: Vec<String>,
     truncated: bool,
+    listing_unread: bool,
     cursor: usize,
     intact: usize,
     breaks: Vec<Break>,
@@ -74,9 +75,14 @@ impl Health {
         match self.phase {
             Phase::Listing => {
                 let mut hits = 0u32;
-                for answer in Answers::new(bytes).flatten() {
-                    let Answer::LookupHit { key, .. } = answer else {
-                        continue;
+                for answer in Answers::new(bytes) {
+                    let key = match answer {
+                        Ok(Answer::LookupHit { key, .. }) => key,
+                        Ok(_) => continue,
+                        Err(_) => {
+                            self.listing_unread = true;
+                            continue;
+                        }
                     };
                     if hits == TASKS_MAX {
                         self.truncated = true;
@@ -171,7 +177,7 @@ impl Health {
         let unread: Vec<String> = self.unread.iter().map(|t| quote(t)).collect();
         format!(
             r#"{{"healthy":{},"tasks":{},"intact":{},"truncated":{},"chain_breaks":[{}],"unread":[{}]}}"#,
-            self.breaks.is_empty() && self.unread.is_empty(),
+            !self.listing_unread && self.breaks.is_empty() && self.unread.is_empty(),
             self.tasks.len(),
             self.intact,
             self.truncated,

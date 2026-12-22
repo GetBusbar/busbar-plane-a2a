@@ -169,6 +169,17 @@ fn the_protected_resource_is_public_url_a2a() {
     assert!(crate::card::protected_resource("gw.example").is_none());
 }
 
+#[test]
+fn the_protected_resource_drops_the_public_urls_userinfo_path_and_query() {
+    let bytes = crate::card::protected_resource("https://ops@gw.example:8443/base/?x=1")
+        .expect("an http(s) public_url");
+    let document: Value = json::from_slice(&bytes).expect("the document is JSON");
+    assert_eq!(
+        document.get("resource").and_then(|v| v.as_str()),
+        Some("https://gw.example:8443/a2a")
+    );
+}
+
 // Core emits RFC 9728 §5.1 401 challenges from the plane's mount; metadata path must match the mount.
 #[test]
 fn core_challenges_for_the_mount_and_the_metadata_is_public() {

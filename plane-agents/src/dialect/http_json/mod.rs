@@ -91,10 +91,16 @@ fn rest_outbound(request: Request<'_>, prefix: &str, v1: bool) -> Result<Outboun
         }
     }
     fn task<'r>(request: &'r Request<'_>) -> Result<&'r str, RpcFail> {
-        request
+        let id = request
             .id()
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| RpcFail::invalid_params("the request names no task"))
+            .ok_or_else(|| RpcFail::invalid_params("the request names no task"))?;
+        if matches!(id, "." | "..") {
+            return Err(RpcFail::invalid_params(
+                "a task id cannot be a dot path segment",
+            ));
+        }
+        Ok(id)
     }
     let json = |body: Vec<u8>| (Some("application/json"), body);
     let (method, (content_type, body)) = match request.op {

@@ -130,38 +130,33 @@ impl Object {
 
     pub(crate) fn insert(&mut self, key: impl Into<String>, value: impl Into<Value>) {
         let key = key.into();
-        let value = value.into();
-        let mut slot = None;
-        let mut i = 0;
-        while i < self.0.len() {
-            if self.0[i].0 == key {
-                if slot.is_none() {
-                    slot = Some(i);
-                    i += 1;
-                } else {
-                    self.0.remove(i);
-                }
-            } else {
-                i += 1;
+        let mut value = Some(value.into());
+        self.0.retain_mut(|(k, v)| {
+            if *k != key {
+                return true;
             }
-        }
-        if let Some(idx) = slot {
-            self.0[idx].1 = value;
-        } else {
+            match value.take() {
+                Some(first) => {
+                    *v = first;
+                    true
+                }
+                None => false,
+            }
+        });
+        if let Some(value) = value {
             self.0.push((key, value));
         }
     }
 
     pub(crate) fn remove(&mut self, key: &str) -> Option<Value> {
         let mut removed = None;
-        let mut i = 0;
-        while i < self.0.len() {
-            if self.0[i].0 == key {
-                removed = Some(self.0.remove(i).1);
-            } else {
-                i += 1;
+        self.0.retain_mut(|(k, v)| {
+            if k.as_str() != key {
+                return true;
             }
-        }
+            removed = Some(std::mem::take(v));
+            false
+        });
         removed
     }
 
@@ -175,9 +170,7 @@ impl PartialEq for Object {
         if self.0.len() != other.0.len() {
             return false;
         }
-        if self.0 == other.0 {
-            return true;
-        }
+        // Values compare once per level: a second comparison here would double at every depth.
         let mut a: Vec<(&str, &Value)> = self.0.iter().map(|(k, v)| (k.as_str(), v)).collect();
         let mut b: Vec<(&str, &Value)> = other.0.iter().map(|(k, v)| (k.as_str(), v)).collect();
         a.sort_by(|x, y| x.0.cmp(y.0));
@@ -943,5 +936,54 @@ mod tests {
             super::write_canonical_number(raw.as_bytes(), &mut actual).expect("canonical");
             assert_eq!(actual, expected, "number {raw}");
         }
+    }
+
+    #[test]
+    fn replacing_or_removing_a_repeated_key_is_linear() {
+        const REPEATS: usize = 200_000;
+        let text = format!(r#"{{{}"url":1}}"#, r#""url":1,"#.repeat(REPEATS - 1));
+        for (remove, left) in [(false, 1), (true, 0)] {
+            let mut value = parse(text.as_bytes()).expect("an object");
+            assert_eq!(value.as_object().map(super::Object::len), Some(REPEATS));
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let object = value.as_object_mut().expect("an object");
+                if remove {
+                    object.remove("url");
+                } else {
+                    object.insert("url", "x");
+                }
+                let _ = done.send(object.len());
+            });
+            assert_eq!(
+                finished.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(left),
+                "remove: {remove}"
+            );
+        }
+    }
+
+    #[test]
+    fn comparing_nested_objects_is_linear_in_depth() {
+        fn nested_object(leaf: &str) -> super::Value {
+            let mut value = super::Value::from(leaf);
+            for _ in 0..64 {
+                let mut outer = super::Value::new_object();
+                let fields = outer.as_object_mut().expect("an object");
+                fields.insert("k", value);
+                value = outer;
+            }
+            value
+        }
+
+        let (left, right) = (nested_object("x"), nested_object("y"));
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(left == right);
+        });
+        assert_eq!(
+            finished.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(false)
+        );
     }
 }

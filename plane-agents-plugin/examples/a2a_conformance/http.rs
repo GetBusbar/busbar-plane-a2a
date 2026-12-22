@@ -79,11 +79,14 @@ fn dechunk(mut raw: &[u8]) -> io::Result<Vec<u8>> {
         if size == 0 {
             return Ok(out);
         }
-        if raw.len() < size + 2 {
+        let need = size
+            .checked_add(2)
+            .ok_or_else(|| bad("a chunk size is too large"))?;
+        if raw.len() < need {
             return Err(bad("a chunk is truncated"));
         }
         out.extend_from_slice(&raw[..size]);
-        raw = &raw[size + 2..];
+        raw = &raw[need..];
     }
 }
 
@@ -560,6 +563,11 @@ fn carry_h2(mut client: TcpStream, front: &Front, mut early: Vec<u8>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chunk_size_at_the_integer_limit_is_refused() {
+        assert!(dechunk(b"ffffffffffffffff\r\nx\r\n").is_err());
+    }
 
     #[test]
     fn grpc_front_preserves_an_unrecognized_authorization_without_adding_another() {

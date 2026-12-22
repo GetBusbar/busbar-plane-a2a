@@ -24,7 +24,13 @@ use crate::task;
 
 const CHECK: u32 = 1;
 const DEST_MAX: usize = 2048;
-const INLINE_KEYS: &[&str] = &["pushNotificationConfig", "taskPushNotificationConfig"];
+// ProtoJSON readers also take the proto field names, so an agent would read those spellings too.
+const INLINE_KEYS: &[&str] = &[
+    "pushNotificationConfig",
+    "taskPushNotificationConfig",
+    "push_notification_config",
+    "task_push_notification_config",
+];
 
 pub(crate) const CALLBACK_PATH: &str = "/a2a/push";
 pub(crate) const TOKEN_FIELD: &str = "x-a2a-notification-token";

@@ -1691,6 +1691,8 @@ fn parse_own_tests(stdout: &str) -> std::collections::BTreeMap<String, bool> {
             continue;
         };
         let name = name.trim();
+        // libtest marks a `#[should_panic]` test after its name.
+        let name = name.strip_suffix(" - should panic").unwrap_or(name);
         if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
             continue;
         }
@@ -1702,6 +1704,33 @@ fn parse_own_tests(stdout: &str) -> std::collections::BTreeMap<String, bool> {
         results.insert(format!("busbar_plane_agents::{name}"), ok);
     }
     results
+}
+
+// Whether one own-tests run is evidence to record: `ran_clean` is the process's own verdict.
+fn own_tests_evidence(
+    ran_clean: bool,
+    stdout: &str,
+    results: &std::collections::BTreeMap<String, bool>,
+) -> Res<()> {
+    if results.is_empty() {
+        return Err(format!(
+            "cargo test produced no test lines (success: {ran_clean}, {} bytes of output)",
+            stdout.len()
+        ));
+    }
+    if !stdout.lines().any(|l| l.starts_with("test result:")) {
+        return Err(format!(
+            "cargo test ended before its result line, after {} test lines",
+            results.len()
+        ));
+    }
+    if !ran_clean && results.values().all(|ok| *ok) {
+        return Err(format!(
+            "cargo test failed although all {} reported tests passed",
+            results.len()
+        ));
+    }
+    Ok(())
 }
 
 // Runs the plane's unit tests and writes `work/own-tests.tsv` (`# busbar-plane-a2a <sha>` header + `<id>\t<ok|failed>`).
@@ -1741,13 +1770,13 @@ fn write_own_tests(out: &Path, work: &Path) -> Res<usize> {
         .map_err(|e| format!("cargo test -p busbar-plane-agents --lib failed to start: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let results = parse_own_tests(&stdout);
-    if results.is_empty() {
-        return Err(format!(
-            "cargo test produced no test lines (status {}): {}",
+    own_tests_evidence(output.status.success(), &stdout, &results).map_err(|why| {
+        format!(
+            "{why} (status {}): {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
+        )
+    })?;
     let mut tsv = format!("# busbar-plane-a2a {rev}\n");
     for (id, ok) in &results {
         tsv.push_str(id);
@@ -2013,5 +2042,31 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out
             got.get("busbar_plane_agents::session::kit_untestable_tests::outbound_agent_calls_always_send_a2a_version_header"),
             Some(&false)
         );
+    }
+
+    #[test]
+    fn parse_own_tests_reads_a_should_panic_line_under_the_tests_own_name() {
+        for (outcome, ok) in [("ok", true), ("FAILED", false)] {
+            let got = parse_own_tests(&format!("test a::b - should panic ... {outcome}\n"));
+            assert_eq!(got.get("busbar_plane_agents::a::b"), Some(&ok), "{outcome}");
+        }
+    }
+
+    #[test]
+    fn an_own_tests_run_that_crashed_part_way_is_not_evidence() {
+        let failed = "\
+test a::b ... ok
+test a::c ... FAILED
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+";
+        let failed_results = parse_own_tests(failed);
+        assert_eq!(failed_results.len(), 2);
+        own_tests_evidence(false, failed, &failed_results).expect("a complete run");
+
+        let crashed = "test a::b ... ok\n";
+        let results = parse_own_tests(crashed);
+        assert_eq!(results.len(), 1);
+        assert!(own_tests_evidence(false, crashed, &results).is_err());
     }
 }

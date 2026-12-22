@@ -32,18 +32,124 @@ enum Tok {
     Open,
     Close,
     Comma,
+    End,
 }
+
+/// A name an import brings into scope and the full path it stands for.
+type Binding = (String, Vec<String>);
 
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
+    let mut imports = Vec::new();
+    // Tokens inside a `use` tree, past its first: a path there starts at the tree's own prefix.
+    let mut inside = vec![false; toks.len()];
+    for (i, (_, tok)) in toks.iter().enumerate() {
+        if matches!(tok, Tok::Word(word) if word == "use") {
+            let start = i + 1 + usize::from(is_path(&toks, i + 1));
+            let end = bind_tree(&toks, start, &mut Vec::new(), &mut imports);
+            for flag in inside.iter_mut().take(end).skip(start + 1) {
+                *flag = true;
+            }
+        }
+    }
+    let bound = sdk_bindings(&imports);
     let mut found = Vec::new();
-    for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
+    for (i, (_, tok)) in toks.iter().enumerate() {
+        let Tok::Word(word) = tok else { continue };
+        if !is_path(&toks, i + 1) {
+            continue;
+        }
+        if word == ROOT {
             walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+        } else if !inside[i] && !(i > 0 && is_path(&toks, i - 1)) {
+            for (_, path) in bound.iter().filter(|(name, _)| name == word) {
+                walk_tree(&toks, i + 2, &mut path.clone(), &mut found);
+            }
         }
     }
     found
+}
+
+fn is_path(toks: &[(usize, Tok)], at: usize) -> bool {
+    toks.get(at).is_some_and(|t| t.1 == Tok::Path)
+}
+
+/// Collects the names the `use` tree at `at` binds and returns the index after the tree.
+fn bind_tree(
+    toks: &[(usize, Tok)],
+    at: usize,
+    prefix: &mut Vec<String>,
+    imports: &mut Vec<Binding>,
+) -> usize {
+    match toks.get(at) {
+        Some((_, Tok::Word(seg))) if is_path(toks, at + 1) => {
+            prefix.push(seg.clone());
+            let end = bind_tree(toks, at + 2, prefix, imports);
+            prefix.pop();
+            end
+        }
+        Some((_, Tok::Word(seg))) => {
+            let mut path = prefix.clone();
+            if seg != "self" {
+                path.push(seg.clone());
+            }
+            let alias = match (toks.get(at + 1), toks.get(at + 2)) {
+                (Some((_, Tok::Word(word))), Some((_, Tok::Word(alias)))) if word == "as" => {
+                    Some(alias)
+                }
+                _ => None,
+            };
+            if let Some(name) = alias.or(path.last()).cloned() {
+                imports.push((name, path));
+            }
+            if alias.is_some() {
+                at + 3
+            } else {
+                at + 1
+            }
+        }
+        Some((_, Tok::Open)) => {
+            let mut i = at + 1;
+            while let Some((_, t)) = toks.get(i) {
+                match t {
+                    Tok::Close => return i + 1,
+                    Tok::Comma => i += 1,
+                    _ => i = bind_tree(toks, i, prefix, imports).max(i + 1),
+                }
+            }
+            i
+        }
+        _ => at,
+    }
+}
+
+/// The imports that stand for an SDK path, spelled in full. An import may itself start at an imported
+/// name, so each pass resolves one more link of such a chain.
+fn sdk_bindings(imports: &[Binding]) -> Vec<Binding> {
+    let mut bound: Vec<Binding> = Vec::new();
+    for _ in imports {
+        let before = bound.len();
+        for (name, path) in imports {
+            let Some((head, rest)) = path.split_first() else {
+                continue;
+            };
+            let full = if head == ROOT {
+                path.clone()
+            } else if let Some((_, base)) = bound.iter().find(|(known, _)| known == head) {
+                [base.as_slice(), rest].concat()
+            } else {
+                continue;
+            };
+            let binding = (name.clone(), full);
+            if !bound.contains(&binding) {
+                bound.push(binding);
+            }
+        }
+        if bound.len() == before {
+            break;
+        }
+    }
+    bound
 }
 
 fn walk_tree(
@@ -58,7 +164,7 @@ fn walk_tree(
             if banned(&prefix[1..]) {
                 found.push((*line, prefix.join("::")));
             }
-            let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
+            let end = if is_path(toks, at + 1) {
                 walk_tree(toks, at + 2, prefix, found)
             } else {
                 at + 1
@@ -113,19 +219,27 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('{', _, _) => out.push((line, Tok::Open)),
             ('}', _, _) => out.push((line, Tok::Close)),
             (',', _, _) => out.push((line, Tok::Comma)),
+            (';', _, _) => out.push((line, Tok::End)),
             (c, _, _) if c.is_alphabetic() || c == '_' => {
                 let mut word = String::from(c);
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
                     word.push(c);
                 }
-                if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
-                    let mut hashes = 0;
-                    while chars.next_if_eq(&'#').is_some() {
+                if matches!(word.as_str(), "r" | "br") {
+                    let (mut ahead, mut hashes) = (chars.clone(), 0);
+                    while ahead.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    if ahead.next_if_eq(&'"').is_some() {
+                        chars = ahead;
+                        skip_string(&mut chars, &mut line, hashes);
+                        continue;
+                    }
+                    // `r#name` is a raw identifier: the name itself is the next word.
+                    if word == "r" && hashes == 1 {
+                        chars.next();
+                        continue;
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
@@ -197,4 +311,30 @@ fn the_source_names_no_sdk_wire_path() {
         "the typed interface hides the wire:\n{}",
         found.join("\n")
     );
+}
+
+#[test]
+fn a_wire_path_through_an_imported_module_is_found() {
+    assert!(!scan("use busbar_plugin_sdk::plane;\nfn f() { plane::tag::TRUST; }").is_empty());
+}
+
+#[test]
+fn a_wire_path_through_a_crate_alias_is_found() {
+    assert!(!scan("use busbar_plugin_sdk as sdk;\nfn f() { sdk::records::Records; }").is_empty());
+}
+
+#[test]
+fn a_raw_identifier_does_not_hide_the_source_after_it() {
+    assert!(!scan("let r#type = 1; use busbar_plugin_sdk::records::Records;").is_empty());
+}
+
+#[test]
+fn a_wire_path_inside_a_raw_string_is_not_a_name() {
+    for source in [
+        "let s = r\"busbar_plugin_sdk::records\";",
+        "let s = r#\"busbar_plugin_sdk::records\"#;",
+        "let s = br##\"a \"# busbar_plugin_sdk::records\"##;",
+    ] {
+        assert!(scan(source).is_empty(), "{source}");
+    }
 }

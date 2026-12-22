@@ -142,7 +142,7 @@ fn encoding_a_resolved_task_uses_the_entire_agent_id() {
         ] {
             let mut request = serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": method,
-                "params": {"name": "tasks/local-task/child"}
+                "params": {"name": format!("tasks/{ours}/child")}
             });
             if let Some(id) = explicit {
                 request["params"]["id"] = serde_json::json!(id);
