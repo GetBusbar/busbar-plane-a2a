@@ -14,8 +14,8 @@ use busbar_plugin_sdk::host::{CryptoErr, HostExt};
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::spans::{resolve_pointer, Resolved};
 use busbar_plugin_sdk::typed::plane::{
-    Answer, Answers, Body, Held, Out, Piece, Plane, Req, Res, Sink, Staged, Target, APPLIED,
-    MX_ADD, PRED_EQUALS, REC_CALLER,
+    Answer, Answers, Body, CandidateTarget, Held, Out, Piece, Plane, Req, Res, Sink, Staged,
+    Target, APPLIED, MX_ADD, PRED_EQUALS, REC_CALLER,
 };
 use busbar_plugin_sdk::typed::Ctx;
 
@@ -86,6 +86,7 @@ pub struct Call {
     held_body: Option<Held>,
     read: Option<Result<Value, Unread>>,
     upstream_body: Option<Vec<u8>>,
+    rewrote: bool,
     #[cfg(test)]
     test_rewrite_limit: Option<usize>,
     version: Option<Vec<u8>>,
@@ -507,6 +508,7 @@ trait ReqView<'a> {
     fn path(&self) -> &'a str;
     fn query(&self) -> &'a str;
     fn headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + 'a;
+    fn candidate_target(&self) -> Option<CandidateTarget<'a>>;
 }
 
 impl<'a> ReqView<'a> for Req<'a> {
@@ -527,6 +529,9 @@ impl<'a> ReqView<'a> for Req<'a> {
     }
     fn headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + 'a {
         Req::headers(self)
+    }
+    fn candidate_target(&self) -> Option<CandidateTarget<'a>> {
+        Req::candidate_target(self)
     }
 }
 
@@ -552,6 +557,9 @@ impl<'a> ReqView<'a> for busbar_plugin_sdk::plane::PlaneReq<'a> {
             .get()
             .iter()
             .map(|p| (p.name.get(), p.value.get()))
+    }
+    fn candidate_target(&self) -> Option<CandidateTarget<'a>> {
+        None
     }
 }
 
@@ -828,6 +836,9 @@ trait Head<'a> {
     fn path(&self) -> &'a str;
     fn query(&self) -> &'a str;
     fn headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])>;
+    fn candidate_target(&self) -> Option<CandidateTarget<'a>> {
+        None
+    }
 }
 
 struct ViewHead<'r, R>(&'r R);
@@ -850,6 +861,9 @@ impl<'a, R: ReqView<'a>> Head<'a> for ViewHead<'_, R> {
     }
     fn headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> {
         self.0.headers()
+    }
+    fn candidate_target(&self) -> Option<CandidateTarget<'a>> {
+        self.0.candidate_target()
     }
 }
 
@@ -962,7 +976,13 @@ impl A2a {
                 wire::audit(out, plane::AUDIT_REJECTED, connect::AUDIT_ACTION, named)?;
                 return Ok(call);
             }
-            call.connect = Some(Connect::start(out, named)?.pinned(registered.pin));
+            let mut connect = Connect::start(out, named)?.pinned(registered.pin);
+            if let Some(cand) = req.candidate_target() {
+                if cand.upstream == named && cand.protocol == crate::UPSTREAM_DIALECT {
+                    connect.encode(cand.base_path, out)?;
+                }
+            }
+            call.connect = Some(connect);
             call.stage = Stage::Connecting;
             return Ok(call);
         }
@@ -1266,6 +1286,10 @@ impl A2a {
         }
 
         call.now_ns = h.mono_ns();
+        // User A2A routes gate every forward behind task ownership (`LOOKUP`) or per-agent
+        // entitlement (`ENTITLE` on `agent:{name}`) plus fail-closed card trust (`TRUST_SERVES`),
+        // so `req.candidate_target()` is never forwarded inline ahead of those gates.
+        let _ = req.candidate_target();
         if let Some(task) = &call.task {
             call.push_lookup = self.lookup_task(call.op, task, out)?;
             call.stage = Stage::Looking;
@@ -1309,7 +1333,7 @@ impl A2a {
         s: &mut Call,
         piece: Piece,
         out: &mut dyn OutSink,
-    ) -> Result<(), Fail> {
+    ) -> Result<bool, Fail> {
         let Piece {
             from,
             exchange,
@@ -1321,10 +1345,12 @@ impl A2a {
             plane::FROM_UPSTREAM
                 if exchange == 0 && s.look.as_ref().is_some_and(Look::fetching) =>
             {
-                self.look_upstream(s, flags, bytes, out, &sha256)
+                self.look_upstream(s, flags, bytes, out, &sha256)?;
+                Ok(false)
             }
             plane::FROM_UPSTREAM if s.run.is_some() => run_piece(s, flags, bytes, out),
             plane::FROM_UPSTREAM => {
+                let already_ended = s.grpc_ended || s.cut;
                 let cut = s.cut;
                 let was_terminal = s.held_state.is_some_and(task::is_terminal);
                 from_upstream(h, s, flags, bytes, out)?;
@@ -1332,19 +1358,37 @@ impl A2a {
                 if !cut && (s.cut || flags & plane::P_END != 0 || became_terminal) {
                     self.push_observe(s);
                 }
-                Ok(())
+                let close = if s.connect.is_some() {
+                    s.stage == Stage::Answered && s.responded && !s.failed
+                } else if s.mirror.is_some() {
+                    flags & (plane::P_END | plane::P_ERROR) != 0
+                        && s.stage == Stage::Answered
+                        && s.responded
+                } else {
+                    !already_ended
+                        && !s.failed
+                        && s.responded
+                        && s.held_head.is_none()
+                        && (flags & plane::P_END != 0 || s.grpc_ended || s.cut)
+                        && s.pending_context.is_none()
+                        && s.pending_records.is_empty()
+                };
+                Ok(close)
             }
             plane::FROM_CORE => {
+                let prev_stage = s.stage;
                 if flags & plane::P_EXHAUSTED != 0 {
                     if s.responded {
-                        return Ok(());
+                        return Ok(false);
                     }
                     if s.browser_line.is_some() {
                         let (status, text) = refusal_of(bytes);
-                        return s.refuse(out, &RpcFail::refused(status, &text));
+                        s.refuse(out, &RpcFail::refused(status, &text))?;
+                        return Ok(true);
                     }
                     if unaccepted(s, bytes) {
-                        return reject(h, s, bytes, out);
+                        reject(h, s, bytes, out)?;
+                        return Ok(true);
                     }
                     if s.failed && s.dialled && s.mirror.is_none() && s.received_bytes > 0 {
                         report_usage(s, out)?;
@@ -1358,11 +1402,18 @@ impl A2a {
                             "push token randomness unavailable",
                         )
                     })
-                })
+                })?;
+                let emitted_intent = prev_stage == Stage::Delivering
+                    || (prev_stage == Stage::Looking && s.op == Op::PushDelete);
+                Ok(s.stage == Stage::Answered && s.responded && !emitted_intent)
             }
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
+}
+
+fn request_closed(call: &Call) -> bool {
+    call.stage == Stage::Answered && call.responded
 }
 
 impl Plane for A2a {
@@ -1370,12 +1421,17 @@ impl Plane for A2a {
     const SCHEMA_IN_DESCRIBE: bool = true;
 
     fn request(&self, cx: Ctx, req: &Req, body: Body, out: &mut Out) -> Res<Call> {
-        if req.flags() & plane::RQ_OUTPUT == 0 {
-            return self.read_request(cx.services(), req, body, out);
+        let call = if req.flags() & plane::RQ_OUTPUT == 0 {
+            self.read_request(cx.services(), req, body, out)?
+        } else {
+            let mut records = Staged::new();
+            let call = self.read_request(cx.services(), req, body, &mut records)?;
+            finish_output(out, &records, None)?;
+            call
+        };
+        if request_closed(&call) {
+            out.finish_closed()?;
         }
-        let mut records = Staged::new();
-        let call = self.read_request(cx.services(), req, body, &mut records)?;
-        finish_output(out, &records, None)?;
         Ok(call)
     }
 
@@ -1407,13 +1463,19 @@ impl Plane for A2a {
     }
 
     fn piece(&self, cx: Ctx, s: &mut Call, piece: Piece, out: &mut Out) -> Res {
-        if !s.screen_output {
-            return self.read_piece(cx.services(), s, piece, out);
+        let close = if !s.screen_output {
+            self.read_piece(cx.services(), s, piece, out)?
+        } else {
+            let mut records = Staged::new();
+            let close = self.read_piece(cx.services(), s, piece, &mut records)?;
+            let facts = s.answer.as_mut().and_then(leg::Answer::take_output);
+            finish_output(out, &records, facts)?;
+            close
+        };
+        if close {
+            out.finish_closed()?;
         }
-        let mut records = Staged::new();
-        self.read_piece(cx.services(), s, piece, &mut records)?;
-        let facts = s.answer.as_mut().and_then(leg::Answer::take_output);
-        finish_output(out, &records, facts)
+        Ok(())
     }
 
     fn probe(&self, cx: Ctx, target: &Target, out: &mut Out) -> Res<Call> {
@@ -1619,6 +1681,7 @@ fn rewrite_submission(
     s.read = None;
     s.set_body(body);
     s.upstream_body = upstream_body;
+    s.rewrote = true;
     Ok(())
 }
 
@@ -1658,6 +1721,7 @@ fn rewrite_run(s: &mut Call, conversation: &[u8], out: &mut dyn OutSink) -> Resu
     drop(submission);
     s.set_body(body);
     s.read = None;
+    s.rewrote = true;
     Ok(())
 }
 
@@ -1695,21 +1759,31 @@ fn run_attempt(
         };
         return wire::attempt(out, hard, RUN_INVALID);
     };
-    let run = RunExchange::open(submission, line, target.base_path(), s.screen_output, out)?;
+    let body_unchanged =
+        matches!(line, BrowserLine::Run) && !s.rewrote && !submission.render().is_empty();
+    let run = RunExchange::open_with(
+        submission,
+        line,
+        target.base_path(),
+        s.screen_output,
+        body_unchanged,
+        out,
+    )?;
     s.dialled = true;
     s.run = Some(Run(run));
     Ok(())
 }
 
-fn run_piece(s: &mut Call, flags: u32, bytes: &[u8], out: &mut dyn OutSink) -> Result<(), Fail> {
+fn run_piece(s: &mut Call, flags: u32, bytes: &[u8], out: &mut dyn OutSink) -> Result<bool, Fail> {
     let Some(Run(run)) = s.run.as_mut() else {
-        return Ok(());
+        return Ok(false);
     };
+    let already_closed = run.is_closed();
     let mut records = Staged::new();
     run.piece(flags, bytes, &mut records)?;
     s.responded |= records.responds();
     out.staged(&records)?;
-    Ok(())
+    Ok(!already_closed && run.is_closed())
 }
 
 fn rest_message_task(read: &Result<Value, Unread>) -> Result<Option<&str>, &'static str> {
@@ -1742,7 +1816,7 @@ const GRPC_PROTOCOL: &str = "grpc";
 
 fn put_outbound(
     out: &mut dyn OutSink,
-    base: &str,
+    (base, origin_path): (&str, bool),
     sent: &leg::Outbound,
     far: Leg,
     opening: bool,
@@ -1758,6 +1832,9 @@ fn put_outbound(
         out.path(if base.is_empty() { "/" } else { base })?;
     } else {
         out.path_parts(&[base.trim_end_matches('/').as_bytes(), sent.path.as_bytes()])?;
+    }
+    if origin_path {
+        out.up_origin_path()?;
     }
     if far.binding != Binding::Grpc {
         out.pair("accept", accept.as_bytes())?;
@@ -1778,12 +1855,21 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
     s.answer = None;
     let interface = s.interface.clone();
     let base = leg::dial_base(interface.as_deref(), base);
+    let origin_path = interface.as_deref() == Some(base) && !base.is_empty();
     let named = s.named_task();
     if let (Some(to), Some((far_task, at, token)), true) =
         (s.far, s.mirror_of.as_ref(), s.mirror.is_some())
     {
         let sent = leg::mirror_bound(to, far_task, s.held_tenant.as_deref(), at, token)?;
-        return put_outbound(out, base, &sent, to, opening, "application/json", None);
+        return put_outbound(
+            out,
+            (base, origin_path),
+            &sent,
+            to,
+            opening,
+            "application/json",
+            None,
+        );
     }
     let body = s.upstream_body.as_deref().unwrap_or_else(|| s.body_bytes());
     if let (Some(to), None) = (s.far, &s.mirror) {
@@ -1821,7 +1907,7 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
         };
         put_outbound(
             out,
-            base,
+            (base, origin_path),
             &sent,
             to,
             opening,
@@ -1859,6 +1945,9 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
                 ])?;
             }
         }
+        if origin_path {
+            out.up_origin_path()?;
+        }
         out.pair("accept", b"application/json")?;
         out.pair("content-type", b"application/json")?;
         out.pair("a2a-version", wire_version)?;
@@ -1891,6 +1980,9 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
             ])?;
         }
     }
+    if origin_path {
+        out.up_origin_path()?;
+    }
     let accept = if s.op.streams() {
         "text/event-stream"
     } else {
@@ -1904,7 +1996,17 @@ fn encode_call(s: &mut Call, base: &str, out: &mut dyn OutSink, opening: bool) -
     if let Some(extensions) = &s.extensions {
         out.pair("a2a-extensions", extensions)?;
     }
-    out.up_body(body)?;
+    let body_unchanged = opening
+        && !s.rewrote
+        && s.upstream_body.is_none()
+        && !s.rest_v03_proto
+        && s.binding != Binding::Grpc
+        && !body.is_empty();
+    if body_unchanged {
+        out.up_body_unchanged()?;
+    } else {
+        out.up_body(body)?;
+    }
     let sent = body.len() as u64;
     s.sent_bytes = s.sent_bytes.saturating_add(sent);
     if s.screen_output {
@@ -2145,6 +2247,20 @@ fn from_upstream(
     relayed(h, s, flags, bytes, out)
 }
 
+fn split_upstream(flags: u32, bytes: &[u8]) -> Option<(Option<&[u8]>, &[u8])> {
+    if flags & plane::P_HEAD == 0 {
+        return Some((None, bytes));
+    }
+    let piece = Piece {
+        from: plane::FROM_UPSTREAM,
+        exchange: 0,
+        flags,
+        bytes,
+    };
+    let (head, body) = piece.head_and_body()?;
+    Some((Some(head), body))
+}
+
 fn translated(
     h: &impl HostExt,
     s: &mut Call,
@@ -2155,13 +2271,16 @@ fn translated(
     if s.failed || s.grpc_ended || s.cut {
         return Ok(());
     }
-    if flags & plane::P_HEAD != 0 {
-        let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
-            return relayed(h, s, flags, bytes, out);
+    let Some((head_bytes, body_bytes)) = split_upstream(flags, bytes) else {
+        return relayed(h, s, plane::P_HEAD, bytes, out);
+    };
+    if let Some(head) = head_bytes {
+        let Some((status, content_type, retry_after)) = upstream_head(head) else {
+            return relayed(h, s, plane::P_HEAD, head, out);
         };
         let verdict = classify(status, retry_after.as_deref());
         if matches!(verdict.verdict, plane::ATT_RETRY | plane::ATT_HARD) {
-            return relayed(h, s, flags, bytes, out);
+            return relayed(h, s, plane::P_HEAD, head, out);
         }
         if verdict.verdict == plane::ATT_RELAY {
             // The agent's own refusal, relayed (as on the caller's leg): read back once it has ended.
@@ -2170,7 +2289,7 @@ fn translated(
         let streams = s
             .answer
             .as_mut()
-            .is_some_and(|answer| answer.head(status, content_type.as_deref(), bytes));
+            .is_some_and(|answer| answer.head(status, content_type.as_deref(), head));
         if streams {
             if s.far.is_none() && s.binding != Binding::Grpc {
                 head_ok(
@@ -2183,22 +2302,24 @@ fn translated(
                 head_ok(s, 200, "text/event-stream", out)?;
             }
         }
-        return Ok(());
+        if flags & (plane::P_BODY | plane::P_END | plane::P_TRAILERS | plane::P_ERROR) == 0 {
+            return Ok(());
+        }
     }
     if flags & plane::P_ERROR != 0 {
-        return relayed(h, s, flags, bytes, out);
+        return relayed(h, s, plane::P_ERROR, body_bytes, out);
     }
     if flags & plane::P_TRAILERS != 0 {
         if let Some(answer) = s.answer.as_mut() {
-            answer.trailers(bytes);
+            answer.trailers(body_bytes);
         }
     }
-    if flags & plane::P_BODY != 0 && !bytes.is_empty() {
-        s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
+    if flags & plane::P_BODY != 0 && !body_bytes.is_empty() {
+        s.received_bytes = s.received_bytes.saturating_add(body_bytes.len() as u64);
         let mut events = std::mem::take(&mut s.events_scratch);
         events.clear();
         if let Some(answer) = s.answer.as_mut() {
-            answer.body(bytes, &mut events);
+            answer.body(body_bytes, &mut events);
         }
         let mut ended = false;
         for event in &events {
@@ -2332,8 +2453,17 @@ fn relayed(
     if s.failed || s.grpc_ended || s.cut {
         return Ok(());
     }
-    if flags & plane::P_HEAD != 0 {
-        let Some((status, content_type, retry_after)) = upstream_head(bytes) else {
+    let Some((head_bytes, body_bytes)) = split_upstream(flags, bytes) else {
+        s.failed = true;
+        let v = Verdict {
+            verdict: plane::ATT_RETRY,
+            class: plane::FC_PROTOCOL,
+            retry_after_s: 0,
+        };
+        return wire::attempt(out, v, "the upstream head carried no status");
+    };
+    if let Some(head) = head_bytes {
+        let Some((status, content_type, retry_after)) = upstream_head(head) else {
             s.failed = true;
             let v = Verdict {
                 verdict: plane::ATT_RETRY,
@@ -2352,14 +2482,17 @@ fn relayed(
         }
         let content_type = content_type.as_deref().unwrap_or("application/json");
         s.upstream_json = proto::json_media(content_type.as_bytes());
-        return head_ok(s, status, content_type, out);
+        head_ok(s, status, content_type, out)?;
+        if flags & (plane::P_BODY | plane::P_END | plane::P_ERROR) == 0 {
+            return Ok(());
+        }
     }
     if flags & plane::P_ERROR != 0 {
         if s.responded {
             if s.grpc_ended {
                 return Ok(());
             }
-            let fail = stream_failure(s, bytes);
+            let fail = stream_failure(s, body_bytes);
             return end_broken(h, s, &fail, out);
         }
         // The peer may already have acted on a unary SendMessage. A lost response
@@ -2385,16 +2518,66 @@ fn relayed(
         };
         return wire::attempt(out, v, "the exchange with the agent failed");
     }
-    if flags & plane::P_BODY != 0 && !bytes.is_empty() {
+    // Emit CL_BODY_UNCHANGED only on direct, unscreened, non-gRPC FROM_UPSTREAM slices.
+    let allow_unchanged = s.answer.is_none() && !s.screen_output && s.binding != Binding::Grpc;
+    // Fast path for complete single-piece non-streaming JSON-RPC/REST responses with task tracking:
+    // inspect `body_bytes` directly without buffering into `s.withheld`, and emit `CL_BODY_UNCHANGED`
+    // when `task::to_caller` leaves the payload unmodified.
+    if flags & plane::P_BODY != 0
+        && flags & plane::P_END != 0
+        && !body_bytes.is_empty()
+        && !s.op.streams()
+        && s.binding != Binding::Grpc
+        && s.ids.is_some()
+        && s.withheld.is_empty()
+    {
+        let limit = if s.answer.is_none() {
+            s.received_bytes = s.received_bytes.saturating_add(body_bytes.len() as u64);
+            leg::HELD_MAX
+        } else {
+            usize::MAX
+        };
+        if body_bytes.len() > limit {
+            let fail = grpc::invalid_answer("the agent answered more than busbar reads");
+            return end_broken(h, s, &fail, out);
+        }
+        commit(&mut s.held_head, &mut s.responded, out)?;
+        let mut seen = task::Seen::default();
+        let rewritten = s
+            .ids
+            .as_mut()
+            .and_then(|ids| task::to_caller(body_bytes, ids, Some(&mut seen)));
+        match rewritten {
+            Some(ref json) if allow_unchanged && json.as_slice() == body_bytes => {
+                out.body_unchanged()?;
+            }
+            Some(ref json) => out.body(json)?,
+            None if allow_unchanged => out.body_unchanged()?,
+            None => out.body(body_bytes)?,
+        }
+        out.end()?;
+        report_usage(s, out)?;
+        let far_mismatch = s
+            .ids
+            .as_ref()
+            .and_then(|ids| ids.far.as_deref())
+            .is_some_and(|far| seen.id.as_deref().is_some_and(|id| id != far));
+        if !far_mismatch {
+            s.delivered_state = seen.state;
+            record_task(h, s, out, seen, None)?;
+        }
+        return Ok(());
+    }
+    if flags & plane::P_BODY != 0 && !body_bytes.is_empty() {
         // Translated answers are billed on their incoming wire in translated().
         let limit = if s.answer.is_none() {
-            s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
+            s.received_bytes = s.received_bytes.saturating_add(body_bytes.len() as u64);
             leg::HELD_MAX
         } else {
             // A bounded input message may expand when rendered on the relay leg.
             usize::MAX
         };
-        if !relay_body(h, s, bytes, limit, out)? {
+        if !relay_body(h, s, body_bytes, limit, out)? {
             let fail = grpc::invalid_answer("the agent answered more than busbar reads");
             return end_broken(h, s, &fail, out);
         }
@@ -2476,7 +2659,11 @@ fn relay_body(
 ) -> Result<bool, Fail> {
     if s.binding != Binding::Grpc && s.ids.is_none() {
         commit(&mut s.held_head, &mut s.responded, out)?;
-        out.body(bytes)?;
+        if s.answer.is_none() && !s.screen_output {
+            out.body_unchanged()?;
+        } else {
+            out.body(bytes)?;
+        }
         return Ok(true);
     }
     while !bytes.is_empty() {
@@ -3890,8 +4077,20 @@ impl A2a {
         out: &mut dyn OutSink,
         sha256: Sha256<'_>,
     ) -> Result<(), Fail> {
-        let failed = if flags & plane::P_HEAD != 0 {
-            let verdict = match upstream_head(bytes) {
+        let Some((head_bytes, body_bytes)) = split_upstream(flags, bytes) else {
+            s.failed = true;
+            if s.look.as_ref().is_some_and(|look| look.probe) {
+                return Ok(());
+            }
+            let verdict = Verdict {
+                verdict: plane::ATT_RETRY,
+                class: plane::FC_PROTOCOL,
+                retry_after_s: 0,
+            };
+            return wire::attempt(out, verdict, "the agent's card could not be fetched");
+        };
+        let failed = if let Some(head) = head_bytes {
+            let verdict = match upstream_head(head) {
                 Some((status, _, retry_after)) => {
                     if let Some(look) = s.look.as_mut() {
                         look.status = status;
@@ -3921,10 +4120,10 @@ impl A2a {
             }
             return wire::attempt(out, verdict, "the agent's card could not be fetched");
         }
-        if flags & plane::P_HEAD != 0 || s.failed {
+        if s.failed || (flags & plane::P_HEAD != 0 && flags & (plane::P_BODY | plane::P_END) == 0) {
             return Ok(());
         }
-        self.look_fetched(s, flags, bytes, out, sha256)
+        self.look_fetched(s, flags, body_bytes, out, sha256)
     }
 
     fn look_fetched(
@@ -4097,8 +4296,17 @@ fn connect_piece(
     bytes: &[u8],
     out: &mut dyn OutSink,
 ) -> Result<(), Fail> {
-    if flags & plane::P_HEAD != 0 {
-        let Some((status, _, retry_after)) = upstream_head(bytes) else {
+    let Some((head_bytes, body_bytes)) = split_upstream(flags, bytes) else {
+        s.failed = true;
+        let v = Verdict {
+            verdict: plane::ATT_RETRY,
+            class: plane::FC_PROTOCOL,
+            retry_after_s: 0,
+        };
+        return wire::attempt(out, v, "the upstream head carried no status");
+    };
+    if let Some(head) = head_bytes {
+        let Some((status, _, retry_after)) = upstream_head(head) else {
             s.failed = true;
             let v = Verdict {
                 verdict: plane::ATT_RETRY,
@@ -4115,7 +4323,9 @@ fn connect_piece(
         if let Some(connect) = s.connect.as_mut() {
             connect.head(status);
         }
-        return Ok(());
+        if flags & (plane::P_BODY | plane::P_END | plane::P_ERROR) == 0 {
+            return Ok(());
+        }
     }
     if flags & plane::P_ERROR != 0 {
         s.failed = true;
@@ -4131,9 +4341,9 @@ fn connect_piece(
     }
     if flags & plane::P_BODY != 0 {
         if let Some(connect) = s.connect.as_mut() {
-            connect.body(bytes);
+            connect.body(body_bytes);
         }
-        s.received_bytes = s.received_bytes.saturating_add(bytes.len() as u64);
+        s.received_bytes = s.received_bytes.saturating_add(body_bytes.len() as u64);
     }
     if flags & plane::P_END != 0 {
         let finished = match s.connect.as_mut() {
@@ -4316,3 +4526,7 @@ mod submission_tests;
 #[cfg(test)]
 #[path = "tests/kit_untestable_tests.rs"]
 mod kit_untestable_tests;
+
+#[cfg(test)]
+#[path = "tests/single_ask_tests.rs"]
+mod single_ask_tests;

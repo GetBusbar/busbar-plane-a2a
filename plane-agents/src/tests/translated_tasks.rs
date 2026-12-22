@@ -238,3 +238,56 @@ fn v1_send_consumes_unknown_message_fields_before_forwarding() {
         assert_eq!(message["parts"][0]["text"], "hello");
     }
 }
+
+#[test]
+fn card_declared_interface_path_emits_up_origin_path() {
+    const BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"m1","role":"user","parts":[{"kind":"text","text":"hi"}]}}}"#;
+    for (far, expected_path) in [
+        (None, "/agent"),
+        (Some(Leg::new(Binding::JsonRpc, true)), "/agent"),
+        (Some(Leg::new(Binding::Rest, true)), "/agent/message:send"),
+    ] {
+        let mut call = Call {
+            binding: Binding::JsonRpc,
+            v1: false,
+            op: Op::Send,
+            rpc_id: Some("1".to_owned()),
+            body: BODY.to_vec(),
+            interface: Some(std::sync::Arc::from("/agent")),
+            far,
+            ..Call::default()
+        };
+        let mut out = Reply::new();
+        call.upstream_body = call.prepare_body(&call.body, None).expect("prepare");
+        encode_call(&mut call, "/agent", &mut out, true).expect("encode");
+        let path = Records::new(out.as_bytes())
+            .flatten()
+            .find(|r| r.tag == generic::H_PATH)
+            .and_then(|r| std::str::from_utf8(r.body).ok())
+            .expect("UP_PATH");
+        assert_eq!(path, expected_path);
+        assert!(
+            Records::new(out.as_bytes())
+                .flatten()
+                .any(|r| r.tag == tag::UP_ORIGIN_PATH),
+            "card-declared interface path must emit UP_ORIGIN_PATH (far={far:?})"
+        );
+    }
+    let mut plain = Call {
+        binding: Binding::JsonRpc,
+        v1: false,
+        op: Op::Send,
+        rpc_id: Some("1".to_owned()),
+        body: BODY.to_vec(),
+        ..Call::default()
+    };
+    let mut out = Reply::new();
+    plain.upstream_body = plain.prepare_body(&plain.body, None).expect("prepare");
+    encode_call(&mut plain, "/agent", &mut out, true).expect("encode");
+    assert!(
+        !Records::new(out.as_bytes())
+            .flatten()
+            .any(|r| r.tag == tag::UP_ORIGIN_PATH),
+        "registration base without card interface must not emit UP_ORIGIN_PATH"
+    );
+}

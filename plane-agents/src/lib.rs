@@ -537,6 +537,7 @@ impl Plugin for A2a {
 
         d.session_ceiling_s(task::STREAM_CEILING_S);
         d.retain_max(task::FINISHED_MAX);
+        d.single_ask();
         // M_PROBE enables core's trust-book sighting probe without enabling active health probes (no FB_PROBES).
         d.methods(REQUIRED | plane::M_REWRITE | plane::M_RENDER | plane::M_PROBE)
             .facts(plane::FB_TRIP_ONLY)
