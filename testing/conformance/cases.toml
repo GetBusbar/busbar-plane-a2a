@@ -195,16 +195,21 @@ identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
 status = 403
 
 [[migrate]]
-name = "a canonical bag opens with nothing to write back"
+name = "a bag without format opens with agents"
+bag = '''{"public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}'''
+expect = { settled = {} }
+
+[[migrate]]
+name = "a canonical bag with format 2 opens with nothing to write back"
 bag = '''{"format": 2, "public_url": null, "agents": {"vendor": {"pin": "cert_spki"}}}'''
 purpose = "canonical"
 expect = { settled = {} }
 
 [[migrate]]
-name = "an unmarked bag naming a registration is refused"
+name = "registrations outside agents are refused"
 bag = '''{"vendor": {"url": "https://agent.example.com/a2a",
     "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}'''
-expect = { refused = "R_VERSION" }
+expect = { refused = "R_CONFIG" }
 
 [[migrate]]
 name = "settings newer than the plugin are refused"

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Plane lifecycle settings validation and normalization (format 2).
-//! Newer formats fail with `R_VERSION` (`NEWER:`); unmarked bags settle to empty only if they carry at most core's `public_url`.
+//! Plane lifecycle settings validation and normalization.
+//! Newer formats fail with `R_VERSION` (`NEWER:`); `format: 2` is accepted when present.
 
 use std::collections::BTreeMap;
 
@@ -67,9 +67,14 @@ pub(crate) struct Settled {
     pub push_ca: Option<u32>,
 }
 
+fn default_format() -> u64 {
+    FORMAT
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Current {
+    #[serde(default = "default_format")]
     format: u64,
     #[serde(default)]
     public_url: Option<String>,
@@ -132,7 +137,10 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     if let Some(format) = top.get("format") {
         return current(trimmed, format.as_u64());
     }
-    unmarked(top)
+    if top.keys().all(|k| k == PUBLIC_URL) {
+        return empty_section(top);
+    }
+    current(trimmed, Some(FORMAT))
 }
 
 fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
@@ -185,22 +193,11 @@ fn current(bag: &[u8], format: Option<u64>) -> Result<Settled, Fail> {
 }
 
 // Core injects `public_url` into even an empty section before `check`/`open`; strip it from the emitted bag.
-fn unmarked(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
+fn empty_section(mut top: BTreeMap<String, Value>) -> Result<Settled, Fail> {
     let public_url = top
         .remove(PUBLIC_URL)
         .and_then(|v| v.as_str().map(str::to_owned));
-    if let Some(member) = top.keys().next() {
-        return Err(Fail::refused_because(
-            refused::R_VERSION,
-            format!(
-                "the a2a plane's settings carry no `format` marker but name `{}`; write the section in format \
-                 {FORMAT}: `format: {FORMAT}` with each registration under `agents:`",
-                member.escape_debug()
-            ),
-        ));
-    }
     let mut bag = BTreeMap::new();
-    bag.insert("format".to_owned(), json!(FORMAT));
     bag.insert("agents".to_owned(), json!({}));
     Ok(Settled {
         config: Some(to_bytes(&bag)?),
