@@ -38,7 +38,6 @@ answered by busbar. An inline config on a message is not taken (PushNotification
 
 ```yaml
 a2a:
-  format: 2
   agents:
     vendor:
       url: https://agent.example.com/a2a      # core-owned
@@ -47,7 +46,7 @@ a2a:
       auth: { bearer: { secret: { env: VENDOR_KEY } } }
 ```
 
-Canonical format 2 keeps registrations under `agents`. This image declares `/agents/*` to core.
+Registrations live under `agents`. This image declares `/agents/*` to core.
 A registration names a `providers:` library entry (`provider: <entry>`, protocol `a2a` or none) or writes the connection inline; `pin`, cadence and `hooks` stay on the registration, while `url`, `tls`, `auth`, `upstream_credentials`, `allow_private` and `insecure_transport` are the connection's.
 Each authored registration carries its `url`, `tls`, `auth`, `upstream_credentials`, and optional boolean
 `allow_private` (absent = false) alongside the plane's `pin` word, cadence and hooks. Core consumes its
@@ -57,7 +56,6 @@ For the native image whose alias is `a2a`, canonical authored configuration is:
 
 ```yaml
 a2a:
-  format: 2
   agents:
     vendor:
       url: https://agent.example.com/a2a
@@ -71,9 +69,10 @@ nullable core policy metadata, limited by canonical host validation to 128 UTF-8
 control characters. It does not reach the lifecycle parser. The first example is canonical: `pin` is the
 bare mechanism word and an SPKI pin is the connection's `tls.pin_spki`. A `pin` object is refused.
 
-`open` reads format 2 and always returns normalized CONFIG; no UPSTREAM fragment is emitted. A client identity
-is one secret reference (`tls.client_identity`) containing the certificate chain and private key PEM. Newer
-formats refuse R_VERSION, and so does an unmarked bag naming anything but core's `public_url`.
+`open` always returns normalized CONFIG; no UPSTREAM fragment is emitted. A client identity
+is one secret reference (`tls.client_identity`) containing the certificate chain and private key PEM.
+`format` is optional and means 2 when absent. A newer format refuses R_VERSION (`NEWER:`), any other
+`format` value refuses R_VERSION, and an unknown top-level key refuses R_CONFIG.
 
 Canonical TLS identity example: `tls: {client_identity: {module: file, settings: {path: /run/secrets/client.pem}}}`. The referenced file contains both certificate chain and private key PEM. Split-identity migration refusal leaves the authored source unchanged; combine the PEM material under operator custody and update the reference before retrying.
 
