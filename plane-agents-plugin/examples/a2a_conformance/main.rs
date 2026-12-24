@@ -998,34 +998,7 @@ struct Build {
     first_party: Option<String>,
 }
 
-fn product_grpc_plugins(bin: &Path, subject: &Path) -> Res<String> {
-    const REPO: &str = "busbar-transport-grpc";
-    let file = companions::archive(REPO);
-    let source = bin.with_file_name(&file);
-    let receipt = bin.with_file_name(format!("{file}.sha256"));
-    let bytes = std::fs::read(&source)
-        .map_err(|e| format!("release transport {}: {e}", source.display()))?;
-    let checksum = std::fs::read_to_string(&receipt)
-        .map_err(|e| format!("release transport receipt {}: {e}", receipt.display()))?;
-    let digest = sha256_hex(&bytes);
-    if checksum.trim_end() != format!("{digest}  {file}") {
-        return Err(format!(
-            "release transport does not match {}",
-            receipt.display()
-        ));
-    }
-    let dir = std::path::absolute(subject.join("plugins")).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let staged = dir.join(&file);
-    std::fs::write(&staged, bytes).map_err(|e| format!("{}: {e}", staged.display()))?;
-    eprintln!("a2a: product transport {file} SHA-256 {digest}");
-    Ok(companions::plugins_block(
-        dir.to_str().ok_or("the product plugin path is not UTF-8")?,
-        &[(REPO.to_owned(), digest)],
-    ))
-}
-
-fn product_build(product: Option<PathBuf>, subject: &Path, grpc: bool) -> Res<Option<Build>> {
+fn product_build(product: Option<PathBuf>, subject: &Path, _grpc: bool) -> Res<Option<Build>> {
     if paired_dev_requested() {
         let engine = named("BUSBAR_CONFORMANCE_SUBJECT")?;
         if product.as_ref().is_some_and(|path| path != &engine)
@@ -1054,14 +1027,9 @@ fn product_build(product: Option<PathBuf>, subject: &Path, grpc: bool) -> Res<Op
             "the dev product requires the plane and transport library SHA-256 inputs".to_owned(),
         );
     }
-    let plugins_block = if grpc {
-        product_grpc_plugins(&path, subject)?
-    } else {
-        String::new()
-    };
     Ok(Some(Build {
         bin: path,
-        plugins_block,
+        plugins_block: String::new(),
         first_party: None,
     }))
 }
@@ -1895,40 +1863,29 @@ mod tests {
     }
 
     #[test]
-    fn grpc_product_stages_and_pins_only_the_supplied_release_transport() {
+    fn grpc_product_uses_builtin_transport_without_staging_duplicate_plugin() {
         let root = std::env::temp_dir().join(sign::random_hex(16).expect("fixture identifier"));
         std::fs::create_dir(&root).expect("fixture directory");
         let bin = root.join("busbar-product");
         std::fs::write(&bin, []).expect("fixture binary");
         let subject = root.join("subject");
-        let archive = "busbar-transport-grpc.tar.gz";
-        let payload = b"fixture bytes for staging, not a native plugin";
-        let pin = sha256_hex(payload);
-        let receipt = root.join(format!("{archive}.sha256"));
-        std::fs::write(&receipt, format!("{pin}  {archive}\n")).expect("release checksum");
-        let build = || product_build(Some(bin.clone()), &subject, true);
-        let missing = build().is_err();
-        std::fs::write(root.join(archive), b"different bytes").expect("wrong archive");
-        let mismatch = build().is_err();
-        std::fs::write(root.join(archive), payload).expect("release archive");
-        let result = build();
-        let staged = std::fs::read(subject.join("plugins").join(archive));
+        let grpc_result = product_build(Some(bin.clone()), &subject, true);
+        let staged_exists = subject
+            .join("plugins")
+            .join("busbar-transport-grpc.tar.gz")
+            .exists();
         let json_only = product_build(Some(bin), &subject, false);
         std::fs::remove_dir_all(&root).expect("remove fixture");
 
-        assert!(missing, "a gRPC product ran without its transport archive");
-        assert!(
-            mismatch,
-            "a gRPC product accepted bytes outside the release pin"
-        );
-        let product = result.expect("stage transport").expect("product build");
+        let product = grpc_result
+            .expect("product build with builtin grpc")
+            .expect("product build");
         assert!(product.first_party.is_none());
-        assert_eq!(staged.expect("staged transport"), payload);
-        let expected = companions::plugins_block(
-            &subject.join("plugins").display().to_string(),
-            &[("busbar-transport-grpc".to_owned(), pin)],
+        assert!(
+            !staged_exists,
+            "must not drop duplicate grpc plugin archive"
         );
-        assert_eq!(product.plugins_block, expected);
+        assert!(product.plugins_block.is_empty());
         assert!(json_only
             .expect("JSON-only suite")
             .expect("product")
