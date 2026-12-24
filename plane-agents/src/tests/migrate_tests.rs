@@ -44,17 +44,21 @@ fn an_unknown_marker_is_refused_version() {
 }
 
 #[test]
-fn an_unmarked_bag_naming_anything_but_core_public_url_is_refused_version() {
+fn settings_without_format_settle_under_agents_and_refuse_unknown_top_level_keys() {
     for bag in [
-        r#"{"vendor": {"url": "https://agent.example.com/a2a", "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}"#,
         r#"{"agents": {"vendor": {"pin": "unpinned"}}}"#,
         r#"{"hooks": ["audit"], "public_url": null}"#,
         r#"{"push": {"ca": {"$trust": 2}}}"#,
+    ] {
+        let s = settle(bag.as_bytes()).expect(bag);
+        assert!(s.config.is_some(), "{bag}");
+    }
+    for bag in [
+        r#"{"vendor": {"url": "https://agent.example.com/a2a", "pin": {"mechanism": "cert_spki", "key": "sha256:AAAA"}}}"#,
         r#"{"upstream_credentials": "own"}"#,
     ] {
         let f = settle(bag.as_bytes()).expect_err(bag);
-        assert_eq!(f.code(), refused::R_VERSION, "{bag}");
-        assert!(f.text().contains("format"), "{bag}: {}", f.text());
+        assert_eq!(f.code(), refused::R_CONFIG, "{bag}: {}", f.text());
     }
 }
 
@@ -70,7 +74,7 @@ fn an_empty_or_null_bag_settles_to_the_canonical_empty_bag() {
         assert!(s.agents.is_empty());
         assert_eq!(
             parse(s.config.as_deref().expect("normalized CONFIG")),
-            json!({"format": 2, "agents": {}})
+            json!({"agents": {}})
         );
     }
 }
