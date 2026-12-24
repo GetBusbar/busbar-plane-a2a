@@ -129,6 +129,27 @@ fn authored_resource_shape_is_nullable_bounded_and_closed() {
 }
 
 #[test]
+fn agents_shape_does_not_require_format_2() {
+    let raw = raw_validator();
+    let lifecycle = crate::integer_token::validator(&schema()).expect("lifecycle schema");
+    let authored_no_format = json!({"a2a":{"agents":{"vendor":{
+        "url":"https://agent.example.com/a2a", "pin":"unpinned"
+    }}}});
+    assert!(raw.is_valid(&authored_no_format));
+    assert!(raw.is_valid(&authored()));
+
+    let visible_no_format = json!({"agents":{"vendor":{"pin":"unpinned","hooks":["audit"]}}});
+    assert!(lifecycle.is_valid(&visible_no_format));
+    let bytes = serde_json::to_vec(&visible_no_format).unwrap();
+    let settled = crate::migrate::settle(&bytes).expect("settles without format");
+    assert_eq!(settled.config.as_deref(), Some(bytes.as_slice()));
+
+    let mut bad_no_format = visible_no_format;
+    bad_no_format["agents"]["vendor"]["resource"] = json!("policy");
+    assert!(!lifecycle.is_valid(&bad_no_format));
+}
+
+#[test]
 fn resource_never_enters_the_native_lifecycle_settings() {
     let validator = crate::integer_token::validator(&schema()).expect("lifecycle schema");
     let visible = json!({"format":2,"agents":{"vendor":{"pin":"unpinned","hooks":["audit"]}}});

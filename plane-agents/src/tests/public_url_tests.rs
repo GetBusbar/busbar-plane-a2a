@@ -20,7 +20,7 @@ fn a_bag_holding_only_cores_public_url_converts_to_nothing() {
         // CONFIG is always returned: the canonical bag with no registration, and never core's member.
         let config: serde_json::Value =
             serde_json::from_slice(s.config.as_deref().expect("normalized CONFIG")).expect("json");
-        assert_eq!(config["format"], 2);
+        assert!(config.get("format").is_none());
         assert_eq!(config["agents"], serde_json::json!({}));
         assert!(config.get("public_url").is_none());
     }

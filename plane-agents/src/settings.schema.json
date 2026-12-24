@@ -2,11 +2,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "x-busbar-settings-profile": "integer-token-v1",
   "title": "A2A lifecycle settings and declared raw user configuration",
-  "description": "The document root validates lifecycle settings after core consumes dial policy and resource labels from /agents/*. Unstamped older shapes are judged by the native migration parser. The raw entry point describes the canonical a2a deployment section; its format-2 pin is a mechanism string. Migration returns dial facts inside registration CONFIG, never an UPSTREAM fragment.",
+  "description": "The document root validates lifecycle settings after core consumes dial policy and resource labels from /agents/*. The raw entry point describes the canonical a2a deployment section; its pin is a mechanism string.",
   "anyOf": [
     {
       "type": "object",
-      "required": ["format"],
       "properties": {
         "format": { "type": "integer", "const": 2, "x-busbar-integer-token": "unsigned" },
         "public_url": { "type": ["string", "null"] },
@@ -31,10 +30,6 @@
       "type": "object",
       "required": ["format"],
       "properties": { "format": { "type": "integer", "minimum": 3, "x-busbar-integer-token": "unsigned" } }
-    },
-    {
-      "type": "object",
-      "not": { "required": ["format"] }
     }
   ],
   "$defs": {
@@ -109,7 +104,6 @@
     },
     "authored_settings": {
       "type": "object",
-      "required": ["format"],
       "properties": {
         "format": { "type": "integer", "const": 2, "x-busbar-integer-token": "unsigned" },
         "hooks": { "type": "array", "items": { "type": "string" } },
@@ -144,11 +138,10 @@
     "reference_base": "returned_schema_document",
     "roots": ["a2a"],
     "member_schema_refs": { "a2a": "#/$defs/authored_agent" },
-    "settings_representation": "Canonical raw format-2 settings under the native a2a alias; /agents/* identifies registrations inside that bag. Lifecycle settings exclude core-owned dial fields and resource labels.",
+    "settings_representation": "Canonical raw settings under the native a2a alias; /agents/* identifies registrations inside that bag. Lifecycle settings exclude core-owned dial fields and resource labels.",
     "runtime_validation": [
       "Run the canonical host validate/apply path: declaration splitting, core URL/TLS/auth/SecretRef/credential/private-reach validation, resource UTF-8 byte validation, then lifecycle schema/check/open.",
-      "The host owns source fences, exact core-field reattachment, migration LIFT authorization and publication; an installed schema does not prove activation.",
-      "Unstamped 1.5.5 input requires native migration. Legacy pin objects are not the canonical authored registration grammar.",
+      "The host owns source fences, exact core-field reattachment, and publication; an installed schema does not prove activation.",
       "This declaration requires the admitted native descriptor to be projected into the host configuration schema publisher with a2a section ownership."
     ]
   }

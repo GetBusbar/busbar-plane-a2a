@@ -24,7 +24,7 @@ An `agents:` section that registers no agent — absent, or carrying only its re
 
 ### And neither does a deployment with no `public_url:`
 
-The receiving side additionally needs a top-level **`public_url:`**. Without a readable one the plane claims nothing: a plane with no public base has no audience a token could name and no metadata document to point a refused caller at (`agents_snapshot_spec`). An operator may configure `agents:` for the delegating direction alone; refusing to boot would make the receiving side's requirement the whole plane's.
+The receiving side additionally needs a top-level **`public_url:`**. Without a readable one the plane claims nothing: a plane with no public base has no audience a token could name and no metadata document to point a refused caller at. An operator may configure `agents:` for the delegating direction alone; refusing to boot would make the receiving side's requirement the whole plane's.
 
 Concretely, with `agents:` but no `public_url:` you get none of `/a2a`, `/a2a/`, `/a2a/agents/{agent_id}`, the HTTP+JSON routes, `/lf.a2a.v1.A2AService/*`, `/.well-known/agent-card.json` or `/.well-known/oauth-protected-resource/a2a`.
 
@@ -34,11 +34,10 @@ Busbar's own push callback has one further condition: Busbar registers its callb
 
 ## Connecting a billing agent
 
-With an enabled `providers.billing` entry declaring `protocol: a2a` and the billing service URL, this format-2 fragment registers that service by name. The example uses discovery without a pin. For a production partner, configure its verified identity pin and approve the card before delegating.
+With an enabled `providers.billing` entry declaring `protocol: a2a` and the billing service URL, this configuration registers that service by name. The example uses discovery without a pin. For a production partner, configure its verified identity pin and approve the card before delegating.
 
 ```yaml
 agents:
-  format: 2
   agents:
     billing-help:
       provider: billing
@@ -67,7 +66,6 @@ providers:
     auth: helper-outbound
 
 agents:
-  format: 2
   agents:
     helper:
       provider: helper-agui
@@ -87,14 +85,13 @@ An AG-UI agent named on an A2A route (JSON-RPC, HTTP+JSON, gRPC or its card) is 
 
 ## Configuration
 
-### Canonical format-2 registration
+### Agent registration
 
-The plane declares the host configuration section `agents`. Put the format number, instance hooks, optional push trust, and the inner `agents` registration map in this section. The plugin’s standalone authored schema uses the alias `a2a` for the same bag. Configure `public_url` on the host. Core resolves outbound connection fields before loading the plane.
+The plane declares the host configuration section `agents`. Put instance hooks, optional push trust, and the inner `agents` registration map in this section. The plugin's standalone authored schema uses the alias `a2a` for the same bag. Configure `public_url` on the host. Core resolves outbound connection fields before loading the plane.
 
 ```yaml
 public_url: https://gateway.example.com
 agents:
-  format: 2
   hooks: [pii-guard]
   agents:
     planner:
@@ -111,13 +108,11 @@ agents:
 | Registration field | Meaning |
 |---|---|
 | `pin` | Required mechanism string. Supported values are `cert_spki`, `mtls`, `jws_issuer_key` and `unpinned`. For a signing root, the host trust book holds the approved key. |
-| `url` or `provider` | Supply the inline endpoint URL or the name of a connection in the host’s provider library. |
+| `url` or `provider` | Supply the inline endpoint URL or the name of a connection in the host's provider library. |
 | `tls` | Inline TLS settings. `tls.client_identity` is a single secret reference whose value contains the certificate chain and private key together. For example, `{module: file, settings: {path: /run/secrets/client.pem}}`. |
-| `auth`, `upstream_credentials` | Core owns the outbound credential binding and mode. A named `auth` instance can supply the registration’s credential. |
+| `auth`, `upstream_credentials` | Core owns the outbound credential binding and mode. A named `auth` instance can supply the registration's credential. |
 | `allow_private`, `insecure_transport`, `resource` | Optional inline host connection policy. Core validates the endpoint, the transport acceptance and its reason, and the resource label. |
 | `reverify_ttl`, `recovery_backoff`, `hooks` | Trust cadence and hooks for this registration. |
-
-Unstamped 1.5 registrations used a `pin` object and `upstream_credential`. During migration, a split `client_identity.cert` and `client_identity.key` requires the operator to combine the PEM material in a single secret and update the reference.
 
 #### Registering an agent
 
@@ -133,7 +128,6 @@ providers:
     auth: planner-outbound
 
 agents:
-  format: 2
   agents:
     planner:
       provider: planner-a2a
@@ -142,13 +136,13 @@ agents:
       hooks: [planner-audit]
 ```
 
-The inline form writes the same connection keys in the registration, as the canonical format-2 example shows. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
+The inline form writes the same connection keys in the registration, as the example above shows. A registration naming `provider:` may not restate the entry's `protocol`, credential or style keys.
 
 `pin`, the cadence (`reverify_ttl`, `recovery_backoff`) and `hooks` stay on the registration: they say what this deployment trusts and when it looks again, not how to reach the agent. `url`, `tls`, `auth`, `upstream_credentials`, `allow_private` and `insecure_transport` are the connection's, whichever form carries them.
 
 ### Registration validation
 
-Core checks the endpoint and TLS configuration, resolves outbound credentials and validates provider references before the plane opens. An authored format-2 registration requires a supported pin mechanism string. A provider reference cannot be combined with inline connection fields. Unknown registration fields such as `protocol_version` or `egress_scopes` are refused. The plane accepts only its declared settings after core resolves the connection.
+Core checks the endpoint and TLS configuration, resolves outbound credentials and validates provider references before the plane opens. A registration requires a supported pin mechanism string. A provider reference cannot be combined with inline connection fields. Unknown registration fields such as `protocol_version` or `egress_scopes` are refused. The plane accepts only its declared settings after core resolves the connection.
 
 
 ### Auth is core's, as on every plane
@@ -251,7 +245,7 @@ The gRPC binding transcodes requests and responses through the A2A Protobuf type
 
 ### The audience
 
-The agents plane's RFC 8707 resource indicator is **`<public_url>/a2a`**, derived rather than configured separately, so the audience a caller reads off the card and the one Busbar checks cannot be edited apart. The metadata document is at `<public_url>/.well-known/oauth-protected-resource/a2a` (`agents_snapshot_spec`). Both `/a2a` and `/lf.a2a.v1.A2AService` are claimed for the plane, so the gRPC leg's tokens are audience-checked too. An opaque bearer — one with no readable claims — is refused, for the reason given in [the MCP guide](/docs/mcp/#what-busbar-issues-and-what-it-does-not).
+The agents plane's RFC 8707 resource indicator is **`<public_url>/a2a`**, derived rather than configured separately, so the audience a caller reads off the card and the one Busbar checks cannot be edited apart. The metadata document is at `<public_url>/.well-known/oauth-protected-resource/a2a`. Both `/a2a` and `/lf.a2a.v1.A2AService` are claimed for the plane, so the gRPC leg's tokens are audience-checked too. An opaque bearer (one with no readable claims) is refused, for the reason given in [the MCP guide](/docs/mcp/#what-busbar-issues-and-what-it-does-not).
 
 ### The scheme Busbar advertises
 
@@ -371,7 +365,7 @@ A caller registers a push-notification config with the push-config verbs (`tasks
 
 A config's `authentication` must name a `scheme` (an HTTP authentication scheme token such as `Bearer`), or `schemes[0]`; its `credentials` must be bytes an HTTP header can carry. A config `token` is refused with `UnsupportedOperation`: there is no header or body member a delivery would put it in. A config `id` is 1 to 128 letters, digits, `-`, `.`, `_` or `~`; without one the config's id is Busbar's task id.
 
-**The callback floor.** A callback URL is judged when it is registered and again for every delivery, by the host's destination judge — the one check every outbound connection passes — with private reach refused whatever the deployment's private-address setting, and core's push queue judges every connection it opens once more. **The callback must be `https`**: any other scheme is refused by its scheme, before its host is judged, whatever the judge answers, and no setting relaxes it. The words a refused callback gets (`push.rs`, `Callback::refusal`):
+**The callback floor.** A callback URL is judged when it is registered and again for every delivery, by the host's destination judge (the one check every outbound connection passes), with private reach refused whatever the deployment's private-address setting, and core's push queue judges every connection it opens once more. **The callback must be `https`**: any other scheme is refused by its scheme, before its host is judged, whatever the judge answers, and no setting relaxes it. A refused callback returns one of:
 
 - a scheme other than **https** — "a callback carries task metadata off-box and must be https";
 - a URL with no host, or one carrying a userinfo, is malformed;
