@@ -81,3 +81,7 @@ Per-agent client-identity probing remains pending.
 ## Errors
 
 The numbers this plugin may raise are declared in `describe` and documented in `docs/diagnostics.json`.
+
+## License
+
+Licensed under Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
